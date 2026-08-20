@@ -1,0 +1,101 @@
+#!/data/Projects/MySpace++/studio/.venv/bin/python
+"""hfpush — split the labeled corpus PER MODEL and push each model to its OWN private HF dataset.
+
+Datasets are created DYNAMICALLY: a model seen for the first time → a new dataset tomlee3d/atlas-<slug>
+gets created on the spot (create_repo exist_ok=True). No registry to maintain — new models just appear.
+
+Sources both corpora `percap` builds:
+  dataset/perterminal/*.jsonl   Claude per-terminal turns (+ thinking)   → grouped by message.model
+  dataset/ollama/*.jsonl        local-model task/reasoning/goal pairs    → grouped by record.model
+
+  hfpush            bucket by model, ensure per-model datasets, upload each shard
+  hfpush --dry      bucket + write shards + list target datasets, but make NO HF calls (no token needed)
+
+Junk model strings (hi, hello, <synthetic>, blanks, reconstruct-unknowns, <MIN turns) are filtered out
+so we never create garbage datasets.
+"""
+import os, sys, json, glob, re, collections
+LIBDIR="/nix/store/0jf26qg8pg73dcal8iirdk8rlplkxb3l-gcc-14.3.0-lib/lib"
+if LIBDIR not in os.environ.get("LD_LIBRARY_PATH",""):
+    os.environ["LD_LIBRARY_PATH"]=LIBDIR+os.pathsep+os.environ.get("LD_LIBRARY_PATH","")
+    os.execv(sys.executable,[sys.executable]+sys.argv)
+
+ATLAS="/data/Projects/ATLAS"; OWNER="tomlee3d"; PREFIX="atlas"
+OUT=f"{ATLAS}/dataset/by-model"; MIN_TURNS=5
+DRY="--dry" in sys.argv
+
+JUNK={"","hi","hello","<synthetic>","(unknown)","(unrecorded — reconstruct)"}
+REAL=re.compile(r"^(claude-|gpt-|gpt-oss|qwen|llama|gemma|kimi|minimax|deepseek|devstral|codie|bb-|nomic|mistral|phi|llava)", re.I)
+def is_real(m):
+    if not m or m.strip() in JUNK: return False
+    m=m.strip()
+    return bool(REAL.match(m) or ":" in m)   # ollama models carry a ':tag'
+
+def slug(m):
+    s=re.sub(r"[^a-z0-9._-]+","-", m.strip().lower()).strip("-.")
+    return re.sub(r"-{2,}","-",s) or "model"
+
+def dominant_model(path):
+    c=collections.Counter()
+    for ln in open(path,encoding="utf-8",errors="replace"):
+        try: d=json.loads(ln)
+        except Exception: continue
+        m=d.get("model")
+        if m and is_real(m): c[m]+=1
+    return c.most_common(1)[0][0] if c else ""
+
+def bucket():
+    by=collections.defaultdict(list)
+    # per-terminal Claude corpus: assistant rows carry model; user rows inherit the file's dominant model
+    for f in glob.glob(f"{ATLAS}/dataset/perterminal/*.jsonl"):
+        dom=dominant_model(f)
+        for ln in open(f,encoding="utf-8",errors="replace"):
+            try: d=json.loads(ln)
+            except Exception: continue
+            m=d.get("model") or dom
+            if not is_real(m): continue
+            by[m].append(d)
+    # ollama corpus: each record already carries its model (live capture = the real one)
+    for f in glob.glob(f"{ATLAS}/dataset/ollama/*.jsonl"):
+        for ln in open(f,encoding="utf-8",errors="replace"):
+            try: d=json.loads(ln)
+            except Exception: continue
+            if not is_real(d.get("model")): continue
+            by[d["model"]].append(d)
+    return by
+
+def main():
+    by=bucket()
+    real={m:rows for m,rows in by.items() if len(rows)>=MIN_TURNS}
+    skipped=sum(1 for m,rows in by.items() if len(rows)<MIN_TURNS)
+    os.makedirs(OUT,exist_ok=True)
+    plan=[]
+    for m,rows in sorted(real.items(), key=lambda kv:-len(kv[1])):
+        sg=slug(m); d=f"{OUT}/{sg}"; os.makedirs(d,exist_ok=True)
+        with open(f"{d}/corpus.jsonl","w") as o:
+            for r in rows: o.write(json.dumps(r,ensure_ascii=False)+"\n")
+        open(f"{d}/README.md","w").write(
+            f"# {PREFIX}-{sg}\n\nATLAS labeled corpus for model `{m}`.\n\n"
+            f"{len(rows)} records — per-terminal turns (+ thinking) and ollama task/reasoning/goal pairs, "
+            f"tagged with the ATLAS launch + chain labels.\n")
+        plan.append((m,sg,f"{OWNER}/{PREFIX}-{sg}",len(rows),d))
+    print(f"{len(plan)} model datasets · {sum(p[3] for p in plan)} records  (filtered <{MIN_TURNS}-turn models: {skipped})")
+    for m,sg,repo,n,_ in plan: print(f"  {n:7}  hf://datasets/{repo}   ← {m}")
+    if DRY:
+        print(f"\n[--dry] shards written to {OUT}/ · no HF calls made"); return
+    TOK=os.getenv("HF_TOKEN")
+    if not TOK:
+        print(f"\nno HF_TOKEN in env — shards are ready in {OUT}/. load token & re-run:  set -a; . .env; set +a"); return
+    from huggingface_hub import HfApi
+    api=HfApi(token=TOK)
+    ok=0
+    for m,sg,repo,n,d in plan:
+        try:
+            api.create_repo(repo, repo_type="dataset", exist_ok=True, private=True)   # dynamic: new model → new dataset
+            api.upload_folder(folder_path=d, repo_id=repo, repo_type="dataset")
+            print(f"✓ {repo}  ({n})"); ok+=1
+        except Exception as e:
+            print(f"✗ {repo}: {e}")
+    print(f"pushed {ok}/{len(plan)} model datasets → hf://datasets/{OWNER}/{PREFIX}-*")
+
+if __name__=="__main__": main()

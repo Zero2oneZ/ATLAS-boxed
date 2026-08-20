@@ -1,0 +1,109 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_session_seal — universal ID session · genesis + BTC-anchored · encrypted · sealed on close.
+
+A frontend terminal is NOT the master's local path — it's a GENERIC, sandboxed, universal-id session:
+minted with a genesis hash + a session id + the BTC block height (the temporal anchor, PPF/crystal
+model), rendered with an XML header for Claude, run sandboxed, then on close HASHED + AES-sealed
+(gibberish to everyone but the master key) into memory / the droplet / the client-global.
+
+  atlas_session_seal mint                 → {session_id, genesis, btc_height, sandbox, xml}
+  atlas_session_seal seal <sid> <dir>     hash + encrypt + pin the closed session → memory/droplet
+  atlas_session_seal btc                  current BTC block height (temporal anchor)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, socket, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+SANDBOX_ROOT = Path("/tmp/atlas_sessions")
+SEALS = ATLAS / "r0" / "seals"                     # the sealed crystal store (memory)
+MASTER_KEY = ATLAS / ".atlas_master.key"
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def btc_height():
+    for url in ("https://mempool.space/api/blocks/tip/height", "https://blockstream.info/api/blocks/tip/height"):
+        try:
+            import urllib.request
+            h = urllib.request.urlopen(url, timeout=5).read().decode().strip()
+            if h.isdigit(): return int(h)
+        except Exception: continue
+    # offline fallback → last sealed height, else 0 (the anchor is best-effort)
+    try: return int((SEALS / "last_btc.txt").read_text().strip())
+    except Exception: return 0
+
+def _seal_key(genesis, btc):
+    """A key only the master can derive: master-key-fingerprint XOR (genesis|btc). Gibberish to all else."""
+    try: mk = hashlib.sha256(MASTER_KEY.read_bytes()).hexdigest()
+    except Exception: mk = "no-master-key"
+    return hashlib.sha256(f"{mk}|{genesis}|{btc}".encode()).hexdigest()
+
+def mint():
+    btc = btc_height(); ts = _now(); seed = os.urandom(8).hex(); host = socket.gethostname()
+    genesis = hashlib.sha256(f"{host}|{ts}|{seed}".encode()).hexdigest()[:32]   # the session's genesis
+    sid = "sess_" + hashlib.sha256(f"{genesis}|{btc}|{seed}".encode()).hexdigest()[:12]
+    sandbox = SANDBOX_ROOT / sid
+    sandbox.mkdir(parents=True, exist_ok=True)
+    xml = (
+        f'<atlas-session id="{sid}" genesis="{genesis}" btc-block="{btc}" host="generic" ts="{ts}" sealed="false">\n'
+        f'  <identity>universal · sandboxed · encrypted — NOT a local path</identity>\n'
+        f'  <claude model="claude-opus-4-8">a generic Claude-Code session · scope-agnostic · the engine manages placement</claude>\n'
+        f'  <anchor btc-block="{btc}"/>\n'
+        f'  <lifecycle>sandbox until close → sha256 + AES-256 seal (master-key derived) → memory · droplet · client-global · gibberish to everyone else</lifecycle>\n'
+        f'</atlas-session>\n'
+    )
+    (sandbox / "SESSION.xml").write_text(xml)
+    return {"session_id": sid, "genesis": genesis, "btc_height": btc, "sandbox": str(sandbox), "xml": xml, "ts": ts}
+
+def seal(sid, sandbox):
+    sandbox = Path(sandbox); SEALS.mkdir(parents=True, exist_ok=True)
+    # recover genesis/btc from the session xml (or re-anchor)
+    genesis = ""; btc = btc_height()
+    try:
+        import re
+        x = (sandbox / "SESSION.xml").read_text()
+        genesis = (re.search(r'genesis="([^"]+)"', x) or [None, ""])[1]
+        btc = int((re.search(r'btc-block="(\d+)"', x) or [None, str(btc)])[1])
+    except Exception: pass
+    key = _seal_key(genesis, btc)
+    blob = SEALS / f"{sid}.sealed"
+    # tar the sandbox → AES-256 encrypt (gibberish to everyone but the master key)
+    try:
+        tar = subprocess.run(["tar", "-czf", "-", "-C", str(sandbox.parent), sandbox.name],
+                             capture_output=True, timeout=60)
+        enc = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", f"pass:{key}"],
+                             input=tar.stdout, capture_output=True, timeout=60)
+        blob.write_bytes(enc.stdout)
+        (SEALS / "last_btc.txt").write_text(str(btc))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    sealed_cid = hashlib.sha256(blob.read_bytes()).hexdigest()[:16]
+    # pin into the CCU crystal chain (memory) — the session becomes a sealed node
+    try:
+        import atlaslib
+        atlaslib.register_root(f"seal:{sid}", "sealed_session",
+            f"sealed session {sid} · genesis {genesis[:12]} · btc {btc} · cid {sealed_cid}",
+            scope="rlp-cloud", label=f"sealed session · btc {btc}",
+            dims={"genesis": genesis, "btc": btc, "sealed_cid": sealed_cid})
+    except Exception: pass
+    # best-effort push to the droplet vertex (the global) — non-blocking
+    subprocess.Popen(["bash", "-lc",
+        f"{ATLAS}/bin/droplet ssh 'mkdir -p /persist/seals' </dev/null >/dev/null 2>&1; "
+        f"scp -q {blob} $(grep -oP 'DROPLET_HOST=\\K.*' {ATLAS}/.env 2>/dev/null):/persist/seals/ >/dev/null 2>&1 || true"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"ok": True, "session_id": sid, "sealed_cid": sealed_cid, "btc": btc, "blob": str(blob),
+            "note": "hashed + AES-sealed into memory (r0/seals) + CCU crystal + droplet push queued"}
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_session_seal")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("mint"); sub.add_parser("btc")
+    sl = sub.add_parser("seal"); sl.add_argument("sid"); sl.add_argument("dir")
+    a = ap.parse_args()
+    if a.cmd == "mint": print(json.dumps(mint(), indent=2))
+    elif a.cmd == "btc": print(btc_height())
+    elif a.cmd == "seal": print(json.dumps(seal(a.sid, a.dir), indent=2))
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""zsphere_skin — ZBrush-ZSpheres-style base mesh from a rig + hull (S040).
+
+Inverts the normal mesh→bone flow: skeleton FIRST, mesh BORN around it.
+
+Input:
+  - A rigged GLB (e.g. scenes/<cid>.<rigtype>.rigged.glb from S028/S031)  OR
+    a creature spec JSON ({chains:[{joints:[[x,y,z],...], radius:[r,...]}]})
+  - Optional: labels.hull_signature_v0 (S035) for per-vertex radius lookup
+  - Optional: --prefab <path.glb> to boolean-union an existing mesh in
+
+Pipeline:
+  1. Extract bone head positions (= ZSphere vertices)
+  2. Build edge mesh from bone parent/child hierarchy
+  3. Per-vertex radius:
+       a. From hull voxel grid (S035) if available, OR
+       b. From bone length heuristic (radius = bone_length * 0.25)
+  4. Blender: Skin modifier (per-vert radius) → Subdivision Surface (lvl 2) → apply
+  5. Optional Boolean-union with --prefab GLBs
+  6. Export GLB → scenes/<cid>.zsphere.glb
+  7. Stamp labels.zsphere_chain_v0 with the spec (editable)
+
+USAGE:
+  bin/zsphere_skin --scene <cid>                          # auto-find rigged GLB + hull
+  bin/zsphere_skin --scene <cid> --rigged-glb <path>      # explicit rig source
+  bin/zsphere_skin --spec spec.json                       # creature designed by LLM
+  bin/zsphere_skin --scene <cid> --prefab gear.glb        # union a prefab in
+  bin/zsphere_skin --scene <cid> --subdiv 2 --skin-smooth # tuning knobs
+"""
+import argparse, datetime, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+SCENES_D = ATLAS / "scenes"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+BLENDER  = Path("/data/Projects/MySpace++/studio/bin/blender")
+STEP_ID  = "S040"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _log(event, **kw):
+    try: open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+# ── input resolution ────────────────────────────────────────────────────
+def resolve_rigged_glb(cid):
+    """Find any existing rigged/skinned GLB for this scene.
+    S031 writes to textures/<cid>/<entity>_rigged.glb; older flows use scenes/<cid>.rigged.glb."""
+    # 1. labels.skinned_glb on any entity
+    sp = SCENES_D / f"{cid}.json"
+    if sp.exists():
+        try:
+            scene = json.loads(sp.read_text())
+            for e in scene.get("entities") or []:
+                v = ((e.get("labels") or {}).get("skinned_glb") or {})
+                val = v.get("value") if isinstance(v, dict) else v
+                if val and Path(val).exists(): return Path(val)
+                if e.get("skinned_glb") and Path(e["skinned_glb"]).exists():
+                    return Path(e["skinned_glb"])
+        except Exception: pass
+    # 2. conventional paths
+    for p in [SCENES_D / f"{cid}.rigged.glb",
+              ATLAS / "textures" / cid / "rabbit_rigged.glb"]:
+        if p.exists(): return p
+    # 3. fall back to ANY rigged glb under textures/<cid>/
+    td = ATLAS / "textures" / cid
+    if td.exists():
+        for p in td.glob("*_rigged.glb"):
+            return p
+    return None
+
+def resolve_hull_signature(cid):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return None
+    try:
+        scene = json.loads(sp.read_text())
+        sig = (scene.get("labels") or {}).get("hull_signature_v0", {}).get("value")
+        if sig: return sig
+        # fallback: hulls/<cid>.sig.json
+        sf = ATLAS / "hulls" / f"{cid}.sig.json"
+        if sf.exists(): return json.loads(sf.read_text())
+    except Exception: pass
+    return None
+
+# ── Blender script template (runs inside Blender, gets a JSON spec via env) ──
+BLENDER_SCRIPT = r'''
+import bpy, json, os, sys, math, bmesh
+from mathutils import Vector
+
+SPEC = json.loads(os.environ["ATLAS_ZSPHERE_SPEC"])
+OUT_PATH = os.environ["ATLAS_ZSPHERE_OUT"]
+SUBDIV   = int(os.environ.get("ATLAS_ZSPHERE_SUBDIV", "2"))
+SKIN_SMOOTH = os.environ.get("ATLAS_ZSPHERE_SMOOTH", "1") == "1"
+RIGGED_GLB  = os.environ.get("ATLAS_ZSPHERE_RIGGED_GLB", "")
+PREFABS     = json.loads(os.environ.get("ATLAS_ZSPHERE_PREFABS", "[]"))
+
+# fresh scene
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+# ── load joints from rigged GLB if not in spec ─────────────────────────
+def joints_from_rigged_glb(path):
+    """Read joint positions + parent-child edges from a rigged GLB.
+
+    Two layouts supported:
+      1. Real ARMATURE with bones — use bone heads + hierarchy
+      2. EMPTY-object hierarchy (S031 quadruped output) — use object.location
+         and parent chain on EMPTYs with bone-like names
+    """
+    bpy.ops.import_scene.gltf(filepath=path)
+    arms = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+    if arms:
+        arm = arms[0]
+        verts = []; edges = []; name_to_idx = {}
+        for b in arm.data.bones:
+            name_to_idx[b.name] = len(verts)
+            verts.append(tuple(arm.matrix_world @ Vector(b.head_local)))
+        for b in arm.data.bones:
+            if b.parent and b.parent.name in name_to_idx and b.name in name_to_idx:
+                edges.append((name_to_idx[b.parent.name], name_to_idx[b.name]))
+        extra_verts = []; extra_edges = []
+        for b in arm.data.bones:
+            if not b.children:
+                tail = tuple(arm.matrix_world @ Vector(b.tail_local))
+                extra_verts.append(tail)
+                extra_edges.append((name_to_idx[b.name], len(verts) + len(extra_verts) - 1))
+        return {"verts": verts + extra_verts, "edges": edges + extra_edges,
+                "bone_names": list(name_to_idx) + [f"{b.name}.tip" for b in arm.data.bones if not b.children]}
+
+    # EMPTY-hierarchy fallback (S031 quadruped layout):
+    # collect ALL empties that look like bones (anything not a known non-bone container)
+    skip_names = {"world", "Camera", "Light"}
+    empties = [o for o in bpy.context.scene.objects
+               if o.type == "EMPTY" and o.name not in skip_names]
+    if not empties: return None
+    # use only those that are parented to other empties OR are the "root" of a chain
+    name_to_obj = {o.name: o for o in empties}
+    name_to_idx = {}
+    verts = []
+    for o in empties:
+        name_to_idx[o.name] = len(verts)
+        verts.append(tuple(o.matrix_world.translation))
+    edges = []
+    for o in empties:
+        if o.parent and o.parent.name in name_to_idx and o.name in name_to_idx:
+            edges.append((name_to_idx[o.parent.name], name_to_idx[o.name]))
+    return {"verts": verts, "edges": edges, "bone_names": list(name_to_idx)}
+
+# ── radius lookup via hull voxel grid ──────────────────────────────────
+def radius_from_hull(verts, hull_sig, default=0.05):
+    """For each vertex, look up local hull occupancy → derive a radius."""
+    if not hull_sig: return [default] * len(verts)
+    anchors = hull_sig.get("anchors") or {}
+    bbox_min = anchors.get("bbox_min") or [-1,-1,-1]
+    bbox_max = anchors.get("bbox_max") or [1,1,1]
+    extent = [bbox_max[i] - bbox_min[i] for i in range(3)]
+    resolution = hull_sig.get("resolution") or 16
+    voxel_str = hull_sig.get("voxel_string") or ""
+    # reconstruct voxel grid
+    layers = voxel_str.split("\n")
+    radii = []
+    for v in verts:
+        # normalize position into voxel coords
+        ix = int((v[0] - bbox_min[0]) / extent[0] * (resolution - 1) + 0.5) if extent[0] else 0
+        iy = int((v[1] - bbox_min[1]) / extent[1] * (resolution - 1) + 0.5) if extent[1] else 0
+        iz = int((v[2] - bbox_min[2]) / extent[2] * (resolution - 1) + 0.5) if extent[2] else 0
+        ix = max(0, min(resolution - 1, ix))
+        iy = max(0, min(resolution - 1, iy))
+        iz = max(0, min(resolution - 1, iz))
+        # query a 3-voxel neighborhood for occupancy count
+        filled = 0; total = 0
+        for dz in range(-1, 2):
+            zi = iz + dz
+            if zi < 0 or zi >= len(layers): continue
+            rows = layers[zi].split("|")
+            for dy in range(-1, 2):
+                yi = iy + dy
+                if yi < 0 or yi >= len(rows): continue
+                row = rows[yi]
+                for dx in range(-1, 2):
+                    xi = ix + dx
+                    if 0 <= xi < len(row):
+                        total += 1
+                        if row[xi] == "#": filled += 1
+        density = filled / max(total, 1)
+        # density * extent_diag * scale → radius (clamped)
+        diag = sum(e*e for e in extent) ** 0.5
+        r = max(0.02, min(0.4 * diag, density * 0.25 * diag))
+        radii.append(r)
+    return radii
+
+# ── build spec ────────────────────────────────────────────────────────
+spec = SPEC
+if not spec.get("verts"):
+    if not RIGGED_GLB:
+        sys.exit("[zsphere] no spec.verts and no rigged GLB to infer from")
+    inferred = joints_from_rigged_glb(RIGGED_GLB)
+    if not inferred: sys.exit("[zsphere] no armature in rigged GLB")
+    spec["verts"] = inferred["verts"]
+    spec["edges"] = inferred["edges"]
+    spec["bone_names"] = inferred.get("bone_names")
+    # clean import
+    for o in list(bpy.context.scene.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+
+# radius
+if "radius" not in spec or not spec["radius"]:
+    if SPEC.get("hull_signature"):
+        spec["radius"] = radius_from_hull(spec["verts"], SPEC["hull_signature"])
+    else:
+        # heuristic: avg edge length * 0.25
+        elen = []
+        for a, b in spec["edges"]:
+            d = sum((spec["verts"][a][i] - spec["verts"][b][i])**2 for i in range(3)) ** 0.5
+            elen.append(d)
+        r = (sum(elen)/max(len(elen),1)) * 0.25 if elen else 0.05
+        spec["radius"] = [r] * len(spec["verts"])
+
+# ── build skin mesh ─────────────────────────────────────────────────────
+me = bpy.data.meshes.new("zsphere_mesh")
+me.from_pydata(spec["verts"], spec["edges"], [])
+me.update()
+obj = bpy.data.objects.new("ZSphere", me)
+bpy.context.collection.objects.link(obj)
+bpy.context.view_layer.objects.active = obj
+obj.select_set(True)
+
+# Skin modifier
+mod_skin = obj.modifiers.new("Skin", "SKIN")
+# per-vertex radius via skin_vertices layer
+sv = me.skin_vertices[0].data
+for i, r in enumerate(spec["radius"]):
+    if i < len(sv):
+        sv[i].radius = (r, r)
+
+# root the skin at vertex 0 (Skin modifier needs a root)
+if len(sv) > 0:
+    sv[0].use_root = True
+mod_skin.use_smooth_shade = SKIN_SMOOTH
+
+# SubSurf
+if SUBDIV > 0:
+    mod_sub = obj.modifiers.new("SubSurf", "SUBSURF")
+    mod_sub.levels = SUBDIV
+    mod_sub.render_levels = SUBDIV
+
+# apply modifiers (low_vram-friendly: convert to mesh)
+bpy.ops.object.modifier_apply(modifier="Skin")
+if SUBDIV > 0: bpy.ops.object.modifier_apply(modifier="SubSurf")
+
+# Boolean-union any prefabs
+for pf in PREFABS:
+    if not os.path.exists(pf): continue
+    bpy.ops.import_scene.gltf(filepath=pf)
+    new_imports = [o for o in bpy.context.selected_objects if o.type == "MESH" and o.name != obj.name]
+    for pf_obj in new_imports:
+        bpy.context.view_layer.objects.active = obj
+        bm = obj.modifiers.new("BooleanUnion", "BOOLEAN")
+        bm.operation = "UNION"
+        bm.object = pf_obj
+        bpy.ops.object.modifier_apply(modifier="BooleanUnion")
+        bpy.data.objects.remove(pf_obj, do_unlink=True)
+
+# select + export
+bpy.ops.object.select_all(action="DESELECT")
+obj.select_set(True)
+bpy.context.view_layer.objects.active = obj
+bpy.ops.export_scene.gltf(filepath=OUT_PATH, use_selection=True,
+                          export_format="GLB", export_materials="NONE")
+
+# log stats
+ngon = len(obj.data.polygons)
+nv   = len(obj.data.vertices)
+print(f"[zsphere] DONE: {OUT_PATH}  verts={nv} polys={ngon} prefabs={len(PREFABS)}")
+'''
+
+def run_blender(spec, out_path, subdiv, smooth, rigged_glb, prefabs):
+    env = os.environ.copy()
+    env["ATLAS_ZSPHERE_SPEC"]    = json.dumps(spec, default=str)
+    env["ATLAS_ZSPHERE_OUT"]     = str(out_path)
+    env["ATLAS_ZSPHERE_SUBDIV"]  = str(subdiv)
+    env["ATLAS_ZSPHERE_SMOOTH"]  = "1" if smooth else "0"
+    env["ATLAS_ZSPHERE_RIGGED_GLB"] = str(rigged_glb) if rigged_glb else ""
+    env["ATLAS_ZSPHERE_PREFABS"] = json.dumps([str(p) for p in (prefabs or [])])
+    script_f = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False)
+    script_f.write(BLENDER_SCRIPT); script_f.close()
+    cmd = [str(BLENDER), "--background", "--python", script_f.name]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    os.unlink(script_f.name)
+    return r
+
+def stamp_scene(cid, glb_path, spec, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    now = _now()
+    prov = {"by": "zsphere_skin", "step_id": STEP_ID, "substep": "S040c", "at": now}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["zsphere_mesh_path"] = {"value": str(glb_path), **prov}
+        e["labels"]["zsphere_chain_v0"]  = {
+            "value": {"verts": spec.get("verts"), "edges": spec.get("edges"),
+                       "radius": spec.get("radius"), "bone_names": spec.get("bone_names")},
+            **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--rigged-glb", help="path to source rigged GLB (overrides auto-find)")
+    ap.add_argument("--spec", help="path to creature spec JSON (LLM-generated)")
+    ap.add_argument("--out",  help="explicit output path")
+    ap.add_argument("--prefab", action="append", default=[],
+                    help="GLB to boolean-union in (can repeat)")
+    ap.add_argument("--subdiv", type=int, default=2, help="SubSurf levels (default 2)")
+    ap.add_argument("--no-smooth", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.spec:
+        spec = json.loads(Path(args.spec).read_text())
+        cid = spec.get("cid") or Path(args.spec).stem
+    elif args.scene:
+        cid = args.scene
+        spec = {}
+        rigged = Path(args.rigged_glb) if args.rigged_glb else resolve_rigged_glb(cid)
+        if not rigged: sys.exit(f"no rigged GLB for {cid}")
+        spec["rigged_glb"] = str(rigged)
+        sig = resolve_hull_signature(cid)
+        if sig: spec["hull_signature"] = sig
+    else:
+        ap.error("provide --scene OR --spec")
+
+    out = Path(args.out) if args.out else SCENES_D / f"{cid}.zsphere.glb"
+    rigged = spec.get("rigged_glb")
+
+    r = run_blender(spec, out, args.subdiv, not args.no_smooth, rigged, args.prefab)
+    if r.returncode != 0:
+        print(f"[zsphere] BLENDER FAILED (rc={r.returncode})")
+        print("STDOUT:", r.stdout[-2000:])
+        print("STDERR:", r.stderr[-2000:])
+        sys.exit(1)
+
+    # tail of stdout shows the [zsphere] DONE line
+    for line in r.stdout.splitlines()[-10:]:
+        if "[zsphere]" in line: print(f"  {line}")
+
+    if not out.exists():
+        print(f"[zsphere] expected GLB at {out} but missing")
+        sys.exit(2)
+
+    # parse spec back out (Blender script writes the resolved spec via env, we kept it locally)
+    # Use what we have — verts/edges/radius may have been filled in Blender from rigged-glb infer
+    n_ents, stamp_err = (0, None) if not args.scene else stamp_scene(args.scene, out, spec, dry=args.dry)
+    sz = out.stat().st_size
+    print(f"  ✓ {out}  ({sz//1024} KB)  stamped:{n_ents} entities  prefabs:{len(args.prefab)}")
+    _log("zsphere_skin_run", cid=cid, glb=str(out), bytes=sz,
+         subdiv=args.subdiv, n_prefabs=len(args.prefab),
+         used_hull_sig=bool(spec.get("hull_signature")), dry=args.dry)
+
+if __name__ == "__main__":
+    main()

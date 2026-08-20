@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""atlas_cloud — the NixCloud status oracle. ONE place that knows the state
+of ATLAS cloud infrastructure: the droplet, the local GPUs, container
+sandboxes, and the compute pool registry.
+
+Everything is read-only except `pool join` (a node declaring itself) and
+`pool leave`. JSON on stdout, always — the server endpoint and the CLI are
+the same truth.
+
+  bin/atlas_cloud status          # droplet + gpus + sandboxes + pools
+  bin/atlas_cloud pools           # the pool registry only
+  bin/atlas_cloud pool join --name N --kind inference|render --endpoint E [--gpu G] [--vram-mb N]
+  bin/atlas_cloud pool leave --name N
+  bin/atlas_cloud stake --gpu 0 --pool P --hours H   # commit GPU hours to a pool
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+ATLAS = "/data/Projects/ATLAS"
+REGISTRY = f"{ATLAS}/stores/cloud_pools.json"
+
+
+def _run(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=isinstance(cmd, str))
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:
+        return 1, str(e)
+
+
+def droplet_status():
+    """Parse `bin/droplet status` — the one canonical droplet reachability check."""
+    rc, out = _run(["bash", f"{ATLAS}/bin/droplet", "status"], timeout=25)
+    d = {"reachable_ssh": False, "raw_tail": out.strip().split("\n")[-6:], "cli_ok": rc == 0}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k == "host (resolved)":
+            d["host"] = v
+        elif k == "tailscale droplet":
+            d["tailscale_ip"] = v
+        elif k == "doctl status":
+            d["doctl"] = v
+            d["doctl_ok"] = "401" not in v and "unauth" not in v.lower()
+        elif k == "ssh":
+            d["ssh"] = v
+            d["reachable_ssh"] = "UNREACHABLE" not in v
+        elif k == "caddy":
+            d["caddy"] = v
+        elif k == "docker":
+            d["droplet_docker"] = v
+    d["public_ip"] = "159.89.181.146"   # the last-resort route, from bin/droplet
+    return d
+
+
+def gpu_status():
+    """nvidia-smi — the real silicon. Empty list when absent, never fabricated."""
+    rc, out = _run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu",
+                    "--format=csv,noheader,nounits"])
+    gpus = []
+    if rc == 0:
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 6:
+                gpus.append({"index": int(parts[0]), "name": parts[1],
+                             "vram_total_mb": int(parts[2]), "vram_used_mb": int(parts[3]),
+                             "util_pct": int(parts[4]), "temp_c": int(parts[5])})
+    return gpus
+
+
+def sandbox_status():
+    """Docker/K8s — detection only. 'potential' means honest: installed or not,
+    version if so. Never a fake daemon."""
+    docker = shutil.which("docker")
+    kubectl = shutil.which("kubectl")
+    s = {"docker": {"installed": bool(docker)}, "kubernetes": {"installed": bool(kubectl)}}
+    if docker:
+        rc, out = _run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=8)
+        s["docker"]["server_version"] = out.strip() if rc == 0 else None
+        s["docker"]["daemon_up"] = rc == 0
+        if rc == 0:
+            rc2, out2 = _run(["docker", "ps", "--format", "{{.Names}}"], timeout=8)
+            s["docker"]["containers"] = [x for x in out2.strip().splitlines() if x] if rc2 == 0 else []
+    if kubectl:
+        rc, out = _run(["kubectl", "config", "current-context"], timeout=8)
+        s["kubernetes"]["context"] = out.strip() if rc == 0 else None
+        s["kubernetes"]["reachable"] = rc == 0
+    return s
+
+
+def _load_registry():
+    if os.path.isfile(REGISTRY):
+        try:
+            return json.load(open(REGISTRY))
+        except Exception:
+            pass
+    return {"nodes": [], "stakes": []}
+
+
+def _save_registry(r):
+    os.makedirs(os.path.dirname(REGISTRY), exist_ok=True)
+    json.dump(r, open(REGISTRY, "w"), indent=1)
+
+
+def pools():
+    return _load_registry()
+
+
+def pool_join(name, kind, endpoint, gpu=None, vram_mb=None):
+    if kind not in ("inference", "render"):
+        return {"ok": False, "error": "kind must be inference|render"}
+    r = _load_registry()
+    r["nodes"] = [n for n in r["nodes"] if n["name"] != name]
+    node = {"name": name, "kind": kind, "endpoint": endpoint,
+            "gpu": gpu, "vram_mb": vram_mb, "joined_at": time.time()}
+    r["nodes"].append(node)
+    _save_registry(r)
+    return {"ok": True, "node": node, "pool_size": len(r["nodes"])}
+
+
+def pool_leave(name):
+    r = _load_registry()
+    before = len(r["nodes"])
+    r["nodes"] = [n for n in r["nodes"] if n["name"] != name]
+    _save_registry(r)
+    return {"ok": True, "removed": before - len(r["nodes"])}
+
+
+def stake(gpu, pool, hours):
+    """A stake is a DECLARED commitment of GPU-hours to a pool — the row is
+    the contract. Enforcement (actually reserving the silicon) is the
+    scheduler's future job; the registry is what exists today."""
+    r = _load_registry()
+    s = {"id": "stake_" + str(int(time.time())), "gpu": gpu, "pool": pool,
+         "hours": hours, "staked_at": time.time(),
+         "until": time.time() + hours * 3600}
+    r["stakes"].append(s)
+    _save_registry(r)
+    return {"ok": True, "stake": s}
+
+
+def status():
+    return {
+        "ts": time.time(),
+        "droplet": droplet_status(),
+        "gpus": gpu_status(),
+        "sandboxes": sandbox_status(),
+        "pools": _load_registry(),
+    }
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("status")
+    sub.add_parser("pools")
+    pj = sub.add_parser("pool")
+    pj.add_argument("action", choices=["join", "leave"])
+    pj.add_argument("--name", required=True)
+    pj.add_argument("--kind", default="inference")
+    pj.add_argument("--endpoint", default="")
+    pj.add_argument("--gpu", type=int)
+    pj.add_argument("--vram-mb", type=int)
+    st = sub.add_parser("stake")
+    st.add_argument("--gpu", type=int, required=True)
+    st.add_argument("--pool", required=True)
+    st.add_argument("--hours", type=float, required=True)
+    a = ap.parse_args()
+
+    if a.cmd == "status":
+        print(json.dumps(status(), indent=1))
+    elif a.cmd == "pools":
+        print(json.dumps(pools(), indent=1))
+    elif a.cmd == "pool":
+        if a.action == "join":
+            print(json.dumps(pool_join(a.name, a.kind, a.endpoint, a.gpu, a.vram_mb), indent=1))
+        else:
+            print(json.dumps(pool_leave(a.name), indent=1))
+    elif a.cmd == "stake":
+        print(json.dumps(stake(a.gpu, a.pool, a.hours), indent=1))
+    else:
+        ap.print_help()

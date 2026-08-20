@@ -1,0 +1,345 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_zeroshot — Stage 1: PuLID-FLUX zero-shot face-locked spread.
+
+Takes ONE (or several) reference photos of a person, generates an 8-frame
+modeling spread that preserves their face across varied outfits / poses /
+backdrops. No training required, ~3-5 min on a 3090 Ti.
+
+Backend: ComfyUI :8188 with the ComfyUI-PuLID-Flux-Enhanced custom_node
+loaded. The node + weights must be installed first; see `bin/lora install`.
+
+Usage:
+  bin/lora_zeroshot --client <id>                       # auto-picks first cropped img
+  bin/lora_zeroshot --client <id> --ref <path>          # explicit reference
+  bin/lora_zeroshot --client <id> --looks 8 --steps 8
+  bin/lora_zeroshot --client <id> --recipe <yaml>       # custom look matrix
+
+Reads:   loras/datasets/<client>/manifest.json (trigger), consent.json (required)
+Writes:  loras/datasets/<client>/zeroshot/look_NN.png
+         loras/datasets/<client>/zeroshot/contact_sheet.html
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Stage 1 of the pipeline (master doc at loras/CLAUDE.md).
+  - Needs PuLID-FLUX nodes loaded in atlas-comfy. bin/lora_install handles it.
+  - Backend = FLUX-schnell (4-step distilled) + PuLID identity adapter.
+    schnell because it's fast (~30s/frame) and PuLID is what's locking identity,
+    not the base model's CFG. Switch to flux-dev only if Tom wants longer steps.
+  - workflow_pulid_flux returns a ComfyUI prompt-graph dict. The 4 PuLID-only
+    nodes: PulidFluxModelLoader / PulidFluxInsightFaceLoader /
+    PulidFluxEvaClipLoader / ApplyPulidFlux. Weight 0.85 is a sweet spot —
+    higher = stiffer, lower = drift away from reference.
+  - DEFAULT_LOOKS is the fallback recipe; override with --recipe (yaml or
+    json with `looks: [{scene, pose}, ...]`).
+  - upload_image POSTs the reference PNG to ComfyUI's /upload/image so the
+    LoadImage node sees it by basename. Re-uploads on every run (fine).
+  - consent.json gate is non-bypass-able — it's the only ethics gate at
+    code level.
+"""
+import argparse, json, os, sys, time, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+LOG_P = ATLAS / "logs" / "lora_zeroshot.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+
+# Default 8-look spread — outfit × pose × backdrop matrix. Conservative, editorial.
+DEFAULT_LOOKS = [
+    ("white seamless backdrop, beauty headshot, sharp light, neutral expression",
+     "tight crop, head and shoulders, eyes on camera"),
+    ("white seamless backdrop, three-quarter portrait, soft beauty light",
+     "head turned slightly, gentle smile, professional model pose"),
+    ("dove-grey paper backdrop, full studio body shot, fashion photography",
+     "standing tall, hands on hips, confident editorial pose"),
+    ("black backdrop, dramatic single key light, fashion magazine cover",
+     "side profile, looking away, contemplative"),
+    ("warm beige studio, golden hour rim light, lookbook style",
+     "leaning against a stool, relaxed three-quarter pose"),
+    ("city sidewalk at golden hour, shallow depth of field, street fashion",
+     "walking toward camera, candid motion, hair moving"),
+    ("rooftop at blue hour, soft city lights bokeh, editorial fashion",
+     "looking off camera, hand near collar"),
+    ("minimalist white loft interior, large window daylight, lifestyle editorial",
+     "seated on a chair, ankles crossed, calm gaze toward camera"),
+]
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _check_pulid_available():
+    """Hit ComfyUI /object_info and look for the PuLID-FLUX nodes."""
+    try:
+        with urllib.request.urlopen(COMFY + "/object_info", timeout=10) as r:
+            info = json.loads(r.read().decode())
+    except Exception as e:
+        return False, f"comfyui unreachable at {COMFY}: {e}"
+    needed = {"PulidFluxModelLoader", "PulidFluxInsightFaceLoader",
+              "PulidFluxEvaClipLoader", "ApplyPulidFlux"}
+    have = needed.intersection(info.keys())
+    if have != needed:
+        return False, f"PuLID-FLUX nodes missing in ComfyUI: {needed - have}"
+    return True, "ok"
+
+
+def upload_image(png_path):
+    import mimetypes
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(COMFY + "/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or Path(png_path).name
+
+
+def workflow_pulid_flux(ref_image_filename, prompt, seed=42, steps=8,
+                        width=896, height=1152, pulid_weight=0.85):
+    """PuLID-FLUX zero-shot identity workflow.
+
+    Graph: ref → InsightFace+EvaClip → PuLID conditioner →
+    FLUX-schnell UNET + dual-CLIP encoded prompt → KSampler → VAEDecode → SaveImage
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "PulidFluxModelLoader", "inputs": {
+            "pulid_file": "pulid_flux_v0.9.1.safetensors"}},
+        "6": {"class_type": "PulidFluxInsightFaceLoader", "inputs": {"provider": "CUDA"}},
+        "7": {"class_type": "PulidFluxEvaClipLoader", "inputs": {}},
+        "8": {"class_type": "LoadImage", "inputs": {"image": ref_image_filename}},
+        "9": {"class_type": "ApplyPulidFlux", "inputs": {
+            "model": ["1", 0], "pulid_flux": ["5", 0],
+            "eva_clip": ["7", 0], "face_analysis": ["6", 0],
+            "image": ["8", 0], "weight": float(pulid_weight),
+            "start_at": 0.0, "end_at": 1.0,
+            "fusion": "mean", "fusion_weight_max": 1.0, "fusion_weight_min": 0.0,
+            "train_step": 1000, "use_gray": True}},
+        "10": {"class_type": "BasicGuider", "inputs": {"model": ["9", 0], "conditioning": ["4", 0]}},
+        "11": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "12": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "13": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "14": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["9", 0]}},
+        "15": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["12", 0], "guider": ["10", 0], "sampler": ["13", 0],
+            "sigmas": ["14", 0], "latent_image": ["11", 0]}},
+        "16": {"class_type": "VAEDecode", "inputs": {"samples": ["15", 0], "vae": ["3", 0]}},
+        "17": {"class_type": "SaveImage", "inputs": {
+            "images": ["16", 0], "filename_prefix": "atlas_pulid"}},
+    }
+
+
+def submit(workflow):
+    payload = {"prompt": workflow, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=300):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h:
+            return h[prompt_id]
+        time.sleep(1.0)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    import urllib.parse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--client", required=True)
+    ap.add_argument("--ref", help="explicit reference PNG; default = first cropped image")
+    ap.add_argument("--looks", type=int, default=8)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--recipe", help="YAML/JSON with custom look matrix")
+    ap.add_argument("--no-attributes", action="store_true",
+                    help="skip auto-injection of attributes.json clause")
+    ap.add_argument("--verbose", action="store_true",
+                    help="print full prompt + seed per look before rendering")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    ds = ATLAS / "loras" / "datasets" / args.client
+    consent = ds / "consent.json"
+    if not consent.exists():
+        sys.exit(f"missing consent.json at {consent} — refusing to render likeness without it")
+    try:
+        cdata = json.loads(consent.read_text())
+    except Exception as e:
+        sys.exit(f"consent.json at {consent} is not valid JSON: {e}")
+    if not cdata.get("acknowledges_ai_likeness") is True:
+        sys.exit(f"consent.json at {consent} has acknowledges_ai_likeness != true — "
+                 f"the model must acknowledge AI-generated likeness before any render")
+    if not cdata.get("signed_at"):
+        sys.exit(f"consent.json at {consent} has empty signed_at — required field")
+
+    # pick reference
+    ref_path = Path(args.ref) if args.ref else None
+    if not ref_path:
+        cropped = sorted((ds / "cropped").glob("*.png"))
+        if not cropped:
+            # fall back to raw
+            raw = sorted((ds / "raw").glob("*.png")) + sorted((ds / "raw").glob("*.jpg"))
+            if not raw:
+                sys.exit(f"no reference image found under {ds}/cropped or {ds}/raw")
+            ref_path = raw[0]
+        else:
+            ref_path = cropped[0]
+    if not ref_path.exists():
+        sys.exit(f"reference not found: {ref_path}")
+
+    # backend check
+    ok, msg = _check_pulid_available()
+    if not ok:
+        print(f"  ✗ {msg}", file=sys.stderr)
+        print(f"\nrun:  bin/lora install   # for the PuLID-FLUX install commands", file=sys.stderr)
+        sys.exit(2)
+
+    # looks  ── now preserves `id` per look (used for deterministic seeding)
+    looks = [{"id": f"D{i+1:02d}", "scene": s, "pose": p}
+             for i, (s, p) in enumerate(DEFAULT_LOOKS[:args.looks])]
+    if args.recipe:
+        rp = Path(args.recipe)
+        if not rp.exists(): sys.exit(f"recipe not found: {rp}")
+        text = rp.read_text()
+        try:
+            data = json.loads(text)
+        except Exception:
+            import yaml  # only required when YAML is used
+            data = yaml.safe_load(text)
+        looks = [{"id": e.get("id", f"R{i+1:02d}"),
+                  "scene": e["scene"], "pose": e["pose"]}
+                 for i, e in enumerate(data["looks"])][:args.looks]
+
+    # ── deterministic attribute clause (sourced from attributes.json) ──
+    import hashlib as _hashlib, sys as _sys
+    _sys.path.insert(0, str(ATLAS / "bin"))
+    attr_clause = ""
+    if not args.no_attributes:
+        try:
+            # case_attributes is a bin (no .py) — load via SourceFileLoader.
+            import importlib.util as _iu
+            import importlib.machinery as _im
+            _loader = _im.SourceFileLoader(
+                "case_attributes", str(ATLAS / "bin" / "case_attributes"))
+            _spec = _iu.spec_from_loader("case_attributes", _loader)
+            _ca = _iu.module_from_spec(_spec); _loader.exec_module(_ca)
+            try:
+                _adoc = _ca.load(args.client)
+                attr_clause = _ca.build_clause(_adoc) or ""
+            except SystemExit:
+                attr_clause = ""
+        except Exception as e:
+            print(f"  ⚠ attribute loader failed: {e}", file=sys.stderr)
+
+    def _det_seed(look_id):
+        """Deterministic seed = seed_base XOR sha256(case + look_id)[:8]."""
+        h = _hashlib.sha256(f"{args.client}|{look_id}".encode()).hexdigest()
+        return (args.seed ^ int(h[:8], 16)) & 0x7FFFFFFF
+
+    out_dir = ds / "zeroshot"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"  ref: {ref_path}")
+    if attr_clause:
+        print(f"  attr clause: {attr_clause[:120]}{'…' if len(attr_clause) > 120 else ''}")
+    print(f"  looks: {len(looks)}  steps: {args.steps}  size: {args.width}x{args.height}")
+    if args.dry:
+        for i, lk in enumerate(looks):
+            print(f"  [dry] look_{i+1:02d}  id={lk['id']}  seed={_det_seed(lk['id'])}  "
+                  f"{lk['scene'][:60]}  | {lk['pose'][:40]}")
+        return
+
+    uploaded = upload_image(ref_path)
+    written = []
+    for i, lk in enumerate(looks):
+        scene = lk["scene"]; pose = lk["pose"]; look_id = lk["id"]
+        prefix = (attr_clause + ". ") if attr_clause else ""
+        prompt = (f"{prefix}{scene}. {pose}. "
+                  f"photorealistic, sharp focus, professional photography.")
+        seed = _det_seed(look_id)
+        if args.verbose:
+            print(f"\n  ── look_{i+1:02d}  id={look_id}  seed={seed} ──")
+            print(f"     prompt: {prompt}")
+        wf = workflow_pulid_flux(uploaded, prompt,
+                                 seed=seed, steps=args.steps,
+                                 width=args.width, height=args.height,
+                                 pulid_weight=args.pulid_weight)
+        t0 = time.time()
+        try:
+            r = submit(wf); pid = r["prompt_id"]
+            h = poll_history(pid)
+        except Exception as e:
+            print(f"  ✗ look_{i+1:02d}  {e}", file=sys.stderr)
+            continue
+        info = None
+        for _, out in (h.get("outputs") or {}).items():
+            if "images" in out and out["images"]:
+                info = out["images"][0]; break
+        if not info:
+            print(f"  ✗ look_{i+1:02d}  no image in history", file=sys.stderr)
+            continue
+        img_bytes = fetch_image(info["filename"], info.get("subfolder", ""))
+        out_path = out_dir / f"look_{i+1:02d}_{look_id}.png"
+        out_path.write_bytes(img_bytes)
+        dt = time.time() - t0
+        print(f"  ✓ look_{i+1:02d} ({look_id})  → {out_path.name}   {dt:.1f}s   seed={seed}")
+        written.append({"file": out_path.name, "look_id": look_id,
+                        "scene": scene, "pose": pose,
+                        "elapsed_s": round(dt, 2), "seed": seed})
+        _log("zeroshot_look", client=args.client, look=i + 1, look_id=look_id,
+             out=str(out_path), elapsed_s=round(dt, 2), seed=seed)
+
+    # contact sheet
+    sheet = out_dir / "contact_sheet.html"
+    rows = "\n".join(
+        f'<figure><img src="{e["file"]}"><figcaption>{e["file"]} · {e["scene"][:80]}</figcaption></figure>'
+        for e in written)
+    sheet.write_text(
+        f"<!doctype html><meta charset=utf-8><title>{args.client} zeroshot spread</title>"
+        f"<style>body{{font:14px sans-serif;background:#111;color:#ddd;margin:0;padding:20px}}"
+        f"main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}}"
+        f"figure{{margin:0}}img{{width:100%;border-radius:8px}}figcaption{{padding:6px 2px;font-size:12px;color:#aaa}}</style>"
+        f"<h1>{args.client} · zero-shot spread · {len(written)} looks</h1><main>{rows}</main>")
+    print(f"\n  → {sheet}")
+
+
+if __name__ == "__main__":
+    main()

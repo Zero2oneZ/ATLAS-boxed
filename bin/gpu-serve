@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# gpu-serve — one pinned ollama daemon PER GPU. 2x RTX 3090 Ti, NO NVLink → a model must fit ONE card.
+# OLLAMA_SCHED_SPREAD=0 forbids ollama from splitting a model across both cards (the slow/OOM path).
+# This REPLACES the default unpinned daemon on :11434 with two pinned ones (:11434=GPU0, :11435=GPU1)
+# so the conductor can round-robin and run two models truly in parallel (one per card).
+set -e
+MODELS="${OLLAMA_MODELS:-/data/models/ollama/models}"
+
+echo "stopping any unpinned ollama daemon…"
+pkill -f 'ollama serve' 2>/dev/null || true
+sleep 1
+
+start(){  # $1=gpu  $2=port
+  CUDA_VISIBLE_DEVICES="$1" OLLAMA_HOST="127.0.0.1:$2" OLLAMA_SCHED_SPREAD=0 OLLAMA_MODELS="$MODELS" \
+    nohup ollama serve >"/tmp/ollama-gpu$1.log" 2>&1 &
+  echo "  GPU$1 → http://localhost:$2   (pid $!, log /tmp/ollama-gpu$1.log)"
+}
+
+# GPU0 is RESERVED for the MediaLab/ComfyUI diffusion pipeline. The GPU governor must NEVER
+# schedule a local LLM onto GPU0 — local tiny/embed loads target GPU1 (:11435) ONLY.
+echo "starting pinned daemons (one model per card, no splitting):"
+start 0 11434
+start 1 11435
+sleep 2
+echo "round-robin hosts live. verify:  curl -s localhost:11434/api/tags >/dev/null && curl -s localhost:11435/api/tags >/dev/null && echo ok"
+
+# Pin the persistent owner-locked defaults onto GPU1 via the governor CLI (keep_alive=-1, never evicted).
+# Guarded: if the governor daemon (bin/gpud) is not up, just print a hint — never fail the serve.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if "$HERE/gpu" status --brief >/dev/null 2>&1; then
+  echo "pinning persistent defaults to GPU1 (via governor):"
+  "$HERE/gpu" pin nomic-embed-text:latest || true
+  "$HERE/gpu" pin qwen2.5:0.5b           || true
+else
+  echo "hint: GPU governor not reachable — start it to pin defaults:  $HERE/gpud &"
+  echo "      then:  $HERE/gpu pin nomic-embed-text:latest ; $HERE/gpu pin qwen2.5:0.5b"
+fi

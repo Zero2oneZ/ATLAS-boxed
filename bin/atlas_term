@@ -1,0 +1,283 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_term — the ATLAS terminal server. Flat HTML + stdlib http.server, no framework, no deps.
+
+Serves web/terminal.html (the 3-tier shell) and exposes the 23 bins as small endpoints:
+  GET  /                  the terminal
+  POST /api/prompt {text} run the loop → render passes + FRONTIER BRIEF
+  POST /api/cmd {expr}    the grammar → two-tier parse (execution + PLAN brief)
+  GET  /api/chats         left pane · r0 chat nodes
+  GET  /api/todos         left pane · r2 stems
+  GET  /api/right?q=      right pane · r0 domains + recall(q)
+  GET  /api/sync          the sync verdict chip
+Each endpoint shells out to a bin and renders an HTML fragment. Doctrine: no build step.
+
+USAGE:  atlas_term [--port 7900]     then open http://localhost:7900
+"""
+from __future__ import annotations
+import argparse, base64, html, json, os, pty, select, subprocess, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+ATLAS = Path("/data/Projects/ATLAS")
+PAGE = ATLAS / "web" / "terminal.html"
+WELCOME = ATLAS / "web" / "welcome.html"
+
+# ── real interactive shell: one bash in a PTY, broadcast to SSE subscribers ──
+_MASTER = None
+_SUBS: list[list] = []
+_LOCK = threading.Lock()
+
+
+def _start_pty():
+    global _MASTER
+    pid, fd = pty.fork()
+    if pid == 0:                                          # child → become bash in the ATLAS dir
+        os.chdir(str(ATLAS))
+        os.environ["TERM"] = "xterm-256color"
+        os.environ["PS1"] = "atlas:\\w$ "
+        os.execvp("bash", ["bash", "--norc", "-i"])
+    _MASTER = fd
+    threading.Thread(target=_reader, daemon=True).start()
+
+
+def _reader():
+    while True:
+        try:
+            r, _, _ = select.select([_MASTER], [], [], 0.3)
+        except OSError:
+            break
+        if _MASTER in r:
+            try:
+                data = os.read(_MASTER, 8192)
+            except OSError:
+                break
+            if not data:
+                break
+            with _LOCK:
+                for q in _SUBS:
+                    q.append(data)
+
+
+def _run(*argv, timeout=25):
+    try:
+        p = subprocess.run([str(ATLAS / "bin" / argv[0])] + list(argv[1:]),
+                           capture_output=True, text=True, timeout=timeout)
+        out = p.stdout.strip()
+        return json.loads(out) if out.startswith(("{", "[")) else {"_raw": out}
+    except Exception as e:
+        return {"_err": str(e)}
+
+
+def _esc(x): return html.escape(str(x))
+
+
+def _prompt(text):
+    d = _run("loop", "run", text)
+    if d.get("resolved"):
+        r = d["resolved"]
+        return (f'<div class="card"><div class="g">✓ resolved LOCAL — frontier not woken ($0)</div>'
+                f'<div class="k">answer from:</div><pre>{_esc(r.get("answer_from"))}</pre></div>')
+    out = ['<div class="card"><b class="v">PASS 0 — context assembly</b></div>']
+    for p in d.get("passes", []):
+        for k, v in p.items():
+            out.append(f'<div class="pass"><span class="a2">{_esc(k)}</span> <span class="k">{_esc(v)}</span></div>')
+    b = d.get("FRONTIER_BRIEF", {})
+    if b:
+        acts = "".join(f"<div class='why'>• {_esc(k)}</div>" for k in list(b.get("how_to_activate", {}))[:5])
+        out.append(f'''<div class="card"><b class="v">PASS 1 — FRONTIER BRIEF</b>
+          <div class="k">you are:</div><div class="v">{_esc(b.get("you_are"))}</div>
+          <div class="k">context:</div><div class="v">{_esc(b.get("assembled_context"))}</div>
+          <div class="k">multi-pass:</div><span class="g">{_esc(b.get("multi_pass"))}</span>
+          <div class="k">activate:</div>{acts}
+          <div class="k">next:</div><div class="why">{_esc((b.get("your_job_next") or "")[:180])}</div></div>''')
+    return "".join(out) or f'<pre>{_esc(d)}</pre>'
+
+
+def _cmd(expr):
+    d = _run("cmd", "parse", expr)
+    t2 = d.get("TIER_2_execution", {}); t1 = d.get("TIER_1_frontier_brief", {})
+    named = "".join(f"<span class='chip'>{_esc(n['name'])}·{_esc(n['scope'])}</span> " for n in t1.get("named_executions", []))
+    return f'''<div class="card"><b class="a2">TIER 2 · execution</b>
+        <pre>{_esc(json.dumps(t2.get("pipeline"), indent=1))[:900]}</pre>
+        <div class="k">shorthand:</div><span class="w">{_esc(t2.get("shorthand_blocks"))}</span></div>
+      <div class="card"><b class="v">TIER 1 · frontier PLAN brief</b>
+        <div class="k">this is:</div><div class="v">{_esc(t1.get("this_is"))}</div>
+        <div class="k">cache key:</div><span class="g">{_esc(t1.get("cache_key"))}</span>
+        <div class="k">named:</div>{named or "<span class='muted'>none</span>"}
+        <div class="k">frontier should:</div>{"".join(f"<div class='why'>• {_esc(x)}</div>" for x in t1.get("frontier_should", []))}</div>'''
+
+
+def _chats():
+    d = _run("r0", "list")
+    raw = d.get("_raw", "") if isinstance(d, dict) else ""
+    rows = [l.strip() for l in raw.splitlines() if l.strip()][:10]
+    if not rows:
+        return '<div class="muted">no chat nodes — `r0 chat new</div>'
+    return "".join(f'<div class="item">{_esc(r)}</div>' for r in rows)
+
+
+def _todos():
+    d = _run("r2", "list", "atlas")
+    rows = [l.strip() for l in d.get("_raw", "").splitlines() if l.strip()][:12]
+    return "".join(f'<div class="item">{_esc(r)}</div>' for r in rows) or '<div class="muted">no todos</div>'
+
+
+def _right(q):
+    domains = _run("r0", "domains")
+    dom = "".join(f'<div class="item">{_esc(l)}</div>' for l in domains.get("_raw", "").splitlines() if l.strip() and not l.startswith(" "))[:1] if False else ""
+    dom = "".join(f'<div class="item muted">{_esc(l.strip())}</div>' for l in domains.get("_raw", "").splitlines() if l.strip() and l.endswith(":"))
+    out = ["<h2 style='margin-top:0'>▸ domains</h2>", dom or '<div class="muted">—</div>']
+    if q:
+        rec = _run("ccu", "recall", q, "-k", "5")
+        out.append("<h2>▸ relevant to prompt</h2>")
+        for r in (rec.get("results", []) if isinstance(rec, dict) else [])[:5]:
+            t = r.get("sixtuple", {})
+            out.append(f'<div class="item">{_esc(r.get("label",""))[:44]}<div class="why">{_esc(str(t.get("reasoning"))[:80])}</div></div>')
+    return "".join(out)
+
+
+def _cards():
+    """Chat cards for the welcome scene — main chats + their companions (side tasks)."""
+    import sqlite3
+    dbp = ATLAS / "stores" / "ccu.sqlite"
+    if not dbp.exists():
+        return "[]"
+    c = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+    out = []
+    for r in c.execute("SELECT cid,label FROM ccu_fts WHERE kind='chat' ORDER BY rowid DESC LIMIT 60"):
+        name = r["cid"][5:] if r["cid"].startswith("chat:") else r["cid"]
+        if "+" in name:                                  # a companion — shown under its parent
+            continue
+        proj = name.split("~")[0]
+        comps = [cr["label"].replace("companion:", "") for cr in c.execute(
+            "SELECT f.label FROM pins p JOIN ccu_fts f ON f.cid=p.from_cid "
+            "WHERE p.to_cid=? AND p.from_kind='companion'", (r["cid"],)).fetchall()]
+        out.append({"name": name, "topic": r["label"].replace("chat:", ""), "project": proj,
+                    "cid": name.split("~")[-1] if "~" in name else name[:6], "companions": comps})
+    return json.dumps(out)
+
+
+def _chatdir(name):
+    """Resolve a chat's working dir: its git worktree if it has one, else the ATLAS root."""
+    if not name:
+        return str(ATLAS)
+    safe = name.replace("~", "-")
+    wt = ATLAS / ".worktrees" / safe
+    return str(wt) if wt.is_dir() else str(ATLAS)
+
+
+_LAUNCH = {}
+
+
+def _launch():
+    """On app launch: mint the named, worktree-backed chat doll (deterministic per day →
+    idempotent on restart) and snapshot the 3-loop boot state."""
+    ch = _run("chat", "new", "session", "--project", "atlas")
+    _LAUNCH["chat"] = ch.get("chat") if isinstance(ch, dict) else None
+    _LAUNCH["nested"] = ch.get("nested") if isinstance(ch, dict) else None
+    boot = _run("boot", "--project", "atlas")
+    if isinstance(boot, dict):
+        _LAUNCH["past"] = boot.get("PAST_loop", {})
+        _LAUNCH["future"] = boot.get("FUTURE_loop", {}).get("open_checkpoints", [])[:4]
+    return _LAUNCH
+
+
+def _launch_html():
+    p = _LAUNCH.get("past", {})
+    fut = "".join(f'<div class="item">{_esc(x)}</div>' for x in _LAUNCH.get("future", []))
+    return (f'<div class="card"><b class="v">launch chat</b> <span class="g">{_esc(_LAUNCH.get("chat"))}</span>'
+            f'<div class="why">{_esc(_LAUNCH.get("nested"))}</div>'
+            f'<div class="k">past:</div> <span class="muted">{p.get("decisions")} decisions · '
+            f'{p.get("pins")} pins · {p.get("vectors")} vectors</span>'
+            f'<div class="k">future (open checkpoints):</div>{fut or "<span class=muted>none</span>"}</div>')
+
+
+ROUTES_GET = {"/api/chats": lambda q: _chats(), "/api/todos": lambda q: _todos(),
+              "/api/right": lambda q: _right(q.get("q", [""])[0]),
+              "/api/launch": lambda q: _launch_html(),
+              "/api/cards": lambda q: _cards(),
+              "/api/chatdir": lambda q: _chatdir(q.get("chat", [""])[0]),
+              "/api/sync": lambda q: _run("atlas_settings", "sync").get("verdict", "?")}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, body, ctype="text/html; charset=utf-8", code=200):
+        b = body.encode() if isinstance(body, str) else body
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path in ("/welcome", "/welcome.html"):
+            return self._send(WELCOME.read_text())
+        if u.path in ("/", "/index.html", "/terminal.html"):
+            return self._send(PAGE.read_text())
+        if u.path == "/pty/stream":
+            return self._sse()
+        if u.path in ROUTES_GET:
+            return self._send(ROUTES_GET[u.path](parse_qs(u.query)))
+        self._send("not found", code=404)
+
+    def _sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        q: list = []
+        with _LOCK:
+            _SUBS.append(q)
+        try:
+            while True:
+                if q:
+                    with _LOCK:
+                        chunk = b"".join(q); q.clear()
+                    b = base64.b64encode(chunk).decode()
+                    self.wfile.write(f"data: {b}\n\n".encode()); self.wfile.flush()
+                else:
+                    time.sleep(0.04)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _LOCK:
+                if q in _SUBS:
+                    _SUBS.remove(q)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            data = {}
+        if self.path == "/api/prompt":
+            return self._send(_prompt(data.get("text", "")))
+        if self.path == "/api/cmd":
+            return self._send(_cmd(data.get("expr", "")))
+        if self.path == "/api/newchat":
+            ch = _run("chat", "new", data.get("topic", "chat"), "--project", data.get("project", "atlas"))
+            return self._send(json.dumps(ch) if isinstance(ch, dict) else "{}", ctype="application/json")
+        if self.path == "/pty/input":
+            try:
+                os.write(_MASTER, base64.b64decode(data.get("d", "")))
+            except OSError:
+                pass
+            return self._send("ok")
+        self._send("not found", code=404)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_term")
+    ap.add_argument("--port", type=int, default=7900)
+    a = ap.parse_args()
+    _start_pty()                                          # spawn the interactive bash shell
+    _launch()                                             # mint the launch chat doll + boot state
+    print(f"ATLAS terminal → http://localhost:{a.port}  (bind 127.0.0.1) · shell live")
+    print(f"  launch chat: {_LAUNCH.get('chat')}  ·  {_LAUNCH.get('nested')}")
+    ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

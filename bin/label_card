@@ -1,0 +1,427 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""label_card — text → field_coord → multi-element SVG label-card with embedded game asset.
+
+Per memory `labels-are-svg-cards`:
+  - chemistry value drives texture + particles + behavior + attitude (one material, four exits)
+  - pose + mood are field-derived for ANY subject (biped, scene, prop, environment)
+  - every label is an SVG-card carrying its game-ready asset INSIDE <defs>
+
+Reads substrate.merged.json for ALL lookups (one fs read for the whole correspondence table).
+No per-call HTTP. No model inference. 7 O(1) lookups → one rich SVG-card.
+
+USAGE:
+  bin/label_card "leo warrior"                       # biped subject
+  bin/label_card "moxy_bar_punk"                     # scene subject
+  bin/label_card "rusted iron lantern"               # prop subject
+  bin/label_card "joy"                               # abstract subject
+  bin/label_card "..." --at-time 2026-11-07T18:00
+  bin/label_card "..." --html-out /tmp/preview.html  # write standalone preview
+  bin/label_card "..." --svg-only                    # just emit the SVG bytes
+"""
+import argparse, base64, hashlib, importlib.machinery, importlib.util, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASS  = ATLAS / "passes"
+SUBSTRATE = json.loads((PASS / "substrate.merged.json").read_text())
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+
+PIF = _load("place_in_field", ATLAS / "bin" / "place_in_field")
+SCHEMA = SUBSTRATE["passes"]["label_card_v0"]
+
+TAROT_TO_LUCIDE  = SCHEMA["elements"]["icon"]["_tarot_to_lucide"]
+NOUN_TO_LUCIDE   = SCHEMA["elements"]["icon"]["_noun_class_to_lucide"]
+TAROT_FONT       = SCHEMA["elements"]["font"]["_tarot_font_archetype"]
+PULL_TO_ANIM     = SCHEMA["elements"]["htmlcss_animation"]["_pull_to_animation"]
+
+
+# ── derivations (the "all subjects are equal" engine) ────────────────────────
+
+def derive_pose(coord: dict) -> dict:
+    b = coord.get("behavior_6") or {}
+    tp = coord.get("tree_path") or {}
+    sephirah_archetype = {
+        "Kether": "transcendent",  "Chokmah": "wise",        "Binah": "discerning",
+        "Chesed": "protector",     "Geburah": "warrior",     "Tiphareth": "hero",
+        "Netzach": "lover",        "Hod": "thinker",         "Yesod": "dreamer",
+        "Malkuth": "grounded",
+    }
+    arch = sephirah_archetype.get(tp.get("upper_sephirah") or "", "neutral")
+    return {
+        "axis_x":    round(b.get("speed", 0.5) - b.get("restivity", 0.5), 3),
+        "axis_y":    round(b.get("strength", 0.5) - 0.5, 3),
+        "axis_z":    round(b.get("agency", 0.5) - b.get("aggression", 0.5), 3),
+        "archetype": arch,
+    }
+
+
+def derive_mood(coord: dict) -> dict:
+    o = coord.get("ontology_12") or {}
+    bp = coord.get("bundle_pulls") or {}
+    tp = coord.get("tree_path") or {}
+    tarot_mood = {
+        "The Sun": "joyful", "The Moon": "mysterious", "Death": "transformative",
+        "Strength": "triumphant", "The Tower": "shaken", "The Star": "hopeful",
+        "Justice": "balanced", "The Devil": "tempted", "The Empress": "abundant",
+        "The Emperor": "commanding", "The Lovers": "yearning", "The Chariot": "driven",
+        "The Hermit": "introspective", "Wheel of Fortune": "turning",
+        "The Hanged Man": "suspended", "Temperance": "harmonized",
+        "The Hierophant": "traditional", "The Magician": "creative",
+        "The High Priestess": "intuitive", "The Empress": "nurturing",
+        "The Fool": "uncertain", "Judgement": "awakening", "The World": "complete",
+    }
+    arch = tarot_mood.get(tp.get("tarot") or "", "neutral")
+    return {
+        "valence":   round(o.get("brightness", 0.0) - o.get("danger", 0.0), 3),
+        "arousal":   round(min(1.0, o.get("intensity", 0.0) + sum(bp.values()) / 4.0), 3),
+        "archetype": arch,
+    }
+
+
+def derive_chemistry_value(coord: dict) -> dict:
+    """One material lookup → 4 destinations (texture · particles · behavior · attitude)."""
+    tokens = (coord.get("_inputs") or {}).get("tokens") or []
+    chem = SUBSTRATE["passes"]["chemistry_v0"]
+    mat = None
+    for t in tokens:
+        if t in chem and isinstance(chem[t], dict):
+            mat = t; break
+    if not mat:
+        return {"material": None, "_note": "no chemistry material detected"}
+    m = chem[mat]
+    anch = m.get("ontology_anchor", {})
+    # attitude polarity heuristic from anchors
+    dangerous   = anch.get("danger", 0.0) + anch.get("fire", 0.0) * 0.5
+    nurturing   = anch.get("softness", 0.0) + anch.get("water", 0.0) * 0.5
+    expressive  = anch.get("brightness", 0.0) + anch.get("particle", 0.0) * 0.5
+    reserved    = anch.get("earth", 0.0) + anch.get("hardness", 0.0) * 0.5
+    volatile    = anch.get("intensity", 0.0) + anch.get("fire", 0.0) * 0.5
+    stable      = anch.get("hardness", 0.0) + anch.get("earth", 0.0) * 0.5
+    return {
+        "material":               mat,
+        "phase_default":          m.get("phase_default"),
+        "transitions_count":      len(m.get("transitions") or []),
+        "texture_hint":           m.get("color_hex"),
+        "particle_recipe_ref":    mat + "_default",  # placeholder · would resolve via particle_recipes_v0
+        "behavior_modifiers_ref": mat,
+        "attitude_polarity": {
+            "dangerous_vs_nurturing":   round(dangerous - nurturing, 3),
+            "expressive_vs_reserved":   round(expressive - reserved, 3),
+            "volatile_vs_stable":       round(volatile - stable, 3),
+        },
+    }
+
+
+# ── element resolvers ────────────────────────────────────────────────────────
+
+def resolve_background(coord: dict) -> dict:
+    c = coord.get("color") or {}
+    L, C, H = c.get("L", 60.0), c.get("C", 0.1), c.get("H", 0.0)
+    bp = coord.get("bundle_pulls") or {}
+    if   "sun" in bp or "jupiter" in bp: kind = "conic"
+    elif "moon" in bp or "venus" in bp:  kind = "radial"
+    elif "saturn" in bp or "mars" in bp: kind = "linear"
+    else: kind = "diagonal"
+    # 3-stop OKLCH gradient: hue, hue+60, hue-30
+    stops = [
+        f"oklch({L}% {C} {H % 360})",
+        f"oklch({min(95, L + 10)}% {min(0.4, C + 0.05)} {(H + 60) % 360})",
+        f"oklch({max(10, L - 15)}% {C} {(H - 30) % 360})",
+    ]
+    if kind == "conic":   css = f"conic-gradient(from {int(H)}deg, {', '.join(stops)}, {stops[0]})"
+    elif kind == "radial":css = f"radial-gradient(circle at 30% 30%, {stops[0]}, {stops[1]} 50%, {stops[2]})"
+    elif kind == "linear":css = f"linear-gradient(135deg, {stops[0]} 0%, {stops[1]} 50%, {stops[2]} 100%)"
+    else:                  css = f"linear-gradient(to bottom right, {stops[0]}, {stops[2]})"
+    return {"kind": kind, "css": css, "stops": stops, "hue_deg": H}
+
+
+def resolve_icon(coord: dict) -> str:
+    tp = coord.get("tree_path") or {}
+    if tp.get("tarot") and tp["tarot"] in TAROT_TO_LUCIDE:
+        return TAROT_TO_LUCIDE[tp["tarot"]]
+    nc = coord.get("noun_class")
+    if nc and nc in NOUN_TO_LUCIDE:
+        return NOUN_TO_LUCIDE[nc]
+    return "Tag"  # universal fallback
+
+
+def resolve_font(coord: dict) -> str:
+    tp = coord.get("tree_path") or {}
+    if tp.get("tarot") in TAROT_FONT:
+        return TAROT_FONT[tp["tarot"]]
+    theme = coord.get("scene_seed")
+    if theme:
+        theme_info = SUBSTRATE["passes"]["theme_seeds_v0"].get(theme, {})
+        if isinstance(theme_info, dict) and theme_info.get("font"):
+            return theme_info["font"]
+    return "Inter, ui-sans-serif, system-ui, sans-serif"
+
+
+def resolve_animation(coord: dict) -> dict:
+    bp = coord.get("bundle_pulls") or {}
+    if not bp:
+        return {"kind": "none", "duration_s": 0, "keyframes_css": ""}
+    dominant = max(bp.items(), key=lambda kv: kv[1])[0]
+    kind = PULL_TO_ANIM.get(dominant, "pulse")
+    lunar_s = ((coord.get("zodiac") or {}).get("temporal") or {}).get("lunar", {}).get("strength", 0.5)
+    duration = max(1.0, min(6.0, 2.5 * (2.0 - lunar_s)))
+    # CSS keyframes per kind
+    kf = {
+        "glow":      "@keyframes lc-glow { 0%,100% { filter: brightness(1) } 50% { filter: brightness(1.3) drop-shadow(0 0 8px currentColor) } }",
+        "drift":     "@keyframes lc-drift { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-4px) } }",
+        "pulse":     "@keyframes lc-pulse { 0%,100% { transform: scale(1) } 50% { transform: scale(1.06) } }",
+        "tremble":   "@keyframes lc-tremble { 0%,100% { transform: translateX(0) } 25% { transform: translateX(-2px) } 75% { transform: translateX(2px) } }",
+        "sparkle":   "@keyframes lc-sparkle { 0%,100% { opacity:1 } 50% { opacity:0.6; filter: brightness(1.5) } }",
+        "expand":    "@keyframes lc-expand { 0%,100% { transform: scale(1) } 50% { transform: scale(1.10) } }",
+        "soft-pulse":"@keyframes lc-softpulse { 0%,100% { transform: scale(1); opacity:1 } 50% { transform: scale(1.03); opacity:0.92 } }",
+    }
+    return {
+        "kind":          kind,
+        "duration_s":    round(duration, 2),
+        "keyframes_css": kf.get(kind, kf["pulse"]),
+        "anim_name":     "lc-" + kind.replace("-", ""),
+    }
+
+
+# ── tiny Lucide subset (inline SVG paths for the icons we map to) ───────────
+LUCIDE_PATHS = {
+    "User":    "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2 M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0",
+    "Flame":   "M12 2s4 4 4 8a4 4 0 1 1-8 0c0-2 2-4 2-4 0 2 2 3 2 3s-1-3 0-7z M9 14c0 3 2 5 3 5s3-2 3-5",
+    "Skull":   "M9 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M15 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M9 18h6 M5 14a7 7 0 1 1 14 0v3a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3z",
+    "Sun":     "M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M4.93 19.07l1.41-1.41 M17.66 6.34l1.41-1.41 M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
+    "Moon":    "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+    "Sparkles":"M12 3l2 7 7 2-7 2-2 7-2-7-7-2 7-2z M19 14l1 3 3 1-3 1-1 3-1-3-3-1 3-1z M5 4l1 2 2 1-2 1-1 2-1-2-2-1 2-1z",
+    "Heart":   "M12 21s-7-4.5-9-9a5 5 0 0 1 9-3 5 5 0 0 1 9 3c-2 4.5-9 9-9 9z",
+    "Star":    "M12 2l3 7h7l-5.5 4.5L18 21l-6-4-6 4 1.5-7.5L2 9h7z",
+    "Crown":   "M3 9l3 7h12l3-7-5 3-4-6-4 6z",
+    "Shield":  "M12 2l8 4v6c0 5-3 9-8 10-5-1-8-5-8-10V6z",
+    "Lantern": "M9 3h6 M10 3v3h4V3 M7 6h10v14H7z M12 10v6",
+    "Scale":   "M12 3v18 M6 6l-3 9h6z M18 6l-3 9h6z M6 21h12",
+    "Hourglass":"M5 3h14 M5 21h14 M5 3l7 8 7-8 M5 21l7-8 7 8",
+    "Zap":     "M13 2L4 14h7l-1 8 9-12h-7z",
+    "Tower":   "M8 4h8v18H8z M10 8h4 M10 12h4 M10 16h4",
+    "Bell":    "M6 16V11a6 6 0 1 1 12 0v5l2 2H4z M10 22a2 2 0 0 0 4 0",
+    "Globe":   "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c3 4 3 14 0 18 M12 3c-3 4-3 14 0 18",
+    "Footprints":"M5 21c-1-3 1-7 3-7s2 3 1 6 M16 21c-1-3 1-7 3-7s2 3 1 6 M6 12c0-2 2-4 3-4s2 2 1 4 M17 12c-1-2 1-4 2-4s3 2 2 4",
+    "Library": "M5 3v18 M19 3v18 M5 3h14 M5 21h14 M9 3v18 M14 3v18",
+    "Droplets":"M12 3c-3 5-6 8-6 11a6 6 0 1 0 12 0c0-3-3-6-6-11z",
+    "RotateCw":"M21 12a9 9 0 1 1-3-6.7L21 3 M21 3v6h-6",
+    "Flower2": "M12 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M12 4v3 M12 13v3 M9 10H6 M18 10h-3",
+    "Cloud":   "M6 15a4 4 0 1 1 1-8 5 5 0 0 1 10 1 4 4 0 0 1-1 8z",
+    "PawPrint":"M8 11a2 2 0 1 1 0-4 2 2 0 0 1 0 4z M16 11a2 2 0 1 1 0-4 2 2 0 0 1 0 4z M6 17a2 2 0 1 1 0-4 2 2 0 0 1 0 4z M18 17a2 2 0 1 1 0-4 2 2 0 0 1 0 4z M12 20a4 4 0 1 1 0-8 4 4 0 0 1 0 8z",
+    "Car":     "M3 13l2-5a3 3 0 0 1 3-2h8a3 3 0 0 1 3 2l2 5v5H3z M7 17a1 1 0 1 0 0-2 1 1 0 0 0 0 2z M17 17a1 1 0 1 0 0-2 1 1 0 0 0 0 2z",
+    "Plane":   "M22 16l-10-3-2 6-3-2-2-7 9 4 8-3z",
+    "Ship":    "M3 16l4-2v8h10v-8l4 2-2 5H5z M12 3v9",
+    "TreeDeciduous":"M12 3c-3 0-6 3-6 6 0 3 2 5 4 6v6h4v-6c2-1 4-3 4-6 0-3-3-6-6-6z",
+    "Mountain":"M3 21l6-12 4 7 3-5 5 10z",
+    "Waves":   "M3 12c3-2 5 2 9 0s6 2 9 0 M3 17c3-2 5 2 9 0s6 2 9 0 M3 7c3-2 5 2 9 0s6 2 9 0",
+    "Wrench":  "M13 7a5 5 0 1 0-5 5l8 8 4-4z",
+    "Cpu":     "M5 5h14v14H5z M9 9h6v6H9z M9 1v4 M15 1v4 M9 19v4 M15 19v4 M1 9h4 M1 15h4 M19 9h4 M19 15h4",
+    "Lightbulb":"M9 18h6 M10 22h4 M12 2a7 7 0 0 0-4 13c1 1 1 2 1 3h6c0-1 0-2 1-3a7 7 0 0 0-4-13z",
+    "Square":  "M4 4h16v16H4z",
+    "Shapes":  "M12 3l8 14H4z M5 14h6v6H5z M17 14a3 3 0 1 1 0 6 3 3 0 0 1 0-6z",
+    "Dog":     "M10 5l-1-2H6l1 4 M14 5l1-2h3l-1 4 M8 8h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3z M10 14v1 M14 14v1",
+    "Tag":     "M3 12V3h9l9 9-9 9z M7 7a1 1 0 1 0 0-2 1 1 0 0 0 0 2z",
+}
+
+
+def lucide_svg(name: str, *, x: int, y: int, size: int = 32, color: str = "white") -> str:
+    d = LUCIDE_PATHS.get(name, LUCIDE_PATHS["Tag"])
+    return (
+        f'<g transform="translate({x},{y}) scale({size/24:.3f})" '
+        f'fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="{d}"/></g>'
+    )
+
+
+# ── SVG card assembly ──────────────────────────────────────────────────────
+
+def build_svg(label: str, coord: dict, pose: dict, mood: dict, chem: dict,
+              bg: dict, icon: str, font: str, anim: dict, substrate_hash: str) -> tuple[str, str]:
+    """Returns (svg_string, card_cid)."""
+    # Foam mini-dot position (theta/phi → 2D scatter inside a small circle)
+    foam = coord.get("foam_coord") or {}
+    th = foam.get("theta", 0.0); ph = foam.get("phi", 0.0)
+    import math
+    fx = 280 + 12 * math.cos(th)
+    fy = 170 + 12 * math.sin(ph)
+    # Polar ring colors from bundle_pulls (12-segment conic)
+    bp = coord.get("bundle_pulls") or {}
+    # Compact data-* payload
+    field_compact = {
+        "ontology_peaks": sorted([(k, v) for k, v in (coord.get("ontology_12") or {}).items() if v > 0.3],
+                                  key=lambda kv: -kv[1])[:5],
+        "color":  coord.get("color"),
+        "zodiac": (coord.get("zodiac") or {}).get("western_sun"),
+        "lifecycle": coord.get("lifecycle"),
+        "decay_t": coord.get("time_decay_t"),
+        "weathering": {k: v for k, v in (coord.get("weathering") or {}).items() if v > 0},
+    }
+    gen_embed_8 = (coord.get("gen_embed") or {}).get("vector", [])[:8]
+    # Hash the canonical bytes for card_cid
+    canonical = json.dumps({"l": label, "f": field_compact, "p": pose, "m": mood, "c": chem,
+                            "bg": bg["kind"], "ic": icon, "fn": font, "an": anim["kind"],
+                            "fm": [round(th, 4), round(ph, 4)]},
+                           sort_keys=True, separators=(",", ":"))
+    card_cid = hashlib.blake2b(canonical.encode(), digest_size=16).hexdigest()
+
+    # Embedded atlas:metadata JSON
+    meta = {
+        "label":           label,
+        "field_coord":     field_compact,
+        "gen_embed_full":  (coord.get("gen_embed") or {}).get("vector"),
+        "foam_coord":      foam,
+        "bundle_pulls":    bp,
+        "tree_path":       coord.get("tree_path"),
+        "pose":            pose,
+        "mood":            mood,
+        "chemistry_value": chem,
+        "substrate_hash":  substrate_hash,
+        "compiled_at":     datetime.now(timezone.utc).isoformat(),
+        "redeemable_for":  ["render_quota", "scene_compile", "game_asset_load",
+                            "rag_lookup", "foam_walk"],
+        "_schema":         "label_card_v0_metadata",
+    }
+    meta_b64 = base64.b64encode(json.dumps(meta).encode()).decode()
+
+    # Render the polar ring (12 colored arcs from active bundle_pulls)
+    bundle_color = {
+        "sun": "oklch(80% 0.18 80)", "saturn": "oklch(25% 0.05 280)",
+        "moon": "oklch(85% 0.04 250)","mars": "oklch(55% 0.22 25)",
+        "mercury": "oklch(75% 0.12 60)","jupiter": "oklch(50% 0.18 270)",
+        "venus": "oklch(70% 0.16 145)",
+    }
+    ring_segments = []
+    for i, (planet, strength) in enumerate(sorted(bp.items(), key=lambda kv: -kv[1])[:6]):
+        if strength < 0.3: continue
+        col = bundle_color.get(planet, "oklch(60% 0.1 0)")
+        ring_segments.append(f'<rect x="{20 + i*8}" y="170" width="6" height="14" fill="{col}" opacity="{min(1, strength)}"/>')
+
+    # Compose the SVG
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        'xmlns:atlas="https://nixstring.com/atlas/label-card/v0" '
+        f'viewBox="0 0 320 200" role="img" aria-label="{label}" '
+        f'data-card-cid="{card_cid}" '
+        f'data-field-coord="{json.dumps(field_compact, separators=(chr(44),chr(58)))}" '
+        f'data-foam-coord="{th:.4f},{ph:.4f},{foam.get("torus_id", "")[:16]}" '
+        f'data-substrate-hash="{substrate_hash[:16]}" '
+        f'data-gen-embed-preview="{",".join(f"{v:.3f}" for v in gen_embed_8)}">\n'
+        '<defs>\n'
+        '  <style><![CDATA[\n'
+        f'    {anim["keyframes_css"]}\n'
+        f'    .label-text {{ font-family: {font}; font-size: 18px; font-weight: 600; fill: #fff; '
+        f'      text-shadow: 0 1px 3px rgba(0,0,0,0.6); }}\n'
+        f'    .sub-text   {{ font-family: {font}; font-size: 11px; fill: rgba(255,255,255,0.85); }}\n'
+        f'    .icon       {{ animation: {anim["anim_name"]} {anim["duration_s"]}s ease-in-out infinite; transform-origin:center; }}\n'
+        '  ]]></style>\n'
+        '  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">\n'
+        f'    <stop offset="0%"   stop-color="{bg["stops"][0]}"/>\n'
+        f'    <stop offset="50%"  stop-color="{bg["stops"][1]}"/>\n'
+        f'    <stop offset="100%" stop-color="{bg["stops"][2]}"/>\n'
+        '  </linearGradient>\n'
+        f'  <atlas:metadata>{meta_b64}</atlas:metadata>\n'
+        '</defs>\n'
+        '<rect x="0" y="0" width="320" height="200" rx="14" fill="url(#bg)"/>\n'
+        '<rect x="0" y="0" width="320" height="200" rx="14" fill="none" stroke="rgba(255,255,255,0.15)" stroke-width="1"/>\n'
+        '<g class="icon">\n'
+        f'{lucide_svg(icon, x=24, y=24, size=44)}\n'
+        '</g>\n'
+        f'<text x="80" y="50" class="label-text">{label}</text>\n'
+        f'<text x="80" y="72" class="sub-text">{pose["archetype"]} · {mood["archetype"]}</text>\n'
+        f'<text x="80" y="92" class="sub-text">'
+        + (f'{chem["material"]} → {chem.get("phase_default", "")}' if chem.get("material") else f'tree path: {(coord.get("tree_path") or {}).get("hebrew", "—")}')
+        + '</text>\n'
+        + "\n".join(ring_segments) + '\n'
+        '<g transform="translate(280,170)" opacity="0.7">\n'
+        '  <circle cx="0" cy="0" r="14" fill="none" stroke="rgba(255,255,255,0.4)"/>\n'
+        f'  <circle cx="{12*math.cos(th):.2f}" cy="{12*math.sin(ph):.2f}" r="2.5" fill="#fff"/>\n'
+        '</g>\n'
+        f'<text x="20" y="195" class="sub-text" opacity="0.7">cid {card_cid[:8]}</text>\n'
+        '</svg>\n'
+    )
+    return svg, card_cid
+
+
+def emit_html_preview(svg: str, label: str, card_cid: str, substrate_hash: str,
+                      pose: dict, mood: dict, chem: dict) -> str:
+    return (
+        '<!doctype html><meta charset=utf-8>\n'
+        f'<title>label_card · {card_cid}</title>\n'
+        '<style>body{background:#0a0a0a;color:#eee;font-family:monospace;margin:0;'
+        'padding:24px;display:grid;gap:16px;grid-template-columns:auto 1fr;}'
+        '.card{display:inline-block;}svg{display:block;}'
+        'pre{background:#111;padding:12px;border-radius:6px;font-size:12px;'
+        'white-space:pre-wrap;max-height:360px;overflow:auto;}h1{grid-column:1/-1;margin:0;}</style>\n'
+        f'<h1>label_card · {label} · cid {card_cid[:12]} · substrate {substrate_hash[:12]}</h1>\n'
+        f'<div class="card">{svg}</div>\n'
+        '<pre>'
+        + json.dumps({"label": label, "pose": pose, "mood": mood,
+                       "chemistry_value": chem, "card_cid": card_cid,
+                       "substrate_hash": substrate_hash}, indent=2)
+        + '</pre>\n'
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("text", nargs="+")
+    ap.add_argument("--at-time")
+    ap.add_argument("--svg-only", action="store_true")
+    ap.add_argument("--html-out", help="write a standalone HTML preview")
+    ap.add_argument("--out-svg", help="write the SVG to this path")
+    ap.add_argument("--print-cid-only", action="store_true")
+    args = ap.parse_args()
+
+    label = " ".join(args.text)
+    when = PIF._parse_at_time(args.at_time)
+    coord = PIF.place(text=label, at_time=when)
+    pose  = derive_pose(coord)
+    mood  = derive_mood(coord)
+    chem  = derive_chemistry_value(coord)
+    bg    = resolve_background(coord)
+    icon  = resolve_icon(coord)
+    font  = resolve_font(coord)
+    anim  = resolve_animation(coord)
+    substrate_hash = SUBSTRATE["_substrate_hash"]
+    svg, card_cid = build_svg(label, coord, pose, mood, chem, bg, icon, font, anim, substrate_hash)
+
+    if args.print_cid_only:
+        print(card_cid); return
+    if args.out_svg:
+        Path(args.out_svg).write_text(svg); print(f"  ✓ {args.out_svg}  ({len(svg)//1024} KB)")
+    if args.html_out:
+        Path(args.html_out).write_text(emit_html_preview(svg, label, card_cid, substrate_hash, pose, mood, chem))
+        print(f"  ✓ {args.html_out}")
+    if args.svg_only:
+        sys.stdout.write(svg); return
+
+    print(json.dumps({
+        "card_cid":        card_cid,
+        "label":           label,
+        "subject_class":   coord.get("noun_class") or ("scene" if coord.get("scene_seed") else "abstract"),
+        "pose":            pose,
+        "mood":            mood,
+        "chemistry_value": chem,
+        "icon":            icon,
+        "font":            font,
+        "background":      bg,
+        "animation":       anim,
+        "tree_path":       coord.get("tree_path"),
+        "bundle_pulls":    coord.get("bundle_pulls"),
+        "foam_coord":      coord.get("foam_coord"),
+        "substrate_hash":  substrate_hash,
+        "svg_bytes":       len(svg),
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

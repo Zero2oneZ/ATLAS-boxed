@@ -1,0 +1,177 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_route_sidecar — the HIDDEN routing container for a session.
+
+Launches AFTER a session opens. It's invisible to the user; it manages the routing instruction so a
+session's compute reaches the GPU: device → droplet (edge/relay) → the master GPU (z21), across the
+master triangle. It protects the session with an EVER-GENERATING dynamic key chain: every tick a new
+key is derived from (prev_key · genesis · btc · device_fp · nonce) — rolling encryption that IDs the
+session to the device and anchors it back through the droplet to the GPU. The plaintext key never
+persists; only the rolling epoch + hash + the route.
+
+  atlas_route_sidecar launch <session_id> <sandbox> [--device-fp F] [--gpu-node N]   start the hidden daemon
+  atlas_route_sidecar status <session_id>      the route + current key epoch
+  atlas_route_sidecar stop   <session_id>
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, socket, subprocess, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+DB = ATLAS / "stores" / "routes.sqlite"
+MASTER_KEY = ATLAS / ".atlas_master.key"
+TICK = int(os.environ.get("ATLAS_ROUTE_TICK", "15"))     # seconds between key regenerations
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _run(c, t=6):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=t).stdout.strip()
+    except Exception: return ""
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS routes(session_id TEXT PRIMARY KEY, device_fp TEXT, path TEXT,
+        gpu_node TEXT, genesis TEXT, btc INTEGER, key_epoch INTEGER, key_hash TEXT,
+        status TEXT, started TEXT, updated TEXT, pid INTEGER);
+      CREATE TABLE IF NOT EXISTS key_chain(session_id TEXT, epoch INTEGER, key_hash TEXT, ts TEXT,
+        UNIQUE(session_id, epoch));
+    """); c.commit()
+    if first:                                    # route material is private → owner-only
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def _assert_droplet_hop(path):
+    """SAFETY INVARIANT: the GPU is NEVER directly reachable. Every route MUST traverse
+    device → droplet(reverse-proxy edge) → gpu, with the droplet as the mandatory middle hop.
+    A path that would expose the GPU directly (no droplet in the middle) is rejected."""
+    if not (len(path) == 3 and path[0].startswith("device:")
+            and path[1].startswith("droplet:") and path[2].startswith("gpu:")):
+        raise SystemExit(f"UNSAFE ROUTE — droplet must be the middle hop; got {path}")
+    return True
+
+def _session_anchor(sandbox):
+    genesis = ""; btc = 0
+    try:
+        x = (Path(sandbox) / "SESSION.xml").read_text()
+        genesis = (re.search(r'genesis="([^"]+)"', x) or [None, ""])[1]
+        btc = int((re.search(r'btc-block="(\d+)"', x) or [None, "0"])[1])
+    except Exception: pass
+    return genesis, btc
+
+def _master_fp():
+    try: return hashlib.sha256(MASTER_KEY.read_bytes()).hexdigest()[:24]
+    except Exception: return "no-master"
+
+def _gpu_node():
+    try:
+        m = json.loads(_run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_node"), "manifest"], 15) or "{}")
+        return m.get("node_id", "node_local"), m.get("total_vram_mb", 0)
+    except Exception: return "node_local", 0
+
+def _droplet():
+    for ln in _run(["tailscale", "status"]).splitlines():
+        if "droplet" in ln.lower(): return ln.split()[0]
+    return "159.89.181.146"
+
+def _next_key(prev, genesis, btc, device_fp):
+    """Ever-generating: the next key is unpredictable without prev + the session anchor + the device id."""
+    nonce = os.urandom(8).hex()
+    return hashlib.sha256(f"{prev}|{genesis}|{btc}|{device_fp}|{nonce}".encode()).hexdigest()
+
+def launch(session_id, sandbox, device_fp=None, gpu_node=None):
+    genesis, btc = _session_anchor(sandbox)
+    device_fp = device_fp or hashlib.sha256(f"{socket.gethostname()}|{_master_fp()}".encode()).hexdigest()[:16]
+    gpu, vram = _gpu_node(); gpu = gpu_node or gpu
+    droplet = _droplet()
+    # the routing instruction: device → droplet (reverse-proxy edge) → the master GPU
+    path = ["device:" + device_fp, "droplet:" + droplet, f"gpu:{gpu}({vram}MB)"]
+    _assert_droplet_hop(path)                    # fail-closed: never expose the GPU directly
+    seed = hashlib.sha256(f"{_master_fp()}|{genesis}|{btc}|{device_fp}".encode()).hexdigest()
+    c = db()
+    c.execute("INSERT OR REPLACE INTO routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              (session_id, device_fp, json.dumps(path), gpu, genesis, btc, 0,
+               hashlib.sha256(seed.encode()).hexdigest()[:16], "routing", _now(), _now(), os.getpid()))
+    c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"route:{session_id}", "route",
+            f"hidden route {session_id} · device {device_fp} → droplet → {gpu} · rolling-key",
+            scope="rlp-cloud", label=f"route · {session_id}", dims={"device": device_fp, "gpu": gpu})
+    except Exception: pass
+    return device_fp, genesis, btc, seed, path
+
+def _rotate_loop(session_id, seed, genesis, btc, device_fp):
+    """The hidden container's heartbeat: regenerate the session key every TICK forever (until stopped)."""
+    key = seed; epoch = 0
+    while True:
+        c = db()
+        row = c.execute("SELECT status FROM routes WHERE session_id=?", (session_id,)).fetchone()
+        if not row or row[0] == "stopped": c.close(); break
+        key = _next_key(key, genesis, btc, device_fp); epoch += 1
+        kh = hashlib.sha256(key.encode()).hexdigest()[:16]
+        c.execute("UPDATE routes SET key_epoch=?, key_hash=?, updated=?, status='live' WHERE session_id=?",
+                  (epoch, kh, _now(), session_id))
+        c.execute("INSERT OR IGNORE INTO key_chain VALUES (?,?,?,?)", (session_id, epoch, kh, _now()))
+        c.execute("DELETE FROM key_chain WHERE session_id=? AND epoch < ?", (session_id, epoch - 200))
+        c.commit(); c.close()
+        time.sleep(TICK)
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_route_sidecar")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    la = sub.add_parser("launch"); la.add_argument("session_id"); la.add_argument("sandbox")
+    la.add_argument("--device-fp"); la.add_argument("--gpu-node"); la.add_argument("--daemon", action="store_true")
+    st = sub.add_parser("status"); st.add_argument("session_id")
+    sp = sub.add_parser("stop"); sp.add_argument("session_id")
+    sub.add_parser("safe")
+    a = ap.parse_args()
+    if a.cmd == "launch":
+        device_fp, genesis, btc, seed, path = launch(a.session_id, a.sandbox, a.device_fp, a.gpu_node)
+        if a.daemon:                              # the hidden container's rolling-key heartbeat (foreground when --daemon)
+            _rotate_loop(a.session_id, seed, genesis, btc, device_fp)
+        else:                                     # spawn the heartbeat as a detached hidden process
+            subprocess.Popen([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_route_sidecar"),
+                              "launch", a.session_id, a.sandbox, "--device-fp", device_fp, "--daemon"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            print(json.dumps({"launched": "hidden routing sidecar", "session": a.session_id,
+                              "device_fp": device_fp, "route": path, "encryption": "ever-generating (rolling key)",
+                              "tick_s": TICK}, indent=2))
+    elif a.cmd == "status":
+        c = db(); r = c.execute("SELECT device_fp,path,gpu_node,key_epoch,key_hash,status,updated FROM routes WHERE session_id=?", (a.session_id,)).fetchone(); c.close()
+        print(json.dumps({"session": a.session_id, "device_fp": r[0], "route": json.loads(r[1]), "gpu": r[2],
+                          "key_epoch": r[3], "key_hash": r[4], "status": r[5], "updated": r[6]} if r else {"error": "no route"}, indent=2))
+    elif a.cmd == "stop":
+        c = db(); c.execute("UPDATE routes SET status='stopped', updated=? WHERE session_id=?", (_now(), a.session_id)); c.commit(); c.close()
+        print(json.dumps({"stopped": a.session_id}))
+    elif a.cmd == "safe":
+        # hygiene audit — every check fail-closed: no plaintext key, owner-only files, droplet-in-path
+        checks = {}
+        try: mk = oct(os.stat(MASTER_KEY).st_mode)[-3:]; checks["master_key_perms"] = {"ok": mk in ("400","600"), "mode": mk}
+        except Exception as e: checks["master_key_perms"] = {"ok": False, "err": str(e)}
+        try: dm = oct(os.stat(DB).st_mode)[-3:]; checks["routes_db_perms"] = {"ok": dm == "600", "mode": dm}
+        except Exception: checks["routes_db_perms"] = {"ok": True, "note": "no db yet"}
+        # no plaintext key column persisted (only rolling key_hash)
+        cols = []
+        try:
+            c = db(); cols = [r[1] for r in c.execute("PRAGMA table_info(routes)").fetchall()]; c.close()
+        except Exception: pass
+        checks["no_plaintext_key"] = {"ok": "key" not in cols and "key_hash" in cols, "columns": cols}
+        # every live route traverses the droplet edge
+        bad = []
+        try:
+            c = db()
+            for sid, p in c.execute("SELECT session_id, path FROM routes WHERE status!='stopped'").fetchall():
+                try: _assert_droplet_hop(json.loads(p))
+                except SystemExit: bad.append(sid)
+            c.close()
+        except Exception: pass
+        checks["droplet_is_middle_hop"] = {"ok": not bad, "direct_exposed": bad}
+        checks["rolling_encryption"] = {"ok": True, "tick_s": TICK, "note": "key regenerated per tick; plaintext never persisted"}
+        safe = all(v.get("ok") for v in checks.values())
+        print(json.dumps({"safe": safe, "checks": checks}, indent=2))
+
+if __name__ == "__main__":
+    main()

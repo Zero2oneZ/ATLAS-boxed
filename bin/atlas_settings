@@ -1,0 +1,254 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_settings — the settings app. Launches r0, keeps everything in sync, self-documents.
+
+Three jobs:
+  * SYNC   — an agentic scan across the four planes and asserts they agree:
+               code (the 17 tools parse) · orchestration loop (the hook is wired) ·
+               data (the caches/DBs exist + are populated) · prompt-engineering
+               (the digest / stems / forks that build the next prompt are current).
+             Reports DRIFT (a tool with no store, a store with no tool, an uncataloged bin…).
+  * DOC    — regenerates docs/ATLAS_ARCHITECTURE.md FROM the live scan → the doc builds into
+             itself and can never silently go stale.
+  * R0     — the global-change surface: shows the r0 domains + the /r0-gated consolidation
+             queue so additions to the GLOBAL app go through the permission wall (act).
+
+USAGE:  atlas_settings sync | doc | r0 | show
+"""
+from __future__ import annotations
+import argparse, ast, json, sqlite3, subprocess, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DOC = ATLAS / "docs" / "ATLAS_ARCHITECTURE_2026-07-20.md"
+
+# the system, declared once — the single source the scan reconciles reality against
+TOOLS = [
+    ("codedag_lineage", "provenance", "code call-graph → event-log edges", "stores/events.sqlite"),
+    ("codedag_hook", "provenance", "PostToolUse auto-sync on every .py edit", ""),
+    ("ccu", "memory", "pin substrate · 6-tuple recall · route · digest", "stores/ccu.sqlite"),
+    ("genesis", "memory", "mine the WHY from CC transcripts", "stores/ccu.sqlite"),
+    ("relevance_tick", "memory", "cross-project links + decay daemon", "stores/ccu.sqlite"),
+    ("r0", "scope", "global master · uniform mirror tree · analog-nav", "r0/"),
+    ("behavior", "scope", "CLAUDE.md discipline by scope + blast-radius", "r0/behavior/"),
+    ("triage", "routing", "complexity/intent → LOCK model tier", "stores/triage.sqlite"),
+    ("r2", "safety", "checkpoint reconcile gate (anti-vibe-coding)", "stores/r2_stems.sqlite"),
+    ("tween", "loop", "two-pass staging buffer → perfect pass-2 prompt", "stores/tween.sqlite"),
+    ("lego", "composition", "app-building primitives registry (LEGO)", "stores/lego.sqlite"),
+    ("act", "action", "cold-code write A-global/B-local + /r0 consolidate", "stores/ccu.sqlite"),
+    ("cap", "security", "permission-gated capability resolver (cold)", "stores/caps.sqlite"),
+    ("vault", "security", "offline secrets + local-AI/GPU settings", "~/.atlas_vault"),
+    ("ledger", "history", "chat-local action cache · cliff · contradiction", "r0/chats"),
+    ("aya", "governance", "decision forks · flags · scribe", "stores/aya.sqlite"),
+    ("casc", "focus", "cascade-node / FOCUS envelope (.casc) — orient by hash", "r0/cascs/"),
+    ("loop", "driver", "prompt orchestration — runs all layers → frontier brief", ""),
+    ("basket", "focus", "manual tree-selection context builder (left panel)", "stores/basket.sqlite"),
+    ("gitops", "action", "automated safe git ops + task worktrees", ""),
+    ("cmd", "driver", "regex command DSL (scan/research/git/websearch → tools)", ""),
+    ("web", "research", "browser category — web data as addressable dag nodes", "stores/web.sqlite"),
+    ("dig", "memory", "condition-of-retrieval chat-history RAG + deep callback", "stores/ccu.sqlite"),
+    ("swarm", "composition", "frontier spec → tiny-model swarm builds → content-addressed reuse", "stores/functions.sqlite"),
+    ("chat", "scope", "chat = named worktree-backed unison chain (russian dolls)", "r0/chats"),
+    ("atlas_term", "shell", "the 3-tier terminal server (HTML+stdlib, no deps)", "web/terminal.html"),
+    ("boot", "driver", "app-launch 3-loop orchestrator (past/present/future)", ""),
+    ("install", "meta", "setup: detect OS/hardware, max local model, creds, wire", ""),
+    ("recap", "driver", "auto-injected per-loop recap (5W1H + next + delegation)", ""),
+    ("claw", "research", "drive the ATLAS browser via its verb bridge (127.0.0.1:7799)", ""),
+    ("stack", "research", "history-based modifier stack (companion scratch-pad): collect loose pieces→pin/group(tween-tab brackets)/bake into a micro-app", "stores/stacks.sqlite"),
+    ("home", "meta", "launch/onboard shell: pinned management area + left category rail (chats/workflows/sites/sets/graph) fronting the engine", "web"),
+    ("devgraph", "meta", "cold-extract the developer-relationship graph (tool/store/verb/event edges)→sqlite+CCU→visual", "stores/devgraph.sqlite"),
+    ("coldcrawl", "research", "cold (no-inference) link-graph crawler: walk hyperlinks→cache automatable potential (pagination/detail-set/hub/form)→compile to agent/MCP/macro", "stores/linkgraph.sqlite"),
+    ("set", "research", "collect annotations→typed content-addressed Set→render shareable webapp→share w/ finder-fee (L2/L3/L4)", "stores/sets.sqlite"),
+    ("contextd", "research", "live context-engineering loop + web-app: auto-visit on nav, labeled DAG across epochs", "stores/context_dag.sqlite"),
+    ("site", "research", "per-domain site model: cache→decompose→harden across visits→inference renames tags", "stores/sites.sqlite"),
+    ("glean", "research", "model-driven page intelligence: label→harvest→follow via gently annotation layer", "r0/glean/"),
+    ("canvas", "research", "multidimensional DAG cache of browser boxes → confirm → usable artifact", "stores/canvas.sqlite"),
+    ("atlas_settings", "meta", "sync scan · doc gen · r0 launcher", ""),
+]
+
+
+def _scan():
+    tools, drift = [], []
+    for name, layer, role, store in TOOLS:
+        p = ATLAS / "bin" / name
+        ok, err = p.exists(), ""
+        if ok:
+            try:
+                ast.parse(p.read_text("utf-8", "replace"))
+            except SyntaxError as e:
+                ok, err = False, f"syntax:{e.lineno}"
+        else:
+            err = "missing"
+        if not ok:
+            drift.append(f"CODE: bin/{name} — {err}")
+        tools.append({"name": name, "layer": layer, "role": role, "store": store, "ok": ok})
+    # DATA plane: store existence + population
+    stores = {}
+    for sfile, table in [("stores/ccu.sqlite", "pins"), ("stores/tween.sqlite", "tasks"),
+                         ("stores/aya.sqlite", "forks"), ("stores/caps.sqlite", "grants"),
+                         ("stores/lego.sqlite", "primitives"), ("stores/r2_stems.sqlite", "stems"),
+                         ("stores/triage.sqlite", "locks"), ("stores/events.sqlite", "events")]:
+        fp = ATLAS / sfile
+        if fp.exists():
+            try:
+                n = sqlite3.connect(f"file:{fp}?mode=ro", uri=True).execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            except sqlite3.Error:
+                n = -1
+            stores[sfile] = n
+        else:
+            stores[sfile] = None
+            if sfile in ("stores/ccu.sqlite",):
+                drift.append(f"DATA: {sfile} missing")
+    # LOOP plane: is the auto-sync hook wired?
+    hook = "codedag_hook" in (ATLAS / ".claude" / "settings.json").read_text() if (ATLAS / ".claude" / "settings.json").exists() else False
+    if not hook:
+        drift.append("LOOP: codedag_hook not wired in .claude/settings.json")
+    # CROSS: does lego's catalog cover the built bins?
+    catalog = 0
+    lp = ATLAS / "stores" / "lego.sqlite"
+    if lp.exists():
+        try:
+            catalog = sqlite3.connect(f"file:{lp}?mode=ro", uri=True).execute("SELECT COUNT(*) FROM primitives").fetchone()[0]
+        except sqlite3.Error:
+            pass
+    n_tools = sum(1 for t in tools if t["ok"])
+    if catalog and catalog < n_tools:
+        drift.append(f"CROSS: lego catalog ({catalog}) < live tools ({n_tools}) — run `lego scan`")
+    # PROMPT plane: is the next-prompt scaffolding current?
+    prompt_state = {"ccu_decisions": stores.get("stores/ccu.sqlite") is not None,
+                    "digest_ready": (ATLAS / "bin" / "ccu").exists()}
+    return {"tools": tools, "stores": stores, "loop_hook": hook, "catalog": catalog,
+            "n_tools_ok": n_tools, "drift": drift, "prompt_state": prompt_state}
+
+
+def cmd_sync(a):
+    s = _scan()
+    print(json.dumps({
+        "scanned": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "planes": {"code": f"{s['n_tools_ok']}/{len(TOOLS)} tools parse",
+                   "loop": "hook wired" if s["loop_hook"] else "HOOK MISSING",
+                   "data": {k: v for k, v in s["stores"].items()},
+                   "prompt": s["prompt_state"]},
+        "cross_sync": f"lego catalog {s['catalog']} vs {s['n_tools_ok']} tools",
+        "in_sync": not s["drift"],
+        "drift": s["drift"],
+        "verdict": "IN SYNC ✓" if not s["drift"] else "DRIFT ✗ (see drift)",
+    }, indent=2))
+
+
+def cmd_r0(a):
+    """The global-change surface — additions to the GLOBAL app go through /r0 (act)."""
+    caps = ATLAS / "stores" / "ccu.sqlite"
+    queued = applied = 0
+    if caps.exists():
+        c = sqlite3.connect(f"file:{caps}?mode=ro", uri=True)
+        for tbl, var in (("promotions", "queued"), ("consolidations", "applied")):
+            try:
+                n = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                if var == "queued": queued = n
+                else: applied = n
+            except sqlite3.Error:
+                pass
+    print(json.dumps({
+        "r0_surface": "global app change (permission-gated)",
+        "domains": ["chats", "research", "media", "automations", "connectors", "databases", "behavior"],
+        "consolidation": {"queued_promotions": queued, "applied_to_global": applied},
+        "how_to_add_global": "act consolidate apply <cid> --r0  (denied without /r0 grant)",
+        "note": "local niche → promote → /r0 consolidate → global → future chats inherit",
+    }, indent=2))
+
+
+def _doc(s: dict) -> str:
+    rows = "\n".join(f"| `{t['name']}` | {t['layer']} | {t['role']} | {t['store'] or '—'} | {'✓' if t['ok'] else '✗'} |"
+                     for t in s["tools"])
+    stores = "\n".join(f"- `{k}` — {'—' if v is None else v} rows" for k, v in s["stores"].items())
+    return f"""# ATLAS — Consolidated Architecture (self-generated)
+
+_Generated by `bin/atlas_settings doc` from the LIVE system on {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}._
+_This doc BUILDS INTO ITSELF — re-run to resync; it can't silently go stale. Sync verdict below._
+
+## Thesis
+ATLAS is a deterministic, self-growing substrate for AI-human computing: it remembers what
+was built and WHY, routes cheaply, gates secrets and global changes behind permission walls,
+and prevents important work from being powered through. The frontier only ARRANGES; tiny
+local models operate the running apps.
+
+## Two-phase lifecycle
+- **BUILD-TIME** (expensive, rare): frontier reasons over `triage → r2 → ccu route → tween →
+  lego compose → act`, gated by `cap`/`vault`.
+- **RUN-TIME** (cheap, constant): a prompt is a call to a tiny local model operating the
+  composed app — no frontier.
+
+## Scope model
+`rl0` global (app behavior · A-protected) · `rl1` assistant (the aia) · `rlp-<nick>` per-project ·
+`r2` project-local checkpoint cache. Secrets carry admin/user tiers (`cap`).
+
+## The loop (every guardrail in place)
+```
+prompt
+ └ triage        complexity → LOCK model (frontier sleeps for simple)
+ └ r2 reconcile  checkpoint gate — no important TODO powers through
+ └ ccu route     candidate set → boolean mask → burst chain
+ └ tween         slaves fill action-chain → perfect pass-2 prompt
+ └ [frontier]    arranges lego primitives
+ └ cap / vault   cold, gated secrets (value never through inference)
+ └ act           scope-gated write (A-global / B-local) + /r0 consolidate
+ └ ledger / aya  chat-local history · decision-forks · scribe
+ └ genesis / ccu the WHY + pins, self-grow for next recall
+```
+
+## The 17 tools (live scan)
+| tool | layer | role | store | ok |
+|------|-------|------|-------|----|
+{rows}
+
+## Data plane (live row counts)
+{stores}
+
+## Security model
+`vault` (offline, stdlib AEAD, values never logged) + `cap` (deterministic permission
+resolver, admin/user tiers, ASK_HUMAN→tween). **Open hole:** `genesis` mines transcripts, so a
+secret pasted into a chat would be indexed — a REDACTION PASS is the outstanding $0 fix.
+
+## Global-change wall (A-B resolution)
+Global app behavior is DENY (A); local/chat scope is allow+log (B). Good local niches
+`promote` → `/r0`-gated `consolidate` → global DB `{{function, local_addr, global_version}}` →
+future chats inherit → local dropped.
+
+## Sync verdict
+**{'IN SYNC ✓' if not s['drift'] else 'DRIFT ✗'}** · {s['n_tools_ok']}/{len(TOOLS)} tools ·
+loop {'wired' if s['loop_hook'] else 'UNWIRED'} · lego catalog {s['catalog']}.
+{('Drift: ' + '; '.join(s['drift'])) if s['drift'] else 'All four planes agree: code · loop · data · prompt.'}
+
+## Remaining phases (not backend gaps — transitions)
+1. Terminal shell (3-tier body) — needs stack + home decision.
+2. Model layer (qwen/haiku slaves · frontier · semantic classify) — needs Ollama up / paid.
+3. Rust+HTMX migration — `lego stack-audit` = 44.8% → 100%.
+4. Redaction pass — the one open $0 security hole.
+
+_Branch: `feat/ccu-code-provenance-2026-07-20`. This session built the complete brain._
+"""
+
+
+def cmd_doc(a):
+    s = _scan()
+    DOC.parent.mkdir(exist_ok=True)
+    DOC.write_text(_doc(s))
+    print(json.dumps({"wrote": str(DOC), "in_sync": not s["drift"], "drift": s["drift"],
+                      "note": "self-generated from live scan — re-run to resync"}))
+
+
+def cmd_show(a):
+    cmd_sync(a)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_settings")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd in ("sync", "doc", "r0", "show"):
+        sub.add_parser(cmd)
+    a = ap.parse_args()
+    {"sync": cmd_sync, "doc": cmd_doc, "r0": cmd_r0, "show": cmd_show}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

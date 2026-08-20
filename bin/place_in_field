@@ -1,0 +1,1082 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""place_in_field — chain/text/JSON → canonical field_v0 coord tuple.
+
+Implements the composition_rule from passes/field_v0.json. Pure-function
+composer over the existing single-axis bins (horoscope · chemistry_lookup ·
+theme_cascade) + the JSON passes (behaviors · behavior_modifiers · adjective_style).
+
+Per doctrine memory `no-judge-only-field`: this REPLACES any judge_pair /
+critic / reward-model primitive. Outputs are PLACED at register-time, never
+graded. See passes/field_v0.json for the full schema.
+
+Subcommands:
+  place <text>                  one-shot: text → field_coord JSON
+  place --json <path>           structured input → field_coord JSON
+  axes                          list all axes from passes/field_v0.json
+  region <axis> <range>         describe a field region (for MoE routing queries)
+  distance <a.json> <b.json>    L2 distance between two field_coords (per-axis-clamped)
+  cluster --jsonl <file>        bucket many field_coords into Voronoi cells
+  serve [--port 9086]           HTTP: POST /place {text} → coord
+
+Example:
+  bin/place_in_field place "a rusted steel humanoid in moxy_bar_punk, scorpio sun, weathered jeans"
+  bin/place_in_field axes
+"""
+from __future__ import annotations
+import argparse, json, re, subprocess, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASS = ATLAS / "passes"
+
+FIELD     = json.loads((PASS / "field_v0.json").read_text())
+BEHAVIORS = json.loads((PASS / "behaviors_v0.json").read_text())
+BMODS     = json.loads((PASS / "behavior_modifiers_v0.json").read_text())
+ADJSTYLE  = json.loads((PASS / "adjective_style.json").read_text())
+NOUNS     = json.loads((PASS / "noun_taxonomy.json").read_text())
+HOROSCOPE = json.loads((PASS / "horoscope_v0.json").read_text())
+CHEMISTRY = json.loads((PASS / "chemistry_v0.json").read_text())
+THEMES    = json.loads((PASS / "theme_seeds_v0.json").read_text())
+GEMATRIA  = json.loads((PASS / "gematria_v0.json").read_text())
+LIBER777  = json.loads((PASS / "liber777_v0.json").read_text())
+TCYCLES   = json.loads((PASS / "temporal_cycles_v0.json").read_text())
+TBASELINE = float(TCYCLES.get("_composition_rule", {}).get("baseline", 0.3))
+BUNDLES   = json.loads((PASS / "polar_bundles_v0.json").read_text())
+
+ONT_12      = FIELD["axes"]["ontology_12"]["_axes"]
+BEHAV_6     = FIELD["axes"]["behavior_6"]["_axes"]
+LIFECYCLE   = FIELD["axes"]["lifecycle"]["_values"]
+MATERIALS   = FIELD["axes"]["material_state"]["_values"]
+WEATHERING  = list(FIELD["axes"]["weathering"]["_components"].keys())
+NOUN_CLASSES = NOUNS["_classes"]
+THEME_KEYS  = [k for k in THEMES if not k.startswith("_")]
+
+# Words that, if present in text, seed a lifecycle override
+LIFECYCLE_WORDS = {
+    "newborn":"juvenile","infant":"juvenile","young":"young","child":"young",
+    "teenage":"young","adult":"adult","mature":"adult","elderly":"elder",
+    "old":"elder","ancient":"elder","broken":"decaying","rusted":"decaying",
+    "decayed":"decaying","working":"operational","pristine":"operational",
+    "stable":"stable",
+}
+
+# Adjectives that seed weathering axes (independent of behavior_modifiers deltas)
+WEATHERING_WORDS = {
+    "rusted":   {"rust_t": 0.7},
+    "rusty":    {"rust_t": 0.6},
+    "oxidized": {"rust_t": 0.5},
+    "ripped":   {"rip_t": 0.7},
+    "torn":     {"rip_t": 0.6},
+    "shredded": {"rip_t": 0.9},
+    "frayed":   {"rip_t": 0.4},
+    "weathered":{"patina_t": 0.5, "fade_t": 0.3},
+    "patina'd": {"patina_t": 0.7},
+    "aged":     {"patina_t": 0.5, "wear_t": 0.3},
+    "worn":     {"wear_t": 0.6, "patina_t": 0.3},
+    "fresh":    {"patina_t": 0.0, "wear_t": 0.0},
+    "pristine": {"patina_t": 0.0, "rust_t": 0.0, "rip_t": 0.0, "wear_t": 0.0, "fade_t": 0.0, "dust_t": 0.0},
+    "faded":    {"fade_t": 0.6},
+    "bleached": {"fade_t": 0.9},
+    "dusty":    {"dust_t": 0.7},
+    "grimy":    {"dust_t": 0.6, "patina_t": 0.4},
+    "clean":    {"dust_t": 0.0, "patina_t": 0.0},
+}
+
+# Words that seed material_state
+MATERIAL_WORDS = {
+    "frozen":"solid","molten":"liquid","steam":"gas","vapor":"vapor","fog":"vapor",
+    "smoke":"smoke","ash":"ash","soot":"soot","charred":"charred","burned":"charred",
+    "burnt":"charred","gel":"gel","jelly":"gel","foam":"foam","powder":"powder",
+    "dust":"powder","sand":"powder","plasma":"plasma",
+}
+
+_WORD = re.compile(r"[A-Za-z][A-Za-z_'\-]*")
+
+
+def _tokens(text: str) -> list[str]:
+    return [m.group(0).lower() for m in _WORD.finditer(text)]
+
+
+def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, x))
+
+
+def _empty_ontology() -> dict[str, float]:
+    return {a: 0.0 for a in ONT_12}
+
+
+def _empty_behavior() -> dict[str, float]:
+    return {a: 0.0 for a in BEHAV_6}
+
+
+def _empty_weathering() -> dict[str, float]:
+    return {a: 0.0 for a in WEATHERING}
+
+
+def _detect_noun_class(toks: list[str]) -> str | None:
+    """Detect noun class — explicit class words FIRST, then noun_taxonomy lookup."""
+    # 1. Explicit class names (humanoid, creature_small, vehicle_ground, ...)
+    for cls in NOUN_CLASSES:
+        if cls in toks: return cls
+    # 2. Common-noun heuristics (cheap, high-signal)
+    for tok in toks:
+        if tok in ("person","man","woman","girl","boy","character","human","npc"): return "humanoid"
+        if tok in ("dog","cat","mouse","rabbit","bird","fish"):                    return "creature_small"
+        if tok in ("bear","horse","lion","tiger","cow"):                            return "creature_large"
+        if tok in ("car","truck","bike","motorcycle"):                              return "vehicle_ground"
+    # 3. noun_taxonomy lookup (catches specific nouns like "neon" → fixture_light)
+    for tok in toks:
+        if tok in NOUNS and tok not in ("_schema", "_note", "_classes"):
+            v = NOUNS[tok]
+            if isinstance(v, dict) and "class" in v:
+                return v["class"]
+            if isinstance(v, str):
+                target = NOUNS.get(v)
+                if isinstance(target, dict) and "class" in target:
+                    return target["class"]
+    return None
+
+
+def _detect_zodiac_sign(toks: list[str]) -> str | None:
+    """Find a Western sun-sign name in tokens (zodiac without a birthdate)."""
+    signs = HOROSCOPE.get("western_sun_signs", {})
+    for tok in toks:
+        if tok in signs: return tok
+    return None
+
+
+def _gematria_sum(text: str, *, concat: bool = False) -> dict:
+    """Sum gematria values of transliterated Hebrew letters in text.
+    Per passes/gematria_v0.json rules. Word boundaries reset the running sum
+    unless concat=True. Returns {value, per_word: [{word, value}], meaning?}."""
+    letters = GEMATRIA["letters"]
+    # Build translit → (letter_name, value) lookup. Digraphs first for greedy match.
+    pairs: list[tuple[str, str, int]] = []
+    for name, info in letters.items():
+        for t in info["translit"]:
+            pairs.append((t.lower(), name, info["value"]))
+    # Digraphs (length 2+) first, then singletons
+    pairs.sort(key=lambda x: -len(x[0]))
+    per_word: list[dict] = []
+    grand = 0
+    for raw_word in re.split(r"[^a-zA-Z']+", text):
+        if not raw_word: continue
+        w = raw_word.lower()
+        i, ws = 0, 0
+        breakdown: list[tuple[str, int]] = []
+        while i < len(w):
+            matched = False
+            for t, name, v in pairs:
+                if w[i:i+len(t)] == t:
+                    ws += v
+                    breakdown.append((name, v))
+                    i += len(t)
+                    matched = True
+                    break
+            if not matched:
+                i += 1  # skip unmappable char (e.g. 'x')
+        if ws > 0:
+            per_word.append({"word": w, "value": ws, "letters": [n for n, _ in breakdown]})
+            grand = grand + ws if not concat else grand
+            if concat: grand += ws
+    total = grand if concat else sum(p["value"] for p in per_word)
+    out: dict = {"value": total, "per_word": per_word}
+    canonical = GEMATRIA.get("canonical_sums", {}).get(str(total))
+    if canonical: out["canonical"] = canonical
+    return out
+
+
+def _detect_tree_path(toks: list[str], zodiac: dict, scene_seed: str | None,
+                      material: str | None) -> dict | None:
+    """Resolve a Liber 777 path from any of: zodiac sign · explicit planet/element ·
+    scene_seed → derived attribution · material → derived attribution."""
+    paths = LIBER777["paths"]
+    by_zod   = LIBER777.get("by_zodiac", {})
+    by_plan  = LIBER777.get("by_planet", {})
+    by_elem  = LIBER777.get("by_element", {})
+    by_tarot = LIBER777.get("by_tarot_major", {})
+
+    # 1. Zodiac sign (from detect_zodiac_sign or horoscope chart)
+    sign = zodiac.get("western_sun") if zodiac else None
+    if sign and sign in by_zod:
+        return _path_lookup(paths, by_zod[sign], "zodiac:" + sign)
+    # 2. Explicit planet/element/tarot tokens in input
+    for tok in toks:
+        if tok in by_plan:  return _path_lookup(paths, by_plan[tok], "planet:" + tok)
+        if tok in by_elem and by_elem[tok]:
+                            return _path_lookup(paths, by_elem[tok], "element:" + tok)
+        norm = tok.replace(" ", "_").replace("-", "_")
+        if norm in by_tarot: return _path_lookup(paths, by_tarot[norm], "tarot:" + tok)
+    # 3. Material → element via chemistry composition (water/fire/earth/air hints)
+    if material and material in CHEMISTRY:
+        anch = CHEMISTRY[material].get("ontology_anchor", {})
+        # pick the strongest element anchor
+        best = max(("water", "fire", "air"), key=lambda e: anch.get(e, 0.0))
+        if anch.get(best, 0.0) > 0.5 and best in by_elem and by_elem[best]:
+            return _path_lookup(paths, by_elem[best], f"material:{material}→element:{best}")
+    return None
+
+
+def _path_lookup(paths: dict, num: int, via: str) -> dict:
+    p = paths[str(num)]
+    return {
+        "number":         num,
+        "hebrew":         p["hebrew"],
+        "letter":         p["letter"],
+        "gematria":       p["gematria"],
+        "tarot":          p["tarot"],
+        "attribution":    p["attribution"],
+        "upper_sephirah": p["upper"],
+        "lower_sephirah": p["lower"],
+        "via":            via,
+    }
+
+
+# ─────────────────────────────────── temporal cycles ──
+
+def _parse_at_time(s: str | None) -> datetime:
+    """Parse --at-time argument; default = utcnow."""
+    if not s:
+        return datetime.now(timezone.utc)
+    s = s.strip()
+    # Accept YYYY-MM-DD or full ISO. Treat date-only as 12:00 UTC.
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return datetime.fromisoformat(s + "T12:00:00+00:00")
+    if s.endswith("Z"): s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _solar_sign_now(now: datetime) -> tuple[str, float]:
+    """Which sun-sign is current + bell-decay strength of any input matching it."""
+    signs = TCYCLES["solar_year"]["signs"]
+    # which sign covers `now`'s month-day (handle capricorn dec22-jan19 wrap)
+    md = now.strftime("%m-%d")
+    cur = None
+    for name, info in signs.items():
+        s, e = info["start"], info["end"]
+        if s <= e:
+            if s <= md <= e: cur = name; break
+        else:
+            if md >= s or md <= e: cur = name; break
+    return cur or "unknown", 1.0  # always peak for the sign currently active
+
+
+def _sign_strength_for(target_sign: str, now: datetime) -> float:
+    """Triangle-decay strength of target_sign given now's date."""
+    info = TCYCLES["solar_year"]["signs"].get(target_sign)
+    if not info: return TBASELINE
+    cyear = now.year
+    try:
+        center = datetime.fromisoformat(f"{cyear}-{info['center']}T12:00:00+00:00")
+    except ValueError:
+        return TBASELINE
+    # capricorn center is 01-05 — handle the wrap so december→january is shortest
+    delta_days = abs((now - center).total_seconds() / 86400.0)
+    delta_days = min(delta_days, 365.25 - delta_days)
+    raw = max(0.0, 1.0 - delta_days / 15.0)
+    return TBASELINE + (1.0 - TBASELINE) * raw
+
+
+def _weekday_planet(now: datetime) -> str:
+    days = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"]
+    return TCYCLES["weekday_planet"]["by_weekday"][days[now.weekday()]]
+
+
+def _hour_planet(now: datetime) -> str:
+    """Simplified Chaldean planetary hour · hour 0 starts at 06:00 local with the day's planet."""
+    day_planet = _weekday_planet(now)
+    order = TCYCLES["planetary_hour"]["chaldean_order"]
+    start_idx = order.index(day_planet)
+    h = now.hour - 6
+    if h < 0: h += 24
+    return order[(start_idx + h) % 7]
+
+
+def _lunar_phase(now: datetime) -> dict:
+    ref = datetime.fromisoformat(TCYCLES["lunar_phase"]["reference_new_moon_utc"].replace("Z","+00:00"))
+    period = TCYCLES["lunar_phase"]["synodic_days"]
+    elapsed_days = (now - ref).total_seconds() / 86400.0
+    frac = (elapsed_days % period) / period
+    phases = TCYCLES["lunar_phase"]["phases"]
+    best = min(phases, key=lambda p: min(abs(frac - p["fraction_center"]),
+                                          abs(frac - p["fraction_center"] + 1.0),
+                                          abs(frac - p["fraction_center"] - 1.0)))
+    # bell decay within ±0.0625 (half a phase) — beyond that = baseline
+    d = min(abs(frac - best["fraction_center"]),
+            abs(frac - best["fraction_center"] + 1.0),
+            abs(frac - best["fraction_center"] - 1.0))
+    raw = max(0.0, 1.0 - d / 0.0625)
+    strength = TBASELINE + (1.0 - TBASELINE) * raw
+    return {"name": best["name"], "fraction": round(frac, 4), "strength": round(strength, 3),
+            "ontology_hint": best["ontology_hint"]}
+
+
+# Traditional planet rulers (pre-Uranus/Neptune/Pluto discovery) — used as
+# Chaldean fallback so the modern outer planets still slot into day/hour math.
+_CHALDEAN_FALLBACK = {
+    "pluto":   "mars",      # scorpio: modern=pluto · traditional=mars
+    "uranus":  "saturn",    # aquarius: modern=uranus · traditional=saturn
+    "neptune": "jupiter",   # pisces:   modern=neptune · traditional=jupiter
+}
+_CHALDEAN_7 = {"saturn", "jupiter", "mars", "sun", "venus", "mercury", "moon"}
+
+
+def _temporal_strength(target_sign: str | None, target_planet: str | None,
+                       now: datetime) -> dict:
+    """Composite temporal_strength for a placement targeting a sign and/or planet at `now`.
+    Day/hour cycles only apply when the planet is in the Chaldean 7 (or has a
+    fallback). Sign cycle is primary; day/hour are weighted boosts (not floors)."""
+    sign_s = _sign_strength_for(target_sign, now) if target_sign else 1.0
+    day_p  = _weekday_planet(now)
+    hour_p = _hour_planet(now)
+
+    chaldean_planet = target_planet
+    if chaldean_planet and chaldean_planet not in _CHALDEAN_7:
+        chaldean_planet = _CHALDEAN_FALLBACK.get(chaldean_planet)
+    if chaldean_planet:
+        # Boost-style (not floor): on-day = full peak, off-day = neutral (1.0 = no penalty)
+        # · the only thing that should reduce composite below sign_s is sign being off.
+        day_s  = 1.0 if chaldean_planet == day_p  else 0.9
+        hour_s = 1.0 if chaldean_planet == hour_p else 0.95
+    else:
+        day_s = hour_s = 1.0
+
+    moon = _lunar_phase(now)
+    composite = sign_s * day_s * hour_s
+    composite = max(TBASELINE, min(1.0, composite))
+    return {
+        "composite":         round(composite, 3),
+        "sign_strength":     round(sign_s, 3),
+        "weekday_planet":    day_p,
+        "hour_planet":       hour_p,
+        "target_planet":     target_planet,
+        "chaldean_resolved": chaldean_planet,
+        "day_strength":      round(day_s, 3),
+        "hour_strength":     round(hour_s, 3),
+        "lunar":             moon,
+        "now":               now.isoformat(),
+    }
+
+
+def _substrate_clock(now: datetime) -> dict:
+    """Introspect the substrate's 'now' across all cycles (no input)."""
+    cur_sign, _ = _solar_sign_now(now)
+    yr_idx = (now.year - 1900) % 12
+    animal = TCYCLES["chinese_12yr"]["animals"][yr_idx]
+    return {
+        "iso":                now.isoformat(),
+        "sun_sign":           cur_sign,
+        "sun_sign_strength":  round(_sign_strength_for(cur_sign, now), 3),
+        "weekday_planet":     _weekday_planet(now),
+        "hour_planet":        _hour_planet(now),
+        "lunar":              _lunar_phase(now),
+        "chinese_year_animal":animal,
+        "_prompt_tag":        None,  # filled by callers
+    }
+
+
+# ─────────────────────────────────── polar bundles ──
+
+def _active_planets_now(zodiac: dict | None, now: datetime,
+                         token_planets: list[str] | None = None) -> list[tuple[str, float]]:
+    """Return [(planet_name, activation_strength)] for all planets active at now.
+    Sources: sun_sign's ruling_planet · weekday_planet · hour_planet · explicit token planets."""
+    active: dict[str, float] = {}
+    # Weekday + hour (always-on, full strength)
+    active[_weekday_planet(now)] = max(active.get(_weekday_planet(now), 0.0), 1.0)
+    active[_hour_planet(now)]    = max(active.get(_hour_planet(now), 0.0),    1.0)
+    # Current sun-sign's ruling planet (modern · with Chaldean fallback)
+    cur_sign, _ = _solar_sign_now(now)
+    info = TCYCLES["solar_year"]["signs"].get(cur_sign, {})
+    rp = info.get("ruling_planet")
+    if rp and rp not in _CHALDEAN_7:
+        rp = _CHALDEAN_FALLBACK.get(rp, rp)
+    if rp:
+        s = _sign_strength_for(cur_sign, now)
+        active[rp] = max(active.get(rp, 0.0), s)
+    # zodiac (chain's) ruling planet — scaled by chain's sign_strength
+    if zodiac and zodiac.get("western_sun"):
+        sd = HOROSCOPE.get("western_sun_signs", {}).get(zodiac["western_sun"], {})
+        rp2 = sd.get("ruling_planet")
+        if rp2 and rp2 not in _CHALDEAN_7:
+            rp2 = _CHALDEAN_FALLBACK.get(rp2, rp2)
+        if rp2:
+            ts = zodiac.get("temporal", {}).get("composite", TBASELINE)
+            active[rp2] = max(active.get(rp2, 0.0), ts)
+    # Explicit planet name in input tokens
+    for p in (token_planets or []):
+        p_norm = _CHALDEAN_FALLBACK.get(p, p)
+        active[p_norm] = max(active.get(p_norm, 0.0), 1.0)
+    return [(p, s) for p, s in active.items() if p in BUNDLES["bundles"]]
+
+
+def _polar_bundle_pull(ontology: dict, planets_active: list[tuple[str, float]]) -> dict:
+    """Apply bundle pulls. Returns {planet: pull_strength} for the output record."""
+    applied = {}
+    for planet, strength in planets_active:
+        bundle = BUNDLES["bundles"].get(planet)
+        if not bundle: continue
+        scale = float(bundle.get("_bundle_scale", 1.0)) * strength
+        for axis, base_pull in bundle["axes"].items():
+            if axis in ontology:
+                ontology[axis] += float(base_pull) * scale
+        applied[planet] = round(scale, 3)
+    # Clamp ontology after all pulls
+    for a in ontology:
+        ontology[a] = _clamp(ontology[a])
+    return applied
+
+
+# ─────────────────────────────────── generative embedding + foam coord ──
+
+import hashlib
+
+def _solar_year_fraction(now: datetime) -> float:
+    """0.0 = jan-1 00:00 · 1.0 = jan-1 next year (12 months later)."""
+    yr = now.year
+    start = datetime(yr, 1, 1, tzinfo=timezone.utc)
+    end   = datetime(yr + 1, 1, 1, tzinfo=timezone.utc)
+    return (now - start).total_seconds() / (end - start).total_seconds()
+
+
+def _foam_coord(text: str, now: datetime) -> dict:
+    """BS-Artisan toroidal coordinate. torus_id = blake3(text)[:32] (content-addressed).
+    θ = solar year position (2π over jan-dec). φ = lunar fraction (2π over new-to-new).
+    The same chain DRIFTS through foam space as time passes."""
+    import math
+    h = hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
+    theta = _solar_year_fraction(now) * 2 * math.pi
+    phi   = _lunar_phase(now)["fraction"] * 2 * math.pi
+    return {
+        "torus_id": h,                       # 32-hex content address
+        "theta":    round(theta, 6),         # 0..2π · solar
+        "phi":      round(phi, 6),           # 0..2π · lunar
+        "now":      now.isoformat(),
+        "_note":    "Drop into gently-artisan::Foam::insert(Torus::new(torus_id, theta, phi, ...)). Same content_address, different (θ, φ) each call.",
+    }
+
+
+# ─────────────────────────────────── field → FLUX prompt translator ──
+
+# Hue ranges (oklch H degrees) → human color names
+_HUE_NAMES = [
+    (0, 30, "scarlet"), (30, 60, "amber"), (60, 100, "gold"),
+    (100, 140, "verdant"), (140, 180, "emerald"), (180, 220, "teal"),
+    (220, 260, "cobalt"), (260, 300, "violet"), (300, 340, "magenta"),
+    (340, 360, "crimson"),
+]
+
+
+def _hue_name(h: float) -> str:
+    for lo, hi, name in _HUE_NAMES:
+        if lo <= h % 360 < hi: return name
+    return "neutral"
+
+
+def _weathering_phrases(w: dict) -> list[str]:
+    out = []
+    if w.get("rust_t", 0) > 0.5:  out.append(f"heavily rusted oxide-pitted surfaces")
+    elif w.get("rust_t", 0) > 0.2: out.append(f"lightly rusted edges")
+    if w.get("rip_t", 0) > 0.5:   out.append(f"torn fabric, frayed edges")
+    elif w.get("rip_t", 0) > 0.2:  out.append(f"worn fabric with small tears")
+    if w.get("patina_t", 0) > 0.5: out.append(f"deep patina, aged surface")
+    elif w.get("patina_t", 0) > 0.2: out.append(f"subtle patina")
+    if w.get("wear_t", 0) > 0.4:  out.append(f"visibly worn from use")
+    if w.get("fade_t", 0) > 0.5:  out.append(f"sun-faded color, bleached")
+    if w.get("dust_t", 0) > 0.4:  out.append(f"dusty, grimy")
+    return out
+
+
+def _ontology_phrases(ont: dict) -> list[str]:
+    """Translate the top ontology axes into prompt phrases."""
+    peaks = sorted(ont.items(), key=lambda kv: -kv[1])[:5]
+    out = []
+    for axis, val in peaks:
+        if val < 0.3: break
+        if   axis == "fire":       out.append(f"warm fiery lighting")
+        elif axis == "water":      out.append(f"cool watery atmosphere")
+        elif axis == "earth":      out.append(f"grounded earthy palette")
+        elif axis == "air":        out.append(f"airy bright atmosphere")
+        elif axis == "particle":   out.append(f"floating particles, motes of light")
+        elif axis == "brightness": out.append(f"high luminance, glowing")
+        elif axis == "intensity":  out.append(f"dramatic intensity")
+        elif axis == "danger":     out.append(f"ominous tension")
+        elif axis == "hardness":   out.append(f"hard angular surfaces")
+        elif axis == "softness":   out.append(f"soft volumetric light")
+        elif axis == "age":        out.append(f"ancient weathered detail")
+        elif axis == "order":      out.append(f"structured composition")
+    return out
+
+
+def _bundle_phrases(pulls: dict) -> list[str]:
+    """Polar bundle pulls → atmospheric/lighting phrases (the aesthetic clock)."""
+    out = []
+    for planet, strength in pulls.items():
+        if strength < 0.5: continue
+        if   planet == "sun":     out.append(f"golden hour sunlight")
+        elif planet == "saturn":  out.append(f"saturnine gravity, dark dignified")
+        elif planet == "moon":    out.append(f"moonlit, lunar pale")
+        elif planet == "mars":    out.append(f"martial scarlet, iron and blood")
+        elif planet == "mercury": out.append(f"mercurial quicksilver glint")
+        elif planet == "jupiter": out.append(f"jovial expansive scale")
+        elif planet == "venus":   out.append(f"venusian beauty, verdant softness")
+    return out
+
+
+def _lifecycle_phrase(lc: str, decay_t: float) -> str | None:
+    if lc == "juvenile":    return "young, fresh"
+    if lc == "young":       return "youthful"
+    if lc == "elder":       return "elderly, lined with experience"
+    if lc == "decaying":    return f"decayed (patina_t={decay_t:.2f})"
+    if lc == "operational": return "pristine, in service"
+    if lc == "stable":      return "stable, weathered but enduring"
+    return None
+
+
+def _scene_phrase(theme: str | None) -> str | None:
+    if not theme: return None
+    info = THEMES.get(theme, {})
+    if not isinstance(info, dict): return None
+    light = info.get("lighting", {})
+    pal   = info.get("palette", {})
+    parts = []
+    if info.get("vibe_keywords"):
+        parts.append(", ".join(info["vibe_keywords"][:4]))
+    if light:
+        parts.append(f"{light.get('color', '')} lighting")
+    if pal:
+        parts.append(f"palette {pal.get('primary', '')}/{pal.get('accent', '')}")
+    return f"setting: {theme.replace('_', ' ')} ({'; '.join(p for p in parts if p)})"
+
+
+_STYLE_PREFIX = {
+    "photoreal":  "photorealistic, 35mm, sharp detail, ",
+    "painterly":  "oil painting, painterly brushwork, ",
+    "cinematic":  "cinematic still, anamorphic lens flare, ",
+    "game_asset": "stylized game asset, clean topology, ",
+    "anime":      "anime style, cel-shaded, ",
+}
+
+
+def field_to_prompt(coord: dict, now: datetime, style: str = "photoreal") -> dict:
+    """Translate field_coord → FLUX-ready prompt + negative + meta."""
+    parts: list[str] = [_STYLE_PREFIX.get(style, "")]
+
+    # Subject: noun_class + zodiac sign (low-cost cultural shorthand)
+    subject_bits = []
+    if coord.get("noun_class"):
+        subject_bits.append(coord["noun_class"].replace("_", " "))
+    z = coord.get("zodiac") or {}
+    if z.get("western_sun"):
+        sym = HOROSCOPE.get("western_sun_signs", {}).get(z["western_sun"], {}).get("symbol")
+        if sym: subject_bits.append(f"{z['western_sun']} ({sym})")
+    text = coord.get("_inputs", {}).get("text", "")
+    if text: subject_bits.insert(0, text)
+    if subject_bits: parts.append(", ".join(subject_bits))
+
+    # Aesthetic placement
+    parts += _bundle_phrases(coord.get("bundle_pulls") or {})
+    parts += _ontology_phrases(coord.get("ontology_12") or {})
+    parts += _weathering_phrases(coord.get("weathering") or {})
+    lc = _lifecycle_phrase(coord.get("lifecycle", "adult"), coord.get("time_decay_t", 0.0))
+    if lc: parts.append(lc)
+
+    # Color
+    c = coord.get("color") or {}
+    if c:
+        parts.append(f"{_hue_name(c.get('H', 0))} dominant ({c.get('source', 'computed')})")
+
+    # Tree-of-Codie hint (when present)
+    tp = coord.get("tree_path") or {}
+    if tp.get("tarot"):
+        parts.append(f"archetype: {tp['tarot']} ({tp.get('attribution', '')})")
+
+    # Scene/atmosphere
+    sc = _scene_phrase(coord.get("scene_seed"))
+    if sc: parts.append(sc)
+
+    # Substrate clock — inline context the model already understands
+    clk = _substrate_clock(now)
+    parts.append(
+        f"[substrate-clock: sun={clk['sun_sign']}({clk['sun_sign_strength']}) "
+        f"day={clk['weekday_planet']} hour={clk['hour_planet']} "
+        f"moon={clk['lunar']['name']}]"
+    )
+
+    prompt = ", ".join(p for p in parts if p)
+
+    # Negative prompt (anti-axes + standard FLUX antinaut)
+    neg_bits = ["blurry", "deformed", "bad anatomy", "low quality",
+                "extra fingers", "text", "watermark", "jpeg artifacts"]
+    ont = coord.get("ontology_12") or {}
+    if ont.get("brightness", 0) > 0.7: neg_bits.append("dim flat unlit")
+    if ont.get("intensity", 0)  > 0.7: neg_bits.append("muted dull lifeless")
+    if ont.get("hardness", 0)   > 0.7: neg_bits.append("soft squishy")
+    if ont.get("softness", 0)   > 0.7: neg_bits.append("harsh angular")
+    negative = ", ".join(neg_bits)
+
+    return {
+        "prompt": prompt,
+        "negative_prompt": negative,
+        "style": style,
+        "at_time": now.isoformat(),
+        "bundle_pulls": coord.get("bundle_pulls") or {},
+        "color_hint": c,
+        "tree_path_hint": tp,
+        "_note": "Feed `prompt` + `negative_prompt` to FLUX (scene_to_image --session) or any txt2img backend. Same field_coord at different times = different prompt (the aesthetic clock).",
+    }
+
+
+def _gen_embed(coord: dict, now: datetime, *, dims: int = 32) -> dict:
+    """Generative embedding · deterministic in (chain, time_bucket) but DRIFTS with time.
+    The vector is COMPUTED from the field tuple + cycle positions — not learned.
+    Dims is a small fixed length (default 32) — concat with nomic 384-d for the full vector."""
+    import math
+    ont   = coord.get("ontology_12", {})
+    beh   = coord.get("behavior_6", {})
+    weath = coord.get("weathering", {})
+    color = coord.get("color", {})
+    clock = _substrate_clock(now)
+    moon  = clock["lunar"]
+    year_frac = _solar_year_fraction(now)
+    # Build the feature vector
+    v: list[float] = []
+    # 12 ontology axes (already clamped 0..1)
+    for ax in ["water","fire","earth","air","particle","brightness","intensity","danger","hardness","softness","age","order"]:
+        v.append(float(ont.get(ax, 0.0)))
+    # 6 behavior axes
+    for ax in ["speed","strength","aggression","restivity","agency","mobility"]:
+        v.append(float(beh.get(ax, 0.0)))
+    # 6 weathering axes
+    for ax in ["rust_t","rip_t","patina_t","wear_t","fade_t","dust_t"]:
+        v.append(float(weath.get(ax, 0.0)))
+    # 2 cycle phasors (sin+cos of solar angle · sin+cos of lunar angle) — Fourier-style temporal features
+    a = year_frac * 2 * math.pi
+    b = moon["fraction"] * 2 * math.pi
+    v.extend([math.sin(a), math.cos(a), math.sin(b), math.cos(b)])
+    # Color L/C/H normalized
+    v.extend([
+        float(color.get("L", 50.0)) / 100.0,
+        float(color.get("C", 0.1)) / 0.4,
+        float(color.get("H", 0.0)) / 360.0,
+    ])
+    # Pad to dims if needed
+    while len(v) < dims:
+        v.append(0.0)
+    v = v[:dims]
+    # Hash-driven jitter so two chains with identical field-coord still differ
+    text = coord.get("_inputs", {}).get("text", "")
+    h = hashlib.blake2b(text.encode("utf-8"), digest_size=dims).digest()
+    jitter = [(b / 255.0 - 0.5) * 0.05 for b in h]  # ±0.025 max
+    v = [_clamp(vi + ji, -1.0, 1.0) for vi, ji in zip(v, jitter)]
+    # L2 normalize (per face/orthonormal block isn't applied here; one global norm)
+    norm = math.sqrt(sum(x*x for x in v)) or 1.0
+    v = [x / norm for x in v]
+    return {
+        "dims": dims,
+        "vector": [round(x, 5) for x in v],
+        "time_bucket_day": now.strftime("%Y-%m-%d"),
+        "now": now.isoformat(),
+        "_note": "Deterministic in (text, day_bucket). Concat with nomic-embed-text 384-d for the full quintuple-face semantic embedding.",
+    }
+
+
+def _detect_theme(toks: list[str]) -> str | None:
+    text_blob = " ".join(toks)
+    # Direct theme key match (single or compound word like moxy_bar_punk)
+    for k in THEME_KEYS:
+        if k in text_blob: return k
+    # Vibe-keyword match
+    for k in THEME_KEYS:
+        v = THEMES.get(k, {})
+        for kw in v.get("vibe_keywords", []) if isinstance(v, dict) else []:
+            if kw in toks: return k
+    return None
+
+
+def _detect_material(toks: list[str]) -> str | None:
+    for tok in toks:
+        if tok in CHEMISTRY and tok not in ("_schema","_note","_classes","_units"):
+            v = CHEMISTRY[tok]
+            if isinstance(v, dict): return tok
+    return None
+
+
+def _detect_birthdate(text: str) -> str | None:
+    m = re.search(r"\b(19|20)\d{2}-\d{2}-\d{2}\b", text)
+    return m.group(0) if m else None
+
+
+def _add_ontology(dst: dict, src: dict, scale: float = 1.0) -> None:
+    """Merge src ontology values into dst with clamping post-sum."""
+    if not src: return
+    for k, v in src.items():
+        if k in dst and isinstance(v, (int, float)):
+            dst[k] += float(v) * scale
+
+
+def _call_horoscope(date_str: str) -> dict:
+    """bin/horoscope chart <date> → composite ontology + signs."""
+    try:
+        r = subprocess.run(
+            [str(ATLAS / "bin/horoscope"), "chart", date_str],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode == 0:
+            return json.loads(r.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_color(toks: list[str], ontology: dict) -> dict:
+    """Try explicit color → palette → PTC → derived from ontology."""
+    # Crude: known color names → OKLCH approximations
+    NAMED = {
+        "red":      (55, 0.22,  29),  "blood":    (40, 0.18,  20),
+        "blue":     (45, 0.18, 250),  "cobalt":   (44, 0.20, 268),
+        "green":    (60, 0.18, 145),  "emerald":  (55, 0.20, 155),
+        "yellow":   (84, 0.16,  92),  "gold":     (75, 0.16,  85),
+        "black":    (10, 0.00,   0),  "white":    (97, 0.00,  90),
+        "purple":   (45, 0.20, 305),  "magenta":  (55, 0.25, 340),
+        "cyan":     (65, 0.13, 210),  "orange":   (70, 0.20,  50),
+        "pink":     (75, 0.15, 350),  "neon":     (75, 0.30, 320),
+    }
+    for tok in toks:
+        if tok in NAMED:
+            l, c, h = NAMED[tok]
+            return {"L": l, "C": c, "H": h, "source": "named:" + tok}
+    # Derived: brightness × intensity → L/C; ontology fire→hot hue, water→cool hue
+    L = 30 + 60 * ontology.get("brightness", 0.5)
+    C = 0.05 + 0.15 * ontology.get("intensity", 0.5)
+    H = 20 + 200 * ontology.get("water", 0.5) - 80 * ontology.get("fire", 0.0)
+    H = H % 360
+    return {"L": round(L, 1), "C": round(C, 3), "H": round(H, 1), "source": "derived_from_ontology"}
+
+
+def place(text: str | None = None, structured: dict | None = None,
+          at_time: datetime | None = None) -> dict:
+    """Walk the 10-step composition_rule from field_v0.json.
+    at_time: optional datetime · default = now. Used to modulate zodiac/planet
+    ontology contributions by temporal cycle position (per temporal_cycles_v0)."""
+    text = text or ""
+    toks = _tokens(text)
+    now = at_time or datetime.now(timezone.utc)
+    ontology = _empty_ontology()
+    behavior = _empty_behavior()
+    weathering = _empty_weathering()
+    lifecycle = "adult"
+    material_state = None
+    zodiac = {}
+    style_deltas = {}
+    explicit = structured or {}
+
+    # 1. noun_class → base behavior
+    noun_class = explicit.get("noun_class") or _detect_noun_class(toks)
+    if noun_class and noun_class in BEHAVIORS:
+        b = BEHAVIORS[noun_class]
+        for a in BEHAV_6:
+            if a in b: behavior[a] = float(b[a])
+        if "lifecycle" in b: lifecycle = b["lifecycle"]
+
+    # 2. scene seed → ontology
+    theme = explicit.get("scene_seed") or _detect_theme(toks)
+    if theme and theme in THEMES:
+        _add_ontology(ontology, THEMES[theme].get("ontology_anchor", {}))
+
+    # 3. adjectives → behavior + weathering + style
+    adj_mods = BMODS.get("adjectives", {})
+    for tok in toks:
+        # behavior_modifiers deltas
+        if tok in adj_mods:
+            for k, v in adj_mods[tok].items():
+                if k in behavior and isinstance(v, (int, float)):
+                    behavior[k] += float(v)
+                elif k == "lifecycle" and v in LIFECYCLE:
+                    lifecycle = v
+        # weathering seeds
+        if tok in WEATHERING_WORDS:
+            for k, v in WEATHERING_WORDS[tok].items():
+                weathering[k] = max(weathering[k], float(v))
+        # material state seeds
+        if tok in MATERIAL_WORDS:
+            material_state = MATERIAL_WORDS[tok]
+        # explicit lifecycle words
+        if tok in LIFECYCLE_WORDS:
+            lifecycle = LIFECYCLE_WORDS[tok]
+        # style_deltas
+        if tok in ADJSTYLE and isinstance(ADJSTYLE[tok], dict):
+            for k, v in ADJSTYLE[tok].items():
+                if k.startswith("_"): continue
+                style_deltas[k] = style_deltas.get(k, 0.0) + (float(v) if isinstance(v, (int, float)) else 0)
+
+    # 4a. birthdate → bin/horoscope chart (gives composite ontology + full chart)
+    bdate = explicit.get("birthdate") or _detect_birthdate(text)
+    if bdate:
+        chart = _call_horoscope(bdate)
+        if chart:
+            sign = chart.get("western", {}).get("sun")
+            sd_full = HOROSCOPE.get("western_sun_signs", {}).get(sign or "", {})
+            ruling = sd_full.get("ruling_planet")
+            tstr = _temporal_strength(sign, ruling, now)
+            _add_ontology(ontology, chart.get("composite_ontology_anchor", {}),
+                          scale=tstr["composite"])
+            zodiac = {
+                "western_sun":  sign,
+                "chinese_year": chart.get("chinese", {}).get("animal"),
+                "life_path":    chart.get("numerology", {}).get("life_path"),
+                "element":      chart.get("western", {}).get("element"),
+                "polarity":     sd_full.get("polarity"),
+                "temporal":     tstr,
+            }
+    # 4b. zodiac sign name in text (no birthdate needed)
+    if not zodiac:
+        sign = _detect_zodiac_sign(toks)
+        if sign:
+            sd = HOROSCOPE.get("western_sun_signs", {}).get(sign, {})
+            ruling = sd.get("ruling_planet")
+            tstr = _temporal_strength(sign, ruling, now)
+            _add_ontology(ontology, sd.get("ontology_anchor", {}),
+                          scale=tstr["composite"])
+            zodiac = {
+                "western_sun": sign,
+                "chinese_year": None,
+                "life_path":   None,
+                "element":     sd.get("element"),
+                "polarity":    sd.get("polarity"),
+                "temporal":    tstr,
+            }
+
+    # 5. material → chemistry ontology + material_state
+    mat = explicit.get("material") or _detect_material(toks)
+    if mat and mat in CHEMISTRY:
+        c = CHEMISTRY[mat]
+        _add_ontology(ontology, c.get("ontology_anchor", {}))
+        material_state = material_state or c.get("phase_default")
+
+    # 5b. polar bundle pull · the 7 planetary clusters scale TOGETHER when active
+    token_planets = [p for p in toks if p in BUNDLES["bundles"]]
+    planets_active = _active_planets_now(zodiac, now, token_planets)
+    bundle_pulls = _polar_bundle_pull(ontology, planets_active)
+
+    # 6. color
+    color = explicit.get("color") or _resolve_color(toks, ontology)
+
+    # 7. time_decay_t (derived)
+    decay = 0.0
+    if lifecycle == "elder":      decay = 0.6
+    elif lifecycle == "decaying": decay = 0.85
+    elif lifecycle == "stable":   decay = 0.4
+    elif lifecycle == "operational": decay = 0.2
+    elif lifecycle == "juvenile" or lifecycle == "young": decay = 0.05
+    decay = max(decay, weathering.get("patina_t", 0.0), weathering.get("rust_t", 0.0) * 0.8)
+    time_decay_t = _clamp(decay)
+
+    # 8. normal_AO (stub — brush_apply TBD)
+    normal_AO = explicit.get("normal_AO", {"focal": 0.5, "size": 0.3, "strength": 0.0})
+
+    # 9. clamp ALL continuous axes
+    for a in ONT_12:      ontology[a] = _clamp(ontology[a])
+    for a in BEHAV_6:     behavior[a] = _clamp(behavior[a])
+    for a in WEATHERING:  weathering[a] = _clamp(weathering[a])
+
+    # 9b. Liber777 tree_path + gematria (the Tree-of-CODIE axes)
+    tree_path = _detect_tree_path(toks, zodiac, theme, mat)
+    gematria  = _gematria_sum(text)
+
+    # 10. emit canonical coord
+    coord = {
+        "_schema": "field_v0_coord",
+        "ontology_12": ontology,
+        "behavior_6": behavior,
+        "lifecycle": lifecycle,
+        "time_decay_t": round(time_decay_t, 3),
+        "color": color,
+        "material_state": material_state,
+        "weathering": weathering,
+        "normal_AO": normal_AO,
+        "zodiac": zodiac,
+        "tree_path": tree_path,
+        "gematria_value": gematria,
+        "scene_seed": theme,
+        "noun_class": noun_class,
+        "style_deltas": style_deltas,
+        "bundle_pulls": bundle_pulls,
+        "foam_coord":   _foam_coord(text, now),
+        "_inputs": {"text": text, "tokens": toks, "at_time": now.isoformat()},
+    }
+    coord["gen_embed"] = _gen_embed(coord, now)
+    return coord
+
+
+def distance(a: dict, b: dict) -> float:
+    """L2 distance over continuous axes; categorical mismatches add fixed cost."""
+    d2 = 0.0
+    for ax in ONT_12:
+        d2 += (a["ontology_12"][ax] - b["ontology_12"][ax]) ** 2
+    for ax in BEHAV_6:
+        d2 += (a["behavior_6"][ax] - b["behavior_6"][ax]) ** 2
+    for ax in WEATHERING:
+        d2 += (a["weathering"][ax] - b["weathering"][ax]) ** 2
+    d2 += (a["time_decay_t"] - b["time_decay_t"]) ** 2
+    if a["lifecycle"] != b["lifecycle"]:    d2 += 0.25
+    if a["material_state"] != b["material_state"]: d2 += 0.25
+    return d2 ** 0.5
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_place = sub.add_parser("place", help="text → field_coord")
+    p_place.add_argument("text", nargs="*")
+    p_place.add_argument("--json", help="path to structured input")
+    p_place.add_argument("--at-time", help="YYYY-MM-DD or full ISO timestamp (default: now)")
+    p_place.add_argument("--pretty", action="store_true")
+
+    sub.add_parser("axes", help="list all axes from passes/field_v0.json")
+
+    p_now = sub.add_parser("now", help="introspect substrate clock at current/given time")
+    p_now.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now)")
+
+    p_emb = sub.add_parser("gen_embed", help="generative embedding for chain at time (32-dim default)")
+    p_emb.add_argument("text", nargs="+")
+    p_emb.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now)")
+    p_emb.add_argument("--dims", type=int, default=32)
+
+    p_fm = sub.add_parser("foam", help="BS-Artisan toroidal coord (torus_id + drifting θ φ)")
+    p_fm.add_argument("text", nargs="+")
+    p_fm.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now)")
+
+    p_pr = sub.add_parser("prompt", help="field_coord → FLUX-ready prompt + negative")
+    p_pr.add_argument("text", nargs="+")
+    p_pr.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now)")
+    p_pr.add_argument("--style", default="photoreal",
+                      help="photoreal | painterly | cinematic | game_asset | anime")
+
+    p_gem = sub.add_parser("gematria", help="sum Hebrew gematria values of input text")
+    p_gem.add_argument("text", nargs="+")
+    p_gem.add_argument("--concat", action="store_true", help="treat input as one word (sum across spaces)")
+
+    p_path = sub.add_parser("path", help="lookup Liber 777 path by number/zodiac/planet/element/tarot")
+    p_path.add_argument("key")
+
+    p_dist = sub.add_parser("distance", help="L2 distance between two coords")
+    p_dist.add_argument("a"); p_dist.add_argument("b")
+
+    p_srv = sub.add_parser("serve", help="HTTP /place")
+    p_srv.add_argument("--port", type=int, default=9086)
+
+    args = ap.parse_args()
+
+    if args.cmd == "place":
+        structured = json.loads(Path(args.json).read_text()) if args.json else None
+        text = " ".join(args.text) if args.text else ""
+        when = _parse_at_time(args.at_time)
+        coord = place(text=text, structured=structured, at_time=when)
+        print(json.dumps(coord, indent=2 if args.pretty else None, sort_keys=False))
+        return
+
+    if args.cmd == "now":
+        when = _parse_at_time(args.at_time)
+        clk = _substrate_clock(when)
+        clk["_prompt_tag"] = (
+            f"[substrate-clock: sun={clk['sun_sign']}({clk['sun_sign_strength']}) "
+            f"day={clk['weekday_planet']} hour={clk['hour_planet']} "
+            f"moon={clk['lunar']['name']}({clk['lunar']['strength']}) "
+            f"year={clk['chinese_year_animal']}]"
+        )
+        print(json.dumps(clk, indent=2))
+        return
+
+    if args.cmd == "gen_embed":
+        when = _parse_at_time(args.at_time)
+        coord = place(text=" ".join(args.text), at_time=when)
+        emb = _gen_embed(coord, when, dims=args.dims)
+        emb["bundle_pulls"] = coord.get("bundle_pulls", {})
+        print(json.dumps(emb, indent=2))
+        return
+
+    if args.cmd == "foam":
+        when = _parse_at_time(args.at_time)
+        print(json.dumps(_foam_coord(" ".join(args.text), when), indent=2))
+        return
+
+    if args.cmd == "prompt":
+        when = _parse_at_time(args.at_time)
+        text = " ".join(args.text)
+        coord = place(text=text, at_time=when)
+        out = field_to_prompt(coord, when, style=args.style)
+        print(json.dumps(out, indent=2))
+        return
+
+    if args.cmd == "axes":
+        print(json.dumps({
+            "ontology_12": ONT_12,
+            "behavior_6": BEHAV_6,
+            "lifecycle": LIFECYCLE,
+            "weathering": WEATHERING,
+            "material_state": MATERIALS,
+            "noun_classes": NOUN_CLASSES,
+            "themes_n": len(THEME_KEYS),
+            "polar_pairs_ontology": FIELD["axes"]["ontology_12"]["_polar_pairs"],
+        }, indent=2))
+        return
+
+    if args.cmd == "gematria":
+        print(json.dumps(_gematria_sum(" ".join(args.text), concat=args.concat), indent=2))
+        return
+
+    if args.cmd == "path":
+        k = args.key.lower()
+        # try number, then zodiac, then planet, then element, then tarot
+        paths = LIBER777["paths"]
+        if k.isdigit() and k in paths:
+            print(json.dumps(_path_lookup(paths, int(k), "by:number"), indent=2)); return
+        for ix, via in [
+            (LIBER777.get("by_zodiac", {}),       "by:zodiac"),
+            (LIBER777.get("by_planet", {}),       "by:planet"),
+            (LIBER777.get("by_element", {}),      "by:element"),
+            (LIBER777.get("by_tarot_major", {}),  "by:tarot"),
+        ]:
+            if k in ix and ix[k] is not None:
+                print(json.dumps(_path_lookup(paths, ix[k], via), indent=2)); return
+        norm = k.replace(" ", "_").replace("-", "_")
+        bt = LIBER777.get("by_tarot_major", {})
+        if norm in bt:
+            print(json.dumps(_path_lookup(paths, bt[norm], "by:tarot"), indent=2)); return
+        print(json.dumps({"error": f"no path matches '{k}'"}, indent=2)); return
+
+    if args.cmd == "distance":
+        a = json.loads(Path(args.a).read_text())
+        b = json.loads(Path(args.b).read_text())
+        print(json.dumps({"l2_distance": round(distance(a, b), 4)}))
+        return
+
+    if args.cmd == "serve":
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_POST(self):
+                if self.path != "/place":
+                    self.send_response(404); self.end_headers(); return
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode())
+                coord = place(text=body.get("text", ""), structured=body.get("structured"))
+                payload = json.dumps(coord).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+        srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
+        print(f"[place_in_field] http://127.0.0.1:{args.port}/place")
+        srv.serve_forever()
+        return
+
+
+if __name__ == "__main__":
+    main()

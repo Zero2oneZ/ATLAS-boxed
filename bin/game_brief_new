@@ -1,0 +1,95 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""game_brief_new — intake a HEPHAESTUS game brief from a freeform description.
+
+Asks qwen2.5:3b to extract structured fields from natural language:
+  • genre (action/puzzle/sim/rpg/fps/...)
+  • engine_hint (godot|unreal|unspecified — HEPHAESTUS still arbitrates)
+  • target_platforms[] (linux/win/mac/android/ios/web/quest/ps5/xb)
+  • setting (one-line scene/world description)
+  • mechanics[] (3-7 verbs the player does)
+  • npcs[] (up to 5 character archetypes)
+  • aesthetic_tags[] (e.g. low-poly, photoreal, vaporwave)
+  • duration_minutes (target play length)
+
+Usage:
+  bin/game_brief_new "<freeform brief>"  [--engine godot|unreal] [--label NAME] [--dry]
+
+Writes:
+  game_briefs/<brief_cid>.json
+  logs/game_brief_new.jsonl
+"""
+import argparse, json, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, GAME_BRIEFS, cid_from, write_manifest,
+                         emit_log, atlas_log_emit, now_iso, ollama_json, slug)
+
+
+ENGINES = ("godot", "unreal", "unity", "bevy", "web", "unspecified")
+PLATFORMS = ("linux","win","mac","android","ios","web","quest","ps5","xb","switch")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief", help="freeform description of the desired game")
+    ap.add_argument("--engine", default=None,
+                    help="hard-pick engine (overrides classifier)")
+    ap.add_argument("--label", default="")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    schema = ("Return STRICT JSON with these keys ONLY: "
+              '{"genre": string, '
+              '"engine_hint": one of ' + json.dumps(list(ENGINES)) + ', '
+              '"target_platforms": array of strings from ' + json.dumps(list(PLATFORMS)) + ', '
+              '"setting": string (≤120 chars), '
+              '"mechanics": array of 3-7 short verb phrases, '
+              '"npcs": array of up to 5 character archetypes, '
+              '"aesthetic_tags": array of 3-6 short tags, '
+              '"duration_minutes": int}. '
+              "No prose. No commentary.")
+    prompt = f"{schema}\n\nBRIEF:\n{args.brief}\n"
+
+    parsed = {}
+    try:
+        parsed = ollama_json(prompt)
+    except Exception as e:
+        parsed = {"_classifier_error": str(e)}
+
+    if args.engine:
+        if args.engine not in ENGINES:
+            sys.exit(f"✗ engine must be one of {ENGINES}")
+        parsed["engine_hint"] = args.engine
+
+    brief_cid = cid_from(f"{args.brief}|{int(time.time())}", 16)
+    record = {
+        "schema": "game_brief_v0",
+        "brief_cid": brief_cid,
+        "label": args.label or slug((parsed.get("genre") or "untitled") + "_" + brief_cid[:6]),
+        "raw_brief": args.brief,
+        "genre":            parsed.get("genre"),
+        "engine_hint":      parsed.get("engine_hint") or "unspecified",
+        "target_platforms": parsed.get("target_platforms") or [],
+        "setting":          parsed.get("setting"),
+        "mechanics":        parsed.get("mechanics") or [],
+        "npcs":             parsed.get("npcs") or [],
+        "aesthetic_tags":   parsed.get("aesthetic_tags") or [],
+        "duration_minutes": parsed.get("duration_minutes"),
+        "status": "new",
+        "created_at": now_iso(),
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    out_p = GAME_BRIEFS / f"{brief_cid}.json"
+    write_manifest(out_p, record)
+    record["manifest_path"] = str(out_p)
+    emit_log("game_brief_new.jsonl", "brief_created", **{k: record[k] for k in
+             ("brief_cid","label","genre","engine_hint","target_platforms")})
+    atlas_log_emit("game_brief_new", "brief_created", path=str(out_p), cid_=brief_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

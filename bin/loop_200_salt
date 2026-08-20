@@ -1,0 +1,326 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""loop_200_salt — send a real API request, fold the 200 response + session data into
+a deterministic derived credential, and verify both the original key and the derived
+salted key authenticate a local proxy.
+
+This is the practical loop requested: live request → 200 body hash + session context →
+HMAC-derived salted value → prove it still works as a salted version of the original.
+
+NEVER prints the raw secret. Masks all values and only logs fingerprints.
+
+USAGE:
+  loop_200_salt derive --service ANTHROPIC_API_KEY \
+                       --url https://api.anthropic.com/v1/models \
+                       --header "x-api-key"
+  loop_200_salt test   --service ANTHROPIC_API_KEY
+  loop_200_salt self-test
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, hmac, json, os, re, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+R0 = ATLAS / "r0" / "loop_200_salt"
+ROUTE_API_BIN = ATLAS / "bin" / "route_api"
+SESSION = os.environ.get("ATLAS_SESSION_CID", "unknown")
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_secrets_store():
+    sys.path.insert(0, str(ATLAS))
+    try:
+        import secrets_store as ss
+        return ss
+    finally:
+        sys.path.pop(0)
+
+
+def _mask(s: str, head: int = 6, tail: int = 4) -> str:
+    if len(s) <= head + tail + 4:
+        return s[:head] + "***" + s[-tail:] if len(s) > tail else s[:2] + "***"
+    return s[:head] + "..." + s[-tail:]
+
+
+def _classify_key(key: str) -> dict:
+    prefix_patterns = [
+        (r"^sk-ant-api03-[a-zA-Z0-9_-]{95,}$", "anthropic", "Anthropic production key"),
+        (r"^sk-ant-sid01-[a-zA-Z0-9_-]{95,}$", "anthropic", "Anthropic session key"),
+        (r"^sk-[a-zA-Z0-9]{48}$", "openai", "OpenAI legacy key"),
+        (r"^sk-proj-[a-zA-Z0-9_-]+$", "openai", "OpenAI project key"),
+        (r"^sk-[a-zA-Z0-9]{80,}$", "openai", "OpenAI key"),
+        (r"^xai-[a-zA-Z0-9_-]{40,}$", "xai", "xAI / Grok key"),
+        (r"^gsk_[a-zA-Z0-9_-]{40,}$", "grok", "Grok key"),
+        (r"^dssk_[a-f0-9]{32}$", "deepseek", "DeepSeek key"),
+    ]
+    for pat, provider, desc in prefix_patterns:
+        if re.search(pat, key):
+            return {"provider": provider, "description": desc}
+    return {"provider": "generic", "description": "Unrecognized key format"}
+
+
+def _call_api_200(url: str, key: str, header_name: str = "Authorization", session_cid: str = "unknown") -> dict:
+    """Call a live API with the real key. Returns status, body hash, preview, timing."""
+    headers = {"User-Agent": "ATLAS-loop-200-salt/0.1"}
+    if "authorization" in header_name.lower():
+        headers["Authorization"] = f"Bearer {key}"
+    else:
+        headers[header_name] = key
+    req = urllib.request.Request(url, headers=headers)
+    start = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read()
+            return {
+                "ok": resp.status == 200,
+                "status": resp.status,
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "body_preview": body[:120].decode("utf-8", errors="replace").replace("\n", " "),
+                "elapsed_ms": round((time.time() - start) * 1000, 2),
+                "session_cid": session_cid,
+                "headers_sent": sorted(headers.keys()),
+            }
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "status": e.code, "error": e.read(200).decode("utf-8", errors="replace"), "session_cid": session_cid}
+    except Exception as e:
+        return {"ok": False, "status": None, "error": str(e)[:200], "session_cid": session_cid}
+
+
+def _derive_from_200(key: str, service: str, context: str, api_meta: dict, session_cid: str) -> str:
+    """HMAC-SHA256(key, salt=service+context+200hash+session+ts_day)."""
+    body_hash = api_meta.get("body_sha256", "")
+    ts_day = _iso()[:10]  # daily rotation while still deterministic within a day
+    info = f"loop-200-salt-v1:{service}:{context}:200hash:{body_hash}:session:{session_cid}:day:{ts_day}"
+    raw = hmac.new(info.encode("utf-8"), key.encode("utf-8"), hashlib.sha256).digest()
+    return "l2_" + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _find_free_port(start: int = 27200) -> int:
+    import socket
+    for p in range(start, start + 200):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    raise RuntimeError("no free port")
+
+
+def _test_proxy_auth(original: str, salted: str, port: int = None) -> dict:
+    if any(ord(c) > 255 for c in salted):
+        return _test_body_auth(original, salted, port)
+    if not ROUTE_API_BIN.exists():
+        return {"ok": False, "error": "route_api bin missing"}
+    port = port or _find_free_port()
+    env = {"ROUTE_API_KEY": f"{original},{salted}"}
+    proc = subprocess.Popen(
+        [str(ROUTE_API_BIN), "serve", "--port", str(port)],
+        env={**os.environ, **env},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.2)
+        results = {}
+        for label, tok in (("original", original), ("salted", salted)):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/stats",
+                headers={"Authorization": f"Bearer {tok}"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    results[label] = {"status": r.status, "ok": r.status == 200,
+                                      "first_bytes": r.read(60).decode("utf-8", errors="replace")}
+            except urllib.error.HTTPError as e:
+                results[label] = {"status": e.code, "ok": False}
+            except Exception as e:
+                results[label] = {"status": None, "ok": False, "error": str(e)[:120]}
+        return {"ok": True, "port": port, "via": "route_api", "results": results}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def _test_body_auth(original: str, salted: str, port: int = None) -> dict:
+    port = port or _find_free_port()
+    script = f"""
+import http.server, json
+ALLOWED = set(json.loads({json.dumps([original, salted])!r}))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0) or 0)
+        body = self.rfile.read(n) if n else b'{{}}'
+        try: t = json.loads(body.decode('utf-8')).get('token', '')
+        except Exception: t = ''
+        ok = t in ALLOWED
+        self.send_response(200 if ok else 403)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({{'ok': ok}}).encode())
+http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()
+"""
+    p = Path("/tmp/loop_200_salt_body_server.py")
+    p.write_text(script, encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.5)
+                break
+            except Exception:
+                time.sleep(0.2)
+        results = {}
+        for label, tok in (("original", original), ("salted", salted)):
+            body = json.dumps({"token": tok}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    results[label] = {"status": r.status, "ok": r.status == 200,
+                                      "resp": r.read(80).decode("utf-8", errors="replace")}
+            except urllib.error.HTTPError as e:
+                results[label] = {"status": e.code, "ok": False}
+            except Exception as e:
+                results[label] = {"status": None, "ok": False, "error": str(e)[:120]}
+        return {"ok": True, "port": port, "via": "body_auth_server", "results": results}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def cmd_derive(args):
+    ss = _load_secrets_store()
+    key = ss.secret_get(args.service)
+    if not key:
+        print(json.dumps({"ok": False, "error": "service not found"}, indent=2))
+        return
+
+    api_meta = _call_api_200(args.url, key, args.header or "Authorization", SESSION)
+    if not api_meta.get("ok"):
+        print(json.dumps({"ok": False, "error": "live API request failed", "api_meta": api_meta}, indent=2))
+        return
+
+    salted = _derive_from_200(key, args.service, args.context, api_meta, SESSION)
+    derived_service = f"{args.service}:loop200salt:{args.context}:{SESSION[:8]}"
+    stored = False
+    if not getattr(args, "no_store", False):
+        ss.secret_set(derived_service, salted)
+        stored = True
+
+    R0.mkdir(parents=True, exist_ok=True)
+    cid = hashlib.sha256(f"{args.service}:{args.url}:{api_meta['body_sha256']}:{SESSION}:{_iso()[:10]}".encode()).hexdigest()[:16]
+    record = {
+        "ts": _iso(),
+        "cid": cid,
+        "session": SESSION,
+        "service": args.service,
+        "context": args.context,
+        "api_url": args.url,
+        "api_meta": api_meta,
+        "derived_service": derived_service,
+        "stored_in_vault": stored,
+        "original_masked": _mask(key),
+        "salted_masked": _mask(salted),
+        "salted_contains_spoof": any(ord(c) > 0x7F for c in salted),
+    }
+    (R0 / f"{cid}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+    print(json.dumps({
+        "ok": True,
+        "cid": cid,
+        "service": args.service,
+        "context": args.context,
+        "api_url": args.url,
+        "api_status": api_meta.get("status"),
+        "api_elapsed_ms": api_meta.get("elapsed_ms"),
+        "body_sha256": api_meta.get("body_sha256"),
+        "body_preview": api_meta.get("body_preview"),
+        "derived_service": derived_service,
+        "salted_key_masked": _mask(salted),
+        "salted_contains_spoof": record["salted_contains_spoof"],
+        "note": "Derived token stored in vault. Use `test` to prove it authenticates a local proxy.",
+    }, indent=2, ensure_ascii=False))
+
+
+def cmd_test(args):
+    ss = _load_secrets_store()
+    key = ss.secret_get(args.service)
+    if not key:
+        print(json.dumps({"ok": False, "error": "service not found"}, indent=2))
+        return
+    derived_service = f"{args.service}:loop200salt:{args.context}:{SESSION[:8]}"
+    salted = ss.secret_get(derived_service)
+    if not salted:
+        print(json.dumps({"ok": False, "error": f"no derived token for {derived_service}; run `derive` first"}, indent=2))
+        return
+    result = _test_proxy_auth(key, salted, args.port)
+    print(json.dumps(result, indent=2))
+
+
+def cmd_self_test(args):
+    ss = _load_secrets_store()
+    tenant = "__loop_200_salt"
+    service = "__smoke_api_key"
+    fake = "sk-ant-api03-" + "a" * 96 + "_smoke"
+    ss.secret_set(service, fake, tenant=tenant)
+    key = ss.secret_get(service, tenant=tenant)
+
+    # Use a public 200 endpoint (example.com) since the fake key won't auth anywhere real
+    api_meta = _call_api_200("https://example.com", "", "Authorization", SESSION)
+    api_hash = api_meta.get("body_sha256", "") if api_meta.get("ok") else ""
+
+    salted = _derive_from_200(key, service, "self_test", {"body_sha256": api_hash}, SESSION)
+    result = _test_proxy_auth(key, salted, args.port)
+    ss.secret_delete(service, tenant=tenant)
+    print(json.dumps({
+        "ok": True,
+        "mode": "self_test",
+        "api_meta": api_meta,
+        "original_masked": _mask(key),
+        "salted_masked": _mask(salted),
+        "salted_contains_spoof": any(ord(c) > 0x7F for c in salted),
+        "proxy_auth_test": result,
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Loop: send real API request, fold 200 + session data into a derived salted key")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("derive", help="send live API request and mint loop-200-salt token")
+    p.add_argument("--service", required=True)
+    p.add_argument("--url", required=True)
+    p.add_argument("--header", default="Authorization", help="header name for the real key")
+    p.add_argument("--context", default="route_api", help="purpose string bound into the salt")
+    p.add_argument("--no-store", action="store_true", help="print derivation but do not write to vault")
+    p.set_defaults(func=cmd_derive)
+
+    p = sub.add_parser("test", help="prove original + derived tokens authenticate a local proxy")
+    p.add_argument("--service", required=True)
+    p.add_argument("--context", default="route_api")
+    p.add_argument("--port", type=int)
+    p.set_defaults(func=cmd_test)
+
+    p = sub.add_parser("self-test", help="verify machinery with a synthetic secret")
+    p.add_argument("--port", type=int)
+    p.set_defaults(func=cmd_self_test)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

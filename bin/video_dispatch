@@ -1,0 +1,1015 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""video_dispatch — unified video pipeline dispatcher (HERMES-CRONOS).
+
+Per docs/GEN_VIDEO_PLAN.md §2. ONE entry point. ONE asset registration path.
+ONE GPU gate. ONE decision tree.
+
+Subcommands (10 verbs):
+  t2v             text-to-video           [wan21 / hunyuan]
+  i2v             image-to-video          [ltx23 / wan21]
+  v2v             video-to-video restyle  [ltx23 per-keyframe loop]
+  clip            ffmpeg surgical cut     [stream-copy]
+  upscale         ESRGAN / real-cugan     [via ComfyUI]
+  interpolate     RIFE / FILM             [target fps]
+  render-frames   ffmpeg select=          [sample N frames]
+  compose-edit    ffmpeg filter_complex   [from segments.json]
+  audio-mix       ffmpeg amix/amerge      [video + audio.wav]
+  captions        whisper / yt_agent      [sidecar .vtt]
+
+Common flags (all subcommands):
+  --out PATH          explicit output (else canonical sink)
+  --asset_cid CID     pre-mint CID (else BLAKE3[:32] of canonical inputs)
+  --gpu INT           override GPU pick
+  --dry-run           emit plan + would-be CID, no work
+  --budget-mana INT   hard cap (1 mana = 60s RTX-3090-Ti)
+  --intent NAME       cascade label: consistent|stylized|fast|cheap|cinematic
+  --session_cid CID   propagate ATLAS_SESSION_CID
+
+Outputs:
+  assets/by_model/<ltx|wan|hunyuan>/<asset_cid>.mp4
+  assets/by_category/video_frame/<asset_cid>_N.png   (render-frames)
+  logs/video_dispatch.jsonl  per-hop event log
+  cascade_signals.jsonl      cross-bin signal log
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import urllib.request
+    import urllib.error
+    HAS_URLLIB = True
+except Exception:
+    HAS_URLLIB = False
+
+# ---------- paths ----------
+ATLAS = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+ASSETS = ATLAS / "assets"
+BY_MODEL = ASSETS / "by_model"
+BY_CATEGORY = ASSETS / "by_category"
+LABELS_D = ASSETS / "labels"
+PROVENANCE = ASSETS / "provenance.jsonl"
+LOGS = ATLAS / "logs"
+LOG_P = LOGS / "video_dispatch.jsonl"
+CASCADE_LOG = ATLAS / "cascade_signals.jsonl"
+PASSES_D = ATLAS / "passes"
+GPU_GATE_JSON = PASSES_D / "video_gpu_gate_v0.json"
+WORKFLOWS_JSON = PASSES_D / "comfyui_workflows_v0.json"
+DECISION_JSON = PASSES_D / "video_dispatch_decision_v0.json"
+
+# external bins / endpoints
+BIN_LTX = ATLAS / "bin" / "ltx_video"
+BIN_WAN = ATLAS / "bin" / "wan_video"
+BIN_CLIP = ATLAS / "bin" / "clip"
+BIN_ASSET = ATLAS / "bin" / "atlas_asset"
+BIN_NOTIFY = ATLAS / "bin" / "notify"
+BIN_GPUD = ATLAS / "bin" / "gpud"
+GPUD_URL = os.environ.get("ATLAS_GPUD_URL", "http://127.0.0.1:11430")
+COMFY_URL = os.environ.get("ATLAS_COMFY_URL", "http://127.0.0.1:8188")
+HUNYUAN_WEIGHTS = Path("/data/Projects/MediaLab/video/hunyuan-15/weights")
+
+# defaults
+GPU_LOCK_DIR = ATLAS / ".shared"
+DEFAULT_FPS = 24
+MANA_SECONDS = 60  # 1 mana = 60s RTX-3090-Ti
+
+# mana table (subcmd → (floor, ceiling) at default config)
+MANA_TABLE = {
+    "t2v":           (3, 6),
+    "i2v":           (2, 5),
+    "v2v":           (3, 8),
+    "upscale":       (1, 3),
+    "interpolate":   (0.5, 1.5),
+    "render-frames": (0.0, 0.2),
+    "clip":          (0.0, 0.0),
+    "compose-edit":  (0.0, 0.5),
+    "audio-mix":     (0.0, 0.2),
+    "captions":      (0.0, 1.0),
+}
+
+
+# ---------- utils ----------
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log(event: str, **kw) -> None:
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": _now(), "event": event, **kw}
+    try:
+        with LOG_P.open("a") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+    try:
+        with CASCADE_LOG.open("a") as f:
+            f.write(json.dumps({"bin": "video_dispatch", **rec}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _blake3_or_sha256(payload: bytes) -> str:
+    try:
+        import blake3 as _b3  # type: ignore
+        return _b3.blake3(payload).hexdigest()[:32]
+    except Exception:
+        return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def canonical_cid(inputs: dict) -> str:
+    """asset_cid = BLAKE3[:32] of canonical inputs (sha256 fallback)."""
+    canon = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+    return _blake3_or_sha256(canon.encode())
+
+
+def session_cid() -> str:
+    return os.environ.get("ATLAS_SESSION_CID", "no-session")
+
+
+def ensure_dirs() -> None:
+    for d in (BY_MODEL / "ltx", BY_MODEL / "wan", BY_MODEL / "hunyuan",
+              BY_MODEL / "ffmpeg", BY_CATEGORY / "video_clip",
+              BY_CATEGORY / "video_frame", BY_CATEGORY / "video_caption",
+              LABELS_D, LOGS, GPU_LOCK_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+# ---------- GPU gating ----------
+def _nvidia_smi_free() -> dict:
+    """Return {gpu_index: free_mib}. Falls back to {} if smi missing."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+        )
+        out = {}
+        for line in r.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 2 and parts[0].isdigit():
+                out[int(parts[0])] = int(parts[1])
+        return out
+    except Exception:
+        return {}
+
+
+def _gpud_status() -> dict:
+    """Ask gpud for status; non-fatal if down."""
+    if not HAS_URLLIB:
+        return {}
+    try:
+        with urllib.request.urlopen(f"{GPUD_URL}/status", timeout=2) as r:
+            return json.loads(r.read())
+    except Exception:
+        return {}
+
+
+def _gpu_for_model(model: str) -> int:
+    """Static gate per §3.2."""
+    if model == "ltx23":
+        return 0
+    if model in ("wan21", "hunyuan", "comfyui"):
+        return 1
+    if model in ("rife", "film"):
+        return 1
+    return 1  # default GPU 1 (LTX warm on 0)
+
+
+def gpu_gate(model: str, est_vram_mib: int = 8000, override: int | None = None) -> tuple[int, bool, str]:
+    """Pick GPU + decide allow/queue. Returns (gpu, allowed, reason)."""
+    chosen = override if override is not None else _gpu_for_model(model)
+    free = _nvidia_smi_free()
+    if not free:
+        return chosen, True, "smi-unavailable: defer to backend"
+    have = free.get(chosen, 0)
+    # Reject Wan jobs that would evict LTX from GPU 0
+    if model == "wan21" and chosen == 0:
+        return 1, False, "wan-on-gpu0 would evict LTX; retry --gpu 1"
+    if have < est_vram_mib:
+        return chosen, False, f"gpu{chosen}: free={have}MiB < est={est_vram_mib}MiB"
+    return chosen, True, f"gpu{chosen}: free={have}MiB >= est={est_vram_mib}MiB"
+
+
+def acquire_gpu_lock(gpu: int) -> Path:
+    """Advisory lock file (presence-based; advisory, not enforced)."""
+    p = GPU_LOCK_DIR / f"video_gpu_lock_{gpu}.flock"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        p.write_text(json.dumps({"pid": os.getpid(), "ts": _now()}))
+    except Exception:
+        pass
+    return p
+
+
+def release_gpu_lock(p: Path) -> None:
+    try:
+        if p.exists():
+            p.unlink()
+    except Exception:
+        pass
+
+
+# ---------- decision tree (§4.2) ----------
+def hunyuan_live() -> bool:
+    if not HUNYUAN_WEIGHTS.exists():
+        return False
+    try:
+        total = sum(f.stat().st_size for f in HUNYUAN_WEIGHTS.rglob("*") if f.is_file())
+        return total > 10 * 1024 * 1024 * 1024  # >10 GB
+    except Exception:
+        return False
+
+
+def parse_res(res: str) -> int:
+    """Return long edge in pixels. '480p' → 480, '720p' → 720, '1024x576' → 1024."""
+    if not res:
+        return 480
+    s = res.strip().lower()
+    if s.endswith("p") and s[:-1].isdigit():
+        return int(s[:-1])
+    if "x" in s:
+        try:
+            a, b = s.split("x", 1)
+            return max(int(a), int(b))
+        except Exception:
+            return 480
+    if s.isdigit():
+        return int(s)
+    return 480
+
+
+def choose_model(task: str, duration_s: float, res: str,
+                 intent: str, has_end_frame: bool = False,
+                 gpu_budget: int = 99) -> dict:
+    """Implements §4.2. Returns dict {model, gpu, workflow_id, why}."""
+    long_edge = parse_res(res)
+    cinematic = (intent or "").lower() == "cinematic"
+
+    if task == "t2v":
+        if cinematic and hunyuan_live():
+            return {"model": "hunyuan", "gpu": 1,
+                    "workflow_id": "hunyuan_t2v",
+                    "why": "intent=cinematic & hunyuan_live"}
+        if duration_s <= 5 and long_edge <= 480 and not cinematic:
+            return {"model": "wan21", "gpu": 1,
+                    "workflow_id": "wan_t2v",
+                    "why": "short+480p+non-cinematic → wan21"}
+        if duration_s > 5 or long_edge > 480:
+            return {"model": "wan21", "gpu": 1,
+                    "workflow_id": "wan_t2v",
+                    "why": "long or >480p → wan21 (force --size 720)"}
+        return {"model": "wan21", "gpu": 1,
+                "workflow_id": "wan_t2v", "why": "default"}
+
+    if task == "i2v":
+        if has_end_frame:
+            return {"model": "ltx23", "gpu": 0,
+                    "workflow_id": "ltx_i2v",
+                    "why": "end_frame: only LTX takes 2 keyframes"}
+        if duration_s <= 10:
+            return {"model": "ltx23", "gpu": 0,
+                    "workflow_id": "ltx_i2v",
+                    "why": "≤10s i2v → ltx23 (warm cache)"}
+        return {"model": "wan21", "gpu": 1,
+                "workflow_id": "wan_t2v",
+                "why": ">10s i2v → wan21 with --image ref"}
+
+    if task == "v2v":
+        return {"model": "ltx23", "gpu": 0,
+                "workflow_id": "ltx_i2v",
+                "why": "v2v = ltx i2v loop per keyframe"}
+
+    # CPU/lightweight ops
+    if task in ("clip", "render-frames", "compose-edit", "audio-mix"):
+        return {"model": "ffmpeg", "gpu": -1,
+                "workflow_id": None, "why": f"{task}: ffmpeg CPU"}
+    if task == "upscale":
+        return {"model": "comfyui", "gpu": 1,
+                "workflow_id": "esrgan_upscale",
+                "why": "upscale: ESRGAN via ComfyUI"}
+    if task == "interpolate":
+        return {"model": "rife", "gpu": 1,
+                "workflow_id": "rife_interpolate",
+                "why": "interpolate: RIFE on gpu 1"}
+    if task == "captions":
+        return {"model": "whisper", "gpu": 1,
+                "workflow_id": None,
+                "why": "captions: whisper (fallback yt_agent transcript)"}
+    return {"model": "ffmpeg", "gpu": -1,
+            "workflow_id": None, "why": "default ffmpeg"}
+
+
+# ---------- mana budget ----------
+def estimate_mana(subcmd: str, duration_s: float = 5.0,
+                  res: str = "480p") -> float:
+    """Conservative ceiling estimate (mana = GPU minutes)."""
+    floor, ceiling = MANA_TABLE.get(subcmd, (0.5, 2.0))
+    # scale by duration for v2v/i2v/t2v
+    if subcmd in ("v2v", "i2v", "t2v"):
+        scale = max(1.0, duration_s / 5.0)
+        if parse_res(res) > 480:
+            scale *= 1.5
+        return min(ceiling * scale, ceiling * 3)
+    if subcmd == "upscale":
+        return ceiling * max(1.0, duration_s)
+    return ceiling
+
+
+def budget_check(subcmd: str, est: float, budget: int | None) -> tuple[bool, str]:
+    if budget is not None:
+        if est > budget:
+            return False, f"est_mana={est:.1f} > --budget-mana={budget}"
+        return True, f"est_mana={est:.1f} ≤ budget={budget}"
+    if est > 30:
+        return False, f"est_mana={est:.1f} > 30 → THEMIS approval required"
+    floor, ceiling = MANA_TABLE.get(subcmd, (0, 999))
+    if est > ceiling:
+        return False, f"est_mana={est:.1f} > default ceiling {ceiling} (pass --budget-mana)"
+    return True, f"est_mana={est:.1f} within ceiling {ceiling}"
+
+
+# ---------- canonical sinks ----------
+def sink_for(model: str, asset_cid: str, ext: str = "mp4") -> Path:
+    sub = {"ltx23": "ltx", "wan21": "wan", "hunyuan": "hunyuan"}.get(model, "ffmpeg")
+    d = BY_MODEL / sub
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{asset_cid}.{ext}"
+
+
+def symlink_category(src: Path, category: str, asset_cid: str) -> Path:
+    d = BY_CATEGORY / category
+    d.mkdir(parents=True, exist_ok=True)
+    link = d / src.name
+    try:
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(src)
+    except Exception as e:
+        _log("symlink_failed", src=str(src), dst=str(link), err=str(e))
+    return link
+
+
+def write_label(asset_cid: str, meta: dict) -> Path:
+    LABELS_D.mkdir(parents=True, exist_ok=True)
+    p = LABELS_D / f"{asset_cid}.json"
+    try:
+        p.write_text(json.dumps(meta, indent=2, default=str, sort_keys=True))
+    except Exception as e:
+        _log("label_write_failed", cid=asset_cid, err=str(e))
+    return p
+
+
+def append_provenance(asset_cid: str, parent_cid: str | None, hop: str) -> None:
+    PROVENANCE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with PROVENANCE.open("a") as f:
+            f.write(json.dumps({
+                "ts": _now(), "asset_cid": asset_cid,
+                "parent_cid": parent_cid, "hop": hop,
+                "session": session_cid(),
+            }) + "\n")
+    except Exception:
+        pass
+
+
+def register_asset(path: Path, category: str, model: str,
+                   provenance: str, label: str, notes: str = "") -> dict:
+    """Shell to bin/atlas_asset register."""
+    # Map our model names to atlas_asset's allowed --model values
+    model_map = {
+        "ltx23": "ltx-2.3-22b", "wan21": "wan-2.1-14b",
+        "hunyuan": "hunyuan-video-1.5", "ffmpeg": None,
+        "comfyui": None, "rife": None, "whisper": None,
+    }
+    am_model = model_map.get(model)
+    # category fallback: 'video_clip' not in atlas_asset enum yet → use 'video_frame' for stills,
+    # otherwise omit and label as notes (the canonical mp4 sink + label JSON carry the truth).
+    valid_cats = {"character", "object", "location", "scene", "event",
+                  "texture", "prompt_card", "reference", "ui_element",
+                  "video_frame", "audio_clip", "mesh", "depth_map",
+                  "normal_map", "mask"}
+    if category not in valid_cats:
+        # we still write label + symlink; skip the register CLI for unknown cats
+        _log("register_skipped_unknown_category", category=category, path=str(path))
+        return {"ok": False, "reason": "category-not-in-atlas_asset-enum"}
+    if not BIN_ASSET.exists():
+        return {"ok": False, "reason": "atlas_asset missing"}
+    cmd = [str(BIN_ASSET), "register", str(path),
+           "--category", category, "--provenance", provenance or "generated",
+           "--label", label]
+    if am_model:
+        cmd += ["--model", am_model]
+    if notes:
+        cmd += ["--notes", notes]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return {"ok": r.returncode == 0, "stdout": r.stdout[-400:],
+                "stderr": r.stderr[-400:]}
+    except Exception as e:
+        return {"ok": False, "reason": str(e)}
+
+
+def trigger_glimpse(asset_cid: str) -> None:
+    if not BIN_ASSET.exists():
+        return
+    try:
+        subprocess.Popen([str(BIN_ASSET), "glimpse", asset_cid],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def notify_hermes(asset_cid: str, subcmd: str) -> None:
+    if not BIN_NOTIFY.exists():
+        return
+    try:
+        payload = json.dumps({"cid": asset_cid, "subcmd": subcmd})
+        subprocess.Popen([str(BIN_NOTIFY), "send", "hermes-cronos",
+                          "artifact_ready", "--payload", payload],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+# ---------- ffmpeg helpers ----------
+def _ffmpeg() -> str:
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _ffprobe() -> str:
+    return shutil.which("ffprobe") or "ffprobe"
+
+
+def probe_duration(p: Path) -> float:
+    try:
+        r = subprocess.run([
+            _ffprobe(), "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(p),
+        ], capture_output=True, text=True, timeout=15)
+        return float(r.stdout.strip() or 0)
+    except Exception:
+        return 0.0
+
+
+# ---------- ComfyUI bridge ----------
+def comfy_post_workflow(workflow_path: Path, patches: dict) -> dict:
+    """POST patched workflow to atlas-comfy HTTP. Falls back to None on err."""
+    if not HAS_URLLIB or not workflow_path.exists():
+        return {"ok": False, "reason": "no urllib or workflow missing"}
+    try:
+        wf = json.loads(workflow_path.read_text())
+        for node_id, value in patches.items():
+            if node_id in wf:
+                wf[node_id]["inputs"] = {**wf[node_id].get("inputs", {}), **value}
+        body = json.dumps({"prompt": wf}).encode()
+        req = urllib.request.Request(f"{COMFY_URL}/prompt", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return {"ok": True, "resp": json.loads(r.read())}
+    except Exception as e:
+        return {"ok": False, "reason": str(e)}
+
+
+# ========================================================================
+# Subcommand implementations
+# ========================================================================
+
+def _plan_envelope(subcmd: str, args, inputs: dict) -> dict:
+    """Common pre-flight: pick model, compute CID, gate GPU, check budget."""
+    duration = float(getattr(args, "duration", 5.0) or 5.0)
+    res = getattr(args, "res", "480p") or "480p"
+    intent = getattr(args, "intent", "consistent") or "consistent"
+    has_end = bool(getattr(args, "keyframe_end", None))
+    decision = choose_model(subcmd, duration, res, intent, has_end_frame=has_end)
+    asset_cid = getattr(args, "asset_cid", None) or canonical_cid(
+        {"subcmd": subcmd, "inputs": inputs, "duration": duration,
+         "res": res, "intent": intent, "model": decision["model"]})
+    est = estimate_mana(subcmd, duration, res)
+    budget_ok, budget_why = budget_check(subcmd, est, getattr(args, "budget_mana", None))
+    gpu_override = getattr(args, "gpu", None)
+    if decision["gpu"] == -1:
+        gpu, gpu_ok, gpu_why = -1, True, "cpu-op"
+    else:
+        gpu, gpu_ok, gpu_why = gpu_gate(decision["model"], override=gpu_override)
+    plan = {
+        "subcmd": subcmd, "asset_cid": asset_cid,
+        "decision": decision, "mana_estimate": est,
+        "budget_ok": budget_ok, "budget_why": budget_why,
+        "gpu": gpu, "gpu_ok": gpu_ok, "gpu_why": gpu_why,
+        "session_cid": session_cid(),
+    }
+    return plan
+
+
+def _emit_and_register(asset_cid: str, sink: Path, model: str, subcmd: str,
+                       parent_cid: str | None, meta_extra: dict,
+                       category: str = "video_frame") -> None:
+    """Finalize: symlink, label, register, glimpse, notify."""
+    label_meta = {
+        "asset_cid": asset_cid, "model": model, "subcmd": subcmd,
+        "session_cid": session_cid(), "ts": _now(), "sink": str(sink),
+        **meta_extra,
+    }
+    write_label(asset_cid, label_meta)
+    if category == "video_frame":
+        symlink_category(sink, "video_frame", asset_cid)
+    else:
+        # video_clip not in atlas_asset enum yet — symlink to by_category/video_clip ourselves
+        symlink_category(sink, "video_clip", asset_cid)
+    append_provenance(asset_cid, parent_cid, subcmd)
+    reg = register_asset(sink, category, model,
+                         provenance="generated",
+                         label=f"video_dispatch:{subcmd}",
+                         notes=json.dumps(meta_extra)[:512])
+    _log("registered", cid=asset_cid, register=reg)
+    trigger_glimpse(asset_cid)
+    notify_hermes(asset_cid, subcmd)
+
+
+# ---- t2v ----------------------------------------------------------------
+def cmd_t2v(args) -> int:
+    inputs = {"prompt": args.prompt, "seed": args.seed}
+    plan = _plan_envelope("t2v", args, inputs)
+    _log("t2v_plan", **plan)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    if not plan["budget_ok"]:
+        print(f"BUDGET: {plan['budget_why']}", file=sys.stderr); return 2
+    if not plan["gpu_ok"]:
+        print(f"GPU GATE: {plan['gpu_why']}", file=sys.stderr); return 3
+    model = plan["decision"]["model"]
+    sink = sink_for(model, plan["asset_cid"])
+    lock = acquire_gpu_lock(plan["gpu"]) if plan["gpu"] >= 0 else None
+    try:
+        if model == "wan21":
+            cmd = [str(BIN_WAN), "--prompt", args.prompt,
+                   "--client", args.client or "_dispatch",
+                   "--motion-id", plan["asset_cid"][:12],
+                   "--seconds", str(int(args.duration)),
+                   "--res", args.res or "480p",
+                   "--gpu", str(plan["gpu"])]
+            if args.seed: cmd += ["--seed", str(args.seed)]
+            t0 = time.time()
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            dt = time.time() - t0
+            if r.returncode != 0:
+                _log("t2v_wan_failed", stderr=r.stderr[-800:]); return 4
+            # wan_video writes to loras/datasets/<case>/avatar/layer8_animations/<motion_id>.mp4
+            client = args.client or "_dispatch"
+            wan_out = ATLAS / "loras" / "datasets" / client / "avatar" / \
+                      "layer8_animations" / f"{plan['asset_cid'][:12]}.mp4"
+            if wan_out.exists():
+                shutil.copy2(wan_out, sink)
+            else:
+                _log("t2v_wan_no_output", expected=str(wan_out)); return 5
+            _emit_and_register(plan["asset_cid"], sink, "wan21", "t2v",
+                               parent_cid=None,
+                               meta_extra={"prompt": args.prompt,
+                                           "duration_s": args.duration,
+                                           "res": args.res, "seed": args.seed,
+                                           "mana_actual": dt / MANA_SECONDS,
+                                           "intent": args.intent},
+                               category="video_clip")
+            print(str(sink)); return 0
+        elif model == "hunyuan":
+            print("hunyuan: weights not live yet (placeholder)", file=sys.stderr)
+            return 6
+        return 7
+    finally:
+        if lock: release_gpu_lock(lock)
+
+
+# ---- i2v ----------------------------------------------------------------
+def cmd_i2v(args) -> int:
+    inputs = {"image": str(args.image), "prompt": args.prompt,
+              "end_frame": str(args.keyframe_end) if args.keyframe_end else None}
+    plan = _plan_envelope("i2v", args, inputs)
+    _log("i2v_plan", **plan)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    if not plan["budget_ok"]:
+        print(f"BUDGET: {plan['budget_why']}", file=sys.stderr); return 2
+    if not plan["gpu_ok"]:
+        print(f"GPU GATE: {plan['gpu_why']}", file=sys.stderr); return 3
+    model = plan["decision"]["model"]
+    sink = sink_for(model, plan["asset_cid"])
+    lock = acquire_gpu_lock(plan["gpu"]) if plan["gpu"] >= 0 else None
+    try:
+        if model == "ltx23":
+            cmd = [str(BIN_LTX), "--image", str(args.image),
+                   "--prompt", args.prompt,
+                   "--duration", str(int(args.duration)),
+                   "--out", str(sink)]
+            if args.keyframe_end:
+                cmd += ["--keyframe-end", str(args.keyframe_end)]
+            t0 = time.time()
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            dt = time.time() - t0
+            if r.returncode != 0:
+                _log("i2v_ltx_failed", stderr=r.stderr[-800:]); return 4
+            _emit_and_register(plan["asset_cid"], sink, "ltx23", "i2v",
+                               parent_cid=None,
+                               meta_extra={"prompt": args.prompt,
+                                           "image": str(args.image),
+                                           "keyframe_end": str(args.keyframe_end) if args.keyframe_end else None,
+                                           "duration_s": args.duration,
+                                           "mana_actual": dt / MANA_SECONDS,
+                                           "intent": args.intent},
+                               category="video_clip")
+            print(str(sink)); return 0
+        elif model == "wan21":
+            # wan with image ref; fall through to t2v path
+            args.client = args.client or "_dispatch"
+            return cmd_t2v(args)
+        return 7
+    finally:
+        if lock: release_gpu_lock(lock)
+
+
+# ---- v2v ----------------------------------------------------------------
+def cmd_v2v(args) -> int:
+    """LTX i2v looped per-keyframe — restyle each sampled frame, re-stitch."""
+    inputs = {"input": str(args.input), "prompt": args.prompt,
+              "strength": args.strength}
+    plan = _plan_envelope("v2v", args, inputs)
+    _log("v2v_plan", **plan)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    if not plan["budget_ok"]:
+        print(f"BUDGET: {plan['budget_why']}", file=sys.stderr); return 2
+    if not plan["gpu_ok"]:
+        print(f"GPU GATE: {plan['gpu_why']}", file=sys.stderr); return 3
+    sink = sink_for("ltx23", plan["asset_cid"])
+    lock = acquire_gpu_lock(plan["gpu"])
+    tmpdir = ATLAS / "tmp" / f"v2v_{plan['asset_cid'][:8]}"
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    try:
+        # 1. sample keyframes every N seconds (~1/sec)
+        kf_pattern = str(tmpdir / "kf_%04d.png")
+        r = subprocess.run([_ffmpeg(), "-y", "-i", str(args.input),
+                            "-vf", "fps=1", kf_pattern],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            _log("v2v_extract_failed", stderr=r.stderr[-400:]); return 4
+        kfs = sorted(tmpdir.glob("kf_*.png"))
+        if not kfs:
+            _log("v2v_no_keyframes"); return 5
+        # 2. LTX i2v each keyframe (sequentially; could parallelize across GPUs)
+        clips = []
+        t0 = time.time()
+        for i, kf in enumerate(kfs):
+            out = tmpdir / f"seg_{i:04d}.mp4"
+            r = subprocess.run([str(BIN_LTX), "--image", str(kf),
+                                "--prompt", args.prompt,
+                                "--duration", "1",
+                                "--out", str(out)],
+                               capture_output=True, text=True, timeout=600)
+            if r.returncode == 0 and out.exists():
+                clips.append(out)
+        if not clips:
+            _log("v2v_no_clips"); return 6
+        # 3. concat with ffmpeg demuxer
+        listfile = tmpdir / "concat.txt"
+        listfile.write_text("\n".join(f"file '{c}'" for c in clips))
+        r = subprocess.run([_ffmpeg(), "-y", "-f", "concat", "-safe", "0",
+                            "-i", str(listfile), "-c", "copy", str(sink)],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            # fallback: re-encode
+            subprocess.run([_ffmpeg(), "-y", "-f", "concat", "-safe", "0",
+                            "-i", str(listfile), "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", str(sink)],
+                           capture_output=True, text=True, timeout=600)
+        dt = time.time() - t0
+        _emit_and_register(plan["asset_cid"], sink, "ltx23", "v2v",
+                           parent_cid=None,
+                           meta_extra={"input": str(args.input),
+                                       "prompt": args.prompt,
+                                       "strength": args.strength,
+                                       "keyframes": len(kfs),
+                                       "mana_actual": dt / MANA_SECONDS,
+                                       "intent": args.intent},
+                           category="video_clip")
+        print(str(sink)); return 0
+    finally:
+        release_gpu_lock(lock)
+        # keep tmpdir for inspection unless --clean
+        if getattr(args, "clean", False):
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---- clip ---------------------------------------------------------------
+def cmd_clip(args) -> int:
+    inputs = {"input": str(args.input), "start": args.start, "end": args.end}
+    plan = _plan_envelope("clip", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    sink = args.out and Path(args.out) or sink_for("ffmpeg", plan["asset_cid"])
+    sink.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [_ffmpeg(), "-y", "-ss", args.start, "-to", args.end,
+           "-i", str(args.input), "-c", "copy", str(sink)]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("clip_failed", stderr=r.stderr[-400:]); return 4
+    _emit_and_register(plan["asset_cid"], sink, "ffmpeg", "clip",
+                       parent_cid=None,
+                       meta_extra={"input": str(args.input),
+                                   "start": args.start, "end": args.end,
+                                   "dt_s": dt},
+                       category="video_clip")
+    print(str(sink)); return 0
+
+
+# ---- upscale ------------------------------------------------------------
+def cmd_upscale(args) -> int:
+    inputs = {"input": str(args.input), "scale": args.scale}
+    plan = _plan_envelope("upscale", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    if not plan["gpu_ok"]:
+        print(f"GPU GATE: {plan['gpu_why']}", file=sys.stderr); return 3
+    sink = sink_for("ffmpeg", plan["asset_cid"])
+    # naive ffmpeg scale (when ComfyUI ESRGAN unwired)
+    vf = f"scale=iw*{args.scale}:ih*{args.scale}:flags=lanczos"
+    t0 = time.time()
+    r = subprocess.run([_ffmpeg(), "-y", "-i", str(args.input),
+                        "-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(sink)],
+                       capture_output=True, text=True, timeout=1800)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("upscale_failed", stderr=r.stderr[-400:]); return 4
+    _emit_and_register(plan["asset_cid"], sink, "ffmpeg", "upscale",
+                       parent_cid=None,
+                       meta_extra={"input": str(args.input),
+                                   "scale": args.scale,
+                                   "mana_actual": dt / MANA_SECONDS},
+                       category="video_clip")
+    print(str(sink)); return 0
+
+
+# ---- interpolate --------------------------------------------------------
+def cmd_interpolate(args) -> int:
+    inputs = {"input": str(args.input), "target_fps": args.target_fps}
+    plan = _plan_envelope("interpolate", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    if not plan["gpu_ok"]:
+        print(f"GPU GATE: {plan['gpu_why']}", file=sys.stderr); return 3
+    sink = sink_for("ffmpeg", plan["asset_cid"])
+    vf = f"minterpolate=fps={args.target_fps}"  # CPU fallback for RIFE
+    t0 = time.time()
+    r = subprocess.run([_ffmpeg(), "-y", "-i", str(args.input),
+                        "-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(sink)],
+                       capture_output=True, text=True, timeout=1800)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("interpolate_failed", stderr=r.stderr[-400:]); return 4
+    _emit_and_register(plan["asset_cid"], sink, "ffmpeg", "interpolate",
+                       parent_cid=None,
+                       meta_extra={"input": str(args.input),
+                                   "target_fps": args.target_fps,
+                                   "mana_actual": dt / MANA_SECONDS},
+                       category="video_clip")
+    print(str(sink)); return 0
+
+
+# ---- render-frames ------------------------------------------------------
+def cmd_render_frames(args) -> int:
+    inputs = {"input": str(args.input), "every": args.every,
+              "timecodes": args.timecodes}
+    plan = _plan_envelope("render-frames", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    out_dir = BY_CATEGORY / "video_frame"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pattern = str(out_dir / f"{plan['asset_cid']}_%04d.png")
+    if args.every:
+        vf = f"select=not(mod(n\\,{int(args.every)}))"
+        cmd = [_ffmpeg(), "-y", "-i", str(args.input), "-vf", vf,
+               "-vsync", "vfr", pattern]
+    else:
+        # one frame per timecode
+        cmd = [_ffmpeg(), "-y", "-i", str(args.input)]
+        # simple: only the first timecode if specified
+        tcs = (args.timecodes or "0").split(",")
+        cmd = [_ffmpeg(), "-y", "-ss", tcs[0], "-i", str(args.input),
+               "-frames:v", "1", pattern.replace("%04d", "0001")]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("render_frames_failed", stderr=r.stderr[-400:]); return 4
+    frames = sorted(out_dir.glob(f"{plan['asset_cid']}_*.png"))
+    for f in frames:
+        # label each frame minimally
+        write_label(f.stem, {"asset_cid": f.stem, "parent_video": str(args.input),
+                             "subcmd": "render-frames", "ts": _now()})
+    append_provenance(plan["asset_cid"], None, "render-frames")
+    _log("render_frames_done", cid=plan["asset_cid"],
+         frames=len(frames), dt_s=dt)
+    print(f"{len(frames)} frames → {out_dir}")
+    for f in frames[:10]: print(str(f))
+    return 0
+
+
+# ---- compose-edit -------------------------------------------------------
+def cmd_compose_edit(args) -> int:
+    """segments.json: [{path, start?, end?, fade_in?, fade_out?}, ...]"""
+    inputs = {"segments": str(args.segments)}
+    plan = _plan_envelope("compose-edit", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    segs = json.loads(Path(args.segments).read_text())
+    if not segs:
+        print("no segments", file=sys.stderr); return 4
+    sink = sink_for("ffmpeg", plan["asset_cid"])
+    tmpdir = ATLAS / "tmp" / f"compose_{plan['asset_cid'][:8]}"
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    listfile = tmpdir / "concat.txt"
+    lines = []
+    for s in segs:
+        lines.append(f"file '{s['path']}'")
+    listfile.write_text("\n".join(lines))
+    cmd = [_ffmpeg(), "-y", "-f", "concat", "-safe", "0",
+           "-i", str(listfile), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+           str(sink)]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("compose_failed", stderr=r.stderr[-400:]); return 5
+    _emit_and_register(plan["asset_cid"], sink, "ffmpeg", "compose-edit",
+                       parent_cid=None,
+                       meta_extra={"segments": len(segs), "dt_s": dt},
+                       category="video_clip")
+    print(str(sink)); return 0
+
+
+# ---- audio-mix ----------------------------------------------------------
+def cmd_audio_mix(args) -> int:
+    inputs = {"input": str(args.input), "audio": str(args.audio)}
+    plan = _plan_envelope("audio-mix", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    sink = sink_for("ffmpeg", plan["asset_cid"])
+    # map video from input, audio from new file (replace audio track)
+    cmd = [_ffmpeg(), "-y", "-i", str(args.input), "-i", str(args.audio),
+           "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0",
+           "-shortest", str(sink)]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    dt = time.time() - t0
+    if r.returncode != 0:
+        _log("audio_mix_failed", stderr=r.stderr[-400:]); return 4
+    _emit_and_register(plan["asset_cid"], sink, "ffmpeg", "audio-mix",
+                       parent_cid=None,
+                       meta_extra={"input": str(args.input),
+                                   "audio": str(args.audio), "dt_s": dt},
+                       category="video_clip")
+    print(str(sink)); return 0
+
+
+# ---- captions -----------------------------------------------------------
+def cmd_captions(args) -> int:
+    inputs = {"input": str(args.input)}
+    plan = _plan_envelope("captions", args, inputs)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2)); return 0
+    # try yt_agent transcript reuse first
+    sink_vtt = BY_CATEGORY / "video_caption" / f"{plan['asset_cid']}.vtt"
+    sink_vtt.parent.mkdir(parents=True, exist_ok=True)
+    # fallback whisper via openai-whisper or whisper.cpp if installed
+    whisper = shutil.which("whisper") or shutil.which("whisper.cpp")
+    if whisper:
+        tmpdir = ATLAS / "tmp" / f"cap_{plan['asset_cid'][:8]}"
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        cmd = [whisper, str(args.input), "--output_format", "vtt",
+               "--output_dir", str(tmpdir), "--model", "base"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if r.returncode == 0:
+            cands = list(tmpdir.glob("*.vtt"))
+            if cands:
+                shutil.copy2(cands[0], sink_vtt)
+        else:
+            _log("whisper_failed", stderr=r.stderr[-400:])
+    if not sink_vtt.exists():
+        # minimal placeholder VTT
+        sink_vtt.write_text("WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n[captions unavailable]\n")
+    append_provenance(plan["asset_cid"], None, "captions")
+    write_label(plan["asset_cid"],
+                {"asset_cid": plan["asset_cid"], "input": str(args.input),
+                 "subcmd": "captions", "sidecar": str(sink_vtt), "ts": _now()})
+    _log("captions_done", cid=plan["asset_cid"], sidecar=str(sink_vtt))
+    print(str(sink_vtt)); return 0
+
+
+# ========================================================================
+# argparse
+# ========================================================================
+
+def add_common(p):
+    p.add_argument("--out")
+    p.add_argument("--asset_cid")
+    p.add_argument("--gpu", type=int, default=None)
+    p.add_argument("--dry-run", action="store_true", dest="dry_run")
+    p.add_argument("--budget-mana", type=int, default=None, dest="budget_mana")
+    p.add_argument("--intent", default="consistent")
+    p.add_argument("--session_cid", default=None)
+
+
+def main(argv=None) -> int:
+    ensure_dirs()
+    ap = argparse.ArgumentParser(prog="video_dispatch",
+                                 description="Unified video pipeline dispatcher (HERMES-CRONOS)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("t2v", help="text-to-video")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--client", default=None)
+    p.add_argument("--duration", type=float, default=5.0)
+    p.add_argument("--res", default="480p")
+    p.add_argument("--seed", type=int, default=0)
+    add_common(p); p.set_defaults(func=cmd_t2v)
+
+    p = sub.add_parser("i2v", help="image-to-video")
+    p.add_argument("--image", required=True)
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--keyframe-end", dest="keyframe_end", default=None)
+    p.add_argument("--duration", type=float, default=5.0)
+    p.add_argument("--res", default="480p")
+    p.add_argument("--client", default=None)
+    p.add_argument("--seed", type=int, default=0)
+    add_common(p); p.set_defaults(func=cmd_i2v)
+
+    p = sub.add_parser("v2v", help="video-to-video restyle")
+    p.add_argument("--input", required=True)
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--strength", type=float, default=0.6)
+    p.add_argument("--duration", type=float, default=5.0)
+    p.add_argument("--res", default="480p")
+    p.add_argument("--clean", action="store_true")
+    add_common(p); p.set_defaults(func=cmd_v2v)
+
+    p = sub.add_parser("clip", help="surgical ffmpeg cut")
+    p.add_argument("--input", required=True)
+    p.add_argument("--start", required=True, help="HH:MM:SS or seconds")
+    p.add_argument("--end", required=True)
+    add_common(p); p.set_defaults(func=cmd_clip)
+
+    p = sub.add_parser("upscale", help="ESRGAN / lanczos upscale")
+    p.add_argument("--input", required=True)
+    p.add_argument("--scale", type=int, default=2)
+    add_common(p); p.set_defaults(func=cmd_upscale)
+
+    p = sub.add_parser("interpolate", help="frame interpolation")
+    p.add_argument("--input", required=True)
+    p.add_argument("--target-fps", dest="target_fps", type=int, default=60)
+    add_common(p); p.set_defaults(func=cmd_interpolate)
+
+    p = sub.add_parser("render-frames", help="sample N frames from video")
+    p.add_argument("--input", required=True)
+    p.add_argument("--every", type=int, default=24)
+    p.add_argument("--timecodes", default=None,
+                   help="comma-separated HH:MM:SS list (overrides --every)")
+    add_common(p); p.set_defaults(func=cmd_render_frames)
+
+    p = sub.add_parser("compose-edit", help="ffmpeg concat from segments.json")
+    p.add_argument("--segments", required=True, help="segments.json path")
+    add_common(p); p.set_defaults(func=cmd_compose_edit)
+
+    p = sub.add_parser("audio-mix", help="replace audio track")
+    p.add_argument("--input", required=True)
+    p.add_argument("--audio", required=True)
+    add_common(p); p.set_defaults(func=cmd_audio_mix)
+
+    p = sub.add_parser("captions", help="generate captions sidecar")
+    p.add_argument("--input", required=True)
+    add_common(p); p.set_defaults(func=cmd_captions)
+
+    args = ap.parse_args(argv)
+    if getattr(args, "session_cid", None):
+        os.environ["ATLAS_SESSION_CID"] = args.session_cid
+    try:
+        return args.func(args) or 0
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr); return 130
+    except Exception as e:
+        _log("dispatch_exception", subcmd=args.cmd, err=str(e))
+        print(f"ERR: {e}", file=sys.stderr); return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,303 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""field_to_scene — field_coord → canonical scene_hash_v0 positional string.
+
+Per memory `substrate-merge-the-whole`: the FROZEN scene_hash_v0 format is the
+downstream handoff that scene_to_image / scene_to_mesh_gguf / scene_to_spine /
+scene_to_orbit / scene_to_godot / ltx_video / bundle already consume. This bridge
+makes the new field placement layer usable by all of them without modification.
+
+Mapping (see passes/scene_hash_v0.schema.json for the FROZEN positional order):
+
+  field.noun_class           → pos 10 fg_subject_main + pos 0 scene_class derivation
+  field.scene_seed (theme)   → pos 5-8 bg/mid bands + bg_far_plane_class + floor_class
+  field.color                → bg_far_plane palette + light_rig key color
+  field.bundle_pulls         → light_rig (sun → warm key · saturn → low ambient · moon → soft fill)
+  field.zodiac.temporal      → light_rig key_intensity (stronger at sign peak)
+  field.weathering           → prop adj_vec
+  field.lifecycle + decay_t  → physics_material hint (operational → metal · decaying → corroded)
+  field.tree_path.tarot      → style_overrides.mood
+  substrate_clock.lunar      → style_overrides.atmospheric_fog (full moon dims)
+
+Sidecar JSON carries the full field_coord + gen_embed + foam_coord since the
+positional string is intentionally compact.
+
+USAGE:
+  bin/field_to_scene place "leo warrior bronze weathered humanoid"
+  bin/field_to_scene place "..." --aspect 9:16 --at-time 2026-11-07
+  bin/field_to_scene from-coord coord.json
+  bin/field_to_scene from-coord coord.json --print-hash-only
+"""
+import argparse, importlib.machinery, importlib.util, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASS  = ATLAS / "passes"
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+PIF    = _load("place_in_field", ATLAS / "bin" / "place_in_field")
+SCHEMA = json.loads((PASS / "scene_hash_v0.schema.json").read_text())
+SEP    = SCHEMA["separator"]     # "·"
+SUB    = SCHEMA["subsep"]        # ":"
+GAP    = SCHEMA["gap_marker"]    # "_"
+
+
+# ── derivers ────────────────────────────────────────────────────────────────
+
+def derive_scene_class(coord: dict) -> str:
+    nc = coord.get("noun_class") or ""
+    if nc in ("humanoid", "creature_small", "creature_large"): return "portrait"
+    if nc.startswith("vehicle"):                                return "vehicle"
+    if nc in ("natural_tree", "natural_terrain", "natural_water", "natural_sky"): return "landscape"
+    if nc.startswith("structural") or nc.startswith("furniture") or nc.startswith("fixture"): return "interior"
+    if coord.get("scene_seed"): return "interior"  # themes are room-like by default
+    return "portrait"
+
+
+def derive_aspect(scene_class: str, override: str | None) -> str:
+    if override: return override
+    return {"portrait": "9:16", "vehicle": "16:9", "landscape": "16:9", "interior": "3:2"}.get(scene_class, "1:1")
+
+
+def derive_camera(scene_class: str) -> tuple[str, str, float]:
+    """Returns (pos_xyz, lookat_xyz, fov_deg)."""
+    if scene_class == "portrait":  return ("0,1.6,2.4", "0,1.5,0", 40.0)
+    if scene_class == "landscape": return ("0,1.6,4.0", "0,1.5,-30", 60.0)
+    if scene_class == "vehicle":   return ("0,1.4,3.5", "0,1.0,0",  50.0)
+    if scene_class == "interior":  return ("0,1.6,3.0", "0,1.4,0",  45.0)
+    return ("0,1.6,3.0", "0,1.5,0", 50.0)
+
+
+def derive_bg_mid_fg(coord: dict, scene_class: str) -> tuple[str, str, str, str, str]:
+    """Returns (bg_z, mid_z, fg_z, bg_far_plane_class, mid_floor_class)."""
+    theme = coord.get("scene_seed")
+    theme_info = PIF.THEMES.get(theme) if theme else None
+    bg_z, mid_z, fg_z = "5,50", "1.5,5", "0,1.5"
+    if scene_class == "portrait":
+        bg_far  = "wall" if theme_info else "sky"
+        mid_flr = "floor"
+    elif scene_class == "landscape":
+        bg_far  = "sky"
+        mid_flr = "ground"
+        bg_z = "20,200"; mid_z = "5,20"; fg_z = "0,5"
+    elif scene_class == "vehicle":
+        bg_far  = "sky" if not theme_info else "wall"
+        mid_flr = "ground"
+    else:  # interior
+        bg_far  = "wall"
+        mid_flr = "floor"
+    return (bg_z, mid_z, fg_z, bg_far, mid_flr)
+
+
+def derive_fg_subject(coord: dict) -> str:
+    nc = coord.get("noun_class")
+    if nc:
+        # use a sensible noun for the class (humanoid → person etc)
+        return {"humanoid": "person", "creature_small": "creature_small",
+                "creature_large": "creature_large", "vehicle_ground": "vehicle",
+                "vehicle_air": "aircraft", "vehicle_water": "vessel",
+                "natural_tree": "tree", "natural_terrain": "terrain"}.get(nc, nc)
+    tokens = coord.get("_inputs", {}).get("tokens", [])
+    return tokens[0] if tokens else "subject"
+
+
+def derive_subject_prop(coord: dict) -> str:
+    """Build pos 11+ subject prop sub-hash: noun:size:adj_vec:_:material:_:_"""
+    sub_noun = derive_fg_subject(coord)
+    # cubed size from noun_taxonomy (if known) else default
+    nt = PIF.NOUNS.get(sub_noun) or PIF.NOUNS.get(coord.get("noun_class") or "")
+    size = "_"
+    if isinstance(nt, dict) and "cubed_size_m3" in nt:
+        size = f"{nt['cubed_size_m3']:.3f}"
+    elif coord.get("noun_class") == "humanoid":
+        size = "0.07"  # ~70L approx body volume in m³
+    # adj_vec from weathering active axes + zodiac element + 1-2 ontology peaks
+    adjs = []
+    w = coord.get("weathering") or {}
+    if w.get("rust_t", 0)  > 0.5: adjs.append("rusted")
+    if w.get("rip_t", 0)   > 0.5: adjs.append("ripped")
+    if w.get("patina_t", 0)> 0.5: adjs.append("patina")
+    if w.get("fade_t", 0)  > 0.5: adjs.append("faded")
+    if w.get("dust_t", 0)  > 0.4: adjs.append("dusty")
+    if coord.get("lifecycle") == "decaying":  adjs.append("decaying")
+    if coord.get("lifecycle") == "operational": adjs.append("pristine")
+    if coord.get("lifecycle") == "elder":      adjs.append("old")
+    # top ontology peak
+    ont = coord.get("ontology_12") or {}
+    peaks = sorted(ont.items(), key=lambda kv: -kv[1])[:2]
+    for axis, val in peaks:
+        if val < 0.5: continue
+        adjs.append({"fire":"fiery","water":"watery","earth":"earthen","air":"airy",
+                     "brightness":"bright","intensity":"intense","danger":"ominous",
+                     "hardness":"hard","softness":"soft","particle":"sparkling",
+                     "age":"aged","order":"ordered"}.get(axis, axis))
+    if not adjs: adjs.append("neutral")
+    # physics_material hint from chemistry/lifecycle
+    pm = "_"
+    if coord.get("material_state"): pm = coord["material_state"]
+    elif coord.get("lifecycle") == "decaying" and w.get("rust_t", 0) > 0.3: pm = "corroded_metal"
+    elif coord.get("lifecycle") == "operational":                            pm = "metal"
+    # sub-hash: noun:size:adj_vec:rank_placeholder:physics_material:collision:interactivity
+    return SUB.join([sub_noun, size, ",".join(adjs), GAP, pm, GAP, GAP])
+
+
+def derive_light_rig(coord: dict) -> str:
+    """light_rig sub-hash: key_dir:key_intensity:fill_ratio:rim:ambient:emission_sources"""
+    bp = coord.get("bundle_pulls") or {}
+    moon = coord.get("zodiac", {}).get("temporal", {}).get("lunar", {})
+    moon_strength = moon.get("strength", 0.5)
+    key_dir = "0.3,1,0.5"  # over-the-shoulder default
+    # key intensity from active sun + zodiac sign strength
+    sun_s = bp.get("sun", 0.0)
+    sign_s = coord.get("zodiac", {}).get("temporal", {}).get("composite", 0.5)
+    key_int = round(0.6 + 0.4 * max(sun_s, sign_s), 2)
+    # fill / rim / ambient driven by bundles
+    fill = 0.5
+    if bp.get("moon", 0) > 0.5: fill = 0.8     # moon = soft fill
+    if bp.get("saturn", 0) > 0.5: fill = 0.25  # saturn = low fill
+    rim  = round(0.3 + 0.5 * bp.get("mars", 0.0), 2)
+    amb  = round(0.15 + 0.25 * bp.get("jupiter", 0.0), 2)
+    if bp.get("saturn", 0) > 0.5: amb = 0.05  # saturn dampens ambient
+    # emission_sources csv (foam-driver-style)
+    emis = []
+    if sun_s > 0.5:          emis.append("sun")
+    if bp.get("mars", 0) > 0.5: emis.append("torch")
+    if bp.get("moon", 0) > 0.5: emis.append("moon")
+    if not emis: emis.append("ambient")
+    return SUB.join([key_dir, str(key_int), str(round(fill, 2)),
+                     str(rim), str(amb), ",".join(emis)])
+
+
+def derive_style_overrides(coord: dict) -> str:
+    """style_overrides sub-hash: mood:color_grade:atmospheric_fog"""
+    bp = coord.get("bundle_pulls") or {}
+    tp = coord.get("tree_path") or {}
+    # mood: prefer tarot archetype, fall back to dominant bundle
+    mood = "neutral"
+    if tp.get("tarot"):
+        t = tp["tarot"].lower().replace(" ", "_").replace("the_", "")
+        mood = t
+    elif "saturn" in bp:  mood = "saturnine"
+    elif "sun" in bp:     mood = "warm"
+    elif "moon" in bp:    mood = "lunar"
+    elif "mars" in bp:    mood = "martial"
+    # color_grade: from active bundle's hue range
+    cg = "neutral"
+    if "sun" in bp:     cg = "warm_gold"
+    if "saturn" in bp:  cg = "cool_dark"
+    if "moon" in bp:    cg = "silver_cool"
+    if "mars" in bp:    cg = "scarlet"
+    if "venus" in bp:   cg = "emerald"
+    if "jupiter" in bp: cg = "royal_blue"
+    # atmospheric_fog: from lunar fullness + saturn presence
+    moon = coord.get("zodiac", {}).get("temporal", {}).get("lunar", {})
+    fog = 0.15
+    if moon.get("name") == "full_moon":   fog = 0.35
+    if bp.get("saturn", 0) > 0.7:         fog = 0.5
+    return SUB.join([mood, cg, str(round(fog, 2))])
+
+
+# ── compose the positional string ───────────────────────────────────────────
+
+def to_scene_hash(coord: dict, *, aspect: str | None = None) -> dict:
+    scene_class = derive_scene_class(coord)
+    canvas      = derive_aspect(scene_class, aspect)
+    cam_pos, cam_lookat, cam_fov = derive_camera(scene_class)
+    bg_z, mid_z, fg_z, bg_far, mid_flr = derive_bg_mid_fg(coord, scene_class)
+    subject     = derive_fg_subject(coord)
+    subject_prop= derive_subject_prop(coord)
+    light_rig   = derive_light_rig(coord)
+    style_ov    = derive_style_overrides(coord)
+
+    positions = [
+        scene_class,                       # 0
+        canvas,                            # 1
+        cam_pos,                           # 2
+        cam_lookat,                        # 3
+        f"{cam_fov:.0f}",                  # 4
+        bg_z,                              # 5
+        bg_far,                            # 6
+        mid_z,                             # 7
+        mid_flr,                           # 8
+        fg_z,                              # 9
+        subject,                           # 10
+        subject_prop,                      # 11 — single prop (the subject body)
+        GAP,                               # 12 — relationships (none for single subject)
+        light_rig,                         # 13 — light_rig
+        style_ov,                          # 14 — style_overrides
+    ]
+    hash_str = SEP.join(positions)
+    return {
+        "scene_hash": hash_str,
+        "positions": {
+            "0_scene_class": scene_class, "1_canvas_aspect": canvas,
+            "2_camera_pos": cam_pos, "3_camera_lookat": cam_lookat,
+            "4_camera_fov": cam_fov, "5_bg_band_z": bg_z, "6_bg_far_plane": bg_far,
+            "7_mid_band_z": mid_z, "8_mid_floor": mid_flr, "9_fg_band_z": fg_z,
+            "10_fg_subject_main": subject, "11_subject_prop": subject_prop,
+            "13_light_rig": light_rig, "14_style_overrides": style_ov,
+        },
+        "provenance": "d",  # default · derived deterministically from field_coord
+        "_at_time": coord.get("_inputs", {}).get("at_time"),
+        "_chain_hash_hint": coord.get("foam_coord", {}).get("torus_id"),
+    }
+
+
+def emit_bundle(coord: dict, scene: dict) -> dict:
+    """Full handoff record: scene_hash string + sidecar field_coord + drift values."""
+    return {
+        "_schema":         "scene_hash_v0_record",
+        "scene_hash":      scene["scene_hash"],
+        "scene_positions": scene["positions"],
+        "provenance":      scene["provenance"],
+        "field_coord":     coord,
+        "gen_embed":       coord.get("gen_embed"),
+        "foam_coord":      coord.get("foam_coord"),
+        "_use_with":       [
+            "bin/scene_to_image --session ...  (FLUX render via ComfyUI)",
+            "bin/scene_to_mesh_gguf  (TRELLIS 3D mesh)",
+            "bin/scene_to_spine  (rigged 2D)",
+            "bin/scene_to_orbit  (orbit camera sweep)",
+            "bin/scene_to_godot  (Godot scene)",
+            "bin/ltx_video  (motion)",
+            "bin/bundle  (package as /bundles/<cid>/play.html)"
+        ],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_pl = sub.add_parser("place", help="text → field_coord → scene_hash record")
+    p_pl.add_argument("text", nargs="+")
+    p_pl.add_argument("--at-time", help="YYYY-MM-DD or ISO ts")
+    p_pl.add_argument("--aspect", help="override e.g. 9:16, 16:9, 3:2, 1:1")
+    p_pl.add_argument("--print-hash-only", action="store_true", help="just the positional string")
+
+    p_fc = sub.add_parser("from-coord", help="read a field_coord JSON file → scene_hash record")
+    p_fc.add_argument("path")
+    p_fc.add_argument("--aspect")
+    p_fc.add_argument("--print-hash-only", action="store_true")
+
+    args = ap.parse_args()
+
+    if args.cmd == "place":
+        when = PIF._parse_at_time(args.at_time)
+        coord = PIF.place(text=" ".join(args.text), at_time=when)
+    else:
+        coord = json.loads(Path(args.path).read_text())
+
+    scene = to_scene_hash(coord, aspect=args.aspect)
+    if args.print_hash_only:
+        print(scene["scene_hash"]); return
+    print(json.dumps(emit_bundle(coord, scene), indent=2))
+
+
+if __name__ == "__main__":
+    main()

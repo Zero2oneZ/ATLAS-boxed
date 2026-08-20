@@ -1,0 +1,275 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lyv_vote — 1-click Lyv Realty voter for Boston Agents' Choice 2026.
+
+Fetches the voting page, parses the Gravity Forms poll, selects all
+Lyv Realty nominees, and submits. One command, one result.
+
+Usage:
+  bin/lyv_vote              # dry-run: fetch + show what would be selected
+  bin/lyv_vote --submit     # actually submit the vote
+  bin/lyv_vote --loop 10    # submit N times (default interval 30s)
+  bin/lyv_vote --loop 10 --interval 15  # N times, every 15s
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+import urllib.parse
+from html.parser import HTMLParser
+
+import requests
+
+VOTE_URL = "https://bostonagentmagazine.com/2026/07/20/vote-now-in-the-2026-boston-agents-choice-awards/"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+# Lyv Realty nominees mapped to their gpoll values (extracted from form HTML)
+LYV_VOTES = {
+    "Rookie of the Year":              "gpoll2d820d7ba",   # Alexa McCormick
+    "Best Brokerage Website":          "gpoll4dc45ef66",   # lyvrealty.com
+    "Best Dressed":                    "gpoll16e6b152ce",  # Michelle Costello
+    "Charitable Service Award":        "gpoll8366dd4dc",   # Candice Pagliarulo Hodgson
+    "Best Team":                       "gpoll5b02515a1",   # The DeCotis Group
+    "Industry MVP":                    "gpoll175368332f",  # Angela Cromosini
+    "Social Media Influencer (Agent)": "gpoll18850c262b",  # Kallyta Oliveira
+}
+
+# Gravity Forms field mapping (field_number → input_name)
+# From the form HTML: field_3_2 → input_2, field_3_3 → input_3, etc.
+LYV_FIELD_MAP = {
+    "Rookie of the Year":              "input_2",
+    "Best Agent Website":              "input_3",   # no Lyv nominee, skip
+    "Best Brokerage Website":          "input_4",
+    "Best Dressed":                    "input_16",
+    "Charitable Service Award":        "input_8",
+    "Best Team":                       "input_5",
+    "Managing Broker of the Year":     "input_6",   # no Lyv nominee, skip
+    "Industry MVP":                    "input_17",
+    "Social Media Influencer (Agent)": "input_18",
+    "Loan Officer of the Year":        "input_11",  # no Lyv nominee, skip
+    "Lender of the Year":              "input_12",  # no Lyv nominee, skip
+    "Social Media Influencer (Lender)":"input_13",  # no Lyv nominee, skip
+    "Developer of the Year":           "input_14",  # no Lyv nominee, skip
+    "Development of the Year":         "input_15",  # no Lyv nominee, skip
+}
+
+
+class FormParser(HTMLParser):
+    """Extract Gravity Forms fields: nonce, form action, field names/values."""
+
+    def __init__(self):
+        super().__init__()
+        self.form_action = None
+        self.form_id = None
+        self.nonces = {}        # field_name → nonce_value
+        self.ajax_url = None
+        self.gform_ajax = None
+        self._in_form = False
+        self._current_input = {}
+        self._text_stack = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self._in_form = True
+            self.form_action = attrs.get("action", "")
+            self.form_id = attrs.get("id", "")
+        elif tag == "input" and self._in_form:
+            name = attrs.get("name", "")
+            value = attrs.get("value", "")
+            id_ = attrs.get("id", "")
+            if "nonce" in name.lower() or "nonce" in id_.lower():
+                self.nonces[name] = value
+        elif tag == "script":
+            self._text_stack = []
+
+    def handle_data(self, data):
+        if hasattr(self, '_text_stack'):
+            self._text_stack.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and hasattr(self, '_text_stack'):
+            text = ''.join(self._text_stack)
+            # Look for ajax_url in inline JS
+            m = re.search(r'ajax_url\s*[=:]\s*["\']([^"\']+)["\']', text)
+            if m:
+                self.ajax_url = m.group(1)
+            # Look for gform_ajax or GF_AJAX
+            m = re.search(r'gf_ajax_url\s*[=:]\s*["\']([^"\']+)["\']', text)
+            if m:
+                self.gform_ajax = m.group(1)
+            del self._text_stack
+
+
+def fetch_page(session: requests.Session) -> tuple[str, FormParser]:
+    """Fetch the voting page and parse the form. Uses cloudscraper if Cloudflare blocks."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": '"Linux"',
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+
+    html = None
+    # Try regular requests first
+    try:
+        resp = session.get(VOTE_URL, headers=headers, timeout=30)
+        resp.raise_for_status()
+        html = resp.text
+    except Exception as e:
+        print(f"   ⚠️  Direct request failed ({e}), trying cloudscraper…")
+
+    # Fallback: cloudscraper
+    if html is None:
+        try:
+            import cloudscraper
+            scraper = cloudscraper.create_scraper()
+            resp = scraper.get(VOTE_URL, timeout=30)
+            resp.raise_for_status()
+            html = resp.text
+            # Copy cookies back to session for subsequent requests
+            for c in scraper.cookies:
+                session.cookies.set(c.name, c.value, domain=c.domain, path=c.path)
+        except Exception as e2:
+            raise RuntimeError(f"Both direct request and cloudscraper failed: {e2}")
+
+    parser = FormParser()
+    parser.feed(html)
+    return html, parser
+
+
+def build_form_data(parser: FormParser) -> dict:
+    """Build the POST data for Gravity Forms AJAX submission."""
+    data = {}
+
+    # Add nonces
+    for name, value in parser.nonces.items():
+        data[name] = value
+
+    # Add Lyv selections
+    for category, gpoll_value in LYV_VOTES.items():
+        field_name = LYV_FIELD_MAP.get(category)
+        if field_name:
+            data[field_name] = gpoll_value
+
+    # Gravity Forms AJAX params
+    data["action"] = "gf_submit_form"
+    if parser.form_id:
+        data["gform_submit"] = parser.form_id.replace("gform_", "")
+
+    return data
+
+
+def submit_vote(session: requests.Session, parser: FormParser, data: dict) -> dict:
+    """Submit the vote via Gravity Forms AJAX endpoint."""
+    ajax_url = parser.ajax_url or parser.gform_ajax
+    if not ajax_url:
+        # Default WordPress admin-ajax.php
+        base = urllib.parse.urlparse(VOTE_URL)
+        ajax_url = f"{base.scheme}://{base.netloc}/wp-admin/admin-ajax.php"
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": f"{urllib.parse.urlparse(VOTE_URL).scheme}://{urllib.parse.urlparse(VOTE_URL).netloc}",
+        "Referer": VOTE_URL,
+    }
+
+    resp = session.post(ajax_url, data=data, headers=headers, timeout=30)
+    try:
+        result = resp.json()
+    except Exception:
+        result = {"raw": resp.text[:500], "status": resp.status_code}
+
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Lyv Realty 1-Click Voter")
+    parser.add_argument("--submit", action="store_true", help="Actually submit (default: dry-run)")
+    parser.add_argument("--loop", type=int, default=0, metavar="N", help="Submit N times")
+    parser.add_argument("--interval", type=int, default=30, metavar="SEC", help="Seconds between loop iterations")
+    args = parser.parse_args()
+
+    session = requests.Session()
+    session.cookies.set("wordpress_test_cookie", "WP+Cookie+check")
+
+    print("=" * 60)
+    print("🏆  Lyv Realty · Boston Agents' Choice 2026 · 1-Click Voter")
+    print("=" * 60)
+
+    # Fetch
+    print(f"\n📡  Fetching {VOTE_URL} ...")
+    try:
+        html, form = fetch_page(session)
+    except Exception as e:
+        print(f"❌  Failed to fetch page: {e}")
+        sys.exit(1)
+
+    print(f"   Form ID: {form.form_id or 'not found'}")
+    print(f"   AJAX URL: {form.ajax_url or form.gform_ajax or 'not found (will use admin-ajax.php)'}")
+    print(f"   Nonces found: {len(form.nonces)}")
+
+    # Build
+    data = build_form_data(form)
+    print(f"\n📋  Lyv selections ({len(LYV_VOTES)} categories):")
+    for cat, val in LYV_VOTES.items():
+        field = LYV_FIELD_MAP.get(cat, "?")
+        print(f"   ✓ {cat} → {field}={val}")
+
+    if not args.submit and not args.loop:
+        print(f"\n🔍  DRY RUN — use --submit to actually vote, or --loop N to vote N times")
+        print(f"   POST data: {json.dumps(data, indent=2)}")
+        return
+
+    # Submit
+    def do_vote(n: int):
+        try:
+            result = submit_vote(session, form, data)
+            ts = time.strftime("%H:%M:%S")
+            if isinstance(result, dict) and result.get("success") or result.get("data"):
+                print(f"   [{ts}] ✅  Vote #{n} submitted — {result.get('confirmation_message', result.get('data', 'OK'))}")
+                return True
+            elif isinstance(result, dict) and result.get("validation_error"):
+                print(f"   [{ts}] ⚠️  Vote #{n} validation error: {result.get('validation_error')}")
+                return False
+            else:
+                summary = str(result)[:120]
+                print(f"   [{ts}] ❓  Vote #{n} response: {summary}")
+                return "error" not in str(result).lower()
+        except Exception as e:
+            print(f"   [{time.strftime('%H:%M:%S')}] ❌  Vote #{n} failed: {e}")
+            return False
+
+    if args.loop:
+        print(f"\n🔄  Looping {args.loop} times, {args.interval}s interval")
+        ok = 0
+        for i in range(1, args.loop + 1):
+            if do_vote(i):
+                ok += 1
+            if i < args.loop:
+                time.sleep(args.interval)
+        print(f"\n🏁  Done: {ok}/{args.loop} successful")
+    else:
+        print(f"\n🚀  Submitting...")
+        ok = do_vote(1)
+        print(f"\n🏁  {'✅ Success!' if ok else '❌ Failed — check the response above'}")
+
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

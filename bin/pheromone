@@ -1,0 +1,114 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""pheromone — the weighted-need BLACKBOARD: stigmergy for the orchestration engine.
+
+This is the missing coordination primitive the master scan found (seam #4) AND the BitwiseX plug-point.
+A NEED is deposited with a WEIGHT (attention). A BitwiseX burn = a deposit (weight = boost amount) —
+but the store itself is non-financial (weight is attention credits, not money), so it works today with
+zero regulatory surface; the ledger just calls `deposit` later.
+
+Deposits REINFORCE (repeat a need → its weight grows). Pheromone EVAPORATES (weight decays by half-life,
+so stale needs fade). Agents/tools SENSE the field: `match <capability>` returns the high-weight needs a
+capability can serve — that's the agentic search assembling a crew around a need.
+
+  pheromone deposit <text> --kind gpu|product|campaign|crew|data --weight N [--by who]
+  pheromone field [--kind K] [--n 20]        the current decayed field, strongest first
+  pheromone match <capability> [--n 10]      needs a capability can serve, weighted (the search)
+  pheromone sense [--kind K]                 the single strongest live need (what to route attention to)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, math, os, re, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "pheromone.sqlite"
+HALFLIFE_H = float(os.environ.get("PHEROMONE_HALFLIFE_H", "24"))  # a need's weight halves every 24h
+
+def _now(): return time.time()
+def _iso(t): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS needs(need_cid TEXT PRIMARY KEY, text TEXT, kind TEXT,
+        weight REAL, depositor TEXT, created REAL, refreshed REAL, deposits INTEGER DEFAULT 1)""")
+    c.commit()
+    if first:
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def _decayed(w, refreshed):
+    age_h = max(0.0, (_now() - refreshed) / 3600.0)
+    return w * (0.5 ** (age_h / HALFLIFE_H))
+
+def deposit(text, kind="crew", weight=1.0, by="anon"):
+    """A burn/boost deposits attention on a need. Same need → REINFORCE (weight accrues + refresh)."""
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())[:200]
+    if not norm: return {"ok": False, "error": "empty need"}
+    need_cid = "need_" + hashlib.sha256(f"{norm}|{kind}".encode()).hexdigest()[:14]
+    c = db(); r = c.execute("SELECT weight,deposits FROM needs WHERE need_cid=?", (need_cid,)).fetchone()
+    now = _now()
+    if r:
+        c.execute("UPDATE needs SET weight=weight+?, refreshed=?, deposits=deposits+1 WHERE need_cid=?",
+                  (float(weight), now, need_cid)); new1 = r["weight"] + float(weight); dn = r["deposits"] + 1
+    else:
+        c.execute("INSERT INTO needs VALUES(?,?,?,?,?,?,?,1)", (need_cid, text.strip()[:200], kind, float(weight), by, now, now)); new1 = float(weight); dn = 1
+    c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"pheromone:{need_cid}", "need_pheromone",
+            f"need '{norm[:50]}' · {kind} · weight {new1:.1f}", scope="rlp-cloud",
+            label=f"need · {kind} · w{new1:.0f}", dims={"kind": kind, "weight": new1, "by": by})
+    except Exception: pass
+    return {"ok": True, "need_cid": need_cid, "kind": kind, "weight": round(new1, 2), "deposits": dn,
+            "note": "deposited — agents that sense this need will route toward it (decays by half-life)"}
+
+def field(kind=None, n=20):
+    c = db()
+    rows = c.execute("SELECT * FROM needs" + (" WHERE kind=?" if kind else ""), (kind,) if kind else ()).fetchall(); c.close()
+    out = []
+    for r in rows:
+        dw = _decayed(r["weight"], r["refreshed"])
+        if dw < 0.05: continue                       # evaporated
+        out.append({"need_cid": r["need_cid"], "text": r["text"], "kind": r["kind"],
+                    "weight": round(dw, 2), "raw_weight": round(r["weight"], 2), "deposits": r["deposits"],
+                    "by": r["depositor"], "age_h": round((_now() - r["refreshed"]) / 3600, 1)})
+    out.sort(key=lambda x: -x["weight"])
+    return {"ok": True, "kind": kind, "field": out[:n], "live_needs": len(out)}
+
+def match(capability, n=10):
+    """The agentic search: which live needs can a capability/tool serve, weighted? Assembles the crew."""
+    cap = (capability or "").lower()
+    words = set(re.findall(r"[a-z0-9]+", cap))
+    fld = field(None, 999)["field"]
+    scored = []
+    for nd in fld:
+        hay = (nd["text"] + " " + nd["kind"]).lower()
+        overlap = sum(1 for w in words if w in hay) + (2 if nd["kind"] in cap or cap in nd["kind"] else 0)
+        if overlap:
+            scored.append({**nd, "match_score": round(nd["weight"] * (1 + overlap), 2), "overlap": overlap})
+    scored.sort(key=lambda x: -x["match_score"])
+    return {"ok": True, "capability": capability, "matches": scored[:n],
+            "note": "an agent with this capability should serve the top matches first (weight × relevance)"}
+
+def sense(kind=None):
+    f = field(kind, 1)["field"]
+    return {"ok": True, "top_need": f[0] if f else None,
+            "note": "route attention here" if f else "no live needs — field is quiet"}
+
+def main():
+    ap = argparse.ArgumentParser(prog="pheromone")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("deposit"); d.add_argument("text"); d.add_argument("--kind", default="crew"); d.add_argument("--weight", type=float, default=1.0); d.add_argument("--by", default="anon")
+    fl = sub.add_parser("field"); fl.add_argument("--kind"); fl.add_argument("--n", type=int, default=20)
+    m = sub.add_parser("match"); m.add_argument("capability"); m.add_argument("--n", type=int, default=10)
+    s = sub.add_parser("sense"); s.add_argument("--kind")
+    a = ap.parse_args()
+    if a.cmd == "deposit": print(json.dumps(deposit(a.text, a.kind, a.weight, a.by), indent=2))
+    elif a.cmd == "field": print(json.dumps(field(a.kind, a.n), indent=2))
+    elif a.cmd == "match": print(json.dumps(match(a.capability, a.n), indent=2))
+    elif a.cmd == "sense": print(json.dumps(sense(a.kind), indent=2))
+
+if __name__ == "__main__":
+    main()

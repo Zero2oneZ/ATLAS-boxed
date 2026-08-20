@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""frontend_guardian — enforces the nixstring simplicity NORTHSTAR.
+
+Agent chain: CLAUDIOUS-MAXMIMUS › frontend_design_guardian › frontend_guardian
+Workflow manifest: addons/workflow/frontend-design-guardian.json
+
+Runs BEFORE the addon loader wires a manifest into the frontend. Refuses
+anything that would add a top-nav entry, sidebar panel, chrome bar widget,
+or Case rail — the drift sources identified in the 2026-07-01 audit.
+
+Usage:
+  frontend_guardian scan <path/to/manifest.json>       # validate one file
+  frontend_guardian sweep [addons/workflow/]           # validate every workflow
+  frontend_guardian sweep addons/mcp_tool/             # validate every MCP tool
+  frontend_guardian health                             # design-health report
+
+Exit codes:
+  0 = admit (safe to load)
+  1 = REJECT with reason on stderr
+  2 = WARN (admits with warning)
+
+Docs: docs/FRONTEND_DESIGN_AUDIT_2026-07-01.md
+"""
+from __future__ import annotations
+import json, sys, re
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+
+# ── the rules ──────────────────────────────────────────────────────────────
+DISQUALIFIED_WORDS = {
+    # ops / audit / dev
+    "audit", "verify", "rotate", "hash", "cid", "chain", "substrate",
+    "manifest", "registry", "catalog", "propagation", "cascade",
+    "dispatch", "orchestrate", "provision", "validate", "canonical",
+    "invariant", "idempotent", "reify", "compose", "compile",
+    # cipher / crypto internals
+    "dcode", "cipher", "gematria",
+    # UI internals
+    "chrome", "surface", "bar", "IA", "3-axis",
+    # agent internals
+    "chain-of-thought", "restraint", "mint",
+    # security internals
+    "credential", "vault", "secret", "corpus", "dossier",
+    # esoteric
+    "clotting", "platelet", "consent gate", "propagation matrix",
+}
+
+ALLOWED_SURFACES = {
+    "workflow_picker_card", "chat_card_inside_flow",
+    "modal_dialog", "settings_panel",
+    "domains_hosting", "docs_and_drafting",   # legacy manifest sections still ok
+    "none",
+}
+
+# Sections that map to REJECTED surface categories in v2
+REJECTED_SURFACES = {"top_nav", "sub_nav", "sidebar_panel", "chrome_bar_widget", "case_rail_dock"}
+
+# ── colors ─────────────────────────────────────────────────────────────────
+def use_color():
+    return sys.stderr.isatty() and __import__("os").environ.get("NO_COLOR") is None
+BOLD  = "\033[1m" if use_color() else ""
+RED   = "\033[31m" if use_color() else ""
+YEL   = "\033[33m" if use_color() else ""
+GREEN = "\033[32m" if use_color() else ""
+DIM   = "\033[2m" if use_color() else ""
+RESET = "\033[0m" if use_color() else ""
+
+def fail(msg): sys.stderr.write(f"{RED}✖ REJECT{RESET} {msg}\n")
+def warn(msg): sys.stderr.write(f"{YEL}⚠ WARN {RESET} {msg}\n")
+def ok(msg):   sys.stderr.write(f"{GREEN}✓ OK   {RESET} {msg}\n")
+def hint(msg): sys.stderr.write(f"{DIM}  → {msg}{RESET}\n")
+
+# ── scanning ───────────────────────────────────────────────────────────────
+def scan_words(text: str, where: str, hits: list):
+    t = " " + (text or "").lower() + " "
+    for w in DISQUALIFIED_WORDS:
+        # word-boundary match (approximate — plain string check with surrounding chars)
+        pattern = r"\b" + re.escape(w.lower()) + r"\b"
+        if re.search(pattern, t):
+            hits.append((where, w))
+
+def scan_manifest(path: Path) -> tuple[int, list[str]]:
+    """Return (exit_code, messages). 0=admit, 1=reject, 2=warn."""
+    try:
+        m = json.loads(path.read_text())
+    except Exception as e:
+        return 1, [f"could not parse {path}: {e}"]
+
+    msgs = []
+    rejects = []
+    warns = []
+
+    # ── forbidden section ──────────────────────────────────────────────
+    section = m.get("surface_in_section", "none")
+    if section in REJECTED_SURFACES:
+        rejects.append(
+            f"surface_in_section='{section}' is REJECTED — nixstring v2 has no {section}. "
+            f"Manifests populate the workflow picker only.")
+    elif section not in ALLOWED_SURFACES:
+        warns.append(f"surface_in_section='{section}' is unknown — allowed: {sorted(ALLOWED_SURFACES)}")
+
+    # ── word disqualification ──────────────────────────────────────────
+    hits = []
+    for k in ("name", "label", "tagline", "first", "description"):
+        scan_words(str(m.get(k, "")), k, hits)
+    if hits:
+        # collapse to unique words for a cleaner report
+        uniq = sorted({w for _, w in hits})
+        warns.append(
+            f"labels contain disqualified words: {', '.join(uniq)} — "
+            f"reword before shipping to end users (developers-only OK)")
+
+    # ── forbidden fields ───────────────────────────────────────────────
+    for forbid in ("custom_chrome", "top_bar_widget", "custom_react_component"):
+        if forbid in m:
+            rejects.append(f"manifest declares '{forbid}' — the shell owns chrome, workflows do not")
+
+    # ── size heuristics ────────────────────────────────────────────────
+    step_count = len(m.get("steps", []))
+    if step_count > 20:
+        warns.append(f"steps={step_count} — 20+ steps smells like a mini-app; consider sub-agent split")
+    field_count = len(m)
+    if field_count > 40:
+        warns.append(f"top-level fields={field_count} — this workflow is doing too much")
+
+    # ── the promotion test (informational — cannot be automated fully) ─
+    # We only enforce a soft check: presence of a `promotion_test_answers` block
+    # is a good sign the author actually ran the test. Absent → warn.
+    if not m.get("promotion_test_answers"):
+        warns.append("no promotion_test_answers block — did you run Q1/Q2/Q3 from FRONTEND_DESIGN_AUDIT?")
+
+    # ── verdict ────────────────────────────────────────────────────────
+    for r in rejects: msgs.append(("reject", r))
+    for w in warns:   msgs.append(("warn", w))
+    if not rejects and not warns:
+        msgs.append(("ok", f"{path.name} passes design guard"))
+
+    if rejects: return 1, msgs
+    if warns:   return 2, msgs
+    return 0, msgs
+
+# ── modes ──────────────────────────────────────────────────────────────────
+def cmd_scan(path_str: str) -> int:
+    p = Path(path_str).resolve()
+    if not p.exists(): fail(f"{p} not found"); return 1
+    rc, msgs = scan_manifest(p)
+    sys.stderr.write(f"{BOLD}{p.name}{RESET}\n")
+    for kind, m in msgs:
+        {"reject": fail, "warn": warn, "ok": ok}[kind](m)
+    return rc
+
+def cmd_sweep(dir_str: str = "addons/workflow") -> int:
+    d = (ROOT / dir_str).resolve()
+    if not d.is_dir(): fail(f"{d} is not a directory"); return 1
+    files = sorted(d.glob("*.json"))
+    if not files: ok(f"nothing to scan in {d}"); return 0
+
+    total_rej = total_warn = total_ok = 0
+    for f in files:
+        rc, msgs = scan_manifest(f)
+        sys.stderr.write(f"\n{BOLD}{f.relative_to(ROOT)}{RESET}\n")
+        for kind, m in msgs:
+            {"reject": fail, "warn": warn, "ok": ok}[kind](m)
+        if rc == 1: total_rej += 1
+        elif rc == 2: total_warn += 1
+        else: total_ok += 1
+
+    sys.stderr.write(f"\n{BOLD}sweep summary{RESET}\n")
+    sys.stderr.write(f"  admit : {GREEN}{total_ok}{RESET}\n")
+    sys.stderr.write(f"  warn  : {YEL}{total_warn}{RESET}\n")
+    sys.stderr.write(f"  reject: {RED}{total_rej}{RESET}\n")
+    return 1 if total_rej else (2 if total_warn else 0)
+
+def cmd_health() -> int:
+    """Design-health snapshot. Not a reject — informational."""
+    out = ROOT / "docs" / f"DESIGN_HEALTH_2026-07-01.md"
+    lines = [f"# Design Health · nixstring", "", "Snapshot from `bin/frontend_guardian health`.", ""]
+
+    wf_dir = ROOT / "addons" / "workflow"
+    mcp_dir = ROOT / "addons" / "mcp_tool"
+    wf_files = sorted(wf_dir.glob("*.json")) if wf_dir.exists() else []
+    mcp_files = sorted(mcp_dir.glob("*.json")) if mcp_dir.exists() else []
+
+    lines += [f"## Manifest counts", ""]
+    lines += [f"- workflow manifests: **{len(wf_files)}**  (target: ≤ 12; beyond that, categorize)"]
+    lines += [f"- mcp tools:          **{len(mcp_files)}**", ""]
+
+    # per-manifest verdicts
+    for label, files in (("Workflows", wf_files), ("MCP tools", mcp_files)):
+        if not files: continue
+        lines += [f"## {label}", "", "| Manifest | Verdict | Notes |", "|---|---|---|"]
+        for f in files:
+            rc, msgs = scan_manifest(f)
+            v = "✅ admit" if rc == 0 else ("⚠️ warn" if rc == 2 else "❌ reject")
+            notes = "; ".join(m for kind, m in msgs if kind != "ok") or "-"
+            lines += [f"| `{f.name}` | {v} | {notes[:120]} |"]
+        lines += [""]
+
+    lines += ["## Rule reminders", "",
+              "1. Workflow manifests populate the workflow picker ONLY. No top nav. No sub nav.",
+              "2. If a tool doesn't have a workflow manifest and can't run from bin/, it does not get a React component.",
+              "3. Word disqualification list: audit · verify · rotate · hash · cid · chain · substrate · manifest · registry · … (full list in bin/frontend_guardian)"]
+
+    out.write_text("\n".join(lines))
+    sys.stderr.write(f"{GREEN}wrote design health report → {out}{RESET}\n")
+    return 0
+
+# ── main ───────────────────────────────────────────────────────────────────
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stderr.write(__doc__); return 0
+    cmd = argv[0]
+    if cmd == "scan":
+        if len(argv) < 2: fail("scan needs a manifest path"); return 1
+        return cmd_scan(argv[1])
+    if cmd == "sweep":
+        return cmd_sweep(argv[1] if len(argv) > 1 else "addons/workflow")
+    if cmd == "health":
+        return cmd_health()
+    fail(f"unknown command: {cmd}"); return 1
+
+if __name__ == "__main__":
+    try: sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt: sys.stderr.write("\ninterrupted\n"); sys.exit(130)

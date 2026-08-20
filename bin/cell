@@ -1,0 +1,148 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cell — a self-contained SANDBOX-LOOP object.
+
+A cell receives a command, runs ONE tiny-model pass (reason→array→cold→shards, recipe_cid-cached),
+and either COMPLETES it cold or says "passing this higher" → becomes an object AWAITING an array
+chain from the higher-order planner (it appends itself to pending.jsonl). Cells run ASYNC as a swarm
+against ONE RAM-cached tiny model (ollama concurrent slots — the same model, many instances). On
+completion a cell emits a .bb CHAIN + registers itself as a TOOL (a lego) other inference passes can
+compose during inference.
+
+  cell run   <scope> <task...>          one cell → done (.bb + tool) | passed_higher (awaits planner)
+  cell swarm <scope> [--n N] [--workers W]   launch N cells ASYNC against the cached model (the test)
+  cell tools <scope>                    the toolset — completed cells as reusable legos
+  cell pending <scope>                  cells that passed higher, awaiting an array chain
+"""
+from __future__ import annotations
+import argparse, json, subprocess, hashlib, time
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+CELLS = ATLAS / "r0" / "cells"
+TOOLSET = ATLAS / "r0" / "toolset"
+HARD = ("reason", "design", "architecture", "spec", "decide", "plan", "graph", "executor", "correlation")
+
+
+def _cid(*p):
+    return hashlib.sha256("|".join(str(x) for x in p).encode()).hexdigest()[:12]
+
+
+def _sh(a, t=180):
+    try:
+        return subprocess.run([str(x) for x in a], capture_output=True, text=True, timeout=t).stdout.strip()
+    except Exception as e:
+        return f"__ERR__ {e}"
+
+
+def _to_bb(scope, task, array):
+    """Compile the executed op-array → a .bb CHAIN (typed op sequence, content-addressed)."""
+    lines = [f"# .bb chain · {scope} · {task[:60]}"]
+    for it in array:
+        lines.append(f'{it.get("op")}({json.dumps(it.get("args", {}), separators=(",", ":"))})')
+    txt = "\n".join(lines)
+    cid = _cid(scope, task, txt)
+    d = CELLS / scope; d.mkdir(parents=True, exist_ok=True)
+    (d / f"{cid}.bb").write_text(txt)
+    return cid, str(d / f"{cid}.bb")
+
+
+def _register_tool(scope, name, cid, bb_path, ops):
+    """Register the completed cell as a reusable TOOL (a lego) + a tensor-chain slot in the toolset."""
+    TOOLSET.mkdir(parents=True, exist_ok=True)
+    f = TOOLSET / f"{scope}.json"
+    d = json.loads(f.read_text()) if f.exists() else {"tools": []}
+    if not any(t["cid"] == cid for t in d["tools"]):
+        d["tools"].append({"name": name, "cid": cid, "bb": bb_path, "ops": ops,
+                           "tensor_chain": "cid:" + cid, "created": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        f.write_text(json.dumps(d, indent=1))
+    return len(d["tools"])
+
+
+def cell_run(scope, task):
+    """The sandbox-loop object. Reason once; complete cold OR pass higher (become an awaiting object)."""
+    tid = "cell:" + _cid(scope, task)
+    # self-assessment: a hard task passes higher BEFORE the cheap pass owns it
+    escalate = any(w in task.lower() for w in HARD)
+    r = _sh([BIN / "runtime", "run", scope, tid, "--task", task], t=180)
+    try:
+        j = json.loads(r)
+    except Exception:
+        j = {"array": [], "shards": [], "cost_usd": 0.0, "cached": False}
+    array = j.get("array", [])
+    # also escalate if the array itself asks for higher-order reasoning
+    if any(it.get("op") == "reason" for it in array):
+        escalate = True
+    if escalate:
+        d = CELLS / scope; d.mkdir(parents=True, exist_ok=True)
+        with (d / "pending.jsonl").open("a") as fh:
+            fh.write(json.dumps({"cell": tid, "task": task[:120], "status": "passed_higher",
+                                 "needs": "array_chain", "ts": time.strftime("%H:%M:%S")}) + "\n")
+        return {"cell": tid, "status": "passed_higher", "cached": j.get("cached"), "cost_usd": j.get("cost_usd", 0.0)}
+    cid, bb = _to_bb(scope, task, array)
+    ntools = _register_tool(scope, task[:34], cid, bb, [it.get("op") for it in array])
+    return {"cell": tid, "status": "done", "bb_cid": cid, "tools": ntools,
+            "cached": j.get("cached"), "cost_usd": j.get("cost_usd", 0.0)}
+
+
+def _tasks_from_plan(scope, n):
+    out = _sh([BIN / "planner", "scan", scope, "--json"], t=60)
+    try:
+        return [x["title"] for x in json.loads(out).get("next", [])][:n]
+    except Exception:
+        return [f"task {i}" for i in range(n)]
+
+
+def swarm(scope, n, workers):
+    """The TEST: launch N cells ASYNC against the ONE RAM-cached tiny model; measure."""
+    tasks = _tasks_from_plan(scope, n)
+    t0 = time.time()
+    results = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(lambda t: cell_run(scope, t), tasks):
+            results.append(res)
+    wall = round(time.time() - t0, 2)
+    done = [r for r in results if r.get("status") == "done"]
+    esc = [r for r in results if r.get("status") == "passed_higher"]
+    hits = sum(1 for r in results if r.get("cached"))
+    return {"scope": scope, "cells": len(results), "workers": workers, "done": len(done),
+            "passed_higher": len(esc), "cache_hits": hits,
+            "cost_usd": round(sum(r.get("cost_usd", 0.0) for r in results), 6), "wall_s": wall,
+            "throughput_cells_per_s": round(len(results) / max(wall, 0.01), 2),
+            "note": "async swarm · one RAM-cached tiny model · escalated cells await the higher planner"}
+
+
+def _read_jsonl(p):
+    out = []
+    if p.exists():
+        for ln in p.read_text().splitlines():
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                pass
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="cell")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    rr = sub.add_parser("run"); rr.add_argument("scope"); rr.add_argument("task", nargs="+")
+    sw = sub.add_parser("swarm"); sw.add_argument("scope"); sw.add_argument("--n", type=int, default=6)
+    sw.add_argument("--workers", type=int, default=6)
+    tl = sub.add_parser("tools"); tl.add_argument("scope")
+    pd = sub.add_parser("pending"); pd.add_argument("scope")
+    a = ap.parse_args()
+    if a.cmd == "run":
+        print(json.dumps(cell_run(a.scope, " ".join(a.task)), indent=1))
+    elif a.cmd == "swarm":
+        print(json.dumps(swarm(a.scope, a.n, a.workers), indent=1))
+    elif a.cmd == "tools":
+        f = TOOLSET / f"{a.scope}.json"
+        print(json.dumps(json.loads(f.read_text()) if f.exists() else {"tools": []}, indent=1))
+    elif a.cmd == "pending":
+        print(json.dumps({"pending": _read_jsonl(CELLS / a.scope / "pending.jsonl")}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

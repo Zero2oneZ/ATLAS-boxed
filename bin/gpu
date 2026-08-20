@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""gpu — CLI for the ATLAS GPU GOVERNOR daemon (bin/gpud over HTTP).
+
+  gpu status                          per-GPU table: free/used/util, resident, RESERVED, pinned,
+                                      lease count, cloud/local counters, zombies
+  gpu status --brief                  one compact line (for statusline / hooks)
+  gpu route --caller X --intent Y [--local] [--model M] [--io SIG] "prompt"
+  gpu zombies                         list flagged report-only zombies
+  gpu reap <pid> [--yes]              prints what it'll kill; --yes sends confirm:true
+  gpu pin <model> | gpu unpin <model>
+
+If the daemon is down, prints a clear hint to start it: bin/gpud &
+"""
+import argparse, json, os, sys, urllib.request
+
+HERE  = os.path.dirname(os.path.abspath(__file__))
+ATLAS = os.path.dirname(HERE)
+CFG   = f"{ATLAS}/ollama/governor.json"
+
+def _cfg():
+    try: return json.load(open(CFG))
+    except Exception: return {"host": "127.0.0.1", "port": 11430}
+
+def _base():
+    c = _cfg(); return f"http://{c.get('host','127.0.0.1')}:{c.get('port',11430)}"
+
+def _down_hint():
+    sys.stderr.write(f"governor daemon down at {_base()} — start it:  {HERE}/gpud &\n")
+
+def _get(path, timeout=4):
+    try:
+        return json.loads(urllib.request.urlopen(_base() + path, timeout=timeout).read())
+    except Exception:
+        return None
+
+def _post(path, body, timeout=320):
+    req = urllib.request.Request(_base() + path, json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read()), r.status
+    except urllib.error.HTTPError as e:
+        try: return json.loads(e.read()), e.code
+        except Exception: return None, e.code
+    except Exception:
+        return None, None
+
+# ── status ─────────────────────────────────────────────────────────────────────
+def cmd_status(a):
+    st = _get("/status")
+    if st is None: _down_hint(); return 2
+    if a.brief:
+        parts = []
+        for g in st.get("gpus", []):
+            tag = "R" if g.get("reserved_for") else " "
+            parts.append(f"G{g['index']}{tag}{g['free_gb']:.0f}/{g['total_gb']:.0f}g·{g['util']}%")
+        c = st.get("counters", {})
+        z = len(st.get("zombies", []))
+        line = "gpu " + " ".join(parts) + f" L{len(st.get('leases',[]))} ☁{c.get('cloud',0)}·⌂{c.get('local',0)}"
+        if z: line += f" ⚠{z}"
+        print(line); return 0
+
+    pol = st.get("policy", {})
+    print(f"\n  GOVERNOR  {pol.get('mode')}   reserved=GPU{pol.get('reserved_card')} (diffusion)  local=GPU{pol.get('local_card')}")
+    print(f"  pinned    {', '.join(st.get('pinned', [])) or '-'}")
+    print("  ── GPUs " + "─"*52)
+    for g in st.get("gpus", []):
+        rtag = "  \033[33m[RESERVED·diffusion]\033[0m" if g.get("reserved_for") else ""
+        print(f"  GPU{g['index']} {g['name'][:22]:22} free {g['free_gb']:5.1f}/{g['total_gb']:.0f}GB  used {g['used_gb']:5.1f}  util {g['util']:3}%{rtag}")
+        for r in g.get("resident", []):
+            print(f"        ◦ resident {r['model']:34} {r['vram_gb']:.1f}GB  (:{r['daemon']})")
+        for p in g.get("procs", []):
+            z = " \033[31m⚠zombie\033[0m" if p.get("zombie") else ""
+            print(f"        · pid {p['pid']:>7} {p['name'][:24]:24} {p['mem_gb']:5.1f}GB util {p['util']:3}% idle {p['idle_s']:>5}s [{p['owner']}]{z}")
+    c = st.get("counters", {})
+    print("  ── " + "─"*56)
+    print(f"  leases {len(st.get('leases', []))}   cloud {c.get('cloud',0)}   local {c.get('local',0)}   escalations {c.get('escalations',0)}")
+    zs = st.get("zombies", [])
+    if zs:
+        print(f"  \033[31m⚠ {len(zs)} report-only zombie(s):\033[0m")
+        for z in zs:
+            print(f"      pid {z['pid']} {z['name'][:24]:24} {z['mem_gb']:.1f}GB idle {z['idle_s']}s — manual: gpu reap {z['pid']}")
+    print()
+    return 0
+
+# ── route ──────────────────────────────────────────────────────────────────────
+def cmd_route(a):
+    req = {"caller": a.caller, "intent": a.intent, "prompt": a.prompt,
+           "model": a.model, "io_sig": a.io, "local": a.local,
+           "max_tokens": a.max_tokens, "images": [], "stream": False}
+    r, code = _post("/route", req)
+    if r is None: _down_hint(); return 2
+    print(json.dumps(r, indent=2))
+    return 0 if r.get("ok") else 1
+
+def cmd_zombies(a):
+    st = _get("/status")
+    if st is None: _down_hint(); return 2
+    zs = st.get("zombies", [])
+    if not zs: print("no flagged zombies."); return 0
+    for z in zs:
+        print(f"pid {z['pid']}  {z['name']}  {z['mem_gb']:.1f}GB  idle {z['idle_s']}s  — {z['hint']}")
+    return 0
+
+def cmd_reap(a):
+    st = _get("/status")
+    if st is None: _down_hint(); return 2
+    zs = {z["pid"]: z for z in st.get("zombies", [])}
+    z = zs.get(a.pid)
+    if not z:
+        print(f"pid {a.pid} is NOT in the flagged-zombie set — refusing (report-only policy).")
+        return 1
+    print(f"would SIGTERM pid {a.pid}  {z['name']}  {z['mem_gb']:.1f}GB  idle {z['idle_s']}s")
+    if not a.yes:
+        print("re-run with --yes to actually send confirm:true."); return 0
+    r, code = _post("/reap", {"pid": a.pid, "confirm": True})
+    if r is None: _down_hint(); return 2
+    print(json.dumps(r))
+    return 0 if r.get("ok") else 1
+
+def cmd_pin(a):
+    r, code = _post("/pin", {"model": a.model})
+    if r is None: _down_hint(); return 2
+    print(json.dumps(r)); return 0 if r.get("ok") else 1
+
+def cmd_unpin(a):
+    r, code = _post("/unpin", {"model": a.model})
+    if r is None: _down_hint(); return 2
+    print(json.dumps(r)); return 0 if r.get("ok") else 1
+
+def main():
+    ap = argparse.ArgumentParser(prog="gpu", description="ATLAS GPU governor CLI")
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("status"); s.add_argument("--brief", action="store_true"); s.set_defaults(fn=cmd_status)
+    r = sub.add_parser("route")
+    r.add_argument("prompt"); r.add_argument("--caller", default="cli"); r.add_argument("--intent", default="")
+    r.add_argument("--model", default=None); r.add_argument("--local", action="store_true")
+    r.add_argument("--io", default="TEXT->TEXT"); r.add_argument("--max-tokens", dest="max_tokens", type=int, default=1024)
+    r.set_defaults(fn=cmd_route)
+    z = sub.add_parser("zombies"); z.set_defaults(fn=cmd_zombies)
+    k = sub.add_parser("reap"); k.add_argument("pid", type=int); k.add_argument("--yes", action="store_true"); k.set_defaults(fn=cmd_reap)
+    p = sub.add_parser("pin"); p.add_argument("model"); p.set_defaults(fn=cmd_pin)
+    u = sub.add_parser("unpin"); u.add_argument("model"); u.set_defaults(fn=cmd_unpin)
+
+    a = ap.parse_args()
+    if not getattr(a, "fn", None):
+        ap.print_help(); return 0
+    return a.fn(a)
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

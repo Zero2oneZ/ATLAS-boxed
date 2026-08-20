@@ -1,0 +1,266 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_reclothe — swap clothing on a person while preserving identity + silhouette.
+
+Combines PuLID-FLUX (identity from --input) with FLUX Union ControlNet in
+canny mode (silhouette from --input) and a new wardrobe prompt. The
+silhouette lock keeps the body shape; the prompt drives wardrobe.
+
+Usage:
+  bin/i2i_reclothe --input <img.png> --wardrobe "red silk slip dress"
+  bin/i2i_reclothe --input <img.png> --wardrobe "..." --cn-strength 0.55
+  bin/i2i_reclothe --input <img.png> --wardrobe "..." --scene "rooftop bar"
+
+The full prompt sent to FLUX is:
+    "<scene>, wearing <wardrobe>, photorealistic, sharp focus, …"
+
+RECREATE NOTES:
+  - Graph: LoadImage(input) → PuLID(identity from same image) +
+    Canny(input) → FLUX Union ControlNet(canny mode, strength 0.4-0.6) →
+    ControlNetApplySD3 → BasicGuider → KSampler → VAEDecode → SaveImage.
+  - SetUnionControlNetType type string for canny =
+    "canny/lineart/anime_lineart/mlsd" (mode 0 in InstantX FLUX CN-Union).
+  - Why canny instead of pose: canny preserves clothing-region edges *and*
+    body silhouette in one signal — enough constraint to keep the body
+    consistent while the prompt rewrites wardrobe materials/style.
+  - For true masked inpainting (preserve face exactly, repaint clothes
+    region only), the next-quality step is FLUX-Fill + a clothing mask
+    from Florence-2 + SAM2 — not implemented yet, see install plan.
+"""
+import argparse, hashlib, json, os, sys, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+OUT_D = ATLAS / "i2i" / "reclothe"
+LOG_P = ATLAS / "logs" / "i2i_reclothe.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _hash(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def upload_image(png_path):
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(COMFY + "/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or Path(png_path).name
+
+
+def workflow(input_filename, prompt, *, seed=42, steps=8,
+             width=896, height=1152, pulid_weight=0.85, cn_strength=0.5,
+             cn_low=0.3, cn_high=0.7, base="flux-schnell", guidance=3.5,
+             fusion="mean", sampler="euler"):
+    """base = 'flux-schnell' (fast, 8 steps, no FluxGuidance)
+             OR 'flux-dev' (28+ steps, FluxGuidance, much higher quality).
+       fusion ∈ {'mean','norm_id','concat','max','max_token','auto_weight','train_weight'}
+              — PuLID identity-blend mode. 'norm_id' often best for likeness."""
+    is_dev = base == "flux-dev"
+    unet_name = ("flux-dev/flux1-dev.safetensors" if is_dev
+                 else "flux-schnell/flux1-schnell.safetensors")
+    wf = {
+        # FLUX core
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        # PuLID identity from the SAME input image
+        "10": {"class_type": "PulidFluxModelLoader", "inputs": {
+            "pulid_file": "pulid_flux_v0.9.1.safetensors"}},
+        "11": {"class_type": "PulidFluxInsightFaceLoader", "inputs": {"provider": "CUDA"}},
+        "12": {"class_type": "PulidFluxEvaClipLoader", "inputs": {}},
+        "13": {"class_type": "LoadImage", "inputs": {"image": input_filename}},
+        "14": {"class_type": "ApplyPulidFlux", "inputs": {
+            "model": ["1", 0], "pulid_flux": ["10", 0],
+            "eva_clip": ["12", 0], "face_analysis": ["11", 0],
+            "image": ["13", 0], "weight": float(pulid_weight),
+            "start_at": 0.0, "end_at": 1.0,
+            "fusion": fusion, "fusion_weight_max": 1.0, "fusion_weight_min": 0.0,
+            "train_step": 1000, "use_gray": True}},
+        # Canny ControlNet (silhouette lock from the same image)
+        "20": {"class_type": "ImageScale", "inputs": {
+            "image": ["13", 0], "upscale_method": "lanczos",
+            "width": int(width), "height": int(height), "crop": "center"}},
+        "21": {"class_type": "Canny", "inputs": {
+            "image": ["20", 0], "low_threshold": float(cn_low), "high_threshold": float(cn_high)}},
+        "22": {"class_type": "ControlNetLoader", "inputs": {
+            "control_net_name": "flux1-dev-controlnet-union.safetensors"}},
+        "23": {"class_type": "SetUnionControlNetType", "inputs": {
+            "control_net": ["22", 0], "type": "canny/lineart/anime_lineart/mlsd"}},
+        "24": {"class_type": "ControlNetApplySD3", "inputs": {
+            "positive": ["4", 0], "negative": ["5", 0], "control_net": ["23", 0],
+            "vae": ["3", 0], "image": ["21", 0],
+            "strength": float(cn_strength), "start_percent": 0.0, "end_percent": 1.0}},
+    }
+    # FLUX-dev REQUIRES FluxGuidance between conditioning and guider; schnell skips it.
+    if is_dev:
+        wf["25"] = {"class_type": "FluxGuidance",
+                    "inputs": {"conditioning": ["24", 0], "guidance": float(guidance)}}
+        guider_cond = ["25", 0]
+    else:
+        guider_cond = ["24", 0]
+    wf.update({
+        # sampling
+        "30": {"class_type": "BasicGuider", "inputs": {
+            "model": ["14", 0], "conditioning": guider_cond}},
+        "31": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "32": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "33": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}},
+        "34": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["14", 0]}},
+        "35": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["32", 0], "guider": ["30", 0], "sampler": ["33", 0],
+            "sigmas": ["34", 0], "latent_image": ["31", 0]}},
+        "36": {"class_type": "VAEDecode", "inputs": {"samples": ["35", 0], "vae": ["3", 0]}},
+        "37": {"class_type": "SaveImage", "inputs": {
+            "images": ["36", 0], "filename_prefix": "atlas_i2i_reclothe"}},
+    })
+    return wf
+
+
+def submit(wf):
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps({"prompt": wf, "client_id": CLIENT_ID}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=300):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h: return h[prompt_id]
+        time.sleep(1.5)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True, help="image of the person to re-clothe")
+    ap.add_argument("--wardrobe", required=True,
+                    help="new wardrobe description (e.g. 'red silk slip dress')")
+    ap.add_argument("--scene", default="studio portrait, soft natural light")
+    ap.add_argument("--out", help="explicit output PNG")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--cn-strength", type=float, default=0.5,
+                    help="canny silhouette strength (lower = more wardrobe freedom)")
+    ap.add_argument("--base", choices=("flux-schnell", "flux-dev"),
+                    default="flux-schnell",
+                    help="flux-dev = much higher quality, ~3× slower (28 steps)")
+    ap.add_argument("--guidance", type=float, default=3.5,
+                    help="FluxGuidance value (flux-dev only); 3.0-4.5 typical")
+    ap.add_argument("--fusion", default="mean",
+                    choices=("mean", "norm_id", "concat", "max",
+                             "max_token", "auto_weight", "train_weight"),
+                    help="PuLID identity-blend mode; 'norm_id' often best for likeness")
+    ap.add_argument("--sampler", default="euler",
+                    help="ksampler name (euler / dpmpp_2m / heun / ...)")
+    ap.add_argument("--client", default=None,
+                    help="case id — auto-loads attributes.json + deterministic seed")
+    ap.add_argument("--no-attributes", action="store_true",
+                    help="skip auto-injection even when --client is given")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    # flux-dev wants more steps; if user left default 8 and asked for dev, bump.
+    if args.base == "flux-dev" and args.steps == 8:
+        args.steps = 28
+
+    if not Path(args.input).exists(): sys.exit(f"no such file: {args.input}")
+
+    # ── per-case attribute injection + deterministic seed ────────────
+    attr_clause = ""
+    if args.client and not args.no_attributes:
+        try:
+            import importlib.util as _iu, importlib.machinery as _im
+            _loader = _im.SourceFileLoader(
+                "case_attributes", str(ATLAS / "bin" / "case_attributes"))
+            _spec = _iu.spec_from_loader("case_attributes", _loader)
+            _ca = _iu.module_from_spec(_spec); _loader.exec_module(_ca)
+            _adoc = _ca.load(args.client)
+            attr_clause = _ca.build_clause(_adoc) or ""
+        except Exception as e:
+            print(f"  ⚠ attributes load failed: {e}", file=sys.stderr)
+    if args.client:
+        import hashlib as _h
+        _key = f"{args.client}|reclothe|{args.wardrobe}|{args.scene}".encode()
+        det_offset = int(_h.sha256(_key).hexdigest()[:8], 16)
+        args.seed = (args.seed ^ det_offset) & 0x7FFFFFFF
+
+    prefix = (attr_clause + ". ") if attr_clause else ""
+    prompt = (f"{prefix}{args.scene}, wearing {args.wardrobe}, "
+              "photorealistic, sharp focus, professional fashion photography.")
+
+    if args.verbose:
+        print(f"  case: {args.client or '(none)'}")
+        if attr_clause: print(f"  attr clause: {attr_clause}")
+        print(f"  seed: {args.seed}")
+        print(f"  prompt: {prompt}")
+
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    h = _hash(args.input)
+    war_slug = "".join(c if c.isalnum() else "_" for c in args.wardrobe.lower())[:32].strip("_")
+    out_path = Path(args.out) if args.out else (
+        OUT_D / f"{h}_{war_slug}_{args.seed}.png")
+
+    uploaded = upload_image(args.input)
+    wf = workflow(uploaded, prompt,
+                  seed=args.seed, steps=args.steps,
+                  width=args.width, height=args.height,
+                  pulid_weight=args.pulid_weight, cn_strength=args.cn_strength,
+                  base=args.base, guidance=args.guidance,
+                  fusion=args.fusion, sampler=args.sampler)
+    t0 = time.time()
+    r = submit(wf); pid = r["prompt_id"]
+    hist = poll_history(pid)
+    dt = time.time() - t0
+    info = None
+    for _, out in (hist.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            info = out["images"][0]; break
+    if not info: sys.exit("no image in history")
+    img = fetch_image(info["filename"], info.get("subfolder", ""))
+    out_path.write_bytes(img)
+    print(f"  ✓ {out_path}   {dt:.1f}s", file=sys.stderr)
+    _log("reclothe", input=str(args.input), wardrobe=args.wardrobe,
+         out=str(out_path), elapsed_s=round(dt, 2), seed=args.seed,
+         pulid_weight=args.pulid_weight, cn_strength=args.cn_strength)
+    # machine-readable result LAST (do_tool_run parses the last stdout line as JSON → result.out)
+    print(json.dumps({"ok": True, "out": str(out_path), "file": out_path.name, "seconds": round(dt, 1)}))
+
+
+if __name__ == "__main__":
+    main()

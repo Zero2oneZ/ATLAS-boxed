@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""creature_designer — LLM-driven creature spec generator (S041).
+
+Wraps kimi-k2.6:cloud with a strict-JSON contract for the zsphere_skin spec
+format. Turns natural-language creature descriptions into joint+edge+radius
+specs that bin/zsphere_skin can materialize into a clean adaptive-skin mesh.
+
+USAGE:
+  bin/creature_designer --prompt "a long sinuous water serpent with a fan head"
+  bin/creature_designer --prompt "..." --realize                # also build the GLB
+  bin/creature_designer --prompt "..." --scene <cid>            # attach to a scene
+  bin/creature_designer --prompt "..." --out specs/myname.json  # custom path
+  bin/creature_designer --prompt "..." --realize --prefab gear/sword.glb
+
+Output:
+  - specs/<auto_name>.json     - the zsphere spec (always written)
+  - scenes/<cid>.zsphere.glb   - if --realize (calls bin/zsphere_skin)
+  - labels.creature_design_spec_v0 on entity (if --scene)
+  - cascade_signals.jsonl creature_designer_run event
+"""
+import argparse, datetime, hashlib, json, os, re, subprocess, sys, urllib.request
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+SPECS_D  = ATLAS / "specs"
+SCENES_D = ATLAS / "scenes"
+BIN_D    = ATLAS / "bin"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").rstrip("/")
+DEFAULT_MODEL = "kimi-k2.6:cloud"
+STEP_ID = "S041"
+
+SPECS_D.mkdir(exist_ok=True)
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(s, n=12): return hashlib.sha256(s.encode()).hexdigest()[:n]
+def _log(event, **kw):
+    try: open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+SYSTEM_PROMPT = """You are a creature designer. Given a natural-language description, you emit a
+ZSphere-style skeleton specification that a Blender Skin modifier will turn into an adaptive-skin
+mesh. The skeleton drives the geometry — bones first, mesh born around them.
+
+Output ONLY strict JSON, no prose, no fences. Schema:
+
+{
+  "description": "<short summary of the creature you designed>",
+  "verts":      [[x, y, z], ...],          // 3D joint positions
+  "edges":      [[parent_index, child_index], ...],   // parent-child chains
+  "radius":     [r0, r1, r2, ...],         // per-vertex thickness, length == len(verts)
+  "bone_names": ["root", "spine_01", ...]  // optional, semantic labels
+}
+
+DESIGN RULES:
+- Vertex 0 is the ROOT. The root sphere becomes the Skin modifier's use_root vertex.
+- All other vertices must be reachable from root 0 via edges (no orphans).
+- Each chain runs from a "hub" joint outward; the hub can be vertex 0 (center body) or any other joint.
+- Coordinates are arbitrary world units, ~1.0 unit = small character. Aim for the largest extent
+  in either axis to be 2-6 units for a normal character; bigger for snakes/dragons.
+- Radius must be > 0 and is the local skin thickness at that joint. Tip joints (terminal) should
+  taper to small radii (0.01-0.03).
+- For limbs: 3-5 joints per limb is enough (shoulder → upper → lower → end).
+- For elongated bodies (snake, tail, tentacle): 8-16 joints, taper monotonically toward the tip.
+- For radial creatures (octopus, jellyfish): root at the body center, N chains radiating from it.
+- For winged creatures: wing chains have low radius (membrane is thin); branch from spine_02 area.
+
+CALIBRATION EXAMPLES (do not reuse, but match the scale):
+- Snake: 12-16 joints along Z, slight S-curve, radius 0.20 → 0.02.
+- Octopus: 1 root + 8 chains of 4 joints, radii 0.45 (body), 0.14 → 0.02 (tentacles).
+- Humanoid: ~22 joints (spine, head, 2 arms × 3, 2 legs × 4), radii 0.10-0.20.
+- Dragon: spine 6 + head 2 + neck 2 + 4 legs × 3 + tail 6 + 2 wings × 4; radii 0.15-0.30 body, 0.05-0.10 wing.
+- Centaur: humanoid upper + horse spine + 4 legs.
+
+VALIDATION (your output must satisfy):
+- len(radius) == len(verts)
+- every edge [a,b]: 0 <= a < len(verts), 0 <= b < len(verts), a != b
+- starting from vertex 0 and walking edges (undirected), every vertex must be reachable
+- no duplicate edges
+- 6 <= len(verts) <= 80 (keep specs compact)
+
+Do NOT include camera, lighting, materials, or any other fields. JUST the JSON object above."""
+
+USER_TEMPLATE = """Design a creature for this description:
+
+"{prompt}"
+
+Emit the full spec JSON. Make sure every vertex is reachable from vertex 0 via edges, and
+that len(radius) == len(verts)."""
+
+def call_kimi(prompt, model=DEFAULT_MODEL, timeout=180):
+    payload = {
+        "model": model, "stream": False, "think": False,
+        "options": {"temperature": 0.4, "num_predict": 2000},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user",   "content": USER_TEMPLATE.format(prompt=prompt)},
+        ],
+    }
+    req = urllib.request.Request(f"http://{OLLAMA_HOST}/api/chat",
+        data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+def parse_spec(content):
+    if not content: return None, "empty model response"
+    s, e = content.find("{"), content.rfind("}")
+    if s < 0 or e <= s: return None, f"no json: {content[:300]}"
+    try: obj = json.loads(content[s:e+1])
+    except json.JSONDecodeError as je: return None, f"json parse: {je}"
+    return obj, None
+
+def validate_spec(spec):
+    errs = []
+    verts = spec.get("verts") or []
+    edges = spec.get("edges") or []
+    radius = spec.get("radius") or []
+    if not (6 <= len(verts) <= 80):
+        errs.append(f"verts count {len(verts)} not in [6,80]")
+    if len(radius) != len(verts):
+        errs.append(f"radius count {len(radius)} != verts count {len(verts)}")
+    n = len(verts)
+    for v in verts:
+        if not (isinstance(v, list) and len(v) == 3 and all(isinstance(c, (int, float)) for c in v)):
+            errs.append(f"bad vertex: {v}"); break
+    for r in radius:
+        if not isinstance(r, (int, float)) or r <= 0:
+            errs.append(f"bad radius: {r}"); break
+    seen = set()
+    for e in edges:
+        if not (isinstance(e, list) and len(e) == 2): errs.append(f"bad edge: {e}"); continue
+        a, b = e
+        if not (isinstance(a, int) and isinstance(b, int)): errs.append(f"non-int edge: {e}"); continue
+        if not (0 <= a < n and 0 <= b < n): errs.append(f"out-of-range edge: {e}"); continue
+        if a == b: errs.append(f"self-loop edge: {e}"); continue
+        key = (min(a,b), max(a,b))
+        if key in seen: errs.append(f"duplicate edge: {e}"); continue
+        seen.add(key)
+    # connectivity from vertex 0
+    if n > 0 and not errs:
+        adj = {i: set() for i in range(n)}
+        for a, b in edges: adj[a].add(b); adj[b].add(a)
+        reached = {0}; stack = [0]
+        while stack:
+            v = stack.pop()
+            for u in adj[v]:
+                if u not in reached: reached.add(u); stack.append(u)
+        orphans = [i for i in range(n) if i not in reached]
+        if orphans: errs.append(f"unreachable vertices from root 0: {orphans[:5]}{'...' if len(orphans)>5 else ''}")
+    return errs
+
+def stamp_scene(cid, spec_path, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities"
+    now = _now()
+    prov = {"by": "creature_designer", "step_id": STEP_ID, "substep": "S041c", "at": now}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["creature_design_spec_v0"] = {"value": str(spec_path), **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp"); tmp.write_text(json.dumps(scene, indent=2)); tmp.replace(sp)
+    return len(entities), None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompt", required=True, help="natural-language creature description")
+    ap.add_argument("--scene", help="cascade scene cid to attach the spec to")
+    ap.add_argument("--out",   help="explicit output spec path (else specs/<auto>.json)")
+    ap.add_argument("--realize", action="store_true", help="also call bin/zsphere_skin to build the GLB")
+    ap.add_argument("--prefab", action="append", default=[], help="prefab GLB to union (only with --realize)")
+    ap.add_argument("--subdiv", type=int, default=2, help="zsphere_skin SubSurf level")
+    ap.add_argument("--model",  default=DEFAULT_MODEL)
+    ap.add_argument("--dry",    action="store_true")
+    ap.add_argument("--retries", type=int, default=2, help="kimi retries on validation failure")
+    args = ap.parse_args()
+
+    # auto cid: take first 3 words + sha8 of full prompt
+    words = re.findall(r"[A-Za-z0-9]+", args.prompt.lower())[:3]
+    auto = "_".join(words) + "_" + _sid(args.prompt, 8)
+    out_path = Path(args.out) if args.out else SPECS_D / f"{auto}.json"
+
+    print(f"  prompt: {args.prompt}")
+    print(f"  designing with {args.model}...")
+
+    spec = None
+    last_errs = []
+    for attempt in range(args.retries + 1):
+        resp = call_kimi(args.prompt, model=args.model)
+        content = (resp.get("message") or {}).get("content", "").strip()
+        if not content: content = (resp.get("message") or {}).get("thinking", "").strip()
+        candidate, perr = parse_spec(content)
+        if perr:
+            print(f"  attempt {attempt+1}: parse failed: {perr}")
+            last_errs = [perr]; continue
+        errs = validate_spec(candidate)
+        if not errs:
+            spec = candidate; break
+        print(f"  attempt {attempt+1}: validation errs: {errs[:3]}")
+        last_errs = errs
+    if not spec:
+        print(f"  ✗ kimi failed after {args.retries+1} attempts: {last_errs[:3]}")
+        sys.exit(2)
+
+    spec["cid"] = out_path.stem  # so zsphere_skin can pick it up
+    spec["source_prompt"] = args.prompt
+    out_path.write_text(json.dumps(spec, indent=2))
+    print(f"  ✓ spec ({len(spec['verts'])} verts / {len(spec['edges'])} edges): {out_path}")
+
+    n_ents = 0
+    if args.scene:
+        n_ents, err = stamp_scene(args.scene, out_path, dry=args.dry)
+        print(f"  ✓ stamped on {n_ents} entities" + (f" ({err})" if err else ""))
+
+    _log("creature_designer_run", model=args.model, prompt=args.prompt[:200],
+         spec_path=str(out_path), n_verts=len(spec["verts"]),
+         n_edges=len(spec["edges"]), scene_cid=args.scene, dry=args.dry)
+
+    if args.realize:
+        print(f"  → realizing GLB via bin/zsphere_skin...")
+        cmd = [str(BIN_D / "zsphere_skin"), "--spec", str(out_path), "--subdiv", str(args.subdiv)]
+        for pf in args.prefab: cmd += ["--prefab", str(pf)]
+        if args.scene: cmd += ["--scene", args.scene]
+        if args.dry:   cmd += ["--dry"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        print(r.stdout.strip())
+        if r.returncode != 0:
+            print(f"  ✗ zsphere_skin failed (rc={r.returncode}):\n{r.stderr[-500:]}")
+            sys.exit(3)
+
+if __name__ == "__main__":
+    main()

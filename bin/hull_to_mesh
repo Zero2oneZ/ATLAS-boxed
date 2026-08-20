@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""hull_to_mesh — visual hull from 6 orthographic alphas → triangle mesh GLB.
+
+Pure-numpy + scikit-image marching cubes. No neural model. The alphas alone,
+given known camera (elevation, azimuth) for each view, fully determine the
+3D shape: a voxel is "solid" iff it projects INSIDE every view's silhouette.
+
+Chain end-state: bin/scene_to_orbit produces 6 PNGs at known camera angles,
+this tool turns them into a real GLB. Labels labels.mesh_glb on the scene's
+entities so spine_to_blender can prefer it over primitive_cube_add fallback.
+
+USAGE:
+  bin/hull_to_mesh --scene <cid>                    # use orbital from previews/<cid>_orbit_*.png
+  bin/hull_to_mesh --scene <cid> --resolution 192   # higher detail (slower)
+  bin/hull_to_mesh --scene <cid> --threshold 0.4    # tighter silhouette threshold
+  bin/hull_to_mesh --scene <cid> --out /tmp/r.glb   # custom output path
+"""
+import os, sys
+if not os.environ.get("ATLAS_HULL_BOOTSTRAPPED"):
+    try:
+        import numpy, PIL, skimage, trimesh  # noqa
+    except ImportError:
+        os.environ["ATLAS_HULL_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.pillow",
+                                "python3Packages.scikit-image", "python3Packages.trimesh",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, hashlib, json, time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from skimage.measure import marching_cubes
+import trimesh
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+# Same orthographic camera table as bin/scene_to_orbit.
+Z123_ANGLES = {
+    "front":  (0,     0),
+    "right":  (0,    90),
+    "back":   (0,   180),
+    "left":   (0,   -90),
+    "top":    (90,    0),
+    "bottom": (-90,   0),
+}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── alpha extraction (no BiRefNet — Zero123 outputs have clean flat bg) ──
+def extract_alpha(img):
+    """Cheap silhouette by distance-from-background-corners. Returns float [0,1]
+    array (H, W). Works for Zero123 orthographic renders which have plain bg."""
+    arr = np.array(img.convert("RGB")).astype(np.float32)
+    H, W = arr.shape[:2]
+    # average of the four corner pixels = background reference
+    corners = np.array([arr[0, 0], arr[0, W-1], arr[H-1, 0], arr[H-1, W-1]])
+    bg = corners.mean(axis=0)
+    diff = np.linalg.norm(arr - bg, axis=-1)
+    return np.clip(diff / 60.0, 0.0, 1.0)
+
+# ── camera basis given (elevation, azimuth) ──
+def camera_basis(elev_deg, azim_deg):
+    """Right-handed: Y up, +Z front (matches Zero123 convention).
+    Returns (right_axis, up_axis) for orthographic projection of world points."""
+    e, a = np.radians(elev_deg), np.radians(azim_deg)
+    # Camera position direction (unit vector from origin)
+    cd = np.array([np.cos(e) * np.sin(a),
+                    np.sin(e),
+                    np.cos(e) * np.cos(a)])
+    forward = -cd  # camera looks from cd toward origin
+    up_world = np.array([0, 0, 1]) if abs(e) > np.radians(89) else np.array([0, 1, 0])
+    right = np.cross(forward, up_world); right /= np.linalg.norm(right)
+    up    = np.cross(right, forward);    up    /= np.linalg.norm(up)
+    return right, up
+
+# ── carve the voxel hull ──
+def hull_from_alphas(view_data, res=128, world_radius=1.0, alpha_threshold=0.3):
+    """view_data: {name: {"elevation","azimuth","alpha"(H,W)}}. Returns (res,res,res) bool."""
+    coords = np.linspace(-world_radius, world_radius, res)
+    xs, ys, zs = np.meshgrid(coords, coords, coords, indexing='ij')
+    voxels = np.stack([xs.ravel(), ys.ravel(), zs.ravel()], axis=-1)  # (N,3)
+    occupancy = np.ones(voxels.shape[0], dtype=bool)
+
+    for name, vd in view_data.items():
+        alpha = vd["alpha"]
+        H, W = alpha.shape
+        right, up = camera_basis(vd["elevation"], vd["azimuth"])
+        u_coord = voxels @ right
+        v_coord = voxels @ up
+        px = ((u_coord / world_radius + 1) / 2 * W).astype(int)
+        py = H - 1 - ((v_coord / world_radius + 1) / 2 * H).astype(int)
+        in_bounds = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+        sampled = np.zeros(voxels.shape[0])
+        sampled[in_bounds] = alpha[py[in_bounds], px[in_bounds]]
+        occupancy &= (sampled > alpha_threshold)
+
+    return occupancy.reshape(res, res, res)
+
+# ── marching cubes to mesh ──
+def mesh_from_hull(volume, world_radius=1.0):
+    # pad with zeros so MC closes the volume at borders
+    padded = np.zeros((volume.shape[0]+2, volume.shape[1]+2, volume.shape[2]+2), dtype=float)
+    padded[1:-1, 1:-1, 1:-1] = volume.astype(float)
+    verts, faces, normals, _ = marching_cubes(padded, level=0.5)
+    verts = verts - 1                                  # undo padding offset
+    res = volume.shape[0]
+    verts_world = (verts / (res - 1)) * 2 * world_radius - world_radius
+    return verts_world, faces, normals
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--resolution", type=int, default=128)
+    ap.add_argument("--threshold", type=float, default=0.3)
+    ap.add_argument("--world-radius", type=float, default=1.0)
+    ap.add_argument("--out")
+    ap.add_argument("--no-label", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    # gather alphas from the orbital
+    view_data = {}
+    for view, (elev, azim) in Z123_ANGLES.items():
+        p = ATLAS / "previews" / f"{args.scene}_orbit_{view}.png"
+        if not p.exists():
+            sys.exit(f"  ✗ missing orbital view: {p}\n"
+                     f"     run: bin/scene_to_orbit --scene {args.scene} --zero123")
+        img = Image.open(p)
+        alpha = extract_alpha(img)
+        view_data[view] = {"elevation": elev, "azimuth": azim, "alpha": alpha}
+        if not args.quiet:
+            print(f"  · {view:6s}  elev={elev:>3}  azim={azim:>4}  "
+                  f"img {img.size}  occupancy {(alpha > args.threshold).mean():.1%}")
+
+    if not args.quiet: print(f"\n  ▶ carving hull at {args.resolution}³ voxels...")
+    t0 = time.time()
+    volume = hull_from_alphas(view_data, res=args.resolution,
+                               world_radius=args.world_radius,
+                               alpha_threshold=args.threshold)
+    dt_hull = time.time() - t0
+    n_solid = int(volume.sum())
+    if not args.quiet:
+        print(f"  ✓ hull carved · {n_solid:,} solid voxels "
+              f"({n_solid/volume.size:.1%}) · {dt_hull:.2f}s")
+    if n_solid < 100:
+        sys.exit(f"  ✗ hull essentially empty — try lower --threshold or check Zero123 output bg")
+
+    if not args.quiet: print(f"  ▶ marching cubes...")
+    t0 = time.time()
+    verts, faces, normals = mesh_from_hull(volume, world_radius=args.world_radius)
+    dt_mc = time.time() - t0
+    if not args.quiet: print(f"  ✓ mesh · {len(verts):,} verts · {len(faces):,} faces · {dt_mc:.2f}s")
+
+    # export GLB
+    out_path = Path(args.out) if args.out else (ATLAS / "scenes" / f"{args.scene}.hull.glb")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, vertex_normals=normals,
+                            process=False)
+    mesh.export(out_path)
+    if not args.quiet:
+        print(f"  ✓ GLB → {out_path}  ({out_path.stat().st_size:,} bytes)")
+
+    # label the scene
+    if not args.no_label:
+        sp = ATLAS / "scenes" / f"{args.scene}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            now = _now()
+            for e in (scene.get("entities") or []):
+                e.setdefault("labels", {})
+                e["labels"]["mesh_glb"] = {
+                    "value": str(out_path), "by": "hull_to_mesh",
+                    "resolution": args.resolution,
+                    "n_views": len(view_data),
+                    "n_verts": len(verts), "n_faces": len(faces),
+                    "at": now,
+                }
+                e["mesh_glb"] = str(out_path)
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(scene, indent=2))
+            tmp.replace(sp)
+
+    _log("hull_to_mesh_run", scene_cid=args.scene, glb=str(out_path),
+         resolution=args.resolution, n_views=len(view_data),
+         n_verts=int(len(verts)), n_faces=int(len(faces)),
+         hull_carve_s=round(dt_hull, 2), marching_cubes_s=round(dt_mc, 2))
+
+if __name__ == "__main__":
+    main()

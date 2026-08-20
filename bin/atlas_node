@@ -1,0 +1,141 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_node — the node identity + hardware-footprint capability manifest + canary.
+
+The foundation of the ATLAS compute cloud: before any pool/scheduler/staking exists, each build
+must ADVERTISE what it is — GPUs · VRAM · CPU · RAM · IPs · what task-kinds it can serve — so
+shareable tasks reach the right hardware and scheduling can route across the network. This is the
+"canary callback + hardware footprint + label + shareable tasks" layer. Deterministic · $0.
+
+  atlas_node manifest              detect + print this node's capability manifest (JSON)
+  atlas_node register              write it to stores/nodes.sqlite + pin into CCU (rlp-cloud)
+  atlas_node canary [--to URL]     heartbeat the footprint (local registry, or POST to a hub)
+  atlas_node pools                 which task-kinds/pools this node qualifies for
+
+Contribution is metered as zNiXz (proof-of-useful-work — the ALLOWED meter). BWZX (compute-credit
+token) is PENDING Tom's canon — this NEVER mints it; it only records contributable work.
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, platform, re, shutil, socket, subprocess, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+DB = ATLAS / "stores" / "nodes.sqlite"
+
+def _run(cmd, t=6):
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=t).stdout
+    except Exception: return ""
+
+def _gpus():
+    out = _run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,driver_version",
+                "--format=csv,noheader,nounits"])
+    gpus = []
+    for ln in out.strip().splitlines():
+        p = [x.strip() for x in ln.split(",")]
+        if len(p) >= 3:
+            gpus.append({"index": int(p[0]), "name": p[1], "vram_mb": int(p[2]),
+                         "vram_used_mb": int(p[3]) if len(p) > 3 else 0,
+                         "util_pct": int(p[4]) if len(p) > 4 else 0,
+                         "driver": p[5] if len(p) > 5 else ""})
+    return gpus
+
+def _ips():
+    out = _run(["ip", "-4", "addr"]) or ""
+    ips = [m for m in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) if not m.startswith("127.")]
+    ts = _run(["tailscale", "ip", "-4"]).strip().splitlines()
+    return {"lan": ips, "tailscale": [x for x in ts if x.strip()]}
+
+def _cap(gpus, ram_gb):
+    """Which shareable task-kinds this hardware can serve (the scheduler matches tasks→nodes)."""
+    caps = ["engine"]                                   # can always run the ATLAS engine + light inference
+    vram = max([g["vram_mb"] for g in gpus], default=0)
+    total_vram = sum(g["vram_mb"] for g in gpus)
+    if gpus: caps.append("inference")                  # ollama / local models
+    if vram >= 12000: caps += ["lora", "comfyui"]      # LoRA train + ComfyUI pipelines
+    if vram >= 20000: caps += ["train", "video_nvenc"] # real training + nvenc compress (torch-nvenc-compress)
+    if total_vram >= 40000: caps.append("multi_gpu")   # multi-device sharding (trillion-param via networks)
+    if shutil.which("nvidia-smi") is None: caps = ["engine", "cpu_only"]
+    return sorted(set(caps)), total_vram
+
+def manifest():
+    gpus = _gpus()
+    try: ram_gb = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)
+    except Exception: ram_gb = None
+    caps, total_vram = _cap(gpus, ram_gb or 0)
+    host = socket.gethostname()
+    # deterministic node id from a stable hardware footprint (never a secret)
+    fp = f"{host}|{platform.machine()}|{len(gpus)}x{gpus[0]['name'] if gpus else 'cpu'}|{total_vram}"
+    node_id = "node_" + hashlib.sha256(fp.encode()).hexdigest()[:12]
+    disk = shutil.disk_usage(str(ATLAS))
+    return {
+        "node_id": node_id, "host": host, "arch": platform.machine(), "os": platform.system(),
+        "gpus": gpus, "gpu_count": len(gpus), "total_vram_mb": total_vram,
+        "cpu": os.cpu_count(), "ram_gb": ram_gb, "disk_free_gb": round(disk.free / 1e9, 1),
+        "ips": _ips(), "capabilities": caps,
+        "engine": {"ollama": bool(shutil.which("ollama") or _run(["curl","-s","-m1","http://localhost:11434/api/tags"])),
+                   "gpu_governor": bool(_run(["curl","-s","-m1","http://localhost:11430/"])),
+                   "claude_code": bool(shutil.which("claude") or Path("/home/tom/.local/bin/claude").exists())},
+        "footprint_hash": hashlib.sha256(fp.encode()).hexdigest()[:16],
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "bwzx_note": "contribution metered as zNiXz (PoUW); BWZX token PENDING canon — no mint",
+    }
+
+def db():
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS nodes(node_id TEXT PRIMARY KEY, host TEXT, gpus INTEGER,
+        total_vram_mb INTEGER, cpu INTEGER, ram_gb REAL, capabilities TEXT, ips TEXT,
+        footprint_hash TEXT, first_seen TEXT, last_seen TEXT, manifest_json TEXT);
+      CREATE TABLE IF NOT EXISTS canary(id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT,
+        ts TEXT, util_json TEXT, ok INTEGER);
+    """); c.commit(); return c
+
+def register():
+    m = manifest(); c = db(); now = m["ts"]
+    row = c.execute("SELECT first_seen FROM nodes WHERE node_id=?", (m["node_id"],)).fetchone()
+    c.execute("INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              (m["node_id"], m["host"], m["gpu_count"], m["total_vram_mb"], m["cpu"], m["ram_gb"],
+               ",".join(m["capabilities"]), json.dumps(m["ips"]), m["footprint_hash"],
+               (row[0] if row else now), now, json.dumps(m)))
+    c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(m["node_id"], "compute_node",
+            f"{m['host']} · {m['gpu_count']}×GPU {m['total_vram_mb']}MB · {m['cpu']}cpu · caps: {','.join(m['capabilities'])}",
+            scope="rlp-cloud", label="compute node · " + m["host"],
+            dims={"footprint": m["footprint_hash"], "vram_mb": m["total_vram_mb"]})
+    except Exception: pass
+    return m
+
+def canary(to=None):
+    m = manifest(); c = db()
+    util = {"gpus": [{"i": g["index"], "util": g["util_pct"], "vram_used": g["vram_used_mb"]} for g in m["gpus"]]}
+    ok = 1
+    if to:
+        try:
+            import urllib.request
+            req = urllib.request.Request(to, data=json.dumps(m).encode(), headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception: ok = 0
+    c.execute("INSERT INTO canary(node_id,ts,util_json,ok) VALUES (?,?,?,?)", (m["node_id"], m["ts"], json.dumps(util), ok))
+    c.commit(); c.close()
+    return {"node_id": m["node_id"], "ts": m["ts"], "sent_to": to, "ok": bool(ok), "util": util}
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_node")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("manifest"); sub.add_parser("register"); sub.add_parser("pools")
+    cy = sub.add_parser("canary"); cy.add_argument("--to")
+    a = ap.parse_args()
+    if a.cmd == "manifest": print(json.dumps(manifest(), indent=2))
+    elif a.cmd == "register": m = register(); print(json.dumps({"registered": m["node_id"], "caps": m["capabilities"], "vram_mb": m["total_vram_mb"], "db": str(DB)}, indent=2))
+    elif a.cmd == "canary": print(json.dumps(canary(a.to), indent=2))
+    elif a.cmd == "pools":
+        m = manifest()
+        pools = {"inference": "inference" in m["capabilities"], "lora_train": "lora" in m["capabilities"],
+                 "comfyui": "comfyui" in m["capabilities"], "full_train": "train" in m["capabilities"],
+                 "video_nvenc": "video_nvenc" in m["capabilities"], "multi_gpu_shard": "multi_gpu" in m["capabilities"]}
+        print(json.dumps({"node": m["node_id"], "qualifies_for": [k for k, v in pools.items() if v]}, indent=2))
+
+if __name__ == "__main__":
+    main()

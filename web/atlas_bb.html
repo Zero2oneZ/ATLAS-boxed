@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATLAS · .bb · live webGL</title>
+<link rel="stylesheet" href="/theme2077.css">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;background:#05070c;color:#dce8f0;font:13px/1.4 ui-sans-serif,system-ui;overflow:hidden}
+canvas{display:block}
+#hud{position:fixed;top:12px;left:14px;z-index:5;pointer-events:none}
+#hud b{font-size:15px}
+#hud .s{color:#8ea6b6;font-size:11px;margin-top:2px}
+#legend{position:fixed;bottom:14px;right:14px;z-index:6;background:rgba(10,14,22,.88);border:1px solid rgba(124,92,255,.2);border-radius:10px;padding:12px 16px;font-size:11px;color:#8ea6b6;max-width:260px}
+#legend h4{font-size:12px;color:#e8f2f8;margin:0 0 6px}
+#legend .row{display:flex;align-items:center;gap:6px;padding:2px 0}
+#legend .dot{width:10px;height:10px;border-radius:50%}
+#feed{position:fixed;top:12px;right:14px;z-index:7;background:rgba(10,14,22,.92);border:1px solid rgba(124,92,255,.25);border-radius:10px;padding:10px 12px;width:280px}
+#feed h4{font-size:11px;color:#e8f2f8;margin:0 0 6px;text-transform:uppercase;letter-spacing:.05em}
+#feed input{background:#0b1120;border:1px solid #2a3b55;color:#dce8f0;padding:5px 8px;border-radius:6px;width:100%;font-size:12px;margin-bottom:6px}
+#feed button{background:#7c5cff;color:#fff;border:none;border-radius:6px;padding:5px 10px;font-size:11px;cursor:pointer}
+#feed button:hover{filter:brightness(1.1)}
+#feed .ok{color:#3fe0a0;font-size:11px;margin-top:4px}
+#tooltip{position:fixed;z-index:20;background:rgba(10,14,22,.92);border:1px solid rgba(124,92,255,.3);border-radius:6px;padding:6px 10px;font-size:12px;color:#dce8f0;pointer-events:none;display:none;white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="hud">
+  <b>ATLAS .bb · WebGL</b>
+  <div class="s" id="stats">loading…</div>
+</div>
+<div id="feed">
+  <h4>json feed loop</h4>
+  <input id="feedIn" placeholder='{"kind":"api","path":"/api/spoof_watch"}'>
+  <button id="feedBtn">emit pulse</button>
+  <div class="ok" id="feedOk"></div>
+</div>
+<div id="legend">
+  <h4>kind</h4>
+  <div class="row"><span class="dot" style="background:#3fe0a0"></span> domain</div>
+  <div class="row"><span class="dot" style="background:#38e8d0"></span> code</div>
+  <div class="row"><span class="dot" style="background:#7c5cff"></span> ui</div>
+  <div class="row"><span class="dot" style="background:#ffd36b"></span> data</div>
+  <div class="row"><span class="dot" style="background:#ff4d4d"></span> gpu</div>
+  <div class="row"><span class="dot" style="background:#42a5ff"></span> api</div>
+  <div class="row"><span class="dot" style="background:#33fff5"></span> event</div>
+  <h4 style="margin-top:8px">gpu</h4>
+  <div class="s" id="gpustat">—</div>
+</div>
+<div id="tooltip"></div>
+<script src="/three.min.js"></script>
+<script>
+const ENGN = (window.location.origin || 'http://127.0.0.1:7900');
+const BB_URL = ENGN + '/api/atlas.bb';
+const GPU_URL = ENGN + '/api/atlas_bb/gpu';
+const FEED_URL = ENGN + '/api/atlas_bb/feed';
+const state = { nodes: new Map(), edges: [], gpus: [], pulses: [], last: null };
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x05070c, 0.0015);
+const cam = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.1, 2000);
+cam.position.set(0, 0, 280);
+const ren = new THREE.WebGLRenderer({ antialias: true });
+ren.setSize(innerWidth, innerHeight);
+ren.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(ren.domElement);
+
+const world = new THREE.Group();
+scene.add(world);
+
+const ray = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+const tooltip = document.getElementById('tooltip');
+const stats = document.getElementById('stats');
+const gpustat = document.getElementById('gpustat');
+
+const KIND_COLOR = {
+  domain: 0x3fe0a0, code: 0x38e8d0, ui: 0x7c5cff, data: 0xffd36b,
+  doc: 0x8ea6b6, bb: 0xff8f5c, script: 0x5cc7ff, config: 0xa0b4c4,
+  store: 0xe8b64c, gpu: 0xff4d4d, api: 0x42a5ff, session: 0xb07bff,
+  event: 0x33fff5,
+};
+
+function labelSprite(text, sub='') {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 96;
+  const x = c.getContext('2d'); x.textAlign = 'center';
+  x.font = '700 24px ui-sans-serif,system-ui'; x.fillStyle = '#e8f2f8';
+  x.shadowColor = 'rgba(0,0,0,.9)'; x.shadowBlur = 8;
+  x.fillText(String(text).slice(0,30), 256, 42);
+  if (sub) { x.font = '400 17px ui-sans-serif'; x.fillStyle = '#8ea6b6'; x.fillText(String(sub).slice(0,40), 256, 72); }
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  s.scale.set(34, 6.4, 1); return s;
+}
+
+function addNode(cid, label, kind, x, y, z, color) {
+  const hex = color ? (color.startsWith('#') ? parseInt(color.slice(1),16) : (KIND_COLOR[kind] || 0x8ea6b6)) : (KIND_COLOR[kind] || 0x8ea6b6);
+  if (state.nodes.has(cid)) {
+    const n = state.nodes.get(cid);
+    n.mesh.position.set(x, y, z);
+    n.glow.position.set(x, y, z);
+    n.label.position.set(x, y - 9, z);
+    n.mesh.material.color.setHex(hex);
+    n.glow.material.color.setHex(hex);
+    n.data.kind = kind; n.data.label = label;
+    return n;
+  }
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(kind==='gpu'?4.2:2.6, 18, 14), new THREE.MeshBasicMaterial({ color: hex }));
+  mesh.position.set(x, y, z);
+  mesh.userData = { cid, label, kind };
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTex(), color: hex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.7
+  }));
+  glow.position.set(x, y, z); glow.scale.set(kind==='gpu'?16:10, kind==='gpu'?16:10, 1);
+  const lab = labelSprite(label, kind);
+  lab.position.set(x, y - 9, z);
+  world.add(mesh); world.add(glow); world.add(lab);
+  const n = { cid, data: { cid, label, kind, x, y, z, color: hex }, mesh, glow, label: lab };
+  state.nodes.set(cid, n);
+  return n;
+}
+
+function glowTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'), gr = x.createRadialGradient(64,64,4,64,64,62);
+  gr.addColorStop(0,'rgba(255,255,255,.9)'); gr.addColorStop(.35,'rgba(255,255,255,.3)'); gr.addColorStop(1,'rgba(255,255,255,0)');
+  x.fillStyle = gr; x.fillRect(0,0,128,128); return new THREE.CanvasTexture(c);
+}
+
+function addEdge(from, to, rel) {
+  const f = state.nodes.get(from), t = state.nodes.get(to);
+  if (!f || !t) return;
+  const pts = [f.mesh.position.clone(), t.mesh.position.clone()];
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: 0x334455, transparent: true, opacity: 0.25 }));
+  world.add(line);
+  state.edges.push({ from, to, rel, line });
+}
+
+function clearEdges() {
+  for (const e of state.edges) world.remove(e.line);
+  state.edges = [];
+}
+
+function parseBB(text) {
+  const nodes = [];
+  const edges = [];
+  const gpus = [];
+  const pulses = [];
+  for (let ln of text.split('\n')) {
+    ln = ln.trim();
+    if (!ln || ln.startsWith('#')) continue;
+    const mNode = ln.match(/^node\("([^"]+)",\s*"([^"]*)",\s*"([^"]+)",\s*([\d\-.]+),\s*([\d\-.]+),\s*([\d\-.]+),\s*"([^"]+)"\)$/);
+    if (mNode) { nodes.push({ cid: mNode[1], label: mNode[2], kind: mNode[3], x: parseFloat(mNode[4]), y: parseFloat(mNode[5]), z: parseFloat(mNode[6]), color: mNode[7] }); continue; }
+    const mEdge = ln.match(/^edge\("([^"]+)",\s*"([^"]+)",\s*"([^"]*)"\)$/);
+    if (mEdge) { edges.push({ from: mEdge[1], to: mEdge[2], rel: mEdge[3] }); continue; }
+    const mGpu = ln.match(/^gpu\((\d+),\s*"([^"]*)",\s*([\d.]+),\s*([\d.]+),\s*(\d+),\s*(\d+)(?:,\s*(\d+))?\)$/);
+    if (mGpu) { gpus.push({ index: parseInt(mGpu[1]), name: mGpu[2], free_gb: parseFloat(mGpu[3]), total_gb: parseFloat(mGpu[4]), util: parseInt(mGpu[5]), active: parseInt(mGpu[6]), temp: parseInt(mGpu[7]||0) }); continue; }
+    const mPulse = ln.match(/^pulse\("([^"]+)",\s*"([^"]+)",\s*(\d+)\)$/);
+    if (mPulse) { pulses.push({ cid: mPulse[1], ts: mPulse[2], intensity: parseInt(mPulse[3]) }); continue; }
+  }
+  return { nodes, edges, gpus, pulses };
+}
+
+async function loadBB() {
+  try {
+    const r = await fetch(BB_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    const text = await r.text();
+    const parsed = parseBB(text);
+    for (const n of parsed.nodes) addNode(n.cid, n.label, n.kind, n.x, n.y, n.z, n.color);
+    clearEdges();
+    for (const e of parsed.edges) addEdge(e.from, e.to, e.rel);
+    state.gpus = parsed.gpus;
+    state.pulses = parsed.pulses;
+    state.last = Date.now();
+    stats.textContent = `${state.nodes.size} nodes · ${state.edges.length} edges · ${parsed.gpus.length} gpus · ${parsed.pulses.length} pulses`;
+  } catch (e) {
+    stats.textContent = 'fetch failed: ' + e.message;
+  }
+}
+
+async function loadGPU() {
+  try {
+    const r = await fetch(GPU_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    const st = await r.json();
+    const gpus = st.gpus || [];
+    const lines = gpus.map(g => `GPU${g.index} ${g.util}% ${g.free_gb}/${g.total_gb}GB ${g.temperature_c != null ? g.temperature_c+'°C' : ''} ${g.reserved_for?'res':g.index===1?'cool':'idle'}`);
+    gpustat.innerHTML = lines.join('<br>') || 'governor offline';
+  } catch (e) {
+    gpustat.textContent = 'governor offline';
+  }
+}
+
+async function emitFeed() {
+  const raw = document.getElementById('feedIn').value.trim();
+  const ok = document.getElementById('feedOk');
+  let ev;
+  try { ev = raw ? JSON.parse(raw) : {kind:'ui',note:'manual pulse'}; }
+  catch (err) { ok.textContent = 'invalid json'; ok.style.color = '#ff4d4d'; return; }
+  try {
+    const r = await fetch(FEED_URL, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(ev) });
+    const j = await r.json();
+    ok.textContent = j.ok ? 'pulse emitted · cid ' + (j.cid||'').slice(0,8) : 'feed error';
+    ok.style.color = j.ok ? '#3fe0a0' : '#ff4d4d';
+    loadBB();
+  } catch (e) {
+    ok.textContent = 'network error'; ok.style.color = '#ff4d4d';
+  }
+}
+
+let t = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  t += 0.002;
+  world.rotation.y = Math.sin(t * 0.3) * 0.15;
+  for (const p of state.pulses) {
+    const n = state.nodes.get(p.cid); if (!n) continue;
+    const scale = 10 + Math.sin(Date.now()/200) * 4;
+    n.glow.scale.set(scale, scale, 1);
+  }
+  ren.render(scene, cam);
+}
+animate();
+
+window.addEventListener('mousemove', e => {
+  mouse.x = (e.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / innerHeight) * 2 + 1;
+  ray.setFromCamera(mouse, cam);
+  const hits = ray.intersectObjects([...state.nodes.values()].map(n => n.mesh));
+  if (hits.length) {
+    const u = hits[0].object.userData;
+    tooltip.style.display = 'block';
+    tooltip.style.left = e.clientX + 12 + 'px';
+    tooltip.style.top = e.clientY + 12 + 'px';
+    tooltip.textContent = `${u.kind} · ${u.label} · ${u.cid.slice(0,8)}`;
+  } else {
+    tooltip.style.display = 'none';
+  }
+});
+window.addEventListener('resize', () => {
+  cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix();
+  ren.setSize(innerWidth, innerHeight);
+});
+document.getElementById('feedBtn').onclick = emitFeed;
+document.getElementById('feedIn').addEventListener('keydown', e => { if (e.key === 'Enter') emitFeed(); });
+
+loadBB(); loadGPU();
+setInterval(loadBB, 3000);
+setInterval(loadGPU, 5000);
+setInterval(() => fetch(ENGN + '/api/atlas_bb/compile', { method:'POST' }).catch(()=>{}), 60000);
+</script>
+</body>
+</html>

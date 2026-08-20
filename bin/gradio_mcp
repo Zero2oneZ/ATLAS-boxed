@@ -1,0 +1,61 @@
+#!/usr/bin/env -S python3 -u
+"""
+gradio_mcp · Wrap any Gradio app as an MCP server via fastMCP + Gradio's
+            OpenAPI surface. ~15 LOC of actual work.
+
+Per atlas-gradio-share-render-doctrine-2026-06-21 · Surface 3 of 6.
+
+Usage:
+  gradio_mcp --app http://localhost:7860 --name lora_studio
+  gradio_mcp --app https://huggingface.co/spaces/<user>/<app> --name <slug>
+  gradio_mcp --app http://localhost:7860 --transport sse --port 9001
+
+The same pattern also works for ANY FastAPI service (since FastAPI ships
+OpenAPI natively at /openapi.json). For non-Gradio FastAPI: same flags.
+"""
+from __future__ import annotations
+import argparse
+import sys
+
+try:
+    import httpx
+    from fastmcp import FastMCP
+except ImportError as e:
+    sys.stderr.write(f"missing dep: {e}\n  fix: pip install fastmcp httpx\n")
+    sys.exit(2)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Gradio app → MCP server (via OpenAPI + fastMCP)")
+    ap.add_argument("--app", required=True, help="base URL of Gradio/FastAPI app (e.g. http://localhost:7860)")
+    ap.add_argument("--name", required=True, help="MCP server name (used in client UIs)")
+    ap.add_argument("--spec-path", default="/openapi.json", help="OpenAPI path on the app (default /openapi.json)")
+    ap.add_argument("--transport", choices=["stdio", "sse", "http"], default="stdio",
+                    help="stdio for Claude Desktop · sse/http for network")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=9001)
+    args = ap.parse_args()
+
+    base = args.app.rstrip("/")
+    spec_url = base + args.spec_path
+
+    try:
+        spec = httpx.get(spec_url, timeout=15).json()
+    except Exception as e:
+        sys.stderr.write(f"failed to fetch OpenAPI from {spec_url}: {e}\n")
+        sys.exit(1)
+
+    mcp = FastMCP.from_openapi(
+        openapi_spec=spec,
+        client=httpx.AsyncClient(base_url=base, timeout=120),
+        name=args.name,
+    )
+
+    if args.transport == "stdio":
+        mcp.run()
+    else:
+        mcp.run(transport=args.transport, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,73 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prom_bp — emit an UE5 Blueprint plan per NPC archetype.
+
+Blueprints are binary (.uasset) and require UE5 to author. This bin writes
+a structured plan (JSON) describing each NPC's intended Blueprint shape:
+parent class, exposed properties, event graph stubs. PROMETHEUS will hand
+the plan to a UE5 commandlet (or human dev) for materialization.
+
+Usage:
+  bin/prom_bp <brief_cid_or_path> [--out <dir>]
+"""
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso, slug)
+
+
+def plan_for(archetype, idx):
+    nm = slug(str(archetype))[:24] or f"npc_{idx}"
+    return {
+        "blueprint_name": f"BP_{nm}",
+        "archetype": archetype,
+        "parent_class": "Character",
+        "exposed_properties": {
+            "Speed": "float = 400.0",
+            "AggroRadius": "float = 600.0",
+            "IdleAnimation": "AnimSequence",
+        },
+        "event_graph": {
+            "BeginPlay": "Set CharacterMovement.MaxWalkSpeed = Speed",
+            "Tick":      "GetDistanceTo(Player) < AggroRadius ? AIController.MoveToActor(Player) : PlayIdle()",
+        },
+        "components": ["StaticMeshComponent", "SkeletalMeshComponent", "AIController"],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "unreal" / brief["brief_cid"])
+    bp_dir = out_dir / "uproject" / "Content" / "Blueprints"
+    bp_dir.mkdir(parents=True, exist_ok=True)
+
+    plans = [plan_for(a, i) for i, a in enumerate((brief.get("npcs") or [])[:5], 1)]
+    for pl in plans:
+        (bp_dir / f"{pl['blueprint_name']}.plan.json").write_text(json.dumps(pl, indent=2))
+
+    record = {
+        "schema": "prom_bp_v0",
+        "agent": "PROMETHEUS",
+        "brief_cid": brief["brief_cid"],
+        "blueprints": [pl["blueprint_name"] for pl in plans],
+        "count": len(plans),
+        "status": "plan_only",
+        "created_at": now_iso(),
+    }
+    write_manifest(bp_dir / "_manifest.json", record)
+    emit_log("prom_bp.jsonl", "plan_only", **record)
+    atlas_log_emit("prom_bp", "plan_only", path=str(bp_dir))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

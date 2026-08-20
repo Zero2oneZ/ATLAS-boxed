@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+"""decompose — fan a source image out across passes (mask, depth, normal, mesh).
+
+USAGE:
+  decompose <image_path_or_cid> [--passes mask,depth,normal,mesh]
+                                [--quality fast|default|hero]
+                                [--bundle <name>]
+                                [--vram <gb>]
+
+CONTRACT (the FILING half — see bin/assets PASS_TOKENS):
+  Producers name outputs like "<source_cid>_<pass-token>_<short>.<ext>" so
+  `bin/assets scan` symlinks them under by-pass/<pass>/ for free.
+
+ENV REQUIREMENT:
+  The matte producer (CorridorKey ONNX) needs onnxruntime + numpy + PIL.
+  Recommended invocation on z21 (NixOS):
+    nix-shell -p python3Packages.onnxruntime python3Packages.numpy \
+              python3Packages.pillow \
+              --run "python3 /data/Projects/ATLAS/bin/decompose <img>"
+
+OUTPUTS:
+  /data/Projects/ATLAS/forge/decompose_out/<source_cid>_<pass>_<short>.<ext>
+  /data/Projects/ATLAS/halos/<source_cid>.json     (halo manifest, schema=halo_v0)
+  /data/Projects/ATLAS/bundles/<name>/halo.json    (when --bundle is given)
+
+S014: only the matte (mask) producer is wired end-to-end. depth/normal/mesh are
+stubbed and will be wired in S015/S016 using the same scaffold.
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+ATLAS = "/data/Projects/ATLAS"
+CAS = os.path.join(ATLAS, "assets", "cas")
+MANIFEST = os.path.join(ATLAS, "assets", "manifest.json")
+ASSETS_BIN = os.path.join(ATLAS, "bin", "assets")
+FORGE_OUT = os.path.join(ATLAS, "forge", "decompose_out")
+HALOS = os.path.join(ATLAS, "halos")
+BUNDLES = os.path.join(ATLAS, "bundles")
+
+DEFAULT_PASSES = ["mask"]   # v0 — depth wired in S015; normal/mesh land in S016
+ALL_PASSES = ["mask", "depth", "normal", "mesh", "pose"]
+
+# S015: apple_DepthPro lives in a dedicated venv (torch + cu13 wheels). The
+# parent decompose process never imports torch — we shell out to the runner
+# with the right LD_LIBRARY_PATH so it can find libstdc++ and the NVIDIA driver.
+DEPTHPRO_VENV_PY = "/tmp/depthpro-venv/bin/python"
+DEPTHPRO_RUNNER = os.path.join(ATLAS, "bin", "_decompose_depth_runner.py")
+DEPTHPRO_NIX_LIBS = (   # populated by bin/decompose for the runner subprocess
+    "/run/opengl-driver/lib"
+)
+
+# S016: sf3d ships as a source tree (no wheel) with two cpp extensions built
+# in-place. Same shell-out pattern as depthpro — parent never imports torch.
+SF3D_VENV_PY = "/tmp/sf3d-venv/bin/python"
+SF3D_RUNNER = os.path.join(ATLAS, "bin", "_decompose_mesh_runner.py")
+SF3D_SRC = "/tmp/sf3d-src"
+
+# S016b: TRELLIS-style hero tier (TencentARC Pixal3D — Trellis.2 backbone).
+# Pixal3D ships with its own pre-built venv at /home/tom/models/Pixal3D/env;
+# we reuse it instead of building yet another /tmp/trellis-venv (it has the
+# right torch + flash_attn/sdpa + natten + trellis2 + o_voxel combo already).
+TRELLIS_VENV_PY = "/home/tom/models/Pixal3D/env/bin/python"
+TRELLIS_RUNNER = os.path.join(ATLAS, "bin", "_decompose_mesh_trellis_runner.py")
+TRELLIS_WEIGHTS = "/home/tom/models/TencentARC_Pixal3D"
+TRELLIS_PIXAL3D_ROOT = "/home/tom/models/Pixal3D"
+
+# S018: yolov8-pose lives in /tmp/yolopose-venv (ultralytics + torch). Same
+# shell-out pattern. Parent decompose never imports torch — runner emits a
+# skeleton-overlay PNG + sidecar keypoints JSON.
+YOLOPOSE_VENV_PY = "/tmp/yolopose-venv/bin/python"
+YOLOPOSE_RUNNER = os.path.join(ATLAS, "bin", "_decompose_pose_runner.py")
+YOLOPOSE_WEIGHTS = "/home/tom/models/ultralytics-yolov8-pose/yolov8n-pose.pt"
+
+# S017: prs-eth Marigold-Normals ships as a diffusers pipeline checkpoint.
+# Same shell-out pattern — parent never imports torch/diffusers. Runner emits
+# an RGB-uint8 PNG encoding XYZ camera-space normals (range -1..1 → 0..255).
+MARIGOLD_VENV_PY = "/tmp/marigold-venv/bin/python"
+MARIGOLD_RUNNER = os.path.join(ATLAS, "bin", "_decompose_normal_runner.py")
+MARIGOLD_WEIGHTS = "/home/tom/models/prs-eth_marigold-normals-v0-1"
+
+# S014b: ZhengPeng7/BiRefNet replaces CorridorKey as the default matte producer
+# for stills. Single-channel grayscale PNG output (mode 'L'), visible directly
+# as white-on-black silhouette. Same venv + LD_LIBRARY_PATH shell-out pattern.
+BIREFNET_VENV_PY = "/tmp/birefnet-venv/bin/python"
+BIREFNET_RUNNER = os.path.join(ATLAS, "bin", "_decompose_mask_runner.py")
+BIREFNET_WEIGHTS = "/home/tom/models/ZhengPeng7_BiRefNet"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_manifest() -> dict:
+    try:
+        return json.load(open(MANIFEST))
+    except Exception:
+        return {"assets": {}, "scanned": []}
+
+
+def resolve_input(arg: str) -> tuple[str, str]:
+    """Return (source_cid, source_path). Accepts:
+      - 16-hex cid                       → look up in assets/cas/
+      - path INTO assets/cas/<cid>.<ext> → derive cid from filename
+      - any other file path              → bin/assets scan its dir, read manifest
+    """
+    # 16-hex cid?
+    if re.fullmatch(r"[0-9a-f]{16}", arg):
+        if os.path.isdir(CAS):
+            for fn in os.listdir(CAS):
+                if fn.startswith(arg + "."):
+                    return arg, os.path.join(CAS, fn)
+        sys.exit(f"decompose: cid {arg} not found in {CAS}")
+
+    path = os.path.abspath(arg)
+    if not os.path.isfile(path):
+        sys.exit(f"decompose: not a file: {path}")
+
+    # cas/ resolved path — derive cid from filename ("<cid>.<ext>")
+    if os.path.dirname(path).rstrip("/") == CAS.rstrip("/"):
+        base = os.path.basename(path)
+        stem = base.split(".", 1)[0]
+        if re.fullmatch(r"[0-9a-f]{16}", stem):
+            return stem, path
+
+    # otherwise scan its containing dir so it gets cid'd + canonicalized
+    subprocess.run([sys.executable, ASSETS_BIN, "scan", os.path.dirname(path)],
+                   check=False, capture_output=True)
+    m = load_manifest()
+    for cid, a in m.get("assets", {}).items():
+        if path in a.get("paths", []):
+            ef = "." + a["ext"]
+            can = os.path.join(CAS, cid + ef)
+            return cid, can if os.path.exists(can) else path
+    sys.exit(f"decompose: failed to register {path} via bin/assets scan")
+
+
+# ---------- matte producer: CorridorKey ONNX ----------------------------------
+
+def _run_corridorkey(src_path: str, out_path: str, model_path: str) -> dict:
+    """Run CorridorKey 1024 fp32 ONNX. Input expects NCHW float32 RGBA (1,4,1024,1024).
+    Outputs alpha (1,1,1024,1024) and fg (1,3,1024,1024). We save an RGBA PNG
+    composed of the original RGB + predicted alpha at original resolution."""
+    import numpy as np  # type: ignore
+    from PIL import Image  # type: ignore
+    import onnxruntime as ort  # type: ignore
+
+    t0 = time.time()
+    providers = ["CPUExecutionProvider"]
+    avail = ort.get_available_providers()
+    if "CUDAExecutionProvider" in avail:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    sess = ort.InferenceSession(model_path, providers=providers)
+    in_name = sess.get_inputs()[0].name
+
+    orig = Image.open(src_path).convert("RGB")
+    W, H = orig.size
+    img1024 = orig.resize((1024, 1024), Image.BILINEAR)
+    arr = np.asarray(img1024, dtype=np.float32) / 255.0
+    # model wants 4 channels (RGBA) — supply zeros for incoming alpha
+    alpha_in = np.zeros((1024, 1024, 1), dtype=np.float32)
+    rgba = np.concatenate([arr, alpha_in], axis=2)  # H,W,4
+    nchw = rgba.transpose(2, 0, 1)[None]            # 1,4,H,W
+
+    outs = sess.run(None, {in_name: nchw})
+    # output 0 = alpha, output 1 = fg
+    alpha = outs[0][0, 0]                # 1024×1024 float
+    alpha = np.clip(alpha, 0.0, 1.0)
+    a8 = (alpha * 255.0).astype(np.uint8)
+    a_img = Image.fromarray(a8, mode="L").resize((W, H), Image.BILINEAR)
+
+    rgba_out = Image.merge("RGBA", (*orig.split(), a_img))
+    rgba_out.save(out_path, "PNG", optimize=True)
+    return {"gpu_sec": round(time.time() - t0, 3),
+            "providers": providers,
+            "model": os.path.basename(model_path),
+            "size": os.path.getsize(out_path)}
+
+
+# ---------- depth producer: apple_DepthPro -----------------------------------
+
+def _run_depth_depthpro(src_path: str, out_path: str) -> dict:
+    """Run apple_DepthPro via the /tmp/depthpro-venv interpreter (torch+CUDA wheel).
+
+    The runner script writes a uint16 PNG to `out_path` and a sidecar
+    `<out_path>.meta.json` with depth_min/depth_max in metres. We here only
+    invoke it with the right LD_LIBRARY_PATH so torch can resolve libstdc++
+    and the NVIDIA driver on NixOS, then forward its single-line JSON.
+    """
+    if not os.path.exists(DEPTHPRO_VENV_PY):
+        return {"status": "failed",
+                "error": "depthpro venv missing",
+                "hint": (f"python3 -m venv {os.path.dirname(os.path.dirname(DEPTHPRO_VENV_PY))} && "
+                         f"{DEPTHPRO_VENV_PY} -m pip install "
+                         f"'git+https://github.com/apple/ml-depth-pro.git'")}
+    if not os.path.exists("/home/tom/models/apple_DepthPro/depth_pro.pt"):
+        return {"status": "failed",
+                "error": "depth_pro.pt weights missing at /home/tom/models/apple_DepthPro/"}
+
+    env = os.environ.copy()
+    # Inject NixOS shared libs for the torch wheel. stdenv libstdc++ comes via
+    # `nix eval` once; cache via /tmp marker to avoid the repeated eval cost.
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    libpath = ":".join(p for p in [stdcpp_path, DEPTHPRO_NIX_LIBS,
+                                    env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+
+    t0 = time.time()
+    r = subprocess.run([DEPTHPRO_VENV_PY, DEPTHPRO_RUNNER, src_path, out_path],
+                       capture_output=True, text=True, env=env, timeout=600)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-400:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+# ---------- matte producer: BiRefNet (S014b — default since human review) -----
+
+def _run_mask_birefnet(src_path: str, out_path: str) -> dict:
+    """Run BiRefNet via the /tmp/birefnet-venv interpreter (torch + transformers).
+
+    Replaces CorridorKey as the default matte producer for stills (S014b).
+    Runner writes a single-channel grayscale PNG (mode 'L') — the alpha matte
+    alone, not an RGBA composite. Same LD_LIBRARY_PATH dance as the other
+    venv-isolated producers (depthpro/sf3d/yolopose/marigold) — reuse cached
+    libstdc++ + zlib markers.
+    """
+    if not os.path.exists(BIREFNET_VENV_PY):
+        return {"status": "failed",
+                "error": "birefnet venv missing",
+                "hint": (f"python3 -m venv {os.path.dirname(os.path.dirname(BIREFNET_VENV_PY))} && "
+                         f"{BIREFNET_VENV_PY} -m pip install torch torchvision "
+                         f"transformers pillow numpy einops timm kornia huggingface_hub")}
+    if not os.path.exists(os.path.join(BIREFNET_WEIGHTS, "model.safetensors")):
+        return {"status": "failed",
+                "error": f"BiRefNet weights missing at {BIREFNET_WEIGHTS}",
+                "hint": "snapshot_download(repo_id='ZhengPeng7/BiRefNet', local_dir=...)"}
+
+    env = os.environ.copy()
+    # Reuse the depthpro stdcpp + yolopose zlib markers (same nixpkgs paths).
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    zlib_marker = "/tmp/.yolopose_zlib_libpath"
+    zlib_path = ""
+    if os.path.exists(zlib_marker):
+        try:
+            zlib_path = open(zlib_marker).read().strip()
+        except Exception:
+            zlib_path = ""
+    if not zlib_path or not os.path.isdir(zlib_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#zlib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                zlib_path = r.stdout.strip() + "/lib"
+                try:
+                    open(zlib_marker, "w").write(zlib_path)
+                except Exception:
+                    pass
+        except Exception:
+            zlib_path = ""
+    libpath = ":".join(p for p in [stdcpp_path, zlib_path, DEPTHPRO_NIX_LIBS,
+                                    env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+
+    t0 = time.time()
+    r = subprocess.run([BIREFNET_VENV_PY, BIREFNET_RUNNER, src_path, out_path],
+                       capture_output=True, text=True, env=env, timeout=600)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-400:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+# ---------- pass producer dispatcher ------------------------------------------
+
+def produce_mask(producer: dict, source_cid: str, source_path: str) -> dict:
+    os.makedirs(FORGE_OUT, exist_ok=True)
+    short = producer["name"][:6]
+    out_path = os.path.join(FORGE_OUT, f"{source_cid}_mask_{short}.png")
+    if producer["name"] == "birefnet":
+        res = _run_mask_birefnet(source_path, out_path)
+        if res.get("status") == "ok":
+            res["out_path"] = out_path
+        return res
+    if producer["runtime"] == "onnxruntime":
+        try:
+            meta = _run_corridorkey(source_path, out_path, producer["path"])
+        except ModuleNotFoundError as e:
+            return {"status": "failed", "error": f"missing module: {e.name}",
+                    "hint": "run inside nix-shell -p python3Packages.onnxruntime python3Packages.numpy python3Packages.pillow"}
+        except Exception as e:
+            return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
+    else:
+        return {"status": "failed", "error": f"runtime {producer['runtime']} not wired in S014"}
+    return {"status": "ok", "out_path": out_path, **meta}
+
+
+# ---------- mesh producer: stable-fast-3d ------------------------------------
+
+def _compose_rgba_with_mask(source_path: str, mask_cid: str | None,
+                            out_path: str) -> str:
+    """Compose an RGBA PNG: source RGB + mask alpha (if available).
+
+    Mask resolved via assets/cas/<mask_cid>.png — the corridorkey output is a
+    full-resolution RGBA so we just lift its alpha channel. Falls back to fully
+    opaque alpha when no mask is provided (sf3d's rembg path will run instead).
+    """
+    from PIL import Image  # type: ignore
+    rgb = Image.open(source_path).convert("RGB")
+    if mask_cid:
+        mask_path = os.path.join(CAS, f"{mask_cid}.png")
+        if os.path.exists(mask_path):
+            mask_img = Image.open(mask_path)
+            if mask_img.mode == "RGBA":
+                alpha = mask_img.split()[3].resize(rgb.size, Image.BILINEAR)
+            else:
+                alpha = mask_img.convert("L").resize(rgb.size, Image.BILINEAR)
+            rgba = Image.merge("RGBA", (*rgb.split(), alpha))
+        else:
+            rgba = rgb.convert("RGBA")
+    else:
+        rgba = rgb.convert("RGBA")
+    rgba.save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def _run_mesh_sf3d(source_path: str, out_path: str,
+                   source_cid: str, halo: dict | None) -> dict:
+    """Run stable-fast-3d via the /tmp/sf3d-venv interpreter (torch + cu124).
+
+    Composes an RGBA input from source + halo mask cid (when present), invokes
+    the runner with the right LD_LIBRARY_PATH for libstdc++ + NVIDIA driver,
+    then returns the runner's single-line JSON.
+    """
+    if not os.path.exists(SF3D_VENV_PY):
+        return {"status": "failed", "error": "sf3d venv missing",
+                "hint": f"see {SF3D_RUNNER} header — needs /tmp/sf3d-venv + /tmp/sf3d-src"}
+    if not os.path.exists("/home/tom/models/stable-fast-3d/model.safetensors"):
+        return {"status": "failed",
+                "error": "sf3d weights missing at /home/tom/models/stable-fast-3d/"}
+
+    # 1) compose RGBA input from source + halo mask
+    mask_cid = None
+    if halo and isinstance(halo.get("passes"), dict):
+        m = halo["passes"].get("mask") or {}
+        if isinstance(m, dict):
+            mask_cid = m.get("cid")
+    rgba_in = os.path.join(FORGE_OUT, f"{source_cid}_mesh_input.png")
+    try:
+        _compose_rgba_with_mask(source_path, mask_cid, rgba_in)
+    except Exception as e:
+        return {"status": "failed", "error": f"rgba compose: {type(e).__name__}: {e}"}
+
+    # 2) build env: reuse the depthpro stdcpp cache (same libstdc++ on NixOS).
+    env = os.environ.copy()
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    libpath = ":".join(p for p in [stdcpp_path, DEPTHPRO_NIX_LIBS,
+                                    env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+
+    t0 = time.time()
+    r = subprocess.run([SF3D_VENV_PY, SF3D_RUNNER, rgba_in, out_path],
+                       capture_output=True, text=True, env=env, timeout=900)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-400:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+def _run_mesh_trellis(source_path: str, out_path: str,
+                      source_cid: str, halo: dict | None) -> dict:
+    """Run TencentARC Pixal3D (Trellis.2 backbone) via Pixal3D's pre-built venv.
+
+    S016b: hero-tier implicit-field mesh producer. Same RGBA-composite +
+    LD_LIBRARY_PATH dance as sf3d, but cd's into the Pixal3D repo root so its
+    relative imports (trellis2.*, o_voxel, assets, autotune cache) resolve.
+    """
+    if not os.path.exists(TRELLIS_VENV_PY):
+        return {"status": "failed", "error": "Pixal3D venv missing",
+                "hint": f"expected {TRELLIS_VENV_PY} — see {TRELLIS_PIXAL3D_ROOT}/README"}
+    if not os.path.exists(TRELLIS_RUNNER):
+        return {"status": "failed", "error": f"runner missing at {TRELLIS_RUNNER}"}
+    if not os.path.isdir(os.path.join(TRELLIS_WEIGHTS, "ckpts")):
+        return {"status": "failed",
+                "error": f"Pixal3D weights ckpts/ missing at {TRELLIS_WEIGHTS}"}
+
+    # 1) compose RGBA input (same path as sf3d so the halo mask carries through)
+    mask_cid = None
+    if halo and isinstance(halo.get("passes"), dict):
+        m = halo["passes"].get("mask") or {}
+        if isinstance(m, dict):
+            mask_cid = m.get("cid")
+    rgba_in = os.path.join(FORGE_OUT, f"{source_cid}_mesh_input.png")
+    try:
+        _compose_rgba_with_mask(source_path, mask_cid, rgba_in)
+    except Exception as e:
+        return {"status": "failed", "error": f"rgba compose: {type(e).__name__}: {e}"}
+
+    # 2) NixOS lib path — mirror Pixal3D's own `run` script (graphics-driver +
+    #    gcc libstdc++). Reuse the cached marker from depthpro/sf3d.
+    env = os.environ.copy()
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    libpath = ":".join(p for p in [
+        "/run/opengl-driver/lib", stdcpp_path,
+        env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # Force GPU 1 per governor policy (single visible device — runner sees cuda:0
+    # but the physical device is GPU 1, which is the diffusion-reserved card).
+    env.setdefault("CUDA_VISIBLE_DEVICES", "1")
+    env.setdefault("TRELLIS_DEVICE", "cuda:0")  # after CVD mask, GPU 1 → cuda:0
+    # SCRUB cross-venv contamination: the parent (decompose) runs under py3.13
+    # via nix-shell + may have PYTHONPATH set; Pixal3D's env is py3.12 with its
+    # own numpy/torch/etc. Letting py3.13 .so files leak in causes ImportError
+    # ("Importing the numpy C-extensions failed").
+    for k in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE",
+              "PIP_PREFIX", "PIP_USER"):
+        env.pop(k, None)
+    env["PYTHONNOUSERSITE"] = "1"
+
+    t0 = time.time()
+    r = subprocess.run([TRELLIS_VENV_PY, TRELLIS_RUNNER, rgba_in, out_path],
+                       capture_output=True, text=True, env=env, timeout=1200)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-600:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+def produce_mesh(producer: dict, source_cid: str, source_path: str,
+                 halo: dict | None) -> dict:
+    os.makedirs(FORGE_OUT, exist_ok=True)
+    short = producer["name"][:6]
+    out_path = os.path.join(FORGE_OUT, f"{source_cid}_mesh_{short}.glb")
+    if producer["name"] == "stable-fast-3d":
+        res = _run_mesh_sf3d(source_path, out_path, source_cid, halo)
+    elif producer["name"] == "trellis":
+        res = _run_mesh_trellis(source_path, out_path, source_cid, halo)
+    else:
+        return {"status": "failed",
+                "error": f"mesh producer {producer['name']} not wired"}
+    if res.get("status") == "ok":
+        res["out_path"] = out_path
+    return res
+
+
+def produce_depth(producer: dict, source_cid: str, source_path: str) -> dict:
+    os.makedirs(FORGE_OUT, exist_ok=True)
+    short = producer["name"][:6]
+    out_path = os.path.join(FORGE_OUT, f"{source_cid}_depth_{short}.png")
+    if producer["name"] != "depthpro":
+        return {"status": "failed",
+                "error": f"depth producer {producer['name']} not wired"}
+    res = _run_depth_depthpro(source_path, out_path)
+    if res.get("status") == "ok":
+        res["out_path"] = out_path
+    return res
+
+
+# ---------- pose producer: yolov8-pose ---------------------------------------
+
+def _run_pose_yolov8(src_path: str, out_png: str, out_json: str) -> dict:
+    """Run yolov8-pose via /tmp/yolopose-venv (ultralytics + torch).
+
+    Runner emits a skeleton-overlay PNG and a sidecar keypoints JSON (COCO17).
+    If no humans are detected the runner returns status=no_subject — that's a
+    valid pass (C018 explicitly accepts cid=null + status="no_subject").
+    """
+    if not os.path.exists(YOLOPOSE_VENV_PY):
+        return {"status": "failed",
+                "error": "yolopose venv missing",
+                "hint": f"python3 -m venv {os.path.dirname(os.path.dirname(YOLOPOSE_VENV_PY))} && "
+                        f"{YOLOPOSE_VENV_PY} -m pip install ultralytics opencv-python-headless"}
+    if not os.path.exists(YOLOPOSE_WEIGHTS):
+        return {"status": "failed",
+                "error": f"yolov8n-pose.pt weights missing at {YOLOPOSE_WEIGHTS}"}
+
+    # Same LD_LIBRARY_PATH dance as depthpro/sf3d — reuse the cached marker.
+    # yolopose ALSO needs libz (cv2 dep) so resolve nixpkgs#zlib once + cache.
+    env = os.environ.copy()
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    # zlib: cv2 needs libz.so.1 at import time. Cache the resolved path.
+    zlib_marker = "/tmp/.yolopose_zlib_libpath"
+    zlib_path = ""
+    if os.path.exists(zlib_marker):
+        try:
+            zlib_path = open(zlib_marker).read().strip()
+        except Exception:
+            zlib_path = ""
+    if not zlib_path or not os.path.isdir(zlib_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#zlib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                zlib_path = r.stdout.strip() + "/lib"
+                try:
+                    open(zlib_marker, "w").write(zlib_path)
+                except Exception:
+                    pass
+        except Exception:
+            zlib_path = ""
+    libpath = ":".join(p for p in [stdcpp_path, zlib_path, DEPTHPRO_NIX_LIBS,
+                                    env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+
+    t0 = time.time()
+    r = subprocess.run([YOLOPOSE_VENV_PY, YOLOPOSE_RUNNER, src_path, out_png, out_json],
+                       capture_output=True, text=True, env=env, timeout=300)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-400:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+def produce_pose(producer: dict, source_cid: str, source_path: str) -> dict:
+    os.makedirs(FORGE_OUT, exist_ok=True)
+    short = producer["name"][:6]
+    # IMPORTANT: filename token must contain "_pose_" so bin/assets PASS_TOKENS
+    # routes both PNG + JSON under by-pass/pose/.
+    out_png = os.path.join(FORGE_OUT, f"{source_cid}_pose_{short}.png")
+    out_json = os.path.join(FORGE_OUT, f"{source_cid}_pose_{short}.json")
+    if producer["name"] not in ("yolov8-pose", "sapiens-1b"):
+        return {"status": "failed",
+                "error": f"pose producer {producer['name']} not wired"}
+    res = _run_pose_yolov8(source_path, out_png, out_json)
+    if res.get("status") == "ok":
+        res["out_path"] = out_png
+        res["json_path"] = out_json
+    return res
+
+
+# ---------- normal producer: prs-eth Marigold-Normals -------------------------
+
+def _run_normal_marigold(src_path: str, out_path: str) -> dict:
+    """Run Marigold-Normals via the /tmp/marigold-venv interpreter (torch+diffusers).
+
+    Runner writes an RGB-uint8 PNG (XYZ camera-space normals) + sidecar meta.
+    Same LD_LIBRARY_PATH dance as depthpro/sf3d/yolopose — reuse the cached marker.
+    """
+    if not os.path.exists(MARIGOLD_VENV_PY):
+        return {"status": "failed",
+                "error": "marigold venv missing",
+                "hint": f"python3 -m venv {os.path.dirname(os.path.dirname(MARIGOLD_VENV_PY))} && "
+                        f"{MARIGOLD_VENV_PY} -m pip install diffusers transformers accelerate "
+                        f"torch torchvision pillow numpy"}
+    if not os.path.exists(os.path.join(MARIGOLD_WEIGHTS, "model_index.json")):
+        return {"status": "failed",
+                "error": f"Marigold weights missing at {MARIGOLD_WEIGHTS}"}
+
+    env = os.environ.copy()
+    stdcpp_marker = "/tmp/.depthpro_stdcpp_libpath"
+    stdcpp_path = ""
+    if os.path.exists(stdcpp_marker):
+        try:
+            stdcpp_path = open(stdcpp_marker).read().strip()
+        except Exception:
+            stdcpp_path = ""
+    if not stdcpp_path or not os.path.isdir(stdcpp_path):
+        try:
+            r = subprocess.run(["nix", "eval", "--raw", "nixpkgs#stdenv.cc.cc.lib"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                stdcpp_path = r.stdout.strip() + "/lib"
+                try:
+                    open(stdcpp_marker, "w").write(stdcpp_path)
+                except Exception:
+                    pass
+        except Exception:
+            stdcpp_path = ""
+    libpath = ":".join(p for p in [stdcpp_path, DEPTHPRO_NIX_LIBS,
+                                    env.get("LD_LIBRARY_PATH", "")] if p)
+    env["LD_LIBRARY_PATH"] = libpath
+
+    t0 = time.time()
+    r = subprocess.run([MARIGOLD_VENV_PY, MARIGOLD_RUNNER, src_path, out_path],
+                       capture_output=True, text=True, env=env, timeout=600)
+    wall_sec = round(time.time() - t0, 3)
+    out = (r.stdout or "").strip().splitlines()
+    parsed = None
+    for line in reversed(out):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        return {"status": "failed",
+                "error": f"runner produced no JSON (rc={r.returncode})",
+                "stderr": (r.stderr or "")[-400:]}
+    parsed.setdefault("wall_sec", wall_sec)
+    return parsed
+
+
+def produce_normal(producer: dict, source_cid: str, source_path: str) -> dict:
+    os.makedirs(FORGE_OUT, exist_ok=True)
+    short = producer["name"][:6]
+    # IMPORTANT: filename token must contain "_normal_" so bin/assets PASS_TOKENS
+    # auto-routes it under by-pass/normal/.
+    out_path = os.path.join(FORGE_OUT, f"{source_cid}_normal_{short}.png")
+    if producer["name"] != "marigold-normals":
+        return {"status": "failed",
+                "error": f"normal producer {producer['name']} not wired"}
+    res = _run_normal_marigold(source_path, out_path)
+    if res.get("status") == "ok":
+        res["out_path"] = out_path
+    return res
+
+
+def produce_stub(pass_name: str) -> dict:
+    return {"status": "stub", "note": f"# stub — {pass_name} will wire in S016"}
+
+
+# ---------- main --------------------------------------------------------------
+
+def rescan_and_lookup(out_path: str) -> tuple[str | None, str | None]:
+    """Run `bin/assets scan` on the decompose_out dir, then look up the new cid.
+    Returns (cid, filed_symlink_path_under_by_pass) or (None, None)."""
+    subprocess.run([sys.executable, ASSETS_BIN, "scan", FORGE_OUT],
+                   check=False, capture_output=True)
+    m = load_manifest()
+    for cid, a in m.get("assets", {}).items():
+        if out_path in a.get("paths", []):
+            ef = "." + a["ext"]
+            link = os.path.join(ATLAS, "assets", "by-pass", a.get("pass", "composite"),
+                                f"{a['role']}.{cid[:8]}{ef}")
+            return cid, link if os.path.exists(link) else None
+    return None, None
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="decompose",
+        description="Fan a source image out across passes; emit a halo manifest.")
+    ap.add_argument("source", help="image path OR 16-hex cid in assets/cas/")
+    ap.add_argument("--passes", default=",".join(DEFAULT_PASSES),
+                    help=f"comma-list (default: {','.join(DEFAULT_PASSES)}; all: {','.join(ALL_PASSES)})")
+    ap.add_argument("--quality", default="default",
+                    choices=["fast", "default", "hero"])
+    ap.add_argument("--bundle", default=None, help="also write halo.json into bundles/<name>/")
+    ap.add_argument("--vram", type=float, default=20.0,
+                    help="available VRAM budget in GB (default: 20)")
+    args = ap.parse_args(argv)
+
+    # Local import: router lives in MySpace++ studio; keep path flexible.
+    sys.path.insert(0, "/data/Projects/MySpace++/studio")
+    from passes import router  # noqa: E402
+
+    source_cid, source_path = resolve_input(args.source)
+    requested = [p.strip() for p in args.passes.split(",") if p.strip()]
+
+    # Detect which producer runtimes can actually load in this interpreter.
+    runtimes_available: list[str] = []
+    try:
+        import onnxruntime  # noqa: F401
+        runtimes_available.append("onnxruntime")
+    except Exception:
+        pass
+    try:
+        import transformers  # noqa: F401
+        runtimes_available.append("hf_transformers")
+    except Exception:
+        pass
+    try:
+        import torch  # noqa: F401
+        runtimes_available.append("torch")
+        try:
+            import diffusers  # noqa: F401
+            runtimes_available.append("diffusers")
+        except Exception:
+            pass
+    except Exception:
+        pass
+    # S015: depthpro lives in its own venv; the parent never imports torch.
+    # Probe by checking the runner files exist + the venv python is usable.
+    if (os.path.exists(DEPTHPRO_VENV_PY) and os.path.exists(DEPTHPRO_RUNNER)
+            and os.path.exists("/home/tom/models/apple_DepthPro/depth_pro.pt")):
+        if "torch" not in runtimes_available:
+            runtimes_available.append("torch")
+    # S016: sf3d also lives in its own venv — same attestation pattern.
+    if (os.path.exists(SF3D_VENV_PY) and os.path.exists(SF3D_RUNNER)
+            and os.path.exists("/home/tom/models/stable-fast-3d/model.safetensors")):
+        if "torch" not in runtimes_available:
+            runtimes_available.append("torch")
+    # S016b: Pixal3D (TRELLIS hero tier) — same attestation pattern. Adds
+    # torch so router.PASS_PRODUCERS["mesh"][trellis] passes the runtime filter
+    # when --quality hero is requested.
+    if (os.path.exists(TRELLIS_VENV_PY) and os.path.exists(TRELLIS_RUNNER)
+            and os.path.isdir(os.path.join(TRELLIS_WEIGHTS, "ckpts"))):
+        if "torch" not in runtimes_available:
+            runtimes_available.append("torch")
+    # S018: yolov8-pose lives in its own venv — same attestation pattern.
+    if (os.path.exists(YOLOPOSE_VENV_PY) and os.path.exists(YOLOPOSE_RUNNER)
+            and os.path.exists(YOLOPOSE_WEIGHTS)):
+        if "torch" not in runtimes_available:
+            runtimes_available.append("torch")
+        if "ultralytics" not in runtimes_available:
+            runtimes_available.append("ultralytics")
+    # S017: Marigold-Normals lives in its own venv — same attestation pattern.
+    if (os.path.exists(MARIGOLD_VENV_PY) and os.path.exists(MARIGOLD_RUNNER)
+            and os.path.exists(os.path.join(MARIGOLD_WEIGHTS, "model_index.json"))):
+        if "torch" not in runtimes_available:
+            runtimes_available.append("torch")
+        if "diffusers" not in runtimes_available:
+            runtimes_available.append("diffusers")
+    # S014b: BiRefNet lives in /tmp/birefnet-venv — same attestation pattern.
+    # Adds the "hf_transformers" runtime so router.PASS_PRODUCERS["mask"][birefnet]
+    # passes the runtimes_available filter when invoked from a bare interpreter.
+    if (os.path.exists(BIREFNET_VENV_PY) and os.path.exists(BIREFNET_RUNNER)
+            and os.path.exists(os.path.join(BIREFNET_WEIGHTS, "model.safetensors"))):
+        if "hf_transformers" not in runtimes_available:
+            runtimes_available.append("hf_transformers")
+
+    halo = {
+        "_schema": "halo_v0",
+        "source_cid": source_cid,
+        "source_path": source_path,
+        "created_at": now(),
+        "quality": args.quality,
+        "passes": {p: None for p in ALL_PASSES},
+    }
+
+    # S016: mesh wants to see prior-run mask/depth so it can compose RGBA
+    # from a halo that already exists on disk. Load it once here.
+    prior_halo_path = os.path.join(HALOS, f"{source_cid}.json")
+    prior_halo = None
+    if os.path.exists(prior_halo_path):
+        try:
+            prior_halo = json.load(open(prior_halo_path))
+        except Exception:
+            prior_halo = None
+
+    for pass_name in requested:
+        producer = router.route(pass_name, quality=args.quality,
+                                available_vram_gb=args.vram,
+                                runtimes_available=runtimes_available or None)
+        if not producer:
+            halo["passes"][pass_name] = {"status": "no_producer"}
+            continue
+
+        if pass_name == "mask":
+            result = produce_mask(producer, source_cid, source_path)
+        elif pass_name == "depth":
+            result = produce_depth(producer, source_cid, source_path)
+        elif pass_name == "mesh":
+            result = produce_mesh(producer, source_cid, source_path, prior_halo)
+        elif pass_name == "pose":
+            result = produce_pose(producer, source_cid, source_path)
+        elif pass_name == "normal":
+            result = produce_normal(producer, source_cid, source_path)
+        else:
+            result = produce_stub(pass_name)
+
+        if result.get("status") == "ok":
+            cid, link = rescan_and_lookup(result["out_path"])
+            entry = {
+                "cid": cid,
+                "producer": producer["name"],
+                "gpu_sec": result.get("gpu_sec"),
+                "size": result.get("size"),
+                "out_path": result["out_path"],
+                "by_pass_link": link,
+            }
+            # S015: surface depth-specific metadata when present
+            for k in ("depth_min", "depth_max", "focallength_px", "device", "cuda"):
+                if k in result:
+                    entry[k] = result[k]
+            # S016: surface mesh-specific metadata (vertices/faces)
+            for k in ("vertices", "faces"):
+                if k in result:
+                    entry[k] = result[k]
+            # S018: surface pose-specific metadata (num_persons, sidecar json)
+            if pass_name == "pose":
+                for k in ("num_persons", "device", "cuda"):
+                    if k in result:
+                        entry[k] = result[k]
+                # Also file the sidecar json under by-pass/pose/.
+                if result.get("json_path") and os.path.exists(result["json_path"]):
+                    json_cid, json_link = rescan_and_lookup(result["json_path"])
+                    entry["json_cid"] = json_cid
+                    entry["json_path"] = result["json_path"]
+                    entry["json_by_pass_link"] = json_link
+            halo["passes"][pass_name] = entry
+        elif result.get("status") == "no_subject":
+            # S018: yolov8-pose ran cleanly but found no humans. Valid pass —
+            # checkpoint C018 explicitly accepts cid=null + status=no_subject.
+            halo["passes"][pass_name] = {
+                "producer": producer["name"],
+                "status": "no_subject",
+                "gpu_sec": result.get("gpu_sec"),
+                "cid": None,
+                "device": result.get("device"),
+                "cuda": result.get("cuda"),
+                "reason": result.get("reason"),
+            }
+        elif result.get("status") == "stub":
+            halo["passes"][pass_name] = {"producer": producer["name"],
+                                         "stub": result["note"]}
+        else:
+            halo["passes"][pass_name] = {"producer": producer["name"],
+                                         "status": "failed",
+                                         "error": result.get("error"),
+                                         "hint": result.get("hint")}
+
+    os.makedirs(HALOS, exist_ok=True)
+    halo_path = os.path.join(HALOS, f"{source_cid}.json")
+    # S015b: merge with any prior halo so single-pass runs don't clobber siblings.
+    if os.path.exists(halo_path):
+        try:
+            existing = json.load(open(halo_path))
+        except Exception:
+            existing = None
+        if isinstance(existing, dict):
+            merged_passes = dict(existing.get("passes") or {})
+            for p in ALL_PASSES:
+                new_v = halo["passes"].get(p)
+                if new_v is not None:
+                    merged_passes[p] = new_v
+                elif p not in merged_passes:
+                    merged_passes[p] = None
+            halo["passes"] = merged_passes
+            for k in ("_schema", "source_cid", "source_path", "created_at"):
+                if existing.get(k) is not None:
+                    halo[k] = existing[k]
+            halo["last_updated"] = now()
+    with open(halo_path, "w") as f:
+        json.dump(halo, f, indent=2)
+
+    if args.bundle:
+        bundle_dir = os.path.join(BUNDLES, args.bundle)
+        os.makedirs(bundle_dir, exist_ok=True)
+        with open(os.path.join(bundle_dir, "halo.json"), "w") as f:
+            json.dump(halo, f, indent=2)
+
+    print(json.dumps(halo, indent=2))
+    print(f"# halo manifest → {halo_path}", file=sys.stderr)
+    # S015/S016/S017: success = every requested wired pass has a cid
+    # (mask/depth/mesh/normal). S018: pose also accepts status=no_subject
+    # (cid=null) as a valid pass.
+    for p in requested:
+        entry = halo["passes"].get(p) or {}
+        if p in ("mask", "depth", "mesh", "normal") and not entry.get("cid"):
+            return 1
+        if p == "pose":
+            if not (entry.get("cid") or entry.get("status") == "no_subject"):
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

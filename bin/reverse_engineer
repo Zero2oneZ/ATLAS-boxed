@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""reverse_engineer — S030 — 3D model → labeled cascade-spawnable scene.
+
+The reverse of the forward chain. Takes any GLB (or other 3D format Blender
+can import), renders 6 orthographic views matching Zero123_ANGLES, bootstraps
+a minimal scene_merged_v0 wrapping the asset as a single entity, then
+invokes the existing forward tools to fill the label graph:
+
+    hull_to_ao  +  hull_to_normal  +  hull_to_depth  +  hull_textures
+                                  +  style_classifier
+                                  +  cellbehavior   +  narrative_pass
+
+The result is a fully-labeled scene ready to spawn into the cascade. Anyone
+can drag a 3D asset in and get back a cell with behaviors + style + paragraph
++ surface_layers + texture atlases + interactivity_hooks.
+
+USAGE:
+  bin/reverse_engineer --glb path/to/model.glb --name dragon_v3
+  bin/reverse_engineer --glb path/to/x.glb --name x --class creature_large
+  bin/reverse_engineer --glb path/to/x.glb --name x --skip-style --skip-narrative
+  bin/reverse_engineer --glb path/to/x.glb --name x --quiet
+"""
+import argparse, datetime, hashlib, json, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"
+SCENES = ATLAS / "scenes"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+BLENDER_BIN = Path("/data/Projects/MySpace++/studio/bin/blender")
+
+# Same camera angle table as scene_to_orbit / hull_to_mesh — frozen by Phase 7.
+Z123_ANGLES = {
+    "front":  (0,    0),
+    "right":  (0,   90),
+    "back":   (0,  180),
+    "left":   (0,  -90),
+    "top":    (90,   0),
+    "bottom": (-90,  0),
+}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _label(value, by, substep, **extra):
+    return {"value": value, "by": by, "step_id": "S030", "substep": substep,
+            "at": _now(), **extra}
+
+# ── Blender script that renders 6 orthographic views ────────────────────
+BLENDER_RENDER_SCRIPT = '''
+import bpy, math, os, sys
+from mathutils import Vector
+
+INPUT_GLB    = {input_glb!r}
+OUTPUT_DIR   = {output_dir!r}
+NEW_CID      = {new_cid!r}
+SIZE         = {size}
+VIEWS        = {views_json}   # [[name, elev, azim], ...]
+
+def log(stage, **kw):
+    import json
+    print(f"S030-{{stage}}: " + json.dumps(kw, default=str))
+
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+
+# import GLB
+before = set(o.name for o in bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=INPUT_GLB)
+new_objs = [o for o in bpy.data.objects if o.name not in before]
+if not new_objs:
+    log("import", status="failed"); sys.exit(1)
+
+# compute bbox of imported geometry
+all_verts = []
+for o in new_objs:
+    if o.type == 'MESH':
+        all_verts += [o.matrix_world @ v.co for v in o.data.vertices]
+if not all_verts:
+    log("import", status="no_mesh"); sys.exit(1)
+bbmin = Vector((min(v.x for v in all_verts), min(v.y for v in all_verts), min(v.z for v in all_verts)))
+bbmax = Vector((max(v.x for v in all_verts), max(v.y for v in all_verts), max(v.z for v in all_verts)))
+center = (bbmin + bbmax) / 2
+size = bbmax - bbmin
+radius = max(size.x, size.y, size.z) / 2
+
+log("import", n_objects=len(new_objs), bbox_radius=round(radius, 3),
+    center=[round(center.x, 3), round(center.y, 3), round(center.z, 3)])
+
+# centre & normalize: translate to origin, scale to unit world
+import bpy as _bpy
+for o in new_objs:
+    if o.type == 'MESH':
+        o.location -= center
+        sf = 1.0 / max(radius, 1e-3)
+        o.scale = (sf, sf, sf)
+
+# 3-point lighting + neutral grey backdrop (matches Blender proxy preview convention)
+bpy.ops.object.light_add(type='SUN', location=(3, -3, 5))
+bpy.context.active_object.data.energy = 4
+bpy.ops.object.light_add(type='AREA', location=(-3, -3, 3))
+bpy.context.active_object.data.energy = 80
+bpy.ops.object.light_add(type='AREA', location=(0, 3, 4))
+bpy.context.active_object.data.energy = 120
+
+# world bg neutral
+world = bpy.context.scene.world
+if world and world.use_nodes:
+    bg = world.node_tree.nodes.get('Background')
+    if bg: bg.inputs[0].default_value = (0.18, 0.18, 0.18, 1)
+
+# Render each view
+bpy.context.scene.render.image_settings.file_format = 'PNG'
+bpy.context.scene.render.resolution_x = SIZE
+bpy.context.scene.render.resolution_y = SIZE
+
+CAM_DIST = 3.0
+for name, elev, azim in VIEWS:
+    e, a = math.radians(elev), math.radians(azim)
+    cd = (math.cos(e) * math.sin(a), math.sin(e), math.cos(e) * math.cos(a))
+    cam_pos = (cd[0] * CAM_DIST, cd[1] * CAM_DIST, cd[2] * CAM_DIST)
+    # Frame convention: Blender Y-up vs MetaXR Z-up — apply same swap as spine_to_blender
+    bx, by, bz = cam_pos[0], -cam_pos[2], cam_pos[1]
+    # add camera + track_to constraint
+    bpy.ops.object.camera_add(location=(bx, by, bz))
+    cam = bpy.context.active_object
+    cam.data.type = 'ORTHO'
+    cam.data.ortho_scale = 2.4  # slightly more than unit cube extent
+    bpy.ops.object.empty_add(location=(0, 0, 0))
+    target = bpy.context.active_object
+    c = cam.constraints.new('TRACK_TO'); c.target = target
+    c.track_axis = 'TRACK_NEGATIVE_Z'; c.up_axis = 'UP_Y'
+    bpy.context.scene.camera = cam
+    out_png = os.path.join(OUTPUT_DIR, f"{{NEW_CID}}_orbit_{{name}}.png")
+    bpy.context.scene.render.filepath = out_png
+    bpy.ops.render.render(write_still=True)
+    log("view", view=name, elev=elev, azim=azim, png=out_png)
+    # cleanup camera + target so next view starts clean
+    bpy.data.objects.remove(cam, do_unlink=True)
+    bpy.data.objects.remove(target, do_unlink=True)
+
+print("S030_RENDER_DONE")
+'''
+
+def render_orbital(glb_path, new_cid, size=256, quiet=False):
+    """Run Blender headless to render 6 orthographic views of the GLB."""
+    PREVIEWS.mkdir(exist_ok=True)
+    views_json = json.dumps([[name, elev, azim] for name, (elev, azim) in Z123_ANGLES.items()])
+    script_path = Path(f"/tmp/reverse_engineer_{new_cid}.py")
+    script_path.write_text(BLENDER_RENDER_SCRIPT.format(
+        input_glb=str(glb_path), output_dir=str(PREVIEWS),
+        new_cid=new_cid, size=size, views_json=views_json,
+    ))
+    t0 = time.time()
+    r = subprocess.run([str(BLENDER_BIN), "-b", "-P", str(script_path)],
+                       capture_output=True, text=True, timeout=240)
+    dt = time.time() - t0
+    logs = []
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        if line.startswith("S030-"):
+            try:
+                stage, payload = line.split(":", 1)
+                logs.append({"stage": stage.replace("S030-", "").strip(),
+                             "data": json.loads(payload.strip())})
+            except Exception: continue
+    success = "S030_RENDER_DONE" in r.stdout
+    if not quiet:
+        for L in logs:
+            print(f"    Blender · {L['stage']:8s} {json.dumps(L['data'])[:90]}")
+    if not success:
+        print("\n  ✗ Blender stderr tail:")
+        for line in r.stderr.splitlines()[-15:]:
+            print(f"    {line}")
+        return False, dt
+    return True, dt
+
+def bootstrap_scene(new_cid, name, entity_class, glb_path, user_prompt):
+    """Write a minimal scene_merged_v0 stub so the forward tools can label it."""
+    scene = {
+        "_schema": "scene_merged_v0",
+        "cid": new_cid,
+        "user_prompt": user_prompt,
+        "source": "reverse_engineer",
+        "spawned_from_glb": str(glb_path),
+        "entities": [
+            {
+                "name": name,
+                "class": entity_class,
+                "adjectives": [],
+                "pose": None,
+                "rig": None,
+                "depth_band": "midground",
+                "facing": "camera",
+                "world_pos": [0, 0, 0],
+                "size_m": [1.0, 1.0, 1.0],
+                "screen_bbox_pct": [25, 25, 75, 75],
+                "camera_depth": 1.0,
+                "labels": {
+                    "source_glb": _label(str(glb_path), "reverse_engineer",
+                                          "S030a-bootstrap"),
+                }
+            }
+        ],
+        "camera": {"position": [0, 1.5, 3], "look_at": [0, 0, 0], "fov_deg": 50},
+        "light_rig": {"description": "3-point rig (neutral)"},
+        "encoded_prompt": user_prompt,
+        "_meta": {"merger": "reverse_engineer", "step": "S030",
+                  "produced_at": _now(), "llm_calls": 0},
+    }
+    SCENES.mkdir(exist_ok=True)
+    (SCENES / f"{new_cid}.json").write_text(json.dumps(scene, indent=2))
+    return scene
+
+def run_tool(name, *args, quiet=False):
+    """Subprocess one of the existing forward-chain tools.
+    Note: not all tools accept --quiet (style_classifier doesn't), so we
+    don't auto-pass it. The orchestrator's own quiet just suppresses our
+    per-step prints; subprocess stdout is buffered anyway."""
+    cmd = [str(ATLAS / "bin" / name), *args]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    dt = time.time() - t0
+    return r.returncode == 0, dt, (r.stdout + r.stderr)
+
+def stamp_new_labels(scene_path, label_keys_before, substep):
+    """After a forward tool runs, find labels it added and stamp them with
+    step_id=S030 + substep so Phase 8 reverse-traceability works even
+    through tools that predate naming_conventions_v0."""
+    scene = json.loads(scene_path.read_text())
+    for entity in (scene.get("entities") or []):
+        before = label_keys_before.get(entity.get("name"), set())
+        cur = set((entity.get("labels") or {}).keys())
+        added = cur - before
+        for k in added:
+            v = entity["labels"][k]
+            if isinstance(v, dict):
+                v.setdefault("step_id", "S030")
+                v.setdefault("substep", substep)
+    scene_path.write_text(json.dumps(scene, indent=2))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--glb", required=True, help="path to source 3D model")
+    ap.add_argument("--name", required=True, help="entity name in the new scene")
+    ap.add_argument("--class", dest="entity_class", default="_default",
+                    help="noun class (humanoid, creature_large, ...) — used by cellbehavior")
+    ap.add_argument("--prompt", default="",
+                    help="optional user prompt; defaults to 'reverse-engineered: <name>'")
+    ap.add_argument("--size", type=int, default=256, help="orbital render size")
+    ap.add_argument("--skip-style", action="store_true")
+    ap.add_argument("--skip-narrative", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    glb_path = Path(args.glb).resolve()
+    if not glb_path.exists(): sys.exit(f"GLB not found: {glb_path}")
+
+    # generate content-addressed cid from glb path + name (deterministic per asset+entity)
+    seed = f"{glb_path}:{args.name}"
+    new_cid = hashlib.sha256(seed.encode()).hexdigest()[:16]
+    user_prompt = args.prompt or f"reverse-engineered: {args.name}"
+
+    if not args.quiet:
+        print(f"  ▶ S030 reverse_engineer")
+        print(f"    glb       : {glb_path}")
+        print(f"    name      : {args.name}")
+        print(f"    class     : {args.entity_class}")
+        print(f"    new cid   : {new_cid}")
+        print(f"    prompt    : {user_prompt!r}")
+        print(f"\n  S030a bootstrap scene + 6-view orbital render...")
+
+    bootstrap_scene(new_cid, args.name, args.entity_class, glb_path, user_prompt)
+    ok, dt_render = render_orbital(glb_path, new_cid, args.size, args.quiet)
+    if not ok: sys.exit(1)
+
+    # The forward tools (hull_to_*, style_classifier, narrative_pass, cellbehavior)
+    # read previews/<cid>_orbit_*.png and the scene JSON we just wrote.
+    steps = [
+        ("S030b hull_to_ao",     ["hull_to_ao",      "--scene", new_cid]),
+        ("S030c hull_to_normal", ["hull_to_normal",  "--scene", new_cid]),
+        ("S030d hull_to_depth",  ["hull_to_depth",   "--scene", new_cid]),
+        ("S030e hull_textures",  ["hull_textures",   "--scene", new_cid]),
+    ]
+    if not args.skip_style:
+        steps.append(("S030f style_classifier", ["style_classifier", "--scene", new_cid]))
+    if not args.skip_narrative:
+        # cellbehavior + narrative_pass both want a scene + entity present
+        steps.append(("S030g narrative_pass",   ["narrative_pass",   "--scene", new_cid]))
+
+    if not args.quiet: print(f"\n  S030b-g invoking forward chain on the new scene...")
+    scene_path = SCENES / f"{new_cid}.json"
+    totals = {}
+    for label, cmd in steps:
+        # snapshot label keys per entity BEFORE the tool runs
+        pre = json.loads(scene_path.read_text())
+        before = {e.get("name"): set((e.get("labels") or {}).keys())
+                  for e in (pre.get("entities") or [])}
+        ok, dt, out = run_tool(cmd[0], *cmd[1:], quiet=args.quiet)
+        totals[label] = round(dt, 2)
+        marker = "✓" if ok else "✗"
+        if not args.quiet:
+            print(f"    {marker} {label:30s}  {dt:.1f}s")
+        if ok:
+            substep = label.split(" ", 1)[0]   # e.g. "S030b"
+            stamp_new_labels(scene_path, before, substep)
+        else:
+            print(f"\n  tool {cmd[0]} failed; output tail:")
+            for line in out.splitlines()[-10:]: print(f"    {line}")
+
+    # also call hull_to_mesh on the orbital alphas → produces the labels.mesh_glb
+    # for the source geometry's silhouette envelope. Different from the source
+    # GLB but useful for visual hull consistency checks.
+    pre = json.loads(scene_path.read_text())
+    before = {e.get("name"): set((e.get("labels") or {}).keys())
+              for e in (pre.get("entities") or [])}
+    ok, dt, _ = run_tool("hull_to_mesh", "--scene", new_cid, quiet=args.quiet)
+    totals["S030h hull_to_mesh"] = round(dt, 2)
+    if ok:
+        stamp_new_labels(scene_path, before, "S030h")
+    if not args.quiet:
+        print(f"    {'✓' if ok else '✗'} S030h hull_to_mesh                {dt:.1f}s")
+
+    _log("reverse_engineer_run", scene_cid=new_cid, step_id="S030",
+         entity=args.name, source_glb=str(glb_path),
+         render_s=round(dt_render, 2), tool_timings=totals)
+
+    if not args.quiet:
+        print(f"\n  ✓ reverse-engineered '{args.name}' into scene {new_cid}")
+        print(f"    spawn it into the cascade with:")
+        print(f"      bin/spawn_block <after collapse> — or directly use the scene cid")
+        print(f"    inspect labels with:")
+        print(f"      jq '.entities[0].labels' /data/Projects/ATLAS/scenes/{new_cid}.json")
+
+if __name__ == "__main__":
+    main()

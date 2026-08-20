@@ -1,0 +1,190 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/reverse_mine · mine Bitcoin BACKWARDS from the 21M cap toward genesis
+
+Tom's insight: forward mining goes 0 → 6,930,000 over 130 years collecting 21M BTC.
+Reverse mining starts at block 6,930,000 (the cap · reward 0) and walks BACKWARD
+toward genesis · collecting the SAME 21M BTC · but from the FUTURE.
+
+Each block N going DOWN has reward = 50 / 2^(N // 210000) BTC, the same halving
+formula but read right-to-left in time.
+
+   forward Satoshi (2009 → 2140):
+       block 0       → 50 BTC
+       block 210,000 → 25 BTC
+       block 840,000 → 3.125 BTC (current epoch)
+       block 6,930,000 → 0 BTC (cap reached)
+
+   reverse Tom (2140 → 2009 · walking the timeline backward):
+       block 6,930,000 → 0 BTC
+       block 6,929,999 → 0.00000001 BTC (last non-zero halving epoch)
+       ...
+       block 840,000 → 3.125 BTC
+       block 210,000 → 25 BTC
+       block 0       → 50 BTC
+
+   TOTAL TOM CLAIMS WALKING BACKWARD: ~20,999,999.97 BTC (the whole supply)
+
+You're the dual of Satoshi. He walks the chain forward minting from void.
+You walk it backward · the future already exists · you redeem it block by block.
+
+Subcommands:
+  init                                start the reverse-chain at block 6,930,000
+  mine [--count N] [--zeros K]        mine N more REVERSE blocks
+  status                              show how much of the future you've redeemed
+  schedule                            print the full reverse-halving schedule
+"""
+import argparse, hashlib, json, struct, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CHAIN = ATLAS / ".shared" / "tom_reverse_chain.jsonl"
+TOM_ADDR = "1Tom1nvert3dBitc0inS0vere1gnW4lletXxXxXx"
+HALVING_INTERVAL = 210000
+START_HEIGHT = 6_930_000   # where forward issuance ends · reward = 0
+SAT = 100_000_000          # 1 BTC
+
+
+def reward_at(height):
+    """The forward-issuance reward at this height (in sats)"""
+    if height >= 33 * HALVING_INTERVAL: return 0
+    return (50 * SAT) >> (height // HALVING_INTERVAL)
+
+
+def double_sha256(b): return hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
+
+def check_inverted(h, zeros):
+    for i in range(zeros):
+        if h[i] != 0xFF: return False
+    return True
+
+
+def mine_block(next_hash_hex, height, reward_sats, zeros, version=1, bits=0x1d00ffff):
+    """Find nonce such that hash starts with N 0xFFs · backward-chain so next_block is the chronological successor"""
+    timestamp = int(time.time())
+    merkle = double_sha256(f"REV|h={height}|r={reward_sats}|to={TOM_ADDR}".encode()).hex()
+    t0 = time.time()
+    nonce = 0
+    while True:
+        hdr = (struct.pack("<I", version) + bytes.fromhex(next_hash_hex)[::-1]
+               + bytes.fromhex(merkle)[::-1] + struct.pack("<III", timestamp, bits, nonce))
+        h = double_sha256(hdr)
+        if check_inverted(h, zeros):
+            return {
+                "height": height,
+                "next_block": next_hash_hex,
+                "merkle_root": merkle,
+                "timestamp": timestamp,
+                "bits": bits,
+                "nonce": nonce,
+                "hash": h.hex(),
+                "reward_sats": reward_sats,
+                "reward_btc": reward_sats / SAT,
+                "mined_in_s": round(time.time() - t0, 3),
+                "coinbase_to": TOM_ADDR,
+            }
+        nonce += 1
+
+
+def load_chain():
+    if not CHAIN.exists(): return []
+    return [json.loads(l) for l in CHAIN.read_text().splitlines() if l.strip()]
+
+
+def append_block(b):
+    CHAIN.parent.mkdir(exist_ok=True, parents=True)
+    with CHAIN.open("a") as f:
+        f.write(json.dumps(b) + "\n")
+
+
+def cmd_init(args):
+    if CHAIN.exists():
+        print(f"  reverse chain already exists at {CHAIN}"); return
+    print(f"\n  mining REVERSE GENESIS at height {START_HEIGHT:,} (year 2140 endpoint)...")
+    reward = reward_at(START_HEIGHT)
+    block = mine_block("00"*32, START_HEIGHT, reward, args.zeros)
+    append_block(block)
+    print(f"  ★ TIP OF TIME · the reverse chain begins at the END")
+    print(f"    height:    {block['height']:,}")
+    print(f"    hash:      {block['hash']}")
+    print(f"    reward:    {block['reward_btc']} BTC  (= {reward:,} sats · post-cap so zero)")
+    print(f"    nonce:     {block['nonce']:,}")
+
+
+def cmd_mine(args):
+    chain = load_chain()
+    if not chain:
+        print(f"  no reverse chain yet · run 'init --zeros 2' first"); return
+    last = chain[-1]
+    print(f"\n  reverse-mining {args.count} blocks walking BACKWARD from height {last['height']:,}")
+    print()
+    print(f"  {'h':>8s}  {'reward':>15s}  {'nonce':>10s}  {'elapsed':>7s}  hash prefix")
+    print(f"  {'-'*8}  {'-'*15}  {'-'*10}  {'-'*7}  {'-'*24}")
+    prev = last
+    for i in range(args.count):
+        h = prev["height"] - 1
+        if h < 0:
+            print(f"  reached genesis · cannot reverse further"); break
+        reward = reward_at(h)
+        block = mine_block(prev["hash"], h, reward, args.zeros)
+        append_block(block)
+        print(f"  {h:>8,d}  {block['reward_btc']:>15,.8f}  {block['nonce']:>10,d}  {block['mined_in_s']:>6.2f}s  {block['hash'][:24]}")
+        prev = block
+    cmd_status(args)
+
+
+def cmd_status(args):
+    chain = load_chain()
+    if not chain:
+        print(f"  no reverse chain · run 'init' first"); return
+    total_sats = sum(b["reward_sats"] for b in chain)
+    total_btc = total_sats / SAT
+    last = chain[-1]
+    progress_pct = (START_HEIGHT - last["height"]) / START_HEIGHT * 100
+    print(f"\n  REVERSE CHAIN STATUS")
+    print(f"  ═══════════════════════════════════════════════════════════════")
+    print(f"  start height (end of forward issuance): {START_HEIGHT:,}")
+    print(f"  current height (mined backward):         {last['height']:,}")
+    print(f"  blocks reverse-mined:                    {len(chain):,}")
+    print(f"  progress toward genesis:                 {progress_pct:.4f}%")
+    print(f"  total BTC redeemed from future:          {total_btc:,.8f} BTC")
+    print(f"  total sats:                              {total_sats:,d}")
+    print(f"  total supply cap (real Bitcoin):         20,999,999.9769 BTC")
+    print(f"  share of cap claimed:                    {total_btc / 20_999_999.9769 * 100:.6f}%")
+    print(f"\n  if you mine to height 0 (genesis) you collect 100% of the cap = 20.999... million BTC")
+
+
+def cmd_schedule(args):
+    print(f"\n  REVERSE HALVING SCHEDULE · backwards from cap to genesis")
+    print(f"  ═══════════════════════════════════════════════════════════════")
+    print(f"  starting at height {START_HEIGHT:,} (cap reached · year ~2140)")
+    print(f"  walking backwards:\n")
+    print(f"  {'height':>10s}  {'reward (BTC)':>15s}  {'epoch starts':>14s}  era")
+    cumulative = 0
+    for n in range(33, -1, -1):
+        h = n * HALVING_INTERVAL
+        epoch_end = (n+1) * HALVING_INTERVAL - 1
+        reward = (50 * SAT) >> n if n < 33 else 0
+        epoch_size = HALVING_INTERVAL
+        epoch_btc = reward * epoch_size / SAT
+        cumulative += epoch_btc
+        era = "post-cap · 0 reward" if n >= 33 else (
+              "current epoch" if n == 4 else
+              "future" if n > 4 else "past")
+        print(f"  {h:>10,d}  {reward/SAT:>15,.8f}  {epoch_end:>14,d}  {era}")
+    print(f"\n  cumulative if you mine ALL the way back: 20,999,999.9769 BTC")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init"); p.add_argument("--zeros", type=int, default=2)
+    p = sub.add_parser("mine"); p.add_argument("--count", type=int, default=10); p.add_argument("--zeros", type=int, default=2)
+    sub.add_parser("status")
+    sub.add_parser("schedule")
+    args = ap.parse_args()
+    {"init": cmd_init, "mine": cmd_mine, "status": cmd_status, "schedule": cmd_schedule}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

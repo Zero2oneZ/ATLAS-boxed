@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""capture_record — universal CaptureRecord writer + query CLI for ATLAS.
+
+The ATLAS-side shim for the universal capture substrate. Mirrors the
+schema specified in atlas-universal-capture-substrate-2026-06-21.md
++ the Rust crate at docs/gently-patches/gently-capture-crate.md.
+
+One schema, one bus, one store, N extractors. Provenance required at
+write. Inbreeding-safety via excludes_training_with column.
+
+Sibling: bin/capture (different tool — the swarm-dataset builder that
+reads loop.jsonl + sessions/ and emits NN-clustered HF JSONL). The two
+compose: `capture build` can become ONE extractor that reads from this
+script's capture_records table.
+
+Usage:
+  capture_record init                                  create .capture/captures.sqlite + schema
+  capture_record write --modality text --source X --user Y --content-stdin
+  capture_record write --modality image --content-file PATH --source media_pool --user Y --model qwen2.5vl:3b
+  capture_record stats                                 summary by modality + training count
+  capture_record query --modality text --model-family claude --limit 20    JSONL
+  capture_record extract --format hf-jsonl --modality text --out /tmp/corpus.jsonl
+  capture_record enrich --capture-id <id> --field text.cipher --value '{...}'
+
+To regenerate the sqlite:
+  rm .capture/captures.sqlite && capture_record init
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+
+DEFAULT_DB = Path("/data/Projects/ATLAS/.capture/captures.sqlite")
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §8 (capture).
+# IMPORTANT: master schema declares created_at/updated_at as TEXT to match the
+# Phase A inventory; this bin originally declared them INTEGER NOT NULL. Both
+# are sqlite-compatible (sqlite is dynamically typed) and the affinity is
+# advisory · existing writes (compute_capture_id passes timestamp int) still
+# round-trip cleanly. No behavior change.
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+VALID_MODALITIES = {"text", "image", "audio", "video", "code", "struct", "agent_event"}
+VALID_TIERS      = {"frontier", "premium", "local", "embedding", "human", "unknown"}
+
+
+def blake_hex(data: bytes) -> str:
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:32]
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def compute_capture_id(user_id: str, source: str, model_id: str | None,
+                        timestamp: int, content_hash: str) -> str:
+    canonical = json.dumps({
+        "user_id": user_id, "source": source, "model_id": model_id,
+        "timestamp": timestamp, "content_hash": content_hash,
+    }, sort_keys=True, separators=(",", ":"))
+    return blake_hex(canonical.encode())
+
+
+def open_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    _apply_schema(con, sections=["capture"])
+    return con
+
+
+def validate(rec: dict) -> str | None:
+    if not rec.get("user_id"):    return "user_id required"
+    if not rec.get("source"):     return "source required"
+    if not rec.get("timestamp"):  return "timestamp required"
+    if not rec.get("content_hash"): return "content_hash required"
+    if rec["modality"] not in VALID_MODALITIES:
+        return f"invalid modality: {rec['modality']}"
+    if rec.get("model_tier") and rec["model_tier"] not in VALID_TIERS:
+        return f"invalid model_tier: {rec['model_tier']}"
+    tier = rec.get("model_tier")
+    if tier and tier != "human" and not rec.get("model_id"):
+        return f"model_id required for non-human source (tier={tier})"
+    if rec.get("is_training") and not rec.get("consent"):
+        return "consent required for training-eligible records"
+    return None
+
+
+def cmd_init(args):
+    open_db(Path(args.db))
+    print(f"✅ initialized {args.db}")
+    print(f"   schema: capture_records + 4 indexes")
+
+
+def cmd_write(args):
+    con = open_db(Path(args.db))
+    if args.content_stdin:
+        data = sys.stdin.buffer.read()
+    elif args.content_file:
+        data = Path(args.content_file).read_bytes()
+    elif args.content_text is not None:
+        data = args.content_text.encode()
+    else:
+        print("ERR: provide --content-stdin OR --content-file OR --content-text", file=sys.stderr)
+        sys.exit(2)
+
+    content_hash = blake_hex(data)
+    timestamp = args.timestamp or int(time.time())
+    capture_id = compute_capture_id(
+        args.user, args.source, args.model_id, timestamp, content_hash)
+
+    inline_text = None
+    if args.modality == "text" and len(data) <= 65536:
+        try: inline_text = data.decode("utf-8")
+        except UnicodeDecodeError: pass
+
+    rec = {
+        "capture_id": capture_id,
+        "modality": args.modality,
+        "user_id": args.user,
+        "source": args.source,
+        "model_id": args.model_id,
+        "model_family": args.model_family,
+        "model_tier": args.model_tier or ("human" if not args.model_id else "unknown"),
+        "timestamp": timestamp,
+        "parent_capture_id": args.parent,
+        "content_hash": content_hash,
+        "content_ref": args.content_ref,
+        "content_inline_text": inline_text,
+        "size_bytes": len(data),
+        "enrichment": None,
+        "labels": ",".join(args.label or []),
+        "is_training": 1 if args.is_training else 0,
+        "dataset_tags": ",".join(args.dataset_tag or []),
+        "consent": args.consent,
+        "quality_score": args.quality_score,
+        "excludes_training_with": ",".join(args.exclude_training_with or []),
+    }
+    err = validate(rec)
+    if err:
+        print(f"ERR: {err}", file=sys.stderr); sys.exit(2)
+
+    now = int(time.time())
+    # NAMED columns — robust to ALTER TABLE column-order drift
+    con.execute("""
+        INSERT OR REPLACE INTO capture_records (
+            capture_id, modality, user_id, source, model_id, model_family, model_tier,
+            timestamp, parent_capture_id, content_hash, content_ref, content_inline_text,
+            size_bytes, enrichment, enrichment_version, labels, is_training, dataset_tags,
+            consent, quality_score, excludes_training_with,
+            znix_amount, priority, device_kind, compute_class, wireguard_peer_id,
+            proof_of_thought_cid, time_budget_ms, master_epoch_hash,
+            created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        rec["capture_id"], rec["modality"], rec["user_id"], rec["source"],
+        rec["model_id"], rec["model_family"], rec["model_tier"],
+        rec["timestamp"], rec["parent_capture_id"], rec["content_hash"],
+        rec["content_ref"], rec["content_inline_text"], rec["size_bytes"],
+        rec["enrichment"], 0, rec["labels"], rec["is_training"],
+        rec["dataset_tags"], rec["consent"], rec["quality_score"],
+        rec["excludes_training_with"],
+        # PoT compute swarm fields (schema-ready; values populated when swarm wires)
+        args.znix_amount, args.priority, args.device_kind, args.compute_class,
+        args.wireguard_peer_id, args.proof_of_thought_cid, args.time_budget_ms,
+        # Platform sovereignty (master epoch hash · Tom-controlled)
+        args.master_epoch_hash,
+        now, now,
+    ))
+    con.commit()
+    if args.json:
+        print(json.dumps({"capture_id": capture_id, "content_hash": content_hash}))
+    else:
+        print(f"✅ {capture_id}  modality={args.modality}  bytes={len(data)}  hash={content_hash[:16]}")
+
+
+def cmd_stats(args):
+    con = open_db(Path(args.db))
+    total, training, bytes_sum = con.execute(
+        "SELECT COUNT(*), SUM(is_training), SUM(size_bytes) FROM capture_records"
+    ).fetchone()
+    print(f"total:    {total or 0}")
+    print(f"training: {training or 0}")
+    print(f"bytes:    {bytes_sum or 0:,}")
+    print()
+    print("by modality:")
+    for mod, n, bytes_ in con.execute(
+        "SELECT modality, COUNT(*), SUM(size_bytes) FROM capture_records GROUP BY modality ORDER BY 2 DESC"
+    ):
+        print(f"  {mod:14s} {n:>6}  {bytes_ or 0:>14,} bytes")
+    print()
+    print("by source:")
+    for src, n in con.execute(
+        "SELECT source, COUNT(*) FROM capture_records GROUP BY source ORDER BY 2 DESC LIMIT 10"
+    ):
+        print(f"  {src:30s} {n:>6}")
+    print()
+    print("by model_family:")
+    for fam, n in con.execute(
+        "SELECT COALESCE(model_family,'(human)'), COUNT(*) FROM capture_records GROUP BY model_family ORDER BY 2 DESC"
+    ):
+        print(f"  {fam:20s} {n:>6}")
+
+
+def cmd_query(args):
+    con = open_db(Path(args.db))
+    where = []
+    params: list = []
+    if args.modality:        where.append("modality = ?");        params.append(args.modality)
+    if args.source:          where.append("source = ?");          params.append(args.source)
+    if args.model_family:    where.append("model_family = ?");    params.append(args.model_family)
+    if args.user:            where.append("user_id = ?");         params.append(args.user)
+    if args.is_training is not None:
+        where.append("is_training = ?"); params.append(1 if args.is_training else 0)
+    if args.dataset_tag:     where.append("dataset_tags LIKE ?"); params.append(f"%{args.dataset_tag}%")
+    if args.after_ts:        where.append("timestamp >= ?");      params.append(args.after_ts)
+    if args.before_ts:       where.append("timestamp <= ?");      params.append(args.before_ts)
+
+    sql = "SELECT * FROM capture_records"
+    if where: sql += " WHERE " + " AND ".join(where)
+    sql += f" ORDER BY timestamp DESC LIMIT {int(args.limit)}"
+
+    cols = ["capture_id","modality","user_id","source","model_id","model_family","model_tier",
+            "timestamp","parent_capture_id","content_hash","content_ref","content_inline_text",
+            "size_bytes","enrichment","enrichment_version","labels","is_training",
+            "dataset_tags","consent","quality_score","excludes_training_with","created_at","updated_at"]
+    for row in con.execute(sql, params):
+        print(json.dumps(dict(zip(cols, row))))
+
+
+def cmd_extract(args):
+    con = open_db(Path(args.db))
+    out = open(args.out, "w") if args.out else sys.stdout
+
+    if args.format == "hf-jsonl":
+        sql = """
+            SELECT capture_id, content_inline_text, model_family, model_tier,
+                   timestamp, dataset_tags, parent_capture_id
+            FROM capture_records
+            WHERE modality='text' AND is_training=1
+        """
+        params: list = []
+        if args.model_family:
+            sql += " AND model_family = ?"; params.append(args.model_family)
+        if args.dataset_tag:
+            sql += " AND dataset_tags LIKE ?"; params.append(f"%{args.dataset_tag}%")
+        sql += " ORDER BY timestamp"
+        count = 0
+        for cap_id, text, family, tier, ts, tags, parent in con.execute(sql, params):
+            if not text: continue
+            out.write(json.dumps({
+                "capture_id": cap_id, "text": text,
+                "metadata": {"model_family": family, "tier": tier, "ts": ts,
+                             "tags": tags or "", "parent": parent},
+            }) + "\n")
+            count += 1
+        if args.out:
+            out.close(); print(f"wrote {count} records to {args.out}", file=sys.stderr)
+    elif args.format == "coco":
+        out.write(json.dumps({"todo": "coco format requires image annotations + bboxes; v2 work"}))
+    elif args.format == "parquet":
+        out.write("(parquet format requires pyarrow; v2 work)\n")
+    else:
+        print(f"ERR: unknown format {args.format}", file=sys.stderr); sys.exit(2)
+
+
+def cmd_enrich(args):
+    con = open_db(Path(args.db))
+    cur = con.execute("SELECT enrichment FROM capture_records WHERE capture_id = ?",
+                       (args.capture_id,))
+    row = cur.fetchone()
+    if not row:
+        print(f"ERR: capture_id {args.capture_id} not found", file=sys.stderr); sys.exit(2)
+    existing = json.loads(row[0]) if row[0] else {"version": 0, "payload": {}}
+    payload = existing.get("payload", {})
+    keys = args.field.split(".")
+    cur_obj = payload
+    for k in keys[:-1]:
+        cur_obj = cur_obj.setdefault(k, {})
+    cur_obj[keys[-1]] = json.loads(args.value) if args.value.startswith(("{", "[")) else args.value
+    new_enrichment = {"version": existing["version"] + 1, "payload": payload}
+    con.execute("""
+        UPDATE capture_records
+        SET enrichment = ?, enrichment_version = ?, updated_at = ?
+        WHERE capture_id = ?
+    """, (json.dumps(new_enrichment), new_enrichment["version"], int(time.time()), args.capture_id))
+    con.commit()
+    print(f"✅ enriched {args.capture_id} field={args.field} v={new_enrichment['version']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="initialize DB").set_defaults(func=cmd_init)
+
+    w = sub.add_parser("write", help="write a CaptureRecord")
+    w.add_argument("--modality", required=True, choices=sorted(VALID_MODALITIES))
+    w.add_argument("--user", required=True, help="user_id (did:gently:... or local)")
+    w.add_argument("--source", required=True, help="atlas-server|mcp:claude|media_pool|...")
+    w.add_argument("--model-id")
+    w.add_argument("--model-family")
+    w.add_argument("--model-tier", choices=sorted(VALID_TIERS))
+    w.add_argument("--timestamp", type=int)
+    w.add_argument("--parent", help="parent_capture_id (response→prompt linking)")
+    w.add_argument("--content-stdin", action="store_true")
+    w.add_argument("--content-file")
+    w.add_argument("--content-text")
+    w.add_argument("--content-ref", help="slice CID for binary content")
+    w.add_argument("--label", action="append")
+    w.add_argument("--is-training", action="store_true")
+    w.add_argument("--dataset-tag", action="append")
+    w.add_argument("--consent", help="JSON: {opt_in, license, expiry, scope}")
+    w.add_argument("--quality-score", type=float)
+    w.add_argument("--exclude-training-with", action="append")
+    # PoT compute swarm fields (schema-ready; populate when the swarm wires in)
+    w.add_argument("--znix-amount", type=float, help="user-budgeted zNiXz tokens")
+    w.add_argument("--priority", type=int, help="scheduling priority (1=highest, 10=batchable)")
+    w.add_argument("--device-kind", choices=["phone","steam_deck","desktop","laptop","tablet","droplet","edge","browser-wasm","unknown"])
+    w.add_argument("--compute-class", choices=["cpu","gpu","npu","tpu","unified-memory","wasm","mixed"])
+    w.add_argument("--wireguard-peer-id", help="WG peer that executed (Ed25519 short-hash)")
+    w.add_argument("--proof-of-thought-cid", help="Sui anchor CID once settled")
+    w.add_argument("--time-budget-ms", type=int)
+    # Platform sovereignty (master epoch hash · Tom-controlled rollout/rollback lever)
+    w.add_argument("--master-epoch-hash", help="blake3 prefix for platform-versioned CID derivation")
+    w.add_argument("--json", action="store_true")
+    w.set_defaults(func=cmd_write)
+
+    sub.add_parser("stats", help="summary stats").set_defaults(func=cmd_stats)
+
+    q = sub.add_parser("query", help="query records as JSONL")
+    q.add_argument("--modality"); q.add_argument("--source"); q.add_argument("--model-family")
+    q.add_argument("--user"); q.add_argument("--is-training", type=int); q.add_argument("--dataset-tag")
+    q.add_argument("--after-ts", type=int); q.add_argument("--before-ts", type=int)
+    q.add_argument("--limit", default=100)
+    q.set_defaults(func=cmd_query)
+
+    e = sub.add_parser("extract", help="extract dataset in format X")
+    e.add_argument("--format", required=True, choices=["hf-jsonl", "coco", "parquet"])
+    e.add_argument("--modality"); e.add_argument("--model-family"); e.add_argument("--dataset-tag")
+    e.add_argument("--out")
+    e.set_defaults(func=cmd_extract)
+
+    en = sub.add_parser("enrich", help="attach enrichment payload to capture")
+    en.add_argument("--capture-id", required=True)
+    en.add_argument("--field", required=True, help="dot-path (e.g., text.ciphers)")
+    en.add_argument("--value", required=True, help="raw string OR JSON if starts with { or [")
+    en.set_defaults(func=cmd_enrich)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

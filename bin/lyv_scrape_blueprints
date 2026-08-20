@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""lyv_scrape_blueprints — derive floor-plan blueprints from assessor parcel data.
+
+Assessors publish *building attributes* (sqft, beds, baths, rooms, stories, year),
+not drawings. This tool (a) optionally SCRAPES those attributes from an assessor /
+MassGIS ArcGIS REST endpoint into lyv_assessor_parcels, then (b) PREDICTS a room
+layout and (c) RENDERS an SVG floor plan, writing lyv_blueprints rows
+(source='assessor_predict') + web/media/blueprints/<slug>.svg.
+
+Scrape source is pluggable — assessor REST layers move around, so pass the query URL:
+  --source-url 'https://<host>/arcgis/rest/services/<svc>/FeatureServer/0/query?where=<W>&outFields=*&f=json'
+With no --source-url it derives blueprints from parcels already in the DB.
+
+Usage:
+  bin/lyv_scrape_blueprints [--all] [--loc LOC_ID] [--muni NAME]
+                            [--source-url URL] [--out web/media/blueprints] [--dry-run]
+Examples:
+  bin/lyv_scrape_blueprints --all
+  bin/lyv_scrape_blueprints --source-url '.../FeatureServer/0/query?where=TOWN_ID=49&outFields=*&f=json'
+"""
+from __future__ import annotations
+import argparse, json, math, re, sys, urllib.request
+from pathlib import Path
+
+ATLAS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ATLAS))
+from BACKEND.logic.lyv import property_store as ps  # noqa: E402
+
+OUT_DEFAULT = ATLAS / "web" / "media" / "blueprints"
+
+# MassGIS L3 "Assess" field names → our parcel columns (override via --map file if needed)
+MASSGIS_MAP = {
+    "LOC_ID": "loc_id", "SITE_ADDR": "site_addr", "CITY": "site_city", "ZIP": "site_zip",
+    "LOT_SIZE": "lot_size_acres", "USE_CODE": "use_code", "USE_DESC": "use_desc",
+    "STYLE": "bldg_type", "STORIES": "stories", "NUM_ROOMS": "total_rooms",
+    "LOT_UNITS": None, "RES_AREA": "total_sqft", "BLD_AREA": "total_sqft",
+    "YEAR_BUILT": "year_built", "TOTAL_VAL": "total_value", "BLDG_VAL": "bldg_value",
+    "LAND_VAL": "land_value", "BED_RMS": "bedrooms", "FULL_BTH": "full_baths",
+    "HLF_BTH": "half_baths",
+}
+
+
+def slugify(s: str) -> str:
+    return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9]+", "-", (s or "").lower())).strip("-")
+
+
+# ── (a) optional scrape ────────────────────────────────────────────────
+def scrape(source_url: str) -> int:
+    print(f"[scrape] {source_url[:90]}…")
+    try:
+        req = urllib.request.Request(source_url, headers={"User-Agent": "lyv-blueprints/1.0"})
+        data = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    except Exception as e:
+        print(f"[scrape] FAILED ({e}); falling back to parcels already in the DB", file=sys.stderr)
+        return 0
+    feats = data.get("features", [])
+    n = 0
+    for f in feats:
+        a = f.get("attributes", f)
+        rec = {}
+        for src, dst in MASSGIS_MAP.items():
+            if dst and a.get(src) not in (None, ""):
+                rec[dst] = a[src]
+        if not rec.get("loc_id"):
+            continue
+        rec.setdefault("muni_id", a.get("TOWN_ID") or "UNKNOWN")
+        rec["raw_attrs"] = json.dumps(a)
+        try:
+            ps.create_assessor_parcel(rec)
+            n += 1
+        except Exception as e:
+            print(f"[scrape] skip {rec.get('loc_id')}: {e}", file=sys.stderr)
+    print(f"[scrape] upserted {n} parcels")
+    return n
+
+
+# ── (b) predict a room layout from building attributes ─────────────────
+def predict_layout(p: dict) -> dict:
+    sqft = float(p.get("total_sqft") or 0) or 1600.0
+    stories = float(p.get("stories") or 1) or 1.0
+    beds = int(p.get("bedrooms") or 0) or max(1, round(sqft / 700))
+    full = int(p.get("full_baths") or 0) or 1
+    half = int(p.get("half_baths") or 0)
+    footprint = sqft / max(1.0, stories)  # main-floor area we lay out
+
+    # program: (name, weight) — weights are fractions of the footprint
+    prog = [("Living", 0.20), ("Kitchen", 0.14), ("Dining", 0.11)]
+    for i in range(min(beds, 5)):
+        prog.append((f"Bed {i+1}", 0.13 if i == 0 else 0.10))
+    for i in range(full):
+        prog.append((f"Bath {i+1}", 0.05))
+    for i in range(half):
+        prog.append((f"½ Bath {i+1}", 0.03))
+    prog.append(("Entry / Hall", 0.08))
+    tot = sum(w for _, w in prog)
+    prog = [(n, w / tot) for n, w in prog]  # normalize
+
+    # rectangular footprint, aspect ~1.4 (feet)
+    W = math.sqrt(footprint * 1.4)
+    H = footprint / W
+    # shelf-pack rooms left→right, wrapping rows by target row height
+    rooms, x, y, row_h = [], 0.0, 0.0, 0.0
+    for name, w in prog:
+        area = footprint * w
+        rw = min(W, max(7.0, math.sqrt(area * 1.2)))
+        rh = area / rw
+        if x + rw > W + 0.01:
+            x = 0.0; y += row_h; row_h = 0.0
+        rooms.append({"name": name, "x": round(x, 1), "y": round(y, 1),
+                      "w": round(rw, 1), "h": round(rh, 1), "sqft": round(area)})
+        x += rw; row_h = max(row_h, rh)
+    plan_h = y + row_h
+
+    completeness = sum(1 for k in ("total_sqft", "bedrooms", "full_baths", "stories", "total_rooms")
+                       if p.get(k)) / 5.0
+    return {"footprint_ft": [round(W, 1), round(plan_h, 1)], "stories": stories,
+            "total_sqft": round(sqft), "rooms": rooms,
+            "adjacencies": [[rooms[i]["name"], rooms[i + 1]["name"]] for i in range(len(rooms) - 1)],
+            "confidence": round(0.45 + 0.5 * completeness, 2)}
+
+
+# ── (c) render the layout to an SVG floor plan ─────────────────────────
+def render_svg(layout: dict, title: str) -> str:
+    W, H = layout["footprint_ft"]
+    S = 14  # px per foot
+    pad, top = 24, 54
+    pw, ph = W * S + pad * 2, H * S + pad + top
+    cells = []
+    for r in layout["rooms"]:
+        rx, ry, rw, rh = pad + r["x"] * S, top + r["y"] * S, r["w"] * S, r["h"] * S
+        cells.append(
+            f'<rect x="{rx:.0f}" y="{ry:.0f}" width="{rw:.0f}" height="{rh:.0f}" '
+            f'fill="#111e35" stroke="#c9a84c" stroke-width="1.5"/>'
+            f'<text x="{rx+8:.0f}" y="{ry+20:.0f}" fill="#f2ede4" font-size="12" '
+            f'font-family="system-ui">{r["name"]}</text>'
+            f'<text x="{rx+8:.0f}" y="{ry+36:.0f}" fill="#c8bfa8" font-size="10" '
+            f'font-family="system-ui">{r["sqft"]} sf</text>')
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw:.0f} {ph:.0f}" '
+        f'width="{pw:.0f}" height="{ph:.0f}">'
+        f'<rect width="{pw:.0f}" height="{ph:.0f}" fill="#090f1d"/>'
+        f'<text x="{pad}" y="26" fill="#c9a84c" font-size="15" font-weight="700" '
+        f'font-family="system-ui">{title}</text>'
+        f'<text x="{pad}" y="44" fill="#7a7268" font-size="11" font-family="system-ui">'
+        f'{layout["total_sqft"]} sqft · {layout["stories"]:g} story · '
+        f'predicted from assessor data · conf {layout["confidence"]}</text>'
+        f'<rect x="{pad}" y="{top}" width="{W*S:.0f}" height="{H*S:.0f}" fill="none" '
+        f'stroke="#e2c478" stroke-width="2.5"/>' + "".join(cells) + '</svg>')
+
+
+def upsert_blueprint(slug: str, name: str, layout: dict, svg_rel: str, dry: bool):
+    # remove prior predicted rows for this slug (idempotent — no dupes)
+    c = ps._conn()
+    if not dry:
+        c.execute("DELETE FROM lyv_blueprints WHERE slug=? AND source='assessor_predict'", (slug,))
+        c.commit()
+    c.close()
+    if dry:
+        return
+    ps.create_blueprint({"slug": slug, "name": name, "kind": "floor_plan",
+                         "source": "assessor_predict", "room_layout": layout,
+                         "svg_url": svg_rel, "confidence": layout["confidence"],
+                         "validated": 0, "notes": "auto-derived from assessor parcel attributes"})
+
+
+def ensure_property(parcel: dict) -> str:
+    slug = slugify(f'{parcel.get("site_addr","")}-{parcel.get("site_city","")}')
+    if not slug:
+        slug = "parcel-" + (parcel.get("loc_id") or "x")
+    if not ps.get_property(slug):
+        try:
+            ps.create_property({"slug": slug, "title": parcel.get("site_addr") or slug,
+                                "address": parcel.get("site_addr"), "city": parcel.get("site_city"),
+                                "state": parcel.get("site_state") or "MA", "zip": parcel.get("site_zip"),
+                                "beds": parcel.get("bedrooms"), "baths": parcel.get("full_baths"),
+                                "sqft": parcel.get("total_sqft"), "loc_id": parcel.get("loc_id"),
+                                "status": "assessor", "agent_name": "Lyv Realty"})
+        except Exception:
+            pass
+    return slug
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--loc"); ap.add_argument("--muni")
+    ap.add_argument("--source-url")
+    ap.add_argument("--out", default=str(OUT_DEFAULT))
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    if a.source_url:
+        scrape(a.source_url)
+
+    filters = {}
+    if a.muni:
+        filters["city"] = a.muni
+    parcels = ps.search_assessor_parcels(filters)
+    if a.loc:
+        parcels = [p for p in parcels if p.get("loc_id") == a.loc]
+    if not parcels:
+        print("[blueprints] no parcels to process (scrape with --source-url or seed the DB)",
+              file=sys.stderr)
+        return 1
+
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    print(f"{'[dry-run] ' if a.dry_run else ''}deriving blueprints for {len(parcels)} parcels\n")
+    print(f"{'SLUG':30} {'ROOMS':6} {'SQFT':7} CONF  SVG")
+    print("-" * 78)
+    n = 0
+    for p in parcels:
+        slug = ensure_property(p) if not a.dry_run else slugify(f'{p.get("site_addr","")}-{p.get("site_city","")}')
+        layout = predict_layout(p)
+        title = f'{p.get("site_addr","?")}, {p.get("site_city","")}'
+        svg = render_svg(layout, title)
+        svg_file = out / f"{slug}.svg"
+        svg_rel = "/media/blueprints/" + svg_file.name
+        if not a.dry_run:
+            svg_file.write_text(svg)
+        upsert_blueprint(slug, "Main Floor (predicted)", layout, svg_rel, a.dry_run)
+        n += 1
+        print(f"{slug:30} {len(layout['rooms']):<6} {layout['total_sqft']:<7} "
+              f"{layout['confidence']:<5} {svg_rel}")
+    print(f"\n{'[dry-run] ' if a.dry_run else ''}{n} blueprints "
+          f"{'would be' if a.dry_run else ''} written → lyv_blueprints + {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""atlas_doctrine_index — map every CLAUDE.md / CLEANLY_CLAUDE.md / SKILLS.md
+in ATLAS and audit them against the inherited doctrine chain.
+
+Outputs:
+  stores/doctrine_index.json       machine-readable map
+  docs/architecture/doctrine_index.md  human-readable summary
+
+Usage:
+  python3 bin/atlas_doctrine_index
+  python3 bin/atlas_doctrine_index --root /data/Projects/ATLAS --depth 4
+"""
+from __future__ import annotations
+import argparse, json, os, re, time
+from pathlib import Path
+from collections import Counter
+
+ATLAS = Path("/data/Projects/ATLAS")
+STORES = ATLAS / "stores"
+DOCS = ATLAS / "docs" / "architecture"
+
+# Inherited doctrine chain, outermost first
+INHERITED_CHAIN = [
+    ("/home/tom/.claude/CLAUDE.md", "global/user"),
+    ("/data/Projects/CLAUDE.md", "project/gentlyos"),
+    ("/data/Projects/ATLAS/CLAUDE.md", "project/atlas"),
+]
+
+
+def _level(rel_path: str, name: str) -> str:
+    parts = Path(rel_path).parent.parts
+    if not parts or (len(parts) == 1 and parts[0] == "."):
+        return "root"
+    if name == "CLAUDE.md" and len(parts) == 1 and parts[0] in ("apps", "web", "bin"):
+        return "domain"
+    if name == "CLEANLY_CLAUDE.md":
+        return "folder"
+    return "folder"
+
+
+def _extract_generated_at(text: str) -> str:
+    m = re.search(r"\*\*Updated\*\*:\s*([^\n]+)", text)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"generated_at\":\s*\"([^\"]+)\"", text)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
+def _extract_inherited(text: str) -> list[str]:
+    """Find explicit inherited-doctrine references like `CLAUDE.md`."""
+    refs = []
+    for line in text.splitlines()[:40]:
+        m = re.search(r"Inherited doctrine\s*[-:]\s*(.+)", line, re.IGNORECASE)
+        if m:
+            for token in re.split(r"[,;]", m.group(1)):
+                token = token.strip().strip("`")
+                if token and token.endswith(".md"):
+                    refs.append(token)
+    return refs
+
+
+def _read_snippet(path: Path) -> str:
+    try:
+        return path.read_text(errors="ignore")[:4096]
+    except Exception:
+        return ""
+
+
+def build_index(root: Path, max_depth: int) -> dict:
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rpath = Path(dirpath).relative_to(root)
+        depth = len(rpath.parts) if str(rpath) != "." else 0
+        if depth > max_depth:
+            del dirnames[:]
+            continue
+        for fname in filenames:
+            if fname not in ("CLAUDE.md", "CLEANLY_CLAUDE.md", "SKILLS.md"):
+                continue
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root)
+            text = _read_snippet(fpath)
+            entries.append({
+                "path": str(fpath),
+                "rel_path": str(rel),
+                "name": fname,
+                "level": _level(str(rel), fname),
+                "generated_at": _extract_generated_at(text),
+                "inherited_refs": _extract_inherited(text),
+                "bytes": fpath.stat().st_size,
+            })
+
+    by_name = Counter(e["name"] for e in entries)
+    by_level = Counter(e["level"] for e in entries)
+
+    return {
+        "version": "doctrine_index_v0",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "root": str(root),
+        "max_depth": max_depth,
+        "n_entries": len(entries),
+        "by_name": dict(by_name),
+        "by_level": dict(by_level),
+        "inherited_chain": [{"path": p, "role": r} for p, r in INHERITED_CHAIN],
+        "entries": sorted(entries, key=lambda e: e["rel_path"]),
+    }
+
+
+def to_md(index: dict) -> str:
+    lines = [
+        "# ATLAS Doctrine Index",
+        f"**Root**: `{index['root']}`  ",
+        f"**Generated**: {index['generated_at']}  ",
+        f"**Entries**: {index['n_entries']} | Max depth: {index['max_depth']}",
+        "",
+        "## Counts",
+        "",
+        "| File | Count |",
+        "|------|-------|",
+    ]
+    for name, c in index["by_name"].items():
+        lines.append(f"| {name} | {c} |")
+    lines += ["", "| Level | Count |", "|-------|-------|"]
+    for lvl, c in index["by_level"].items():
+        lines.append(f"| {lvl} | {c} |")
+
+    lines += [
+        "",
+        "## Inherited doctrine chain",
+        "",
+        "| Path | Role |",
+        "|------|------|",
+    ]
+    for item in index["inherited_chain"]:
+        exists = "✅" if Path(item["path"]).exists() else "❌"
+        lines.append(f"| `{item['path']}` | {item['role']} | {exists}")
+
+    lines += [
+        "",
+        "## Entries",
+        "",
+        "| Path | Level | Updated | Bytes |",
+        "|------|-------|---------|-------|",
+    ]
+    for e in index["entries"]:
+        updated = e["generated_at"] or "—"
+        lines.append(f"| `{e['rel_path']}` | {e['level']} | {updated} | {e['bytes']:,} |")
+
+    lines += ["", "---", "*Generated by atlas_doctrine_index*"]
+    return "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS doctrine index builder")
+    p.add_argument("--root", default=str(ATLAS), help="Root directory to scan")
+    p.add_argument("--depth", type=int, default=5, help="Max directory depth")
+    p.add_argument("--json-out", default=str(STORES / "doctrine_index.json"))
+    p.add_argument("--md-out", default=str(DOCS / "doctrine_index.md"))
+    args = p.parse_args()
+
+    root = Path(args.root)
+    index = build_index(root, args.depth)
+
+    os.makedirs(Path(args.json_out).parent, exist_ok=True)
+    os.makedirs(Path(args.md_out).parent, exist_ok=True)
+
+    with open(args.json_out, "w", encoding="utf-8") as f:
+        json.dump(index, f, indent=2, ensure_ascii=False)
+    print(f"[out] {args.json_out}")
+
+    with open(args.md_out, "w", encoding="utf-8") as f:
+        f.write(to_md(index))
+    print(f"[out] {args.md_out}")
+
+    print(f"\nIndexed {index['n_entries']} doctrine files under {root}")
+
+
+if __name__ == "__main__":
+    main()

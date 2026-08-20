@@ -1,0 +1,95 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prom_uproject — emit an Unreal Engine 5 .uproject scaffold from a game_brief.
+
+.uproject is a JSON file; we can scaffold without UE5 installed. The resulting
+file imports cleanly into UE5 when the engine + plugins are present. Plus a
+DefaultEngine.ini that pre-enables Nanite + Lumen for AAA-fidelity defaults.
+
+Usage:
+  bin/prom_uproject <brief_cid_or_path> [--out <dir>]
+"""
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso, slug)
+
+
+UE_VERSION = "5.4"
+
+
+def emit_uproject(brief):
+    return {
+        "FileVersion": 3,
+        "EngineAssociation": UE_VERSION,
+        "Category": brief.get("genre") or "",
+        "Description": (brief.get("setting") or "")[:240],
+        "Modules": [{"Name": slug(brief.get("genre") or "game"), "Type": "Runtime",
+                     "LoadingPhase": "Default", "AdditionalDependencies": ["Engine", "CoreUObject"]}],
+        "Plugins": [
+            {"Name": "Nanite", "Enabled": True},
+            {"Name": "Lumen", "Enabled": True},
+            {"Name": "MetaHumanSDK", "Enabled": True},
+            {"Name": "GeometryProcessing", "Enabled": True},
+            {"Name": "ModelingToolsEditorMode", "Enabled": True},
+        ],
+        "_atlas": {
+            "brief_cid": brief["brief_cid"],
+            "agent": "PROMETHEUS",
+            "agent_id": "lurker-2e451e81",
+        }
+    }
+
+
+def emit_default_engine_ini():
+    return """[/Script/Engine.RendererSettings]
+r.Nanite=1
+r.Lumen.HardwareRayTracing=1
+r.DynamicGlobalIlluminationMethod=1
+r.ReflectionMethod=1
+r.GenerateMeshDistanceFields=1
+r.SkinCache.CompileShaders=1
+
+[/Script/HardwareTargeting.HardwareTargetingSettings]
+TargetedHardwareClass=Desktop
+DefaultGraphicsPerformance=Maximum
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "unreal" / brief["brief_cid"])
+    proj = out_dir / "uproject"
+    (proj / "Config").mkdir(parents=True, exist_ok=True)
+    name = slug(brief.get("genre") or brief["brief_cid"][:8])
+    uproj = emit_uproject(brief)
+    (proj / f"{name}.uproject").write_text(json.dumps(uproj, indent=2))
+    (proj / "Config" / "DefaultEngine.ini").write_text(emit_default_engine_ini())
+
+    record = {
+        "schema": "prom_uproject_v0",
+        "agent": "PROMETHEUS",
+        "agent_id": "lurker-2e451e81",
+        "brief_cid": brief["brief_cid"],
+        "uproject_path": str(proj / f"{name}.uproject"),
+        "ue_version": UE_VERSION,
+        "status": "scaffolded",
+        "created_at": now_iso(),
+    }
+    write_manifest(proj / "_manifest.json", record)
+    emit_log("prom_uproject.jsonl", "scaffolded", **record)
+    atlas_log_emit("prom_uproject", "scaffolded", path=record["uproject_path"])
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# mm_loop — background consolidator loop for MASTERMIND
+# Usage: mm_loop [task_file] [delay_seconds]
+# Feeds tasks from JSONL queue to mm headlessly, logs results.
+
+set -uo pipefail
+
+TASK_FILE="${1:-MASTERMIND/loop_tasks.jsonl}"
+DELAY="${2:-5}"
+MM_ROOT="/data/Projects/ATLAS/MASTERMIND"
+LOG_DIR="$MM_ROOT/logs"
+LOOP_LOG="$LOG_DIR/mm_loop_$(date +%Y%m%d_%H%M%S).jsonl"
+STATE_FILE="$LOG_DIR/mm_loop_state.txt"
+
+mkdir -p "$LOG_DIR"
+touch "$STATE_FILE"
+
+if [ ! -f "$TASK_FILE" ]; then
+    echo "[mm_loop] Task file not found: $TASK_FILE"
+    touch "$TASK_FILE"
+fi
+
+echo "[mm_loop] Starting loop"
+echo "[mm_loop] Tasks: $TASK_FILE"
+echo "[mm_loop] Delay: ${DELAY}s"
+echo "[mm_loop] Log:   $LOOP_LOG"
+echo "[mm_loop] State: $STATE_FILE"
+
+# --- helper: run one mm command headless via Python for safe JSON ---
+run_mm_cmd() {
+    local cmd="$1"
+    local id="${2:-0}"
+    local reason="${3:-}"
+    local t0 tmpfile
+    t0=$(date +%s)
+    tmpfile=$(mktemp)
+
+    # Feed command to mm headlessly
+    {
+        echo "$cmd"
+        echo "quit"
+    } | timeout 60 "$MM_ROOT/mm" > "$tmpfile" 2>/dev/null || true
+
+    # Use Python to safely encode output as JSON
+    python3 <<PYEOF
+import json, sys, datetime, re
+
+with open("$tmpfile", 'rb') as f:
+    raw = f.read()
+
+# Strip ANSI, replace control chars, decode
+raw = re.sub(rb'\x1b\[[0-9;]*m', b'', raw)
+raw = re.sub(rb'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', b'', raw)
+text = raw.decode('utf-8', errors='replace')
+text = text.replace('\n', ' ').replace('\r', ' ')
+
+entry = {
+    "t": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "task_id": $id,
+    "cmd": """$cmd""",
+    "reason": """$reason""",
+    "dur": $(($(date +%s) - t0)),
+    "output": text[:2000]
+}
+
+with open("$LOOP_LOG", "a") as f:
+    f.write(json.dumps(entry) + "\n")
+PYEOF
+
+    rm -f "$tmpfile"
+}
+
+# --- main loop ---
+while true; do
+    # Find next unprocessed task
+    next_line=""
+    next_id=""
+    while IFS= read -r l; do
+        [ -z "$l" ] && continue
+        id=$(echo "$l" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id','?'))" 2>/dev/null || echo "?")
+        if [ "$id" = "?" ]; then
+            continue
+        fi
+        if ! grep -qx "$id" "$STATE_FILE" 2>/dev/null; then
+            next_line="$l"
+            next_id="$id"
+            break
+        fi
+    done < <(cat "$TASK_FILE")
+
+    if [ -z "$next_line" ]; then
+        echo "[mm_loop] All tasks processed. Regenerating queue..."
+        > "$STATE_FILE"
+        sleep 10
+        continue
+    fi
+
+    cmd=$(echo "$next_line" | python3 -c "import sys,json; print(json.load(sys.stdin).get('cmd',''))" 2>/dev/null || echo "")
+    reason=$(echo "$next_line" | python3 -c "import sys,json; print(json.load(sys.stdin).get('reason',''))" 2>/dev/null || echo "")
+
+    echo "[mm_loop] #$next_id | $cmd | $reason"
+    run_mm_cmd "$cmd" "$next_id" "$reason"
+    echo "$next_id" >> "$STATE_FILE"
+
+    sleep "$DELAY"
+done

@@ -1,0 +1,84 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""gaea_npc — emit a GDScript NPC controller stub per archetype in a game_brief.
+
+For each NPC archetype in brief.npcs[], writes a CharacterBody3D-extending
+.gd file with a behavior switch. ATHENA / qwen later can fill the actual
+logic; this lands the file structure now.
+
+Usage:
+  bin/gaea_npc <brief_cid_or_path> [--out <dir>]
+"""
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso, slug)
+
+
+def emit_gd(archetype, idx):
+    nm = slug(str(archetype))[:24] or f"npc_{idx}"
+    return f"""# HEPHAESTUS · GAEA · NPC controller
+# Archetype: {archetype}
+extends CharacterBody3D
+
+@export var speed: float = 2.0
+@export var aggro_radius: float = 6.0
+@export var idle_animation: String = "Idle"
+
+var player: Node3D
+var state: String = "idle"
+
+func _ready() -> void:
+    player = get_tree().get_first_node_in_group("player")
+
+func _physics_process(delta: float) -> void:
+    if player == null:
+        return
+    var d := global_position.distance_to(player.global_position)
+    state = "engage" if d < aggro_radius else "idle"
+    if state == "engage":
+        var dir := (player.global_position - global_position).normalized()
+        velocity = dir * speed
+        move_and_slide()
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "godot" / brief["brief_cid"])
+    npc_dir = out_dir / "godot_project" / "npcs"
+    npc_dir.mkdir(parents=True, exist_ok=True)
+
+    written = []
+    for i, archetype in enumerate((brief.get("npcs") or [])[:5], 1):
+        nm = slug(str(archetype))[:24] or f"npc_{i}"
+        path = npc_dir / f"{nm}.gd"
+        path.write_text(emit_gd(archetype, i))
+        written.append(str(path))
+
+    record = {
+        "schema": "gaea_npc_v0",
+        "agent": "GAEA",
+        "brief_cid": brief["brief_cid"],
+        "written": written,
+        "count": len(written),
+        "status": "scaffolded",
+        "created_at": now_iso(),
+    }
+    write_manifest(npc_dir / "_manifest.json", record)
+    emit_log("gaea_npc.jsonl", "scaffolded", **record)
+    atlas_log_emit("gaea_npc", "scaffolded", path=str(npc_dir))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

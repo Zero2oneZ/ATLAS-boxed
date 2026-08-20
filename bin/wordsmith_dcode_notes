@@ -1,0 +1,426 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_dcode_notes · fact-check + cross-reference enrichment over scraped tools
+
+Subcommands:
+  scan [--limit N]            walk scraped tools · fact-check + cross-ref · write notes.jsonl per tool
+  status                      summary across all notes
+  show <slug>                 dump notes.jsonl for one tool
+  add-fact <id> <pattern> <truth> [--confidence X] [--category C]
+                              append a new fact-error pattern to known_facts_v0.json
+
+Per-tool output: passes/dcode_tools/<cat>/<subcat>/<slug>/notes.jsonl
+  one JSON line per finding · types:
+    fact_check_error   · matched a known_facts_v0 pattern → flag with truth
+    cross_reference    · a notable phrase matches another tool's title in our catalog
+    crypto_outdated    · subcategory under crypto_outdated (subset of fact_check_error)
+"""
+import argparse, json, re, sqlite3, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = ATLAS / "passes" / "dcode_tools"
+MANIFEST = ROOT / "manifest.jsonl"
+FACTS_PATH = ATLAS / "passes" / "known_facts_v0.json"
+DB = ATLAS / ".shared" / "rag" / "word_substrate" / "calliope.sqlite"
+
+# Phase F1: defensive schema loader (reader · calliope_ingest section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def load_facts() -> dict:
+    return json.loads(FACTS_PATH.read_text())
+
+
+def load_tool_catalog() -> dict[str, dict]:
+    """Returns dict of title_lower → {slug, title, category, subcategory, source_url}"""
+    conn = sqlite3.connect(DB)
+    _apply_schema(conn, sections=["calliope_ingest"])
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT tool_slug, title, category, subcategory, source_url FROM tool_catalog").fetchall()
+    conn.close()
+    out = {}
+    for r in rows:
+        title = r["title"].strip()
+        out[title.lower()] = dict(r)
+        # also index by stem (drop "Solver" / "Solveur de" / "Chiffre" prefixes)
+        stem = re.sub(r"^(solveur\s+(de\s+)?|chiffre\s+(de\s+)?|cipher\s+(of\s+)?)", "", title, flags=re.I).strip()
+        stem = re.sub(r"\s+(solver|cipher|code|encoding)$", "", stem, flags=re.I).strip()
+        if stem and stem.lower() != title.lower() and len(stem) >= 4:
+            out.setdefault(stem.lower(), dict(r))
+    return out
+
+
+def iter_scraped_tools():
+    for line in MANIFEST.read_text().splitlines():
+        e = json.loads(line)
+        td = ATLAS / e["tool_dir"]
+        meta_p = td / "meta.json"
+        readme_p = td / "README.md"
+        if not (meta_p.exists() and readme_p.exists()):
+            continue
+        m = json.loads(meta_p.read_text())
+        if m.get("scrape_status") != "scraped":
+            continue
+        yield e, td, m, readme_p
+
+
+def extract_description(readme_text: str) -> str:
+    m = re.search(r"## Description\s*\n(.+?)(?=\n## |\Z)", readme_text, re.S)
+    return (m.group(1) if m else readme_text).strip()
+
+
+def fact_check(text: str, facts: dict) -> list[dict]:
+    findings = []
+    for entry in facts.get("FACT_ERRORS", []) + facts.get("TYPO_PATTERNS", []):
+        try:
+            m = re.search(entry["claim_pattern"], text, re.I)
+        except re.error:
+            continue
+        if m:
+            findings.append({
+                "type": "fact_check_error",
+                "fact_id": entry["id"],
+                "category": entry.get("category", "?"),
+                "matched_text": m.group(0)[:200],
+                "match_offset": m.start(),
+                "truth": entry["truth"],
+                "confidence": entry["confidence"],
+            })
+    return findings
+
+
+FAMOUS_CASES = [
+    ("voynich",                      "Voynich Manuscript (15th c · undeciphered)"),
+    ("beale",                        "Beale Ciphers (Virginia treasure · 3 cryptograms)"),
+    ("kryptos",                      "Kryptos sculpture (CIA HQ · K4 still unsolved)"),
+    ("zodiac\\s*killer|zodiac\\s*cipher", "Zodiac Killer ciphers (Z340 solved 2020 · Z32 unsolved)"),
+    ("dorabella",                    "Dorabella Cipher (Elgar 1897 · unsolved)"),
+    ("phaistos",                     "Phaistos Disc (Bronze Age · undeciphered)"),
+    ("cicada\\s*3301",               "Cicada 3301 (2012-14 internet puzzle)"),
+    ("liber\\s+primus",              "Liber Primus (Cicada 3301 final stage)"),
+    ("linear\\s+a\\b",               "Linear A (Minoan · undeciphered)"),
+    ("linear\\s+b\\b",               "Linear B (Mycenaean · deciphered 1952)"),
+    ("rongorongo",                   "Rongorongo (Easter Island · undeciphered)"),
+    ("enigma\\b",                    "Enigma machine (German WWII rotor cipher)"),
+    ("purple\\s+(code|cipher)",      "Purple Code (Japanese WWII diplomatic)"),
+    ("ultra\\b",                     "Ultra (Allied WWII signals intelligence)"),
+    ("rosetta\\s+stone",             "Rosetta Stone (Egyptian → Greek → Demotic)"),
+    ("gold\\s*bug",                  "The Gold-Bug (Poe 1843 · substitution cipher fiction)"),
+    ("shugborough",                  "Shugborough Inscription (England · unsolved 8 letters)"),
+    ("d['']?agapeyeff",              "D'Agapeyeff Cipher (1939 · unsolved)"),
+    ("mccormick",                    "McCormick Cipher (1999 murder case · FBI unsolved)"),
+    ("tamam\\s*shud",                "Tamam Shud / Somerton Man (1948 unsolved)"),
+]
+
+
+def extract_cipher_chain_clues(text: str) -> list[dict]:
+    """Detects embedded cipher recipes: example ciphertexts · procedural steps · famous puzzles · key hints"""
+    findings = []
+    EXCLUDE_CAPS = {"OVERVIEW", "ASCII", "JSON", "HTML", "URL", "FAQ", "API", "GET", "POST",
+                    "NULL", "TRUE", "FALSE", "AND", "OR", "NOT", "XOR", "FR", "EN",
+                    "PDF", "PNG", "JPG", "GIF", "PHP", "SQL", "CSV", "XML", "YAML",
+                    "DCODE", "ANAGRAMME", "MOTUS", "WORDLE", "BOGGLE", "SCRABBLE",
+                    "NATO", "USA", "USSR", "WWII", "KGB", "FBI", "CIA", "AES", "DES",
+                    "RSA", "MD5", "SHA", "UTF", "EBCDIC", "RGB", "CMYK", "BMP",
+                    "DOC", "TXT", "EXE", "DLL", "ZIP", "TAR", "TGZ"}
+    # cipher-context words across FR · EN · Hebrew (he)
+    CIPHER_CONTEXT = (r'(?:exemple|example|r[eé]sultat|result|output|devient|becomes|yields|donne|gives|produces'
+                      r'|encode|encoded|encoding|decode|decoded|decoding|encrypt|encrypted|encryption|decrypt|decrypted|decryption'
+                      r'|chiffr|d[eé]chiffr|messag|message|plaintext|ciphertext|plain[\s-]?text|cipher[\s-]?text'
+                      r'|cl[eé]|key|keyword|mot[\s-]?cl[eé]|cipher|hash|digest'
+                      r'|→|->|=>|⇒|↦'
+                      r'|\bcoder\b|\bd[eé]coder\b'
+                      r'|צופן|הצפנה|פענוח|מפתח|אלפבית|אות|מילה|מספר|חישוב|ערך|גימטריה)')
+
+    # 1a. quoted all-caps blocks (clean signal · always include)
+    for m in re.finditer(r'["\'`«»]\s*([A-Z]{5,60})\s*["\'`«»]', text):
+        s = m.group(1)
+        if s in EXCLUDE_CAPS:
+            continue
+        findings.append({
+            "type": "cipher_example_caps",
+            "subtype": "quoted",
+            "matched_text": s,
+            "length": len(s),
+            "match_offset": m.start(),
+        })
+    # 1b. UNQUOTED all-caps blocks IF a cipher-context word is within ±100 chars
+    for m in re.finditer(r'(?<![A-Z])([A-Z]{5,60})(?![A-Z])', text):
+        s = m.group(1)
+        if s in EXCLUDE_CAPS:
+            continue
+        window_start, window_end = max(0, m.start() - 100), m.end() + 100
+        window = text[window_start:window_end]
+        ctx_match = re.search(CIPHER_CONTEXT, window, re.I)
+        if ctx_match:
+            findings.append({
+                "type": "cipher_example_caps",
+                "subtype": "unquoted_with_context",
+                "matched_text": s,
+                "length": len(s),
+                "match_offset": m.start(),
+                "context_word": ctx_match.group(0),
+            })
+
+    # 2. hex-block examples (length divisible by 2 · >=16 chars)
+    for m in re.finditer(r'(?<![A-Za-z0-9])([0-9a-fA-F]{16,128})(?![A-Za-z0-9])', text):
+        s = m.group(1)
+        if len(s) % 2 == 0 and not s.isdigit() and not s.isalpha():
+            findings.append({
+                "type": "cipher_example_hex",
+                "matched_text": s[:60] + ("..." if len(s) > 60 else ""),
+                "length": len(s),
+                "match_offset": m.start(),
+            })
+
+    # 3. base64-like blocks (has mixed case + digit + length >= 24)
+    for m in re.finditer(r'(?<![A-Za-z0-9+/])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/])', text):
+        s = m.group(1)
+        if any(c.islower() for c in s) and any(c.isupper() for c in s) and any(c.isdigit() for c in s):
+            findings.append({
+                "type": "cipher_example_base64_like",
+                "matched_text": s[:60] + ("..." if len(s) > 60 else ""),
+                "length": len(s),
+                "match_offset": m.start(),
+            })
+
+    # 4. procedural step markers (the recipe shape) · FR · EN · Hebrew
+    step_patterns = [
+        # FRENCH
+        (r"\b(d['’]abord|tout\s+d['’]abord|premi[èe]rement|en\s+premier|premi[èe]re\s+[ée]tape|on\s+commence|il\s+faut\s+(?:d['’]abord|commencer)|pour\s+commencer)\b", "step_first_fr"),
+        (r"\b(puis|ensuite|deuxi[èe]mement|en\s+second|deuxi[èe]me\s+[ée]tape|on\s+applique|il\s+faut\s+ensuite|[ée]tape\s+suivante|on\s+continue)\b", "step_then_fr"),
+        (r"\b(enfin|finalement|en\s+dernier|derni[èe]re\s+[ée]tape|on\s+termine|on\s+finit|pour\s+finir)\b", "step_final_fr"),
+        # ENGLISH (richer · covers more conjugations + idiom forms)
+        (r"\b(firstly|first\s+step|step\s+1\b|step\s+one|to\s+begin|start\s+by|start\s+with|begin\s+by|begin\s+with|the\s+first\s+step|initially|preliminarily)\b", "step_first_en"),
+        (r"\b(then|next|secondly|step\s+[2-9]\b|step\s+two|step\s+three|afterwards|after\s+that|after\s+(?:applying|completing|doing)|next\s+step|the\s+(?:second|third|fourth|next)\s+step|continuing|proceeding|moving\s+on|having\s+(?:done|applied|computed))\b", "step_then_en"),
+        (r"\b(finally|lastly|last\s+step|step\s+10\b|to\s+finish|in\s+the\s+end|in\s+conclusion|ultimately|at\s+last|upon\s+completion|with\s+this\s+done)\b", "step_final_en"),
+        # HEBREW (he · letter classes א-ת)
+        (r"(ראשית\s+כל|ראשית|תחילה|קודם\s+כל|בשלב\s+הראשון|שלב\s+ראשון|מתחילים)", "step_first_he"),
+        (r"(לאחר\s+מכן|אחר\s+כך|אחרי\s+זה|אז\s+|בשלב\s+הבא|השלב\s+הבא|שלב\s+שני|ממשיכים|אחרי\s+כן)", "step_then_he"),
+        (r"(לבסוף|בסוף|בסופו\s+של\s+דבר|לבסוף|השלב\s+האחרון|בשלב\s+האחרון|סוף\s+סוף|מסיימים|נסיים)", "step_final_he"),
+    ]
+    for pat, label in step_patterns:
+        for m in re.finditer(pat, text, re.I):
+            findings.append({
+                "type": "cipher_chain_step",
+                "step_label": label,
+                "matched_text": m.group(0),
+                "match_offset": m.start(),
+                "context": text[max(0, m.start() - 60):m.end() + 120].replace("\n", " ")[:240],
+            })
+
+    # 4b. numbered-list step markers (anywhere a line starts with N. or N))
+    for m in re.finditer(r"(?:^|\n)\s*(\d{1,2})[.)]\s+([A-Za-zÀ-ÿ][^\n]{4,160})", text):
+        n = int(m.group(1))
+        if n <= 20:
+            findings.append({
+                "type": "cipher_chain_step",
+                "step_label": f"step_numbered_{n}",
+                "matched_text": m.group(0).strip()[:200],
+                "match_offset": m.start(),
+                "step_number": n,
+            })
+
+    # 5. famous cipher cases (historical puzzles · pointer-to-canon)
+    for pat, name in FAMOUS_CASES:
+        for m in re.finditer(r"\b" + pat + r"\b", text, re.I):
+            findings.append({
+                "type": "famous_cipher_case",
+                "case_name": name,
+                "matched_text": m.group(0),
+                "match_offset": m.start(),
+            })
+
+    # 6. key / shift / alphabet hints · FR + EN + Hebrew
+    key_patterns = [
+        # FR
+        (r"(?:cl[ée]|mot\s*-?\s*cl[ée])\s*[:=]\s*[\"'`]?([A-Za-z0-9 ]{1,40})[\"'`]?", "key_value_fr"),
+        (r"(?:d[ée]calage)\s*(?:de\s*)?[:=]?\s*(\d+)", "shift_value_fr"),
+        (r"(?:alphabet)\s*[:=]\s*[\"'`]?([A-Z]{10,30})[\"'`]?", "alphabet_value_fr"),
+        # EN
+        (r"\b(?:key|keyword|key[\s-]?word)\s*[:=]?\s*[\"'`]?([A-Za-z0-9 ]{2,40})[\"'`]?", "key_value_en"),
+        (r"\b(?:with|using|use)\s+key\s*[:=]?\s*[\"'`]?([A-Za-z0-9 ]{2,40})[\"'`]?", "key_value_en_inline"),
+        (r"\bshift(?:ed)?\s+(?:of\s+|by\s+|=\s*)?(\d+)\b", "shift_value_en"),
+        (r"\brotate(?:d)?\s+(?:by\s+|of\s+)?(\d+)\b", "rotate_value_en"),
+        # Hebrew
+        (r"(?:מפתח)\s*[:=]?\s*[\"'`]?([א-תA-Za-z0-9 ]{2,40})[\"'`]?", "key_value_he"),
+        (r"(?:הזזה|שיפט)\s*[:=]?\s*(\d+)", "shift_value_he"),
+        (r"(?:אלפבית)\s*[:=]?\s*[\"'`]?([א-תA-Z]{10,30})[\"'`]?", "alphabet_value_he"),
+        # Gematria-style assignment: letter/word = number (single capture group · whole "X = N" string)
+        (r"\b([א-ת]{1,12}\s*=\s*\d{1,4})\b", "gematria_assignment_he"),
+        (r"\b([A-Z]{1,12}\s*=\s*\d{1,4})\b", "gematria_assignment_en"),
+    ]
+
+    # 6c. Hebrew-letter cipher example detection (parallel to ASCII caps detection above)
+    for m in re.finditer(r"([א-ת]{4,30})", text):
+        s = m.group(1)
+        window = text[max(0, m.start() - 100):m.end() + 100]
+        if re.search(CIPHER_CONTEXT, window, re.I):
+            findings.append({
+                "type": "cipher_example_hebrew",
+                "matched_text": s,
+                "length": len(s),
+                "match_offset": m.start(),
+            })
+    for pat, label in key_patterns:
+        for m in re.finditer(pat, text, re.I):
+            findings.append({
+                "type": "cipher_key_hint",
+                "hint_kind": label,
+                "captured_value": m.group(1).strip()[:60],
+                "match_offset": m.start(),
+            })
+
+    # 6b. base/radix mention · split into REFERENCE (passive) vs CONVERSION_HINT (intent)
+    CONVERSION_VERBS = r"\b(?:convert(?:ir|ed|s|ing)?|pass(?:e[rz]?|ed|ing)?|transform(?:er|s|ed|ing)?|encod(?:er|ed|es|ing)?|d[eé]cod(?:er|ed|es|ing)?|chiffr(?:er|[eé]e?s?)?|d[eé]chiffr(?:er|[eé]e?s?)?|traduir(?:e|ed)?|(?:en|de|to|from|into|vers)\s+base|→|->|=>|⇒)\b"
+    for m in re.finditer(r"\b(?:radix|base)\s*[:=]?\s*(\d+)\b", text, re.I):
+        val = m.group(1)
+        window = text[max(0, m.start() - 80):m.end() + 80]
+        is_conversion = bool(re.search(CONVERSION_VERBS, window, re.I))
+        findings.append({
+            "type": "cipher_base_conversion_hint" if is_conversion else "cipher_base_reference",
+            "base": int(val),
+            "match_offset": m.start(),
+            "context_window": window[:160].replace("\n", " "),
+        })
+
+    return findings
+
+
+def cross_reference(text: str, this_slug: str, catalog: dict) -> list[dict]:
+    findings = []
+    seen = set()
+    text_l = text.lower()
+    for title_key, row in catalog.items():
+        if row["tool_slug"] == this_slug:
+            continue
+        if len(title_key) < 4:
+            continue
+        if title_key in seen:
+            continue
+        # word-boundary match
+        if re.search(r"\b" + re.escape(title_key) + r"\b", text_l):
+            seen.add(title_key)
+            offset = text_l.find(title_key)
+            findings.append({
+                "type": "cross_reference",
+                "match_title": row["title"],
+                "match_slug": row["tool_slug"],
+                "match_category": row["category"],
+                "match_url": row["source_url"],
+                "matched_phrase": title_key,
+                "match_offset": offset,
+            })
+    return findings[:20]  # cap per-tool to top 20
+
+
+def cmd_scan(args):
+    facts = load_facts()
+    catalog = load_tool_catalog()
+    print(f"  facts loaded: {len(facts.get('FACT_ERRORS',[]))} errors + {len(facts.get('TYPO_PATTERNS',[]))} typos", file=sys.stderr)
+    print(f"  catalog loaded: {len(catalog)} title keys (incl stems)", file=sys.stderr)
+    total_findings = 0
+    by_type = {}
+    by_fact = {}
+    scanned = 0
+    for entry, td, meta, readme_p in iter_scraped_tools():
+        if args.limit and scanned >= args.limit:
+            break
+        scanned += 1
+        desc = extract_description(readme_p.read_text())
+        findings = fact_check(desc, facts) + cross_reference(desc, entry["slug_fr"], catalog) + extract_cipher_chain_clues(desc)
+        notes_p = td / "notes.jsonl"
+        with notes_p.open("w") as f:
+            for n in findings:
+                n["computed_at"] = datetime.now(timezone.utc).isoformat()
+                f.write(json.dumps(n, ensure_ascii=False) + "\n")
+                total_findings += 1
+                by_type[n["type"]] = by_type.get(n["type"], 0) + 1
+                if n["type"] == "fact_check_error":
+                    by_fact[n["fact_id"]] = by_fact.get(n["fact_id"], 0) + 1
+    print(f"\n  scanned: {scanned} tools")
+    print(f"  total findings: {total_findings}")
+    print(f"  by type:")
+    for t, n in sorted(by_type.items(), key=lambda x: -x[1]):
+        print(f"    {t:25s} {n:>5}")
+    if by_fact:
+        print(f"  fact_check hits by id:")
+        for f, n in sorted(by_fact.items(), key=lambda x: -x[1]):
+            print(f"    {f:35s} {n:>5}")
+
+
+def cmd_status(args):
+    total_notes = 0
+    by_type = {}
+    by_fact = {}
+    cross_targets = {}
+    tools_with_notes = 0
+    for entry, td, meta, readme_p in iter_scraped_tools():
+        notes_p = td / "notes.jsonl"
+        if not notes_p.exists():
+            continue
+        rows = [json.loads(l) for l in notes_p.read_text().splitlines() if l.strip()]
+        if rows:
+            tools_with_notes += 1
+        for n in rows:
+            total_notes += 1
+            by_type[n["type"]] = by_type.get(n["type"], 0) + 1
+            if n["type"] == "fact_check_error":
+                by_fact[n["fact_id"]] = by_fact.get(n["fact_id"], 0) + 1
+            elif n["type"] == "cross_reference":
+                cross_targets[n["match_slug"]] = cross_targets.get(n["match_slug"], 0) + 1
+    print(f"  tools with notes: {tools_with_notes}")
+    print(f"  total notes:      {total_notes}")
+    print(f"\n  by type:")
+    for t, n in sorted(by_type.items(), key=lambda x: -x[1]):
+        print(f"    {t:25s} {n:>5}")
+    if by_fact:
+        print(f"\n  fact-check hits:")
+        for f, n in sorted(by_fact.items(), key=lambda x: -x[1]):
+            print(f"    {f:35s} {n:>5}")
+    if cross_targets:
+        print(f"\n  top 15 cross-reference targets:")
+        for s, n in sorted(cross_targets.items(), key=lambda x: -x[1])[:15]:
+            print(f"    {s:40s} {n:>5}")
+
+
+def cmd_show(args):
+    for entry, td, meta, readme_p in iter_scraped_tools():
+        if entry["slug_fr"] == args.slug:
+            notes_p = td / "notes.jsonl"
+            if not notes_p.exists():
+                print(f"  no notes.jsonl yet for {args.slug} · run `scan` first")
+                return
+            for line in notes_p.read_text().splitlines():
+                if line.strip():
+                    print(json.dumps(json.loads(line), indent=2, ensure_ascii=False))
+                    print()
+            return
+    sys.exit(f"  slug not found: {args.slug}")
+
+
+def cmd_add_fact(args):
+    facts = load_facts()
+    entry = {"id": args.id, "claim_pattern": args.pattern, "truth": args.truth, "confidence": args.confidence, "category": args.category}
+    facts["FACT_ERRORS"].append(entry)
+    FACTS_PATH.write_text(json.dumps(facts, indent=2, ensure_ascii=False))
+    print(f"  ✓ added fact {args.id} (now {len(facts['FACT_ERRORS'])} fact-errors total)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scan"); p.add_argument("--limit", type=int, default=None)
+    sub.add_parser("status")
+    p = sub.add_parser("show"); p.add_argument("slug")
+    p = sub.add_parser("add-fact")
+    p.add_argument("id"); p.add_argument("pattern"); p.add_argument("truth")
+    p.add_argument("--confidence", type=float, default=0.9); p.add_argument("--category", default="custom")
+    args = ap.parse_args()
+    {"scan": cmd_scan, "status": cmd_status, "show": cmd_show, "add-fact": cmd_add_fact}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

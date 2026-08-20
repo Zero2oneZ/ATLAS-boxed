@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# share_link.sh — mint scoped nixstring sign-in/share links
+# Usage:
+#   share_link.sh create --name "Ashley Decotis" --scope rlp-lennox --role alpha [--expires 7d]
+#   share_link.sh list [--scope rlp-lennox]
+#   share_link.sh revoke <cid>
+#   share_link.sh resolve <token>
+#
+# A claim link is a JWT-like token: base64(payload) + "." + base64(hmac).
+# The HMAC is scoped to this machine via a local secret in
+# ~/.config/atlas/share_link_secret (created on first run if missing).
+# Tokens are stored in stores/share_links.sqlite with expiry + used_at.
+
+set -euo pipefail
+ATLAS="${ATLAS:-/data/Projects/ATLAS}"
+VENV="${ATLAS}/.venv/bin/python3"
+DB="${ATLAS}/stores/share_links.sqlite"
+SECRET_FILE="${HOME}/.config/atlas/share_link_secret"
+
+cmd="${1:-help}"
+shift 2>/dev/null || true
+
+_PY=$(cat <<'PY'
+import argparse, base64, hashlib, hmac, json, os, sqlite3, sys, time
+from pathlib import Path
+
+def _now():
+    return int(time.time())
+
+def _secret(path):
+    p = Path(path)
+    if p.exists():
+        return p.read_bytes()
+    p.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    s = os.urandom(32)
+    p.write_bytes(s)
+    p.chmod(0o600)
+    return s
+
+def _db(db_path):
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS share_links (
+            cid TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            role TEXT NOT NULL,
+            name TEXT,
+            token TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            used_at INTEGER,
+            revoked INTEGER DEFAULT 0,
+            meta TEXT
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_scope ON share_links(scope)")
+    con.commit()
+    return con
+
+def _cid(payload):
+    return hashlib.blake2b(json.dumps(payload, sort_keys=True).encode(), digest_size=16).hexdigest()
+
+def _mint(args):
+    exp = None
+    if args.expires:
+        v = args.expires
+        if v.endswith('d'):
+            exp = _now() + int(v[:-1]) * 86400
+        elif v.endswith('h'):
+            exp = _now() + int(v[:-1]) * 3600
+        elif v.endswith('m'):
+            exp = _now() + int(v[:-1]) * 60
+        else:
+            exp = _now() + int(v)
+    payload = {
+        "scope": args.scope,
+        "role": args.role,
+        "name": args.name or "",
+        "nonce": base64.urlsafe_b64encode(os.urandom(12)).decode().rstrip('='),
+        "iat": _now(),
+        "exp": exp,
+    }
+    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(',', ':')).encode()).decode().rstrip('=')
+    sig = hmac.new(_secret(args.secret), payload_b64.encode(), hashlib.sha256).digest()
+    token = f"{payload_b64}.{base64.urlsafe_b64encode(sig).decode().rstrip('=')}"
+    cid = _cid(payload)
+    con = _db(args.db)
+    con.execute(
+        "INSERT INTO share_links(cid, scope, role, name, token, created_at, expires_at, meta) VALUES (?,?,?,?,?,?,?,?)",
+        (cid, payload["scope"], payload["role"], payload["name"], token, payload["iat"], exp,
+         json.dumps({"source": "share_link.sh", "hostname": os.uname().nodename}))
+    )
+    con.commit()
+    con.close()
+    origin = args.origin.rstrip('/')
+    print(f"cid:    {cid}")
+    print(f"link:   {origin}/claim?t={token}")
+    print(f"scope:  {payload['scope']}")
+    print(f"role:   {payload['role']}")
+    print(f"name:   {payload['name'] or '(none)'}")
+    if exp:
+        print(f"expires: {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(exp))}")
+
+def _list(args):
+    con = _db(args.db)
+    sql = "SELECT cid, scope, role, name, created_at, expires_at, used_at, revoked FROM share_links"
+    params = []
+    if args.scope:
+        sql += " WHERE scope = ?"
+        params.append(args.scope)
+    sql += " ORDER BY created_at DESC"
+    rows = con.execute(sql, params).fetchall()
+    con.close()
+    if not rows:
+        print("no share links")
+        return
+    print(f"{'cid':<34} {'scope':<18} {'role':<12} {'name':<20} {'status':<10} {'expires':<20}")
+    for cid, scope, role, name, created, exp, used, revoked in rows:
+        status = "revoked" if revoked else ("used" if used else ("expired" if exp and exp < _now() else "active"))
+        exp_s = time.strftime('%Y-%m-%d %H:%M', time.gmtime(exp)) if exp else "never"
+        print(f"{cid:<34} {scope:<18} {role:<12} {name or '':<20} {status:<10} {exp_s:<20}")
+
+def _revoke(args):
+    con = _db(args.db)
+    cur = con.execute("UPDATE share_links SET revoked = 1 WHERE cid = ?", (args.cid,))
+    con.commit()
+    con.close()
+    print(f"revoked {cur.rowcount} link(s)")
+
+def _resolve(args):
+    token = args.token
+    if '?' in token:
+        token = token.split('t=', 1)[1].split('&')[0]
+    parts = token.split('.')
+    if len(parts) != 2:
+        print(json.dumps({"ok": False, "error": "malformed token"}))
+        sys.exit(1)
+    payload_b64, sig_b64 = parts
+    # pad payload for base64
+    pad = 4 - len(payload_b64) % 4
+    if pad != 4:
+        payload_b64 += '=' * pad
+    pad = 4 - len(sig_b64) % 4
+    if pad != 4:
+        sig_b64 += '=' * pad
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode())
+    except Exception:
+        print(json.dumps({"ok": False, "error": "bad payload"}))
+        sys.exit(1)
+    expected = hmac.new(_secret(args.secret), parts[0].encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, base64.urlsafe_b64decode(sig_b64)):
+        print(json.dumps({"ok": False, "error": "invalid signature"}))
+        sys.exit(1)
+    con = _db(args.db)
+    row = con.execute("SELECT revoked, used_at, expires_at FROM share_links WHERE token = ?", (token,)).fetchone()
+    if row and row[0]:
+        print(json.dumps({"ok": False, "error": "revoked"}))
+        sys.exit(1)
+    if payload.get("exp") and payload["exp"] < _now():
+        print(json.dumps({"ok": False, "error": "expired"}))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "scope": payload["scope"], "role": payload["role"], "name": payload.get("name"), "exp": payload.get("exp")}))
+
+parser = argparse.ArgumentParser()
+parser.add_argument("command")
+parser.add_argument("--db", required=True)
+parser.add_argument("--secret", required=True)
+parser.add_argument("--origin", default="http://127.0.0.1:7900")
+parser.add_argument("--name", default="")
+parser.add_argument("--scope", default="")
+parser.add_argument("--role", default="consumer")
+parser.add_argument("--expires", default="")
+parser.add_argument("--cid", default="")
+parser.add_argument("--token", default="")
+args = parser.parse_args()
+
+if args.command == "create":
+    _mint(args)
+elif args.command == "list":
+    _list(args)
+elif args.command == "revoke":
+    _revoke(args)
+elif args.command == "resolve":
+    _resolve(args)
+else:
+    print("unknown command")
+    sys.exit(1)
+PY
+)
+
+case "$cmd" in
+  create)
+    NAME="Ashley Decotis"
+    SCOPE="rlp-lennox"
+    ROLE="alpha"
+    EXPIRES="7d"
+    ORIGIN="${SHARE_LINK_ORIGIN:-http://127.0.0.1:7900}"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --name) NAME="$2"; shift 2 ;;
+        --scope) SCOPE="$2"; shift 2 ;;
+        --role) ROLE="$2"; shift 2 ;;
+        --expires) EXPIRES="$2"; shift 2 ;;
+        --origin) ORIGIN="$2"; shift 2 ;;
+        *) echo "unknown arg: $1"; exit 1 ;;
+      esac
+    done
+    "$VENV" -c "$_PY" create --db "$DB" --secret "$SECRET_FILE" --origin "$ORIGIN" --name "$NAME" --scope "$SCOPE" --role "$ROLE" --expires "$EXPIRES"
+    ;;
+  list)
+    SCOPE=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --scope) SCOPE="$2"; shift 2 ;;
+        *) echo "unknown arg: $1"; exit 1 ;;
+      esac
+    done
+    "$VENV" -c "$_PY" list --db "$DB" --secret "$SECRET_FILE" ${SCOPE:+--scope "$SCOPE"}
+    ;;
+  revoke)
+    CID="${1:-}"
+    if [[ -z "$CID" ]]; then echo "usage: share_link.sh revoke <cid>"; exit 1; fi
+    "$VENV" -c "$_PY" revoke --db "$DB" --secret "$SECRET_FILE" --cid "$CID"
+    ;;
+  resolve)
+    TOKEN="${1:-}"
+    if [[ -z "$TOKEN" ]]; then echo "usage: share_link.sh resolve <token>"; exit 1; fi
+    "$VENV" -c "$_PY" resolve --db "$DB" --secret "$SECRET_FILE" --token "$TOKEN"
+    ;;
+  help|*)
+    echo "share_link.sh — mint scoped nixstring sign-in/share links"
+    echo ""
+    echo "share_link.sh create --name 'Ashley Decotis' --scope rlp-lennox --role alpha [--expires 7d]"
+    echo "share_link.sh list [--scope rlp-lennox]"
+    echo "share_link.sh revoke <cid>"
+    echo "share_link.sh resolve <token-or-full-url>"
+    ;;
+esac

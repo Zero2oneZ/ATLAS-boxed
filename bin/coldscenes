@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""coldscenes — cold scene template library generator + TF-IDF search (S019a).
+
+WHAT THIS IS
+============
+A reusable library of *blank* scene blueprints. Each template describes the
+SHAPE of a 3D scene (camera, depth bands, light rig, slot constraints,
+adjective handlers) but NOT the specific subject. Customer prompts at
+runtime get matched against this library by similarity; the matched
+template is the head start so we only pay LLM cost for the user-specific
+diff.
+
+PIPELINE
+========
+   tiny LLM (qwen2.5:0.5b through gpud) → 10 categories x 5 variants
+   → /data/Projects/ATLAS/cold_scenes/<category>/<cid>.json
+   → /data/Projects/ATLAS/cold_scenes/index.jsonl (flat TF-IDF corpus)
+
+USAGE
+=====
+    coldscenes build                     # generate the 50-template library
+    coldscenes build --per 5             # variants per category (default 5)
+    coldscenes find "moody portrait"     # top-5 TF-IDF matches
+    coldscenes stats                     # coverage report
+
+scene_template_v0 SCHEMA
+========================
+{
+  "_schema": "scene_template_v0",
+  "cid":      "<sha256[:16] of canonical fields>",
+  "category": "portrait",
+  "tags":     ["studio", "moody", "side-light"],
+  "summary":  "Moody studio portrait with side key light, mid-depth slot",
+  "camera": {
+      "position":  [x,y,z], "look_at": [x,y,z],
+      "fov_deg":   50, "near": 0.1, "far": 10.0
+  },
+  "depth_bands": {
+      "background": {"near": -10, "far": -5, "default_extrudes": ["wall_plane"]},
+      "midground":  {"near": -5,  "far": -1, "default_extrudes": ["floor_plane"]},
+      "foreground": {"near": -1,  "far":  0, "slots": ["subject_main"]}
+  },
+  "light_rig": {
+      "key":  {"type": "directional", "dir": [-1,-1,-0.5], "intensity": 1.0, "color_kelvin": 5000},
+      "fill": {"type": "ambient", "intensity": 0.3}
+  },
+  "slot_constraints": {
+      "subject_main": {"fills_frame_pct": [40,70], "facing": "camera", "z_band": "foreground"}
+  },
+  "adjective_handlers": {
+      "moody":  {"key.intensity": 0.7, "fill.intensity": 0.1, "key.color_kelvin": 3500},
+      "bright": {"key.intensity": 1.4, "fill.intensity": 0.5},
+      "warm":   {"key.color_kelvin": 3000},
+      "cool":   {"key.color_kelvin": 7000}
+  }
+}
+"""
+import json, os, sys, re, time, math, hashlib, urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COLD  = ATLAS / "cold_scenes"
+INDEX = COLD / "index.jsonl"
+GPUD  = "http://localhost:11430/route"
+MODEL = "qwen2.5:0.5b"
+
+CATEGORIES = [
+    "portrait", "full-body-character", "interior-room", "exterior-landscape",
+    "vehicle", "character-on-stage", "character-in-nature", "product-shot",
+    "food-shot", "abstract-composition",
+]
+
+# Canonical scaffold filled into the LLM prompt as an example so even tiny
+# models stay in shape. Each variant the LLM produces is validated and
+# normalised back to this skeleton before being persisted.
+SKELETON = {
+    "_schema": "scene_template_v0",
+    "category": "",
+    "tags": [],
+    "summary": "",
+    "camera": {"position":[0,1.5,3], "look_at":[0,1.5,0], "fov_deg":50, "near":0.1, "far":10.0},
+    "depth_bands": {
+        "background": {"near": -10, "far": -5, "default_extrudes": ["wall_plane"]},
+        "midground":  {"near": -5,  "far": -1, "default_extrudes": ["floor_plane"]},
+        "foreground": {"near": -1,  "far":  0, "slots": ["subject_main"]},
+    },
+    "light_rig": {
+        "key":  {"type":"directional","dir":[-1,-1,-0.5],"intensity":1.0,"color_kelvin":5000},
+        "fill": {"type":"ambient","intensity":0.3},
+    },
+    "slot_constraints": {
+        "subject_main": {"fills_frame_pct":[40,70], "facing":"camera", "z_band":"foreground"},
+    },
+    "adjective_handlers": {
+        "moody":  {"key.intensity":0.7, "fill.intensity":0.1, "key.color_kelvin":3500},
+        "bright": {"key.intensity":1.4, "fill.intensity":0.5},
+        "warm":   {"key.color_kelvin":3000},
+        "cool":   {"key.color_kelvin":7000},
+    },
+}
+
+ANGLES = ["front","3-quarter","side","low","high"]
+
+# ── gpud client ──────────────────────────────────────────────────────────
+def gpud(prompt, max_tokens=400, timeout=60):
+    body = json.dumps({
+        "caller": "coldscenes",
+        "intent": "chat",
+        "model":  MODEL,
+        "io_sig": "text->json",
+        "local":  True,
+        "max_tokens": max_tokens,
+        "prompt": prompt,
+    }).encode()
+    req = urllib.request.Request(GPUD, data=body, headers={"Content-Type":"application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+        ms = int((time.time()-t0)*1000)
+        return data.get("response",""), ms
+    except (urllib.error.URLError, TimeoutError) as e:
+        return f"__ERROR__:{e}", int((time.time()-t0)*1000)
+
+# ── JSON extractor (tiny models love to wrap in prose / fences) ──────────
+JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+def extract_json(blob):
+    if not blob or blob.startswith("__ERROR__"): return None
+    m = JSON_FENCE.search(blob)
+    if m:
+        try: return json.loads(m.group(1))
+        except json.JSONDecodeError: pass
+    # bracket scan
+    start = blob.find("{")
+    while start != -1:
+        depth = 0
+        for i in range(start, len(blob)):
+            c = blob[i]
+            if c == "{": depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    try: return json.loads(blob[start:i+1])
+                    except json.JSONDecodeError: break
+        start = blob.find("{", start+1)
+    return None
+
+# ── normalise: graft LLM output onto skeleton, only keeping recognised keys ──
+def normalise(raw, category, variant_idx):
+    import copy
+    t = copy.deepcopy(SKELETON)
+    t["category"] = category
+    if not isinstance(raw, dict): raw = {}
+    # tags
+    rt = raw.get("tags")
+    if isinstance(rt, list):
+        t["tags"] = [str(x).strip().lower() for x in rt if isinstance(x,(str,int))][:8]
+    if not t["tags"]:
+        t["tags"] = [category, ANGLES[variant_idx % len(ANGLES)]]
+    # summary
+    if isinstance(raw.get("summary"), str) and raw["summary"].strip():
+        t["summary"] = raw["summary"].strip()[:240]
+    else:
+        t["summary"] = f"{category} scene, {ANGLES[variant_idx % len(ANGLES)]} camera, variant {variant_idx}"
+    # camera
+    cam = raw.get("camera") or {}
+    if isinstance(cam, dict):
+        for k in ("position","look_at"):
+            v = cam.get(k)
+            if isinstance(v, list) and len(v)==3 and all(isinstance(x,(int,float)) for x in v):
+                t["camera"][k] = [float(x) for x in v]
+        for k in ("fov_deg","near","far"):
+            v = cam.get(k)
+            if isinstance(v,(int,float)): t["camera"][k] = float(v)
+    # depth_bands
+    db = raw.get("depth_bands") or {}
+    if isinstance(db, dict):
+        for band in ("background","midground","foreground"):
+            src = db.get(band) or {}
+            if not isinstance(src, dict): continue
+            for nf in ("near","far"):
+                if isinstance(src.get(nf),(int,float)):
+                    t["depth_bands"][band][nf] = float(src[nf])
+    # light_rig
+    lr = raw.get("light_rig") or {}
+    if isinstance(lr, dict):
+        for slot in ("key","fill"):
+            s = lr.get(slot) or {}
+            if not isinstance(s, dict): continue
+            for k in ("type",):
+                if isinstance(s.get(k), str): t["light_rig"][slot][k] = s[k]
+            for k in ("intensity","color_kelvin"):
+                if isinstance(s.get(k),(int,float)): t["light_rig"][slot][k] = float(s[k])
+            d = s.get("dir")
+            if isinstance(d,list) and len(d)==3 and all(isinstance(x,(int,float)) for x in d):
+                t["light_rig"][slot]["dir"] = [float(x) for x in d]
+    # adjective_handlers — accept dict of dicts
+    ah = raw.get("adjective_handlers")
+    if isinstance(ah, dict) and ah:
+        clean = {}
+        for adj, ops in ah.items():
+            if isinstance(adj,str) and isinstance(ops, dict):
+                clean[adj.lower()] = {str(k): float(v) for k,v in ops.items()
+                                       if isinstance(v,(int,float))}
+        if clean: t["adjective_handlers"] = clean
+    return t
+
+def cid_of(t):
+    canonical = json.dumps({k: t[k] for k in sorted(t) if k != "cid"},
+                            sort_keys=True, separators=(",",":")).encode()
+    return hashlib.sha256(canonical).hexdigest()[:16]
+
+# ── prompt builder ───────────────────────────────────────────────────────
+def make_prompt(category, i):
+    angle = ANGLES[i % len(ANGLES)]
+    return (
+        "You are a 3D scene template designer. Output ONLY valid JSON, no prose, no markdown fences.\n"
+        f"Category: {category}\n"
+        f"Variant index: {i+1} of 5\n"
+        f"Use camera angle: {angle}.\n"
+        "Vary light direction, depth-band depths, and adjective handlers from typical defaults.\n"
+        "Required JSON keys: tags (array of 3-5 short lowercase strings), summary (one sentence),\n"
+        "camera {position[xyz], look_at[xyz], fov_deg, near, far}, depth_bands {background,midground,foreground}\n"
+        "with near/far floats each, light_rig {key{type,dir[xyz],intensity,color_kelvin}, fill{type,intensity}},\n"
+        "adjective_handlers {moody{...}, bright{...}, warm{...}, cool{...}}.\n"
+        "Reply with the JSON object only."
+    )
+
+# ── progress bar ─────────────────────────────────────────────────────────
+def bar(done, total, w=32):
+    f = done/total if total else 1
+    n = int(f*w)
+    return "[" + "#"*n + "-"*(w-n) + f"] {done}/{total}"
+
+# ── TF-IDF index (stdlib only) ───────────────────────────────────────────
+WORD = re.compile(r"[a-z0-9][a-z0-9-]+")
+def tokens(s): return WORD.findall(s.lower())
+
+def doc_text(row):
+    return " ".join([row["category"], " ".join(row.get("tags",[])), row.get("summary","")])
+
+def load_index():
+    if not INDEX.exists(): return []
+    rows = []
+    for ln in INDEX.read_text().splitlines():
+        ln = ln.strip()
+        if ln:
+            try: rows.append(json.loads(ln))
+            except json.JSONDecodeError: pass
+    return rows
+
+def tfidf_search(query, k=5):
+    rows = load_index()
+    if not rows: return []
+    docs = [tokens(doc_text(r)) for r in rows]
+    df = {}
+    for d in docs:
+        for w in set(d): df[w] = df.get(w,0)+1
+    N = len(docs)
+    def vec(toks):
+        tf = {}
+        for w in toks: tf[w] = tf.get(w,0)+1
+        return {w: (tf[w]/len(toks)) * math.log((N+1)/(df.get(w,0)+1) + 1)
+                for w in tf}
+    qv = vec(tokens(query))
+    def cos(a,b):
+        common = set(a) & set(b)
+        num = sum(a[w]*b[w] for w in common)
+        da = math.sqrt(sum(v*v for v in a.values()))
+        db = math.sqrt(sum(v*v for v in b.values()))
+        return num/(da*db) if da and db else 0.0
+    scored = sorted(((cos(qv, vec(d)), r) for d,r in zip(docs, rows)),
+                    key=lambda x: -x[0])
+    return scored[:k]
+
+# ── BUILD ────────────────────────────────────────────────────────────────
+def cmd_build(per_category=5):
+    COLD.mkdir(parents=True, exist_ok=True)
+    total = len(CATEGORIES) * per_category
+    done = 0; ok = 0
+    latencies = []
+    failures = []
+    sample_fail = None
+    rows = []
+    print(f"coldscenes build: {len(CATEGORIES)} cats x {per_category} = {total} via {MODEL}")
+    for cat in CATEGORIES:
+        (COLD/cat).mkdir(exist_ok=True)
+        for i in range(per_category):
+            prompt = make_prompt(cat, i)
+            resp, ms = gpud(prompt, max_tokens=500)
+            latencies.append(ms)
+            raw = extract_json(resp)
+            if raw is None:
+                failures.append((cat,i))
+                if sample_fail is None and resp and not resp.startswith("__ERROR__"):
+                    sample_fail = resp[:600]
+            t = normalise(raw or {}, cat, i)
+            t["cid"] = cid_of(t)
+            outp = COLD/cat/f"{t['cid']}.json"
+            outp.write_text(json.dumps(t, indent=2, sort_keys=True))
+            rows.append({"cid": t["cid"], "category": cat, "tags": t["tags"],
+                         "summary": t["summary"], "file": str(outp)})
+            ok += 1
+            done += 1
+            sys.stdout.write("\r" + bar(done,total) + f" cat={cat:22} avg={int(sum(latencies)/len(latencies))}ms")
+            sys.stdout.flush()
+    print()
+    # dedup by cid (collisions => same canonical content)
+    seen = set(); uniq = []
+    for r in rows:
+        if r["cid"] in seen: continue
+        seen.add(r["cid"]); uniq.append(r)
+    INDEX.write_text("\n".join(json.dumps(r) for r in uniq) + "\n")
+    cats_covered = len({r["category"] for r in uniq})
+    avg = int(sum(latencies)/len(latencies)) if latencies else 0
+    fail_rate = len(failures)/total if total else 0
+    print(f"templates_persisted={ok}  unique_cids={len(uniq)}  categories={cats_covered}")
+    print(f"json_parse_failures={len(failures)}/{total} ({fail_rate*100:.0f}%)  avg_gpud_ms={avg}")
+    if sample_fail:
+        print(f"sample_failed_response (first 600 chars):\n{sample_fail}")
+    return {
+        "templates_generated": len(uniq),
+        "categories_covered": cats_covered,
+        "avg_gpud_ms": avg,
+        "json_failure_rate": fail_rate,
+        "sample_failed_response": sample_fail,
+    }
+
+def cmd_find(query):
+    hits = tfidf_search(query, k=5)
+    if not hits:
+        print("no index — run `coldscenes build` first"); return
+    for score, r in hits:
+        print(f"{score:.3f}  {r['category']:22} {r['cid']}  tags={','.join(r['tags'])}")
+        print(f"        {r['summary']}")
+        print(f"        {r['file']}")
+
+def cmd_stats():
+    rows = load_index()
+    by = {}
+    for r in rows: by[r["category"]] = by.get(r["category"],0)+1
+    print(f"total={len(rows)} categories={len(by)}")
+    for c in CATEGORIES:
+        print(f"  {c:22} {by.get(c,0)}")
+
+# ── main ─────────────────────────────────────────────────────────────────
+def main(argv):
+    if len(argv) < 2:
+        print("usage: coldscenes [build [--per N] | find <query> | stats]"); return 2
+    cmd = argv[1]
+    if cmd == "build":
+        per = 5
+        if "--per" in argv:
+            try: per = int(argv[argv.index("--per")+1])
+            except (ValueError, IndexError): pass
+        result = cmd_build(per)
+        print(json.dumps(result))
+        return 0
+    if cmd == "find":
+        cmd_find(" ".join(argv[2:])); return 0
+    if cmd == "stats":
+        cmd_stats(); return 0
+    print(f"unknown command: {cmd}"); return 2
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

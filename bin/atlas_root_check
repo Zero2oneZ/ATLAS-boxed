@@ -1,0 +1,103 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_root_check — boot-time + standalone check for /data/Projects vs /home/tom/Projects drift.
+
+Track A · step A8 of docs/PRODUCTION_PLAN_2026-06-22.md.
+
+For each shared sibling project, compares `git rev-parse HEAD` in both trees.
+If they diverge → exit 2 (fail loud · server.py boot calls this).
+
+Usage:
+    atlas_root_check                  # exit 0 if aligned · 2 if any divergence
+    atlas_root_check --json           # machine-readable report
+    atlas_root_check --candidates …   # explicit list (default = auto-discover ATLAS/gently/zero2onez/cc)
+    atlas_root_check --warn           # never exit 2 · just print warnings
+"""
+from __future__ import annotations
+import argparse, json, os, subprocess, sys
+from pathlib import Path
+
+CANONICAL_ROOT = Path("/data/Projects")
+MIRROR_ROOT    = Path("/home/tom/Projects")
+
+# Project names that have BOTH a canonical and mirror tree we care about.
+# Auto-discovered if not overridden via --candidates.
+def auto_candidates() -> list[str]:
+    if not CANONICAL_ROOT.is_dir(): return []
+    return sorted([
+        d.name for d in CANONICAL_ROOT.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and (MIRROR_ROOT / d.name).exists()
+    ])
+
+
+def head(path: Path) -> str | None:
+    """git rev-parse HEAD · None on any error · safe for non-git dirs."""
+    try:
+        r = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def check(candidates: list[str]) -> dict:
+    """Returns {aligned: bool, results: [...], divergent: [...]}"""
+    results = []
+    divergent = []
+    for name in candidates:
+        canonical = CANONICAL_ROOT / name
+        mirror = MIRROR_ROOT / name
+        ch = head(canonical) if canonical.is_dir() else None
+        mh = head(mirror) if mirror.is_dir() else None
+        verdict = "aligned"
+        if ch and mh and ch != mh:
+            verdict = "DIVERGENT"
+            divergent.append(name)
+        elif ch and not mh:
+            verdict = "canonical_only"
+        elif mh and not ch:
+            verdict = "mirror_only"
+        elif not ch and not mh:
+            verdict = "no_git"
+        results.append({
+            "project": name,
+            "canonical_path": str(canonical),
+            "canonical_head": ch and ch[:8] or None,
+            "mirror_path": str(mirror),
+            "mirror_head": mh and mh[:8] or None,
+            "verdict": verdict,
+        })
+    return {"aligned": not divergent, "divergent": divergent, "results": results}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--candidates", nargs="*", default=None,
+                    help="explicit project list (default: auto-discover)")
+    ap.add_argument("--warn", action="store_true",
+                    help="never exit 2 · just print · for soft mode")
+    args = ap.parse_args()
+
+    candidates = args.candidates or auto_candidates()
+    r = check(candidates)
+
+    if args.json:
+        print(json.dumps(r, indent=2))
+    else:
+        for x in r["results"]:
+            mark = "✓" if x["verdict"] == "aligned" else "⚠"
+            print(f"  {mark} {x['project']:<20} canonical={x['canonical_head'] or '-':<8} "
+                  f"mirror={x['mirror_head'] or '-':<8} {x['verdict']}")
+        if r["divergent"]:
+            print(f"\nFAIL · {len(r['divergent'])} divergent: {', '.join(r['divergent'])}")
+            print("  → reconcile by `git fetch && git reset --hard …` in the mirror tree OR `git pull` "
+                  "in canonical, then re-run.")
+        else:
+            print(f"\n✓ all {len(candidates)} aligned")
+    if r["divergent"] and not args.warn:
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

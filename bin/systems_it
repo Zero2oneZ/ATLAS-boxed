@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# systems_it — unified ATLAS backend system invoker
+#
+# Usage:
+#   systems_it status              # show all systems + health
+#   systems_it dcc <args...>       # invoke bin/dcc
+#   systems_it mm <args...>        # invoke bin/mm
+#   systems_it sen <args...>       # invoke bin/sen
+#   systems_it claim <scope> <json> # post DCC claim
+#   systems_it conflict <scope> <summary> # open tri-1 conflict
+#   systems_it --json <subcmd>     # output JSON (for programmatic use)
+#
+# Environment:
+#   DCC_AGENT — agent_id for DCC claims
+
+set -uo pipefail
+ATLAS="/data/Projects/ATLAS"
+BIN="$ATLAS/bin"
+cmd="${1:-status}"
+JSON_OUT=false
+shift || true
+
+# Check --json flag
+if [[ "$cmd" == "--json" ]]; then
+  JSON_OUT=true
+  cmd="${1:-status}"
+  shift || true
+fi
+
+out() {
+  if $JSON_OUT; then echo "$1"; else echo "$1" | python3 -m json.tool 2>/dev/null || echo "$1"; fi
+}
+
+_dcc() { cd "$ATLAS" && "$BIN/dcc" "$@"; }
+_mm()  { cd "$ATLAS" && "$BIN/mm" "$@"; }
+_sen() { cd "$ATLAS" && "$BIN/sen" "$@"; }
+
+case "$cmd" in
+  status)
+    declare -a statuses=()
+    # Check dcc
+    if "$BIN/dcc" status --json >/dev/null 2>&1; then
+      dcc_json=$("$BIN/dcc" status --json 2>/dev/null)
+      statuses+=("{\"system\":\"dcc\",\"status\":\"up\",\"data\":$dcc_json}")
+    else
+      statuses+=("{\"system\":\"dcc\",\"status\":\"down\"}")
+    fi
+    # Check mm
+    if [[ -f "$ATLAS/MASTERMIND/loop_tasks.jsonl" ]]; then
+      mm_tasks=$(wc -l < "$ATLAS/MASTERMIND/loop_tasks.jsonl" 2>/dev/null || echo 0)
+      statuses+=("{\"system\":\"mm\",\"status\":\"up\",\"pending_tasks\":$mm_tasks}")
+    else
+      statuses+=("{\"system\":\"mm\",\"status\":\"down\"}")
+    fi
+    # Check sen
+    if [[ -f "$ATLAS/MASTERMIND/sen_output.jsonl" ]]; then
+      sen_len=$(wc -l < "$ATLAS/MASTERMIND/sen_output.jsonl" 2>/dev/null || echo 0)
+      statuses+=("{\"system\":\"sen\",\"status\":\"up\",\"output_lines\":$sen_len}")
+    else
+      statuses+=("{\"system\":\"sen\",\"status\":\"down\"}")
+    fi
+    # Check bridge
+    if curl -s -m1 http://127.0.0.1:7930/state >/dev/null 2>&1; then
+      statuses+=("{\"system\":\"yabs_bridge\",\"status\":\"up\",\"port\":7930}")
+    else
+      statuses+=("{\"system\":\"yabs_bridge\",\"status\":\"down\",\"port\":7930}")
+    fi
+    out "{\"ok\":true,\"systems\":[$(IFS=,; echo "${statuses[*]}")]}"
+    ;;
+
+  dcc)
+    _dcc "$@"
+    ;;
+
+  mm)
+    _mm "$@"
+    ;;
+
+  sen)
+    _sen "$@"
+    ;;
+
+  claim)
+    scope="${1:-}"; shift || true
+    body="${*:-{}}"
+    _dcc claim identity "$scope" "$body"
+    ;;
+
+  conflict)
+    scope="${1:-}"; shift || true
+    summary="${*:-conflict}"
+    _dcc open-conflict "$scope" "$summary"
+    ;;
+
+  *)
+    out "{\"ok\":false,\"error\":\"unknown command: $cmd\",\"usage\":\"systems_it [status|dcc|mm|sen|claim|conflict] [args...]\"}"
+    exit 1
+    ;;
+esac

@@ -1,0 +1,185 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/halving_cycle_predict · ALL Bitcoin halvings are deterministic · I should have said this
+
+Bitcoin v0.1 main.cpp · GetBlockValue():
+    int64 nSubsidy = 50 * COIN;
+    nSubsidy >>= (nHeight / 210000);   //  ← SUBSIDY_HALVING_INTERVAL
+    return nSubsidy + nFees;
+
+That's it. THREE LINES of deterministic C++. Every halving · forever · was set
+in stone the moment Satoshi pushed v0.1 on Jan 9, 2009.
+
+CYCLE LENGTH:       210,000 blocks
+TARGET BLOCK TIME:  10 minutes
+TARGET CYCLE:       210,000 × 10 min = 2,100,000 min = 4.0 years (target)
+ACTUAL CYCLE:       ~3.9-4.0 years (varies with hashrate-driven difficulty adjustment)
+
+THE HALVING SCHEDULE (forever-deterministic):
+   halving N starts at block (N × 210,000)
+   reward at halving N = 50 BTC / 2^N
+   reward → 0 at halving ~33 (block ~6,930,000 · ~year 2140)
+
+TOTAL SUPPLY (geometric sum):
+   ∑(N=0..32) 210000 × 50/2^N ≈ 20,999,999.97 BTC (the famous "~21M")
+
+So the only "random" in Bitcoin's monetary policy was Satoshi PICKING 210,000.
+After that · the entire future supply curve is determined for 130 years.
+
+Subcommands:
+  schedule        all 33 halvings · block range · reward · supply · approx date
+  current         show current halving epoch · progress · next halving ETA
+  substrate       map every halving block start to our tarot substrate
+  json            dump full schedule → .shared/halving_schedule.json
+"""
+import argparse, hashlib, json, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+GENESIS_TIMESTAMP = 1231006505  # 03 Jan 2009 18:15:05 UTC
+HALVING_INTERVAL = 210000
+TARGET_BLOCK_SEC = 600  # 10 minutes
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-halving-cycle/1.0"
+CACHE = ATLAS / ".shared" / "halving_blocks_cache.json"
+SCHEDULE_OUT = ATLAS / ".shared" / "halving_schedule.json"
+RANK_ORDER = ["ace","2","3","4","5","6","7","8","9","10","princess","prince","queen","knight"]
+SUITS = ["wands","cups","swords","disks"]
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    return TAROT["MINOR_ARCANA"][SUITS[p//14]][RANK_ORDER[p%14]]["name"]
+
+
+def halving_record(n):
+    start_block = n * HALVING_INTERVAL
+    end_block = (n + 1) * HALVING_INTERVAL - 1
+    # reward
+    if n >= 33: reward_satoshi = 0
+    else: reward_satoshi = (50 * 100_000_000) >> n
+    reward_btc = reward_satoshi / 100_000_000
+    # supply mined IN this epoch
+    epoch_mined_btc = reward_btc * HALVING_INTERVAL
+    # supply mined THROUGH end of this epoch (cumulative)
+    cum_satoshi = 0
+    for k in range(n + 1):
+        r = 0 if k >= 33 else (50 * 100_000_000) >> k
+        cum_satoshi += r * HALVING_INTERVAL
+    cum_btc = cum_satoshi / 100_000_000
+    # date estimate (target: genesis + start_block × 600s)
+    target_dt = datetime.fromtimestamp(GENESIS_TIMESTAMP + start_block * TARGET_BLOCK_SEC, tz=timezone.utc)
+    return {
+        "halving_n": n,
+        "start_block": start_block,
+        "end_block": end_block,
+        "reward_btc": reward_btc,
+        "epoch_supply_btc": epoch_mined_btc,
+        "cumulative_supply_btc": cum_btc,
+        "target_start_date_utc": target_dt.isoformat(),
+        "target_start_year": target_dt.year,
+    }
+
+
+def cmd_schedule(args):
+    print(f"\n  BITCOIN HALVING SCHEDULE · DETERMINISTIC · all 33 halvings forever\n")
+    print(f"  {'N':>3}  {'BLOCK RANGE':>21s}  {'REWARD BTC':>11s}  {'EPOCH MINED':>13s}  {'CUM SUPPLY':>13s}  {'TARGET DATE':<20s}")
+    print(f"  {'-'*3}  {'-'*21}  {'-'*11}  {'-'*13}  {'-'*13}  {'-'*20}")
+    for n in range(34):
+        r = halving_record(n)
+        print(f"  {n:>3d}  {r['start_block']:>9,d} → {r['end_block']:>9,d}  "
+              f"{r['reward_btc']:>11,.8f}  {r['epoch_supply_btc']:>13,.4f}  "
+              f"{r['cumulative_supply_btc']:>13,.4f}  {r['target_start_date_utc'][:10]}")
+    final = halving_record(33)
+    print(f"\n  TOTAL SUPPLY at halving 33 ≈ {final['cumulative_supply_btc']:,.8f} BTC")
+    print(f"  (the famous ~21,000,000 BTC monetary cap · pure deterministic geometric series)")
+
+
+def cmd_current(args):
+    # Fetch current tip
+    try:
+        r = requests.get(f"{MEMPOOL}/blocks/tip/height", headers={"User-Agent": UA}, timeout=15)
+        r.raise_for_status()
+        current_height = int(r.text.strip())
+    except Exception as e:
+        print(f"  (network fail · using estimate · {e})", file=sys.stderr)
+        # Estimate from genesis date
+        secs = (datetime.now(timezone.utc).timestamp() - GENESIS_TIMESTAMP)
+        current_height = int(secs / TARGET_BLOCK_SEC)
+
+    current_halving = current_height // HALVING_INTERVAL
+    cur = halving_record(current_halving)
+    nxt = halving_record(current_halving + 1)
+    pos_in_epoch = current_height - cur["start_block"]
+    blocks_to_next = cur["end_block"] - current_height + 1
+    pct = 100 * pos_in_epoch / HALVING_INTERVAL
+    eta_secs = blocks_to_next * TARGET_BLOCK_SEC
+    eta_date = datetime.now(timezone.utc) + timedelta(seconds=eta_secs)
+
+    print(f"\n  CURRENT HALVING EPOCH · live status\n")
+    print(f"    current_block_height:    {current_height:>10,d}")
+    print(f"    current_halving:         #{current_halving}  (epoch {cur['start_block']:,}..{cur['end_block']:,})")
+    print(f"    current_reward:          {cur['reward_btc']} BTC per block")
+    print(f"    position in epoch:       {pos_in_epoch:,d} of {HALVING_INTERVAL:,d}  ({pct:.2f}%)")
+    print(f"    blocks until next halving: {blocks_to_next:,d}")
+    print(f"    next halving (target):   block {nxt['start_block']:,}")
+    print(f"    next halving reward:     {nxt['reward_btc']} BTC")
+    print(f"    ETA (10-min target):     {eta_date.isoformat()}")
+    print(f"    ETA year:                {eta_date.year}")
+    print(f"    cumulative supply now:   approximately {(cur['cumulative_supply_btc'] - (cur['epoch_supply_btc'] - cur['reward_btc'] * pos_in_epoch)):,.4f} BTC")
+    print(f"    cumulative supply at next halving: {cur['cumulative_supply_btc']:,.4f} BTC")
+
+
+def cmd_substrate(args):
+    print(f"\n  EVERY HALVING'S START BLOCK · MAPPED TO TAROT SUBSTRATE\n")
+    print(f"  {'N':>3}  {'START BLOCK':>11s}  {'REWARD':>11s}  {'mod22 (block)':<20s}  {'mod78 (block)':<20s}  pred_card_via_substrate")
+    print(f"  {'-'*3}  {'-'*11}  {'-'*11}  {'-'*20}  {'-'*20}  ---")
+    wallet_b = SATOSHI_ADDR.encode()
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    for n in range(34):
+        r = halving_record(n)
+        block_mod22 = r["start_block"] % 22
+        block_mod78 = r["start_block"] % 78
+        # substrate prediction
+        label = f"halving_{n}_start_{r['start_block']}".encode()
+        sha = hashlib.sha256(wallet_b + genesis_b + label).digest()
+        pred_card22 = card_at(sha[0] % 22)
+        print(f"  {n:>3d}  {r['start_block']:>11,d}  {r['reward_btc']:>11,.8f}  "
+              f"{block_mod22:>2d}={card_at(block_mod22):<17s}  {block_mod78:>2d}={card_at(block_mod78):<17s}  pred → {pred_card22}")
+
+
+def cmd_json(args):
+    out = {
+        "halving_interval_blocks": HALVING_INTERVAL,
+        "target_block_seconds": TARGET_BLOCK_SEC,
+        "target_cycle_years": HALVING_INTERVAL * TARGET_BLOCK_SEC / (365.25 * 24 * 3600),
+        "genesis_timestamp": GENESIS_TIMESTAMP,
+        "genesis_date": datetime.fromtimestamp(GENESIS_TIMESTAMP, tz=timezone.utc).isoformat(),
+        "halvings": [halving_record(n) for n in range(34)],
+    }
+    SCHEDULE_OUT.parent.mkdir(exist_ok=True, parents=True)
+    SCHEDULE_OUT.write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=2))
+    print(f"\n  persisted → {SCHEDULE_OUT}", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("schedule")
+    sub.add_parser("current")
+    sub.add_parser("substrate")
+    sub.add_parser("json")
+    args = ap.parse_args()
+    {"schedule": cmd_schedule, "current": cmd_current, "substrate": cmd_substrate, "json": cmd_json}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

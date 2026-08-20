@@ -1,0 +1,149 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""triage — the FIRST call in the prompt loop. The complexity/intent engine.
+
+Before any frontier tokens are spent, triage answers cheaply + deterministically:
+  * KIND         question · action · statement · goal
+  * COMPLEXITY   a float 0..1
+  * SCOPE-REL    is there a clear, definite relationship to what already exists? (via ccu route)
+  * TIER         local · cheap · frontier   — which model gets LOCKED to this task
+  * est-tokens   a float, so the frontier sees expected output size
+
+Principle: a plain history query ("remember what we did for X") is a LOCAL job — answer it
+from the CCU indexes for $0 and never wake the frontier. Only novel/complex/goal prompts
+escalate. The frontier sees a compact signal {local_active, complexity, est_output_tokens}
+and decides whether to engage at all. The chosen model is LOCKED to the task (redis-like
+ephemeral row) so a tween run can't drift models mid-task.
+
+Sits UPSTREAM of bin/trick_router (representation lane) + bin/route_api (model tier); reuses
+both. USAGE:
+  triage "<prompt>"          classify + lock a model + emit the frontier signal
+  triage locks               show active model→task locks
+Store: stores/triage.sqlite (ephemeral routing locks).
+"""
+from __future__ import annotations
+import argparse, hashlib, json, re, subprocess, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "triage.sqlite"
+
+_Q = re.compile(r"^(what|how|why|when|where|who|which|is|are|can|do|does|did|will|should|could|remember|show|tell|explain|list)\b", re.I)
+_ACT = re.compile(r"^(build|add|fix|make|create|write|run|update|remove|delete|commit|refactor|implement|wire|change|edit|set|install|deploy|show me|give me)\b", re.I)
+_GOAL = re.compile(r"\b(i want|we need|we want|so that|so we can|the goal|goal is|end up with|need to)\b", re.I)
+_BUILD_VERBS = re.compile(r"\b(build|create|implement|design|refactor|wire|architect|orchestrat|system|pipeline|engine)\b", re.I)
+_CONJ = re.compile(r"\b(and|then|also|plus|after|before|while|because)\b", re.I)
+
+
+def _db():
+    import sqlite3
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS locks(lock_cid TEXT PRIMARY KEY, ts TEXT,
+                 prompt TEXT, kind TEXT, tier TEXT, model TEXT, complexity REAL, status TEXT)""")
+    return c
+
+
+def kind_of(p: str) -> str:
+    s = p.strip()
+    if _GOAL.search(s):
+        return "goal"
+    if _ACT.match(s):
+        return "action"
+    if _Q.match(s) or s.endswith("?"):
+        return "question"
+    return "statement"
+
+
+def _scope_rel(prompt: str) -> tuple[str, int]:
+    """clear/definite relationship to existing work? — reuse ccu route's candidate gather."""
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "ccu"), "route", prompt, "--budget", "4"],
+                             capture_output=True, text=True, timeout=15)
+        r = json.loads(out.stdout)
+        n = r.get("gate", {}).get("selected", 0)
+    except Exception:
+        n = 0
+    return ("definite" if n >= 2 else "weak" if n == 1 else "none"), n
+
+
+def _lane(prompt: str) -> str:
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "trick_router"), "classify", prompt],
+                             capture_output=True, text=True, timeout=10)
+        m = re.search(r"\b(PBB|CODEHASH|CODEBOOK|MID|RAW)\b", out.stdout)
+        return m.group(1) if m else "RAW"
+    except Exception:
+        return "RAW"
+
+
+def complexity(p: str, kind: str, rel: str) -> float:
+    toks = len(p.split())
+    length = min(1.0, toks / 120.0)
+    verbs = len(_BUILD_VERBS.findall(p))
+    conj = len(_CONJ.findall(p))
+    cx = 0.15 + 0.30 * length + 0.15 * min(verbs, 3) / 3 + 0.15 * min(conj, 4) / 4
+    if kind == "goal":
+        cx += 0.20
+    elif kind == "action":
+        cx += 0.10
+    elif kind == "question":
+        cx -= 0.05
+    if rel == "none":
+        cx += 0.15                     # novel territory — nothing to lean on
+    elif rel == "definite":
+        cx -= 0.10                     # known relationship — cheaper
+    return round(max(0.05, min(1.0, cx)), 3)
+
+
+def est_tokens(kind: str, cx: float) -> float:
+    base = {"question": 180, "statement": 60, "action": 300, "goal": 500}[kind]
+    return round(base + 700 * cx, 1)
+
+
+def cmd_triage(a):
+    p = a.prompt
+    kind = kind_of(p)
+    rel, n = _scope_rel(p)
+    cx = complexity(p, kind, rel)
+    lane = _lane(p)
+    # local-handleable: a question with a known relationship and low complexity
+    local = (kind == "question" and rel in ("definite", "weak") and cx < 0.45)
+    tier = "local" if local else "cheap" if (kind == "action" and cx < 0.55) else "frontier"
+    model = {"local": "qwen2.5:3b", "cheap": "haiku", "frontier": "opus"}[tier]
+    est = est_tokens(kind, cx)
+    # LOCK the model to the task (ephemeral)
+    lock = hashlib.blake2b((p + str(time.time())).encode(), digest_size=6).hexdigest()
+    c = _db()
+    c.execute("INSERT OR REPLACE INTO locks VALUES(?,?,?,?,?,?,?,?)",
+              (lock, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), p[:200], kind, tier, model, cx, "locked"))
+    c.commit()
+    print(json.dumps({
+        "prompt": p[:80],
+        "kind": kind,
+        "complexity": cx,
+        "scope_relationship": rel,
+        "lane": lane,
+        "route": {"tier": tier, "model_locked": model, "lock": lock},
+        "frontier_signal": {"local_active": local, "complexity": cx, "est_output_tokens": est},
+        "loop": ("answer LOCAL from CCU indexes — frontier not woken" if local
+                 else f"escalate → {tier} ({model}); assemble context via tween → act"),
+    }, indent=2))
+
+
+def cmd_locks(a):
+    c = _db()
+    for r in c.execute("SELECT ts,tier,model,complexity,kind,prompt FROM locks ORDER BY ts DESC LIMIT 15"):
+        print(f"  [{r['tier']:8} {r['model']:12}] cx={r['complexity']:<5} {r['kind']:9} {r['prompt'][:50]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="triage")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("triage"); t.add_argument("prompt")
+    sub.add_parser("locks")
+    a = ap.parse_args()
+    (cmd_triage if a.cmd == "triage" else cmd_locks)(a)
+
+
+if __name__ == "__main__":
+    main()

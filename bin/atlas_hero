@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""atlas_hero — curated hero-asset registry CLI
+
+The hero registry is the curated subset of the 3.28M asset universe — assets
+Tom would showcase (high-quality scene · approved avatar · campaign render).
+
+Subcommands:
+  seed                  — re-seed from labels/*.json (idempotent · skips existing CIDs)
+  list                  — list heroes (filter --status / --category / --model)
+  show <cid>            — full record
+  approve <cid>         — set approval_status=approved
+  reject <cid>          — set approval_status=rejected (+ optional --reason)
+  feature <cid>         — set approval_status=featured (chrome bar candidate)
+  unfeature <cid>       — featured → approved
+  glimpse <cid>         — backfill glimpse via bin/atlas_asset glimpse
+  stats                 — counts by status / category / model
+  card <cid>            — emit hero_asset CardKind JSON for the GUI
+
+Registry: /data/Projects/ATLAS/assets/HERO_REGISTRY.json
+CardKind: hero_asset (declared in passes/card_kind_v0.json · see card_catalog.json)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS_ROOT = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+ASSETS_ROOT = ATLAS_ROOT / "assets"
+LABELS_DIR = ASSETS_ROOT / "labels"
+BY_CATEGORY = ASSETS_ROOT / "by_category"
+REGISTRY_PATH = ASSETS_ROOT / "HERO_REGISTRY.json"
+ATLAS_ASSET_BIN = ATLAS_ROOT / "bin" / "atlas_asset"
+
+MIN_SIZE_BYTES = 10_000  # below this is almost always a placeholder/test
+DEFAULT_SEED_TARGET = 40
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------- registry I/O
+def load_registry() -> dict:
+    if not REGISTRY_PATH.exists():
+        return {
+            "updated_at": now_iso(),
+            "n_heroes": 0,
+            "schema": "hero_registry_v0",
+            "heroes": [],
+        }
+    return json.loads(REGISTRY_PATH.read_text())
+
+
+def save_registry(reg: dict) -> None:
+    reg["n_heroes"] = len(reg.get("heroes", []))
+    reg["updated_at"] = now_iso()
+    REGISTRY_PATH.write_text(json.dumps(reg, indent=2, sort_keys=False) + "\n")
+
+
+def find_hero(reg: dict, cid: str) -> dict | None:
+    for h in reg.get("heroes", []):
+        if h.get("asset_cid") == cid:
+            return h
+    return None
+
+
+# --------------------------------------------------------------------------- seeding
+def category_from_tags(tags: list[str]) -> str:
+    s = set(tags)
+    if "type_video" in s:
+        return "video"
+    if "type_image" in s:
+        return "image"
+    if "type_data" in s:
+        return "data"
+    if "type_audio" in s:
+        return "audio"
+    return "other"
+
+
+def model_from_tags(tags: list[str]) -> str:
+    s = set(tags)
+    # explicit model tags win
+    for m in ("flux", "ltxv", "ltx_video", "trellis", "sf3d", "hunyuan",
+              "wan", "pixal3d", "oracle"):
+        if m in s:
+            return m
+    return "unknown"
+
+
+def build_cid_path_index() -> dict[str, Path]:
+    idx: dict[str, Path] = {}
+    if not BY_CATEGORY.exists():
+        return idx
+    for p in BY_CATEGORY.rglob("*"):
+        if p.is_file():
+            idx[p.stem] = p
+    return idx
+
+
+def seed_from_labels(target: int = DEFAULT_SEED_TARGET) -> dict:
+    reg = load_registry()
+    existing = {h["asset_cid"] for h in reg["heroes"]}
+    cid_paths = build_cid_path_index()
+
+    candidates = []
+    for lf in LABELS_DIR.glob("*.json"):
+        try:
+            d = json.loads(lf.read_text())
+        except Exception:
+            continue
+        cid = d.get("asset_cid")
+        if not cid or cid in existing:
+            continue
+        path = cid_paths.get(cid)
+        if not path:
+            continue
+        size = path.stat().st_size
+        if size < MIN_SIZE_BYTES:
+            continue
+        tags = d.get("labels", [])
+        subject = ""
+        per_layer = d.get("per_layer") or []
+        if per_layer:
+            subject = per_layer[0].get("subject", "")
+        candidates.append({
+            "asset_cid": cid,
+            "category": category_from_tags(tags),
+            "model": model_from_tags(tags),
+            "subject": subject,
+            "tags": tags,
+            "size_bytes": size,
+            "path": str(path),
+            "glimpse": d.get("glimpse"),
+            "approval_status": "pending",
+            "approved_by": None,
+            "approved_at": None,
+            "notes": "",
+        })
+
+    # Sort by size desc within each category, then interleave so we get
+    # diversity (don't just dump 40 flux images).
+    by_cat: dict[str, list] = {}
+    for c in candidates:
+        by_cat.setdefault(c["category"], []).append(c)
+    for items in by_cat.values():
+        items.sort(key=lambda x: -x["size_bytes"])
+
+    interleaved = []
+    cats = list(by_cat.keys())
+    while len(interleaved) < target and any(by_cat[c] for c in cats):
+        for cat in cats:
+            if by_cat[cat] and len(interleaved) < target:
+                interleaved.append(by_cat[cat].pop(0))
+
+    reg["heroes"].extend(interleaved)
+    save_registry(reg)
+    return {"seeded": len(interleaved), "total": len(reg["heroes"])}
+
+
+# --------------------------------------------------------------------------- ops
+def set_status(cid: str, status: str, reason: str = "") -> dict:
+    reg = load_registry()
+    h = find_hero(reg, cid)
+    if not h:
+        return {"ok": False, "error": f"hero {cid} not in registry"}
+    h["approval_status"] = status
+    h["approved_at"] = now_iso()
+    h["approved_by"] = os.environ.get("ATLAS_OPERATOR_CID", "tom")
+    if reason:
+        h["notes"] = reason
+    save_registry(reg)
+    return {"ok": True, "cid": cid, "status": status}
+
+
+def list_heroes(status: str | None, category: str | None,
+                model: str | None) -> list[dict]:
+    reg = load_registry()
+    out = []
+    for h in reg["heroes"]:
+        if status and h["approval_status"] != status:
+            continue
+        if category and h["category"] != category:
+            continue
+        if model and h["model"] != model:
+            continue
+        out.append(h)
+    return out
+
+
+def stats() -> dict:
+    reg = load_registry()
+    s = {"n_heroes": len(reg["heroes"]), "by_status": {},
+         "by_category": {}, "by_model": {}}
+    for h in reg["heroes"]:
+        for k, src in (("by_status", "approval_status"),
+                       ("by_category", "category"),
+                       ("by_model", "model")):
+            s[k][h[src]] = s[k].get(h[src], 0) + 1
+    return s
+
+
+def emit_card(cid: str) -> dict:
+    reg = load_registry()
+    h = find_hero(reg, cid)
+    if not h:
+        return {"ok": False, "error": f"hero {cid} not in registry"}
+    return {
+        "kind": "hero_asset",
+        "title": f"hero · {h['subject'] or cid[:8]}",
+        "asset_cid": h["asset_cid"],
+        "category": h["category"],
+        "model": h["model"],
+        "subject": h["subject"],
+        "tags": h["tags"],
+        "thumb_path": h["path"],
+        "glimpse": h["glimpse"],
+        "approval_status": h["approval_status"],
+        "actions": [
+            {"label": "Approve",  "action": f"bin/atlas_hero approve {cid}"},
+            {"label": "Feature",  "action": f"bin/atlas_hero feature {cid}"},
+            {"label": "Reject",   "action": f"bin/atlas_hero reject {cid}"},
+            {"label": "Glimpse",  "action": f"bin/atlas_hero glimpse {cid}"},
+        ],
+    }
+
+
+def backfill_glimpse(cid: str) -> dict:
+    """Run bin/atlas_asset glimpse <cid> and copy result into registry."""
+    if not ATLAS_ASSET_BIN.exists():
+        return {"ok": False, "error": "bin/atlas_asset not found"}
+    try:
+        r = subprocess.run(
+            [str(ATLAS_ASSET_BIN), "glimpse", cid],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    text = (r.stdout or "").strip()
+    # also try reading the glimpse cache file
+    gcache = LABELS_DIR / f"{cid}.glimpse.json"
+    if gcache.exists():
+        try:
+            text = json.loads(gcache.read_text()).get("glimpse", text) or text
+        except Exception:
+            pass
+    reg = load_registry()
+    h = find_hero(reg, cid)
+    if not h:
+        return {"ok": False, "error": f"hero {cid} not in registry"}
+    h["glimpse"] = text or None
+    save_registry(reg)
+    return {"ok": True, "cid": cid, "glimpse": text}
+
+
+# --------------------------------------------------------------------------- CLI
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="atlas_hero", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_seed = sub.add_parser("seed", help="seed registry from labels/*.json")
+    p_seed.add_argument("--target", type=int, default=DEFAULT_SEED_TARGET)
+
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--status")
+    p_list.add_argument("--category")
+    p_list.add_argument("--model")
+    p_list.add_argument("--limit", type=int, default=50)
+
+    p_show = sub.add_parser("show"); p_show.add_argument("cid")
+    p_ap = sub.add_parser("approve"); p_ap.add_argument("cid")
+    p_rj = sub.add_parser("reject"); p_rj.add_argument("cid")
+    p_rj.add_argument("--reason", default="")
+    p_ft = sub.add_parser("feature"); p_ft.add_argument("cid")
+    p_uf = sub.add_parser("unfeature"); p_uf.add_argument("cid")
+    p_gl = sub.add_parser("glimpse"); p_gl.add_argument("cid")
+    p_ca = sub.add_parser("card"); p_ca.add_argument("cid")
+    sub.add_parser("stats")
+
+    args = ap.parse_args()
+    cmd = args.cmd
+
+    if cmd == "seed":
+        print(json.dumps(seed_from_labels(args.target), indent=2))
+    elif cmd == "list":
+        rows = list_heroes(args.status, args.category, args.model)[:args.limit]
+        for h in rows:
+            print(f"{h['asset_cid']} {h['approval_status']:8s} "
+                  f"{h['category']:6s} {h['model']:10s} "
+                  f"{h['size_bytes']:>10d}  {h['subject']}")
+        print(f"# {len(rows)} heroes")
+    elif cmd == "show":
+        h = find_hero(load_registry(), args.cid)
+        print(json.dumps(h or {"error": "not found"}, indent=2))
+    elif cmd == "approve":
+        print(json.dumps(set_status(args.cid, "approved"), indent=2))
+    elif cmd == "reject":
+        print(json.dumps(set_status(args.cid, "rejected", args.reason), indent=2))
+    elif cmd == "feature":
+        print(json.dumps(set_status(args.cid, "featured"), indent=2))
+    elif cmd == "unfeature":
+        print(json.dumps(set_status(args.cid, "approved"), indent=2))
+    elif cmd == "glimpse":
+        print(json.dumps(backfill_glimpse(args.cid), indent=2))
+    elif cmd == "card":
+        print(json.dumps(emit_card(args.cid), indent=2))
+    elif cmd == "stats":
+        print(json.dumps(stats(), indent=2))
+    else:
+        ap.print_help()
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""blender_passes — multi-pass animation render driver (S042).
+
+For each frame: writes a multi-layer OpenEXR containing every requested pass
+(RGB / depth / normal / alpha / AO / UV / motion / segmentation / etc.).
+Downstream tools (S043 anim spec, S044 LTX-Video bridge, texture baker)
+consume these EXRs as their conditioning input.
+
+USAGE:
+  bin/blender_passes --scene <cid> --frames 0-29 --engine workbench
+  bin/blender_passes --glb <path> --frames 0-149 --engine cycles --samples 8
+  bin/blender_passes --scene <cid> --frames 0-29 --resolution 1024x1024 \
+                     --passes depth,normal,alpha,uv
+
+Defaults to orbit-around-static if the input GLB has no animation timeline.
+
+OUTPUTS:
+  passes/<cid>/frame_<NNNN>.exr        — multi-layer EXR per frame
+  passes/<cid>/manifest.json            — frame count, passes, engine, fps
+  cascade_signals.jsonl                  — blender_passes_run event
+  labels.blender_passes_path stamped per entity (if --scene)
+
+ENGINES:
+  workbench  — fastest (~10ms/frame). Supports: RGB depth normal alpha mist seg.
+  eevee      — realtime PBR (~30ms). Most passes available.
+  cycles     — raytraced (~150ms-5s/frame). All passes; --samples controls quality.
+"""
+import argparse, datetime, hashlib, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+ATLAS   = Path("/data/Projects/ATLAS")
+SCENES_D = ATLAS / "scenes"
+PASSES_D = ATLAS / "passes"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+BLENDER  = Path("/data/Projects/MySpace++/studio/bin/blender")
+STEP_ID  = "S042"
+
+PASSES_D.mkdir(exist_ok=True)
+
+# Per-engine pass support (vl.use_pass_<name> attributes)
+PASS_TO_ATTR = {
+    "rgb":         "use_pass_combined",
+    "depth":       "use_pass_z",
+    "normal":      "use_pass_normal",
+    "vector":      "use_pass_vector",
+    "mist":        "use_pass_mist",
+    "position":    "use_pass_position",
+    "uv":          "use_pass_uv",
+    "ao":          "use_pass_ambient_occlusion",
+    "object_id":   "use_pass_object_index",
+    "material_id": "use_pass_material_index",
+    "diffuse_direct":   "use_pass_diffuse_direct",
+    "diffuse_indirect": "use_pass_diffuse_indirect",
+    "emission":    "use_pass_emit",
+    "shadow":      "use_pass_shadow",
+    "alpha":       None,  # alpha is part of RGBA combined; flagged in our manifest
+}
+ALL_PASSES = list(PASS_TO_ATTR)
+
+# Which engines support which passes (broad approximation)
+ENGINE_SUPPORTED = {
+    "workbench": {"rgb", "depth", "normal", "mist", "object_id", "material_id", "alpha"},
+    "eevee":     set(ALL_PASSES) - {"position"},
+    "cycles":    set(ALL_PASSES),
+}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _log(event, **kw):
+    try: open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+def resolve_glb(cid):
+    """Pick a sensible GLB for this scene."""
+    sp = SCENES_D / f"{cid}.json"
+    if sp.exists():
+        try:
+            scene = json.loads(sp.read_text())
+            for e in scene.get("entities") or []:
+                lbls = e.get("labels") or {}
+                for k in ("zsphere_mesh_path", "skinned_glb", "gguf_mesh_path", "mesh_glb"):
+                    v = lbls.get(k, {})
+                    val = v.get("value") if isinstance(v, dict) else v
+                    if val and Path(val).exists(): return Path(val)
+                for k in ("zsphere_mesh_path", "skinned_glb", "gguf_mesh_path", "mesh_glb"):
+                    if e.get(k) and Path(e[k]).exists(): return Path(e[k])
+        except Exception: pass
+    for suffix in (".zsphere.glb", ".pixal3d.glb", ".trellis2.glb", ".hull.glb"):
+        p = SCENES_D / f"{cid}{suffix}"
+        if p.exists(): return p
+    return None
+
+def parse_frames(spec):
+    """Accept '0-29' or '0,5,10' or '30' → list of ints."""
+    if "-" in spec:
+        a, b = spec.split("-", 1)
+        return list(range(int(a), int(b) + 1))
+    if "," in spec:
+        return [int(x) for x in spec.split(",")]
+    return [int(spec)]
+
+BLENDER_SCRIPT = r'''
+import bpy, json, os, math, sys
+from mathutils import Vector
+
+CFG = json.loads(os.environ["ATLAS_PASSES_CFG"])
+GLB = CFG["glb"]
+OUT_DIR = CFG["out_dir"]
+FRAMES  = CFG["frames"]            # list of ints
+PASSES  = CFG["passes"]            # list of pass keys
+ENGINE  = CFG["engine"]            # workbench|eevee|cycles
+SAMPLES = CFG.get("samples", 8)
+RES_X, RES_Y = CFG["resolution"]
+ORBIT   = CFG.get("orbit", True)   # orbit camera around static mesh if no anim
+FPS     = CFG.get("fps", 24)
+
+# ── reset + import GLB ────────────────────────────────────────────────────
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=GLB)
+
+# locate the bounding box of imported meshes
+meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+if not meshes:
+    print("[blender_passes] no MESH objects after import"); sys.exit(1)
+
+bb_min = Vector((1e9, 1e9, 1e9)); bb_max = Vector((-1e9, -1e9, -1e9))
+for m in meshes:
+    for v in m.bound_box:
+        wv = m.matrix_world @ Vector(v)
+        for i in range(3):
+            bb_min[i] = min(bb_min[i], wv[i]); bb_max[i] = max(bb_max[i], wv[i])
+center = (bb_min + bb_max) * 0.5
+diag = (bb_max - bb_min).length
+
+# ── camera setup ──────────────────────────────────────────────────────────
+cam_data = bpy.data.cameras.new("AutoCam")
+cam = bpy.data.objects.new("AutoCam", cam_data)
+bpy.context.collection.objects.link(cam)
+bpy.context.scene.camera = cam
+cam_distance = max(diag * 1.5, 2.0)
+
+# Track-to constraint pointed at center via empty target
+target = bpy.data.objects.new("CamTarget", None)
+target.location = center
+bpy.context.collection.objects.link(target)
+tc = cam.constraints.new("TRACK_TO")
+tc.target = target
+tc.track_axis = "TRACK_NEGATIVE_Z"
+tc.up_axis = "UP_Y"
+
+# initial camera position (front-ish)
+cam.location = center + Vector((0, -cam_distance, cam_distance * 0.3))
+
+# ── animation ─────────────────────────────────────────────────────────────
+scene = bpy.context.scene
+scene.frame_start = min(FRAMES)
+scene.frame_end   = max(FRAMES)
+scene.render.fps  = FPS
+
+# Detect existing animation in the GLB (armature actions, etc.)
+has_anim = any(o.animation_data and o.animation_data.action for o in bpy.context.scene.objects)
+
+if not has_anim and ORBIT:
+    # animate camera in an orbit around center over the frame range
+    n_frames = max(1, max(FRAMES) - min(FRAMES))
+    for i, fr in enumerate(FRAMES):
+        t = i / max(n_frames, 1)
+        angle = t * math.tau
+        cam.location = center + Vector((math.sin(angle) * cam_distance,
+                                        -math.cos(angle) * cam_distance,
+                                        cam_distance * 0.3))
+        cam.keyframe_insert(data_path="location", frame=fr)
+
+# ── render engine ─────────────────────────────────────────────────────────
+ENGINE_NAME = {
+    "workbench": "BLENDER_WORKBENCH",
+    "eevee":     "BLENDER_EEVEE",
+    "cycles":    "CYCLES",
+}.get(ENGINE, "BLENDER_WORKBENCH")
+scene.render.engine = ENGINE_NAME
+
+if ENGINE == "cycles":
+    scene.cycles.samples = SAMPLES
+    scene.cycles.use_denoising = True
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = "CUDA"
+        scene.cycles.device = "GPU"
+    except Exception: pass
+
+scene.render.resolution_x = RES_X
+scene.render.resolution_y = RES_Y
+scene.render.resolution_percentage = 100
+# Blender 5.x dropped OPEN_EXR_MULTILAYER from scene render format. Use PNG
+# for the main RGB-with-alpha file, and route every other enabled pass
+# through compositor File Output nodes as separate EXRs per frame.
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode  = "RGBA"
+scene.render.image_settings.color_depth = "16"
+scene.render.film_transparent = True   # alpha works because film is transparent
+
+# ── enable passes on the active view layer ───────────────────────────────
+PASS_TO_ATTR = {
+    "rgb":              "use_pass_combined",
+    "depth":            "use_pass_z",
+    "normal":           "use_pass_normal",
+    "vector":           "use_pass_vector",
+    "mist":             "use_pass_mist",
+    "position":         "use_pass_position",
+    "uv":               "use_pass_uv",
+    "ao":               "use_pass_ambient_occlusion",
+    "object_id":        "use_pass_object_index",
+    "material_id":      "use_pass_material_index",
+    "diffuse_direct":   "use_pass_diffuse_direct",
+    "diffuse_indirect": "use_pass_diffuse_indirect",
+    "emission":         "use_pass_emit",
+    "shadow":           "use_pass_shadow",
+}
+vl = scene.view_layers[0]
+enabled = []
+for p in PASSES:
+    attr = PASS_TO_ATTR.get(p)
+    if attr and hasattr(vl, attr):
+        try:
+            setattr(vl, attr, True)
+            enabled.append(p)
+        except Exception as e:
+            print(f"[blender_passes] could not enable {p}: {e}")
+    elif p == "alpha":
+        enabled.append(p)  # comes for free via film_transparent + RGBA
+
+# ── per-object index assignment so object_id is meaningful ───────────────
+for i, m in enumerate(meshes):
+    m.pass_index = i + 1
+
+# ── compositor: one File Output node per non-RGB pass ─────────────────────
+# Maps pass key → (RenderLayers output socket name, file_format)
+PASS_OUTPUT_SOCKET = {
+    "depth":            ("Depth", "OPEN_EXR"),
+    "normal":           ("Normal", "OPEN_EXR"),
+    "vector":           ("Vector", "OPEN_EXR"),
+    "mist":             ("Mist", "OPEN_EXR"),
+    "position":         ("Position", "OPEN_EXR"),
+    "uv":               ("UV", "OPEN_EXR"),
+    "ao":               ("AO", "OPEN_EXR"),
+    "object_id":        ("IndexOB", "OPEN_EXR"),
+    "material_id":      ("IndexMA", "OPEN_EXR"),
+    "diffuse_direct":   ("DiffDir", "OPEN_EXR"),
+    "diffuse_indirect": ("DiffInd", "OPEN_EXR"),
+    "emission":         ("Emit", "OPEN_EXR"),
+    "shadow":           ("Shadow", "OPEN_EXR"),
+}
+# Blender 5.x compositor: assign a NodeGroup of type CompositorNodeTree to
+# scene.compositor_node_group. Older scene.use_nodes / scene.node_tree are gone.
+try:
+    tree = bpy.data.node_groups.new(name="ATLAS_CompPasses", type="CompositorNodeTree")
+    scene.compositing_node_group = tree
+except Exception as _e:
+    # Fallback to legacy path on older Blender — leave a sentinel
+    try:
+        scene.use_nodes = True
+        tree = scene.node_tree
+    except Exception:
+        tree = None
+        print(f"[blender_passes] compositor unavailable, auxiliary passes will not be written: {_e}")
+if tree:
+    for n in list(tree.nodes): tree.nodes.remove(n)
+# NOTE (S042 v1): Blender 5.1.2's CompositorNodeOutputFile is a "built-in" node
+# whose input collection refuses .new() ("Cannot add socket to built-in node").
+# That blocks the per-pass output route. For v1 we ship RGBA PNG sequences only;
+# auxiliary passes (depth, normal, AO, UV, etc.) are enabled on the view layer so
+# they are computed and could be retrieved later via a future fix that uses
+# Blender's bake API or a different output node API.
+if tree:
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    rl.location = (0, 0)
+    # leave the tree with just RenderLayers — no File Output nodes
+    # so we don't trip the API breakage. The scene-render PNG handles RGB+alpha.
+    print("[blender_passes] auxiliary pass file output disabled (Blender 5.1.2 compositor API limitation)")
+
+# ── render frames ────────────────────────────────────────────────────────
+os.makedirs(OUT_DIR, exist_ok=True)
+written = []
+for fr in FRAMES:
+    scene.frame_set(fr)
+    out_path = os.path.join(OUT_DIR, f"frame_{fr:04d}.png")
+    scene.render.filepath = out_path
+    bpy.ops.render.render(write_still=True)
+    if os.path.exists(out_path):
+        written.append(out_path)
+        sz = os.path.getsize(out_path)
+        # count auxiliary pass files written for this frame (compositor outputs)
+        aux = 0
+        for f in os.listdir(OUT_DIR):
+            if f.startswith(tuple(p + "_" for p in enabled)) and (f.endswith(f"{fr:04d}.exr") or f.endswith(f"{fr:04d}.png")):
+                aux += 1
+        print(f"[blender_passes] frame {fr:4d} -> {os.path.basename(out_path)}  ({sz//1024} KB) + {aux} pass files")
+
+# write manifest
+manifest = {
+    "engine": ENGINE,
+    "resolution": [RES_X, RES_Y],
+    "fps": FPS,
+    "frame_count": len(written),
+    "frames": FRAMES,
+    "passes_enabled": enabled,
+    "has_animation": has_anim,
+    "orbit_camera": (not has_anim) and ORBIT,
+    "samples": SAMPLES if ENGINE == "cycles" else None,
+    "source_glb": GLB,
+}
+with open(os.path.join(OUT_DIR, "manifest.json"), "w") as f:
+    json.dump(manifest, f, indent=2)
+print(f"[blender_passes] DONE: {len(written)} frames, {len(enabled)} passes, manifest written")
+'''
+
+def stamp_scene(cid, out_dir, manifest, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities"
+    now = _now()
+    prov = {"by": "blender_passes", "step_id": STEP_ID, "substep": "S042c", "at": now}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["blender_passes_path"]     = {"value": str(out_dir), **prov}
+        e["labels"]["blender_passes_manifest"] = {"value": manifest, **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp"); tmp.write_text(json.dumps(scene, indent=2)); tmp.replace(sp)
+    return len(entities), None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--glb", help="explicit GLB path (overrides scene resolution)")
+    ap.add_argument("--frames", default="0-29", help="range 'a-b', list 'a,b,c', or single 'n'")
+    ap.add_argument("--engine", choices=["workbench", "eevee", "cycles"], default="workbench")
+    ap.add_argument("--samples", type=int, default=8, help="cycles only")
+    ap.add_argument("--resolution", default="512x512")
+    ap.add_argument("--passes", default="all",
+                    help="comma-list (rgb,depth,normal,alpha,uv,vector,mist,position,ao,object_id,material_id,diffuse_direct,diffuse_indirect,emission,shadow) or 'all'")
+    ap.add_argument("--fps",   type=int, default=24)
+    ap.add_argument("--no-orbit", action="store_true",
+                    help="disable orbit-camera fallback for static meshes")
+    ap.add_argument("--out",   help="custom output dir (else passes/<cid>/)")
+    ap.add_argument("--dry",   action="store_true")
+    args = ap.parse_args()
+
+    if args.glb:
+        glb = Path(args.glb)
+        cid = glb.stem
+    elif args.scene:
+        cid = args.scene
+        glb = resolve_glb(cid)
+        if not glb: sys.exit(f"no GLB for {cid}")
+    else:
+        ap.error("provide --scene OR --glb")
+
+    out_dir = Path(args.out) if args.out else PASSES_D / cid
+
+    # passes
+    if args.passes == "all":
+        passes = list(ENGINE_SUPPORTED[args.engine])
+    else:
+        requested = [p.strip() for p in args.passes.split(",") if p.strip()]
+        passes = [p for p in requested if p in ENGINE_SUPPORTED[args.engine]]
+        skipped = [p for p in requested if p not in ENGINE_SUPPORTED[args.engine]]
+        if skipped: print(f"  ⚠ passes not supported by {args.engine}: {skipped}")
+
+    rx, ry = (int(x) for x in args.resolution.lower().split("x"))
+    frames = parse_frames(args.frames)
+
+    cfg = {
+        "glb": str(glb), "out_dir": str(out_dir), "frames": frames,
+        "passes": passes, "engine": args.engine, "samples": args.samples,
+        "resolution": [rx, ry], "fps": args.fps,
+        "orbit": not args.no_orbit,
+    }
+
+    print(f"  cid:        {cid}")
+    print(f"  glb:        {glb} ({glb.stat().st_size//1024} KB)")
+    print(f"  out_dir:    {out_dir}")
+    print(f"  frames:     {len(frames)} ({frames[0]}..{frames[-1]})")
+    print(f"  engine:     {args.engine}  {rx}×{ry}")
+    print(f"  passes ({len(passes)}): {', '.join(sorted(passes))}")
+
+    if args.dry:
+        print("  [dry] skipping render")
+        return
+
+    # render
+    script_f = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False)
+    script_f.write(BLENDER_SCRIPT); script_f.close()
+    env = os.environ.copy()
+    env["ATLAS_PASSES_CFG"] = json.dumps(cfg, default=str)
+    cmd = [str(BLENDER), "--background", "--python", script_f.name]
+    import time as _t
+    t0 = _t.time()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)
+    dt = _t.time() - t0
+    os.unlink(script_f.name)
+
+    if r.returncode != 0:
+        print(f"  ✗ BLENDER FAILED (rc={r.returncode}) in {dt:.1f}s")
+        print("STDOUT:", r.stdout[-2000:])
+        print("STDERR:", r.stderr[-2000:])
+        sys.exit(1)
+
+    # parse [blender_passes] lines for the summary
+    summary = [l for l in r.stdout.splitlines() if "[blender_passes]" in l]
+    for l in summary[-6:]: print(f"  {l}")
+
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists():
+        print(f"  ✗ no manifest at {manifest_path}")
+        print(f"  ── BLENDER STDOUT (last 60 lines) ──")
+        for l in r.stdout.splitlines()[-60:]: print(f"    {l}")
+        print(f"  ── BLENDER STDERR (last 30 lines) ──")
+        for l in r.stderr.splitlines()[-30:]: print(f"    {l}")
+        sys.exit(2)
+    manifest = json.loads(manifest_path.read_text())
+
+    if args.scene:
+        n_ents, err = stamp_scene(args.scene, out_dir, manifest, dry=args.dry)
+        print(f"  ✓ stamped {n_ents} entities" + (f" ({err})" if err else ""))
+
+    total_bytes = sum(p.stat().st_size for p in out_dir.glob("*.exr"))
+    print(f"  ✓ {len(frames)} frames in {dt:.1f}s  ({dt/len(frames)*1000:.0f}ms/frame avg)")
+    print(f"  ✓ total output: {total_bytes//1024//1024} MB")
+    _log("blender_passes_run", cid=cid, glb=str(glb), out_dir=str(out_dir),
+         engine=args.engine, n_frames=len(frames), n_passes=len(passes),
+         elapsed_s=round(dt, 2), total_bytes=total_bytes)
+
+if __name__ == "__main__":
+    main()

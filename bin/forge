@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""forge — the whole workflow exists by default (the superset); shed what's not needed.
+
+SUPERSET: every typed node + every type→type transition = one program holding ALL combos.
+SHED: given a goal output type, backward-resolve the MINIMAL type-valid sub-chain and prune the rest
+      (subtractive, self-optimizing — not constructed node-by-node).
+GAP: any sub-goal type with no producer = a hole → "add a step that outputs TYPE X here."
+
+  forge superset                 size of the all-combos program
+  forge shed <GOAL> [must...]     prune superset → minimal chain for the goal (musts bias filler choice)
+  forge gaps <GOAL> [must...]     just the holes (what step must be added, and where)
+"""
+import json, os, sys
+ATLAS="/data/Projects/ATLAS"; IDX=os.path.join(ATLAS,"atoms","nodes_index.json")
+PRIMITIVE={"INT","FLOAT","STRING","BOOLEAN","NUMBER","COMBO","SEED"}  # user/widget inputs, no node
+
+def load(): return json.load(open(IDX)) if os.path.exists(IDX) else {"nodes":{},"producers":{},"consumers":{}}
+
+DEGEN=("Load","Noise","Placeholder","Dummy","Bridge","Controller","AnyPipe","Passthrough","Reroute","Primitive","Note")
+def is_degen(n): return n.startswith("Load") or any(t in n for t in DEGEN)
+
+def plan(ix, goal, musts):
+    nodes=ix["nodes"]; producers=ix.get("producers",{})
+    musts=[m.lower() for m in musts]
+    chosen={}; gaps=[]; order=[]; seen=set(); satisfied=set()
+    def pick_for(t, parent):
+        prods=[p for p in producers.get(t,[]) if p!=parent]
+        if not prods: return None
+        # a "source" for t = a producer that does NOT itself consume t (breaks self-loops like LATENT)
+        BUNDLE={"MODEL","CLIP","VAE","CONTROL_NET","CLIP_VISION","IPADAPTER",
+                "UPSCALE_MODEL","SAM_MODEL","PHOTOMAKER","STYLE_MODEL"}
+        def key(n):
+            ins=nodes[n]["in"]
+            mm=0 if any(k in n.lower() for k in musts) else 1   # 1) honor musts
+            selfloop=1 if t in ins else 0                       # 2) prefer true sources
+            deg=1 if is_degen(n) else 0                         # 3) penalize degenerate leaves
+            # 4) bundle types → loaders win (FEW inputs, MANY outputs); transforms → richer generator
+            rich = len(ins) if t in BUNDLE else -len(ins)
+            outs = -len(nodes[n]["out"]) if t in BUNDLE else 0  # multi-output loader bonus
+            return (mm, selfloop, deg, rich, outs)
+        return sorted(prods, key=key)[0]
+    def resolve(t, depth, parent=None):
+        if t in PRIMITIVE or t in chosen or t in seen or depth>16: return
+        seen.add(t)
+        pick=pick_for(t,parent)
+        if not pick: gaps.append((t,depth)); return
+        chosen[t]=pick; order.append((t,pick))
+        for k in musts:
+            if k in pick.lower(): satisfied.add(k)
+        for it in nodes[pick]["in"]: resolve(it, depth+1, pick)
+    resolve(goal,0)
+    # musts are HARD: any must never satisfied by a kept node = a gap ("add a step that does X")
+    for k in musts:
+        if k not in satisfied: gaps.append((f"must:{k}", -1))
+    return chosen, gaps, order
+
+def cmd_superset(_):
+    ix=load(); nodes=ix["nodes"]
+    edges=0
+    outs={};
+    for n in nodes.values():
+        for o in n["out"]: outs.setdefault(o,0)
+    for a in nodes.values():
+        for b in nodes.values():
+            if a is b: continue
+            if set(a["out"]) & set(b["in"]): edges+=1
+    print(f"SUPERSET program (everything, by default):")
+    print(f"  {len(nodes)} nodes · {len(ix.get('producers',{}))} port types · ~{edges} type-valid transitions (all combos)")
+    print(f"  this is the 1 program; a task SHEDS it down. nothing is constructed — only pruned.")
+
+def cmd_shed(args):
+    ix=load(); goal=(args[0] if args else "IMAGE").upper(); musts=args[1:]
+    chosen,gaps,order=plan(ix,goal,musts)
+    total=len(ix["nodes"])
+    print(f'SHED superset → goal "{goal}"  (musts: {musts or "none"})')
+    print(f"  {total} nodes in superset → {len(chosen)} kept · {total-len(chosen)} shed\n")
+    # print the resolved chain, deepest-first = execution order
+    for t,pick in reversed(order):
+        ins=",".join(ix["nodes"][pick]["in"]) or "—"
+        print(f"  [{t:14}] {pick:28} ({ins}) -> {t}")
+    if gaps:
+        print(f"\n  ⚠ GAPS (no node produces this — ADD a step here):")
+        for t,d in gaps: print(f"     need a producer of [{t}] (at depth {d}) — this is where a node must be added")
+    else:
+        print(f"\n  ✓ no gaps — the goal is fully reachable from the existing node-space.")
+
+def cmd_gaps(args):
+    ix=load(); goal=(args[0] if args else "IMAGE").upper(); musts=args[1:]
+    _,gaps,_=plan(ix,goal,musts)
+    if not gaps: print(f"[{goal}] no gaps — reachable."); return
+    print(f"[{goal}] {len(gaps)} gap(s) — steps that must be added:")
+    for t,d in gaps: print(f"  + producer of [{t}] (depth {d})")
+
+CMDS={"superset":cmd_superset,"shed":cmd_shed,"gaps":cmd_gaps}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "superset"
+    (CMDS.get(c) or cmd_superset)(sys.argv[2:] if len(sys.argv)>1 else [])

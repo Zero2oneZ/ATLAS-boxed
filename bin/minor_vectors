@@ -1,0 +1,205 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/minor_vectors · the 36 numbered minor arcana as motion vectors
+
+Tom's insight: the minors are vectors in motion. Each numbered minor (2-10 of each
+suit · 36 total) carries:
+   direction   = decan zodiac angle (0°-360° · 10° per decan)
+   magnitude   = rank value (2-10)
+   element_z   = suit (Fire +z · Water -z · Air +y · Earth -y)
+This forms a complete 3D vector. The 36 decans together cover all 360° of zodiac.
+
+The 4 Aces are SEPARATE · "root of element" (origin · magnitude 1 · pure-axis direction).
+The 16 court cards are ENDPOINTS · cardinal-quadrant fixed positions.
+
+Subcommands:
+  list                    show every minor's vector (direction · magnitude · z)
+  sum [--order ORDER]     sum all 36 numbered minors in given order ·
+                          orders: zodiac (default) · suit · rank · random
+  trajectory              walk all 36 minors as cumulative position · show end
+  rotate-color [--seed]   apply the 36 minor vectors as sequential rotations
+                          to a seed color · final color reflects net motion
+"""
+import argparse, json, math, sys, random
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+
+SUITS = ["wands", "cups", "swords", "disks"]
+SUIT_ELEMENT_Z = {"wands": +0.7, "cups": -0.7, "swords": +0.3, "disks": -0.3}
+SUIT_ANGLE_OFFSET = {"wands": 0, "cups": 90, "swords": 180, "disks": 270}  # 4 cardinal directions
+SUIT_ZODIAC_TRIPLE = {
+    "wands":  ["Aries",       "Leo",         "Sagittarius"],
+    "cups":   ["Cancer",      "Scorpio",     "Pisces"],
+    "swords": ["Libra",       "Aquarius",    "Gemini"],
+    "disks":  ["Capricorn",   "Taurus",      "Virgo"],
+}
+ZODIAC_INDEX = {"Aries": 0, "Taurus": 1, "Gemini": 2, "Cancer": 3, "Leo": 4, "Virgo": 5,
+                "Libra": 6, "Scorpio": 7, "Sagittarius": 8, "Capricorn": 9, "Aquarius": 10, "Pisces": 11}
+
+
+def minor_vector(suit, rank):
+    """Return (dir_angle_deg, magnitude, z) for a numbered minor 2-10 of suit"""
+    if rank == 1:
+        return (SUIT_ANGLE_OFFSET[suit], 1.0, SUIT_ELEMENT_Z[suit])
+    rank_to_decan = {2: 0, 3: 1, 4: 2, 5: 0, 6: 1, 7: 2, 8: 0, 9: 1, 10: 2}
+    decan_idx_in_suit = (rank - 2) // 3 * 3 + rank_to_decan[rank] if False else None  # too convoluted
+    suit_signs = SUIT_ZODIAC_TRIPLE[suit]
+    if rank in (2, 3, 4):
+        sign = suit_signs[0]; decan_in_sign = rank - 2
+    elif rank in (5, 6, 7):
+        sign = suit_signs[1]; decan_in_sign = rank - 5
+    elif rank in (8, 9, 10):
+        sign = suit_signs[2]; decan_in_sign = rank - 8
+    else:
+        return None
+    angle = (ZODIAC_INDEX[sign] * 30 + decan_in_sign * 10)
+    return angle, float(rank), SUIT_ELEMENT_Z[suit]
+
+
+def to_3d(angle_deg, magnitude, z):
+    a = math.radians(angle_deg)
+    return (magnitude * math.cos(a), magnitude * math.sin(a), magnitude * z)
+
+
+def minor_name(suit, rank):
+    if rank == 1: return TAROT["MINOR_ARCANA"][suit]["ace"]["name"]
+    return TAROT["MINOR_ARCANA"][suit][str(rank)]["name"]
+
+
+def all_minors():
+    """Return list of (suit, rank) for ranks 2-10 in 4 suits · 36 total"""
+    return [(s, r) for s in SUITS for r in range(2, 11)]
+
+
+def cmd_list(args):
+    print(f"\n  THE 36 NUMBERED MINORS AS VECTORS · (dir_deg · magnitude · z) → 3D position\n")
+    print(f"  {'CARD':<28s} {'SUIT':<7s} {'DIR°':>6s} {'MAG':>4s} {'Z':>6s}   X-Y-Z 3D")
+    print(f"  {'-'*28} {'-'*7} {'-'*6} {'-'*4} {'-'*6}   {'-'*30}")
+    for s, r in all_minors():
+        v = minor_vector(s, r)
+        x, y, z = to_3d(*v)
+        print(f"  {minor_name(s, r):<28s} {s:<7s} {v[0]:>6.1f} {v[1]:>4.1f} {v[2]:>+6.2f}   ({x:>+5.2f}, {y:>+5.2f}, {z:>+5.2f})")
+
+
+def cmd_sum(args):
+    minors = all_minors()
+    if args.order == "zodiac":
+        minors.sort(key=lambda sr: minor_vector(*sr)[0])
+    elif args.order == "suit":
+        pass  # default order is by-suit
+    elif args.order == "rank":
+        minors.sort(key=lambda sr: sr[1])
+    elif args.order == "random":
+        random.shuffle(minors)
+
+    total_x = total_y = total_z = 0.0
+    for s, r in minors:
+        x, y, z = to_3d(*minor_vector(s, r))
+        total_x += x; total_y += y; total_z += z
+
+    magnitude = math.sqrt(total_x * total_x + total_y * total_y + total_z * total_z)
+    angle = math.degrees(math.atan2(total_y, total_x))
+    print(json.dumps({
+        "order": args.order,
+        "card_count": len(minors),
+        "sum_vector": (round(total_x, 4), round(total_y, 4), round(total_z, 4)),
+        "sum_magnitude": round(magnitude, 4),
+        "sum_direction_deg": round(angle, 2),
+        "x_y_balance_quality": "closes_to_zero" if magnitude < 1.0 else "non_trivial_drift",
+    }, indent=2))
+
+
+def cmd_trajectory(args):
+    minors = all_minors()
+    minors.sort(key=lambda sr: minor_vector(*sr)[0])  # zodiac order
+    cx = cy = cz = 0.0
+    print(f"\n  CUMULATIVE TRAJECTORY · walking all 36 minors in zodiac order:\n")
+    print(f"  {'STEP':>4} {'CARD':<25s} {'POS x':>+8s} {'POS y':>+8s} {'POS z':>+8s}  {'DIST_FROM_ORIGIN':>+8s}")
+    for i, (s, r) in enumerate(minors, 1):
+        x, y, z = to_3d(*minor_vector(s, r))
+        cx += x; cy += y; cz += z
+        dist = math.sqrt(cx * cx + cy * cy + cz * cz)
+        print(f"  {i:>4} {minor_name(s, r):<25s} {cx:>+8.2f} {cy:>+8.2f} {cz:>+8.2f}  {dist:>+8.3f}")
+    final_dist = math.sqrt(cx * cx + cy * cy + cz * cz)
+    print(f"\n  FINAL: ({cx:.3f}, {cy:.3f}, {cz:.3f}) · distance from origin = {final_dist:.4f}")
+    print(f"  {'CLOSED CYCLE' if final_dist < 1.0 else 'OPEN · net drift exists'}")
+
+
+def hex_to_oklab(hex_color):
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    def linear(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = linear(r), linear(g), linear(b)
+    l_ = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_ = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_ = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = l_ ** (1 / 3), m_ ** (1 / 3), s_ ** (1 / 3)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def oklab_to_hex(L, a, b):
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b_lin = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    def srgb(c): return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    r, g, b_lin = srgb(r), srgb(g), srgb(b_lin)
+    r, g, b_lin = max(0, min(1, r)), max(0, min(1, g)), max(0, min(1, b_lin))
+    return "#{:02X}{:02X}{:02X}".format(int(round(r * 255)), int(round(g * 255)), int(round(b_lin * 255)))
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg); cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis; n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0: return v
+    ax, ay, az = ax / n, ay / n, az / n; vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+            vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+            vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t))
+
+
+def cmd_rotate_color(args):
+    minors = all_minors()
+    minors.sort(key=lambda sr: minor_vector(*sr)[0])
+    L0, a0, b0 = hex_to_oklab(args.seed_color); cx = 0.5
+    v = (L0 - cx, a0, b0)
+    total_angle = 0.0
+    for s, r in minors:
+        angle_deg, magnitude, z = minor_vector(s, r)
+        a = math.radians(angle_deg)
+        axis = (math.cos(a), math.sin(a), z)
+        rotation_angle = magnitude * 10  # rank * 10° per card
+        v = rodrigues_rotate(v, axis, rotation_angle)
+        total_angle += rotation_angle
+    L_, a_, b_ = v[0] + cx, v[1], v[2]
+    final = oklab_to_hex(L_, a_, b_)
+    print(json.dumps({
+        "seed_color": args.seed_color,
+        "minors_applied": len(minors),
+        "total_rotation_deg": round(total_angle, 2),
+        "approx_revolutions": round(total_angle / 360, 3),
+        "final_color": final,
+        "interpretation": "the 36 numbered minors as sequential vector rotations · zodiac order",
+    }, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    p = sub.add_parser("sum"); p.add_argument("--order", choices=["zodiac", "suit", "rank", "random"], default="zodiac")
+    sub.add_parser("trajectory")
+    p = sub.add_parser("rotate-color"); p.add_argument("--seed-color", default="#FFD700")
+    args = ap.parse_args()
+    {"list": cmd_list, "sum": cmd_sum, "trajectory": cmd_trajectory, "rotate-color": cmd_rotate_color}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

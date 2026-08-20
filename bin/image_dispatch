@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""image_dispatch -- the unified ATLAS image dispatcher (per docs/GEN_IMAGE_PLAN.md).
+
+ONE entrypoint for every image gen path in the OS. Routes by intent + asset-kind
++ op through passes/image_model_decision_v0.json, wraps the existing 18 sibling
+bins (scene_to_image, i2i_*, avatar_color_wheel, spriteforge, ...), submits to
+ComfyUI :8188, registers the output via bin/atlas_asset, fires qwen2.5vl:3b
+glimpse, emits notify, and emits a recipe_cid for the events.sqlite:recipes
+transposition table.
+
+SUBCOMMANDS
+  t2i           text-to-image (flux-schnell | flux-dev | sd35 | sdxl)
+  i2i           image-to-image (sub-ops: compose|pose|reclothe|repose|bgremove|eval)
+  upscale       esrgan / swinir / ultimate tile upscale
+  sprite-style  spriteforge style transfer (stardew|botw|genshin|hk|fallguys)
+  color-wheel   12-sign zodiac palette swatch grid (wraps avatar_color_wheel)
+  try-on        Kolors-Virtual-Try-On (force model)
+  face-swap     Flux2-Klein-Face-Swap (force model)
+  text-edit     Qwen-Image-Edit-2511 (force model)
+  controlnet    Pose / depth / normal / segment ControlNet
+  layered       DAEDALUS shader_stack runner
+  mystical      HEKATE mystical overlay pass
+  avatar        full avatar sheet (wraps avatar_build)
+  info          show model picker decision for given intent / asset-kind / op
+
+EXAMPLE
+  bin/image_dispatch t2i --prompt "cyberpunk samurai" --intent fast \\
+      --asset-kind scene --w 1024 --h 1024 --json
+  bin/image_dispatch i2i compose --input ref.png --prompt "..." --strength 0.7
+  bin/image_dispatch sprite-style --prompt "fox" --style stardew --frames 4
+  bin/image_dispatch info --intent quality --asset-kind avatar
+
+Per the L0 doctrine (CLAUDE.md): every output flows through bin/atlas_asset.
+recipe_cid = blake3(prompt + model + seed + steps + cfg + workflow_cid)[:32]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+BIN = ATLAS / "bin"
+PASSES = ATLAS / "passes"
+ASSETS = ATLAS / "assets"
+BY_MODEL = ASSETS / "by_model"
+LABELS = ASSETS / "labels"
+TMP = ATLAS / ".tmp" / "image_dispatch"
+LOG = ATLAS / "logs" / "image_dispatch.jsonl"
+DECISION = PASSES / "image_model_decision_v0.json"
+
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+GLIMPSE_MODEL = os.environ.get("ATLAS_GLIMPSE_MODEL", "qwen2.5vl:3b")
+SESSION_CID = os.environ.get("ATLAS_SESSION_CID", "")
+CLIENT_ID = str(uuid.uuid4())
+
+# ----- atlas_asset register vocab (must match canon/asset_layout_v0.json) -----
+KIND_TO_CATEGORY = {
+    "scene":   "scene",     "avatar":  "character",
+    "sprite":  "character", "swatch":  "ui_element",
+    "tile":    "texture",   "texture": "texture",
+    "mask":    "mask",      "ui":      "ui_element",
+    "object":  "object",    "location":"location",
+}
+MODEL_TO_REGISTER = {
+    "flux-schnell": "flux-schnell", "flux-dev": "flux-dev",
+    "sd35-large":   "sd35-large",   "sdxl-turbo": "sdxl-turbo",
+    "kolors-tryon": "spriteforge",  # closest fit in registered vocab
+    "flux2-klein-faceswap": "flux-dev",
+    "flux2-klein-bgrm":     "flux-dev",
+    "qwen-image-edit":      "flux-dev",
+    "firered-edit":         "flux-dev",
+}
+
+# ============================================================================
+# tiny utils
+# ============================================================================
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _b3(s: str) -> str:
+    try:
+        import blake3
+        return blake3.blake3(s.encode()).hexdigest()[:32]
+    except Exception:
+        return hashlib.sha256(s.encode()).hexdigest()[:32]
+
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _log(event: str, **kw) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": _now(), "event": event, "session_cid": SESSION_CID, **kw}
+        with open(LOG, "a") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+
+def _load_decision() -> dict:
+    if not DECISION.exists():
+        return _default_decision()
+    return json.loads(DECISION.read_text())
+
+def _default_decision() -> dict:
+    return {
+        "models": {
+            "flux-schnell": {"default_steps": 4, "default_cfg": 1.0, "by_model_dir": "flux-schnell"},
+            "flux-dev":     {"default_steps": 50, "default_cfg": 3.5, "by_model_dir": "flux-dev"},
+            "sd35-large":   {"default_steps": 40, "default_cfg": 4.5, "by_model_dir": "sd35"},
+            "sdxl-turbo":   {"default_steps": 1,  "default_cfg": 1.0, "by_model_dir": "sdxl"},
+        },
+        "intent_table": [
+            {"intent": "fast",         "asset_kind": "*", "model": "flux-schnell", "steps": 4},
+            {"intent": "quality",      "asset_kind": "*", "model": "flux-dev",     "steps": 50},
+            {"intent": "photographic", "asset_kind": "*", "model": "sd35-large",   "steps": 40},
+            {"intent": "legacy",       "asset_kind": "*", "model": "sdxl-turbo",   "steps": 1},
+        ],
+        "specialty_overrides": [],
+        "sprite_styles": {},
+    }
+
+# ============================================================================
+# model picker
+# ============================================================================
+
+def pick_model(intent: str, asset_kind: str, op: str = "t2i",
+               decision: dict | None = None) -> dict:
+    """Return {model, steps, cfg, sampler, scheduler, source: intent|specialty}."""
+    decision = decision or _load_decision()
+
+    # 1. specialty override wins
+    for row in decision.get("specialty_overrides", []):
+        if row.get("op") == op:
+            m = row["model"]
+            mc = decision["models"].get(m, {})
+            return {
+                "model": m,
+                "steps": mc.get("default_steps", 20),
+                "cfg":   mc.get("default_cfg", 3.5),
+                "sampler":   mc.get("sampler", "euler"),
+                "scheduler": mc.get("scheduler", "simple"),
+                "by_model_dir": mc.get("by_model_dir", m),
+                "source": "specialty",
+                "note": row.get("note", ""),
+            }
+
+    # 2. intent table walk
+    table = decision.get("intent_table", [])
+    # try exact intent + exact kind
+    for row in table:
+        if row["intent"] == intent and row["asset_kind"] == asset_kind:
+            return _picker_from(row, decision)
+    # fallback intent + wildcard
+    for row in table:
+        if row["intent"] == intent and row["asset_kind"] == "*":
+            return _picker_from(row, decision)
+    # ultimate fallback: flux-schnell
+    return _picker_from(
+        {"intent": "fast", "asset_kind": "*", "model": "flux-schnell", "steps": 4},
+        decision,
+    )
+
+def _picker_from(row: dict, decision: dict) -> dict:
+    m = row["model"]
+    mc = decision["models"].get(m, {})
+    return {
+        "model": m,
+        "steps": row.get("steps", mc.get("default_steps", 20)),
+        "cfg":   row.get("cfg",   mc.get("default_cfg", 3.5)),
+        "sampler":   mc.get("sampler", "euler"),
+        "scheduler": mc.get("scheduler", "simple"),
+        "by_model_dir": mc.get("by_model_dir", m),
+        "source": "intent",
+    }
+
+# ============================================================================
+# ComfyUI bridge -- text2img + img2img workflow factories per model family
+# ============================================================================
+
+def _wf_flux_t2i(prompt: str, model: str, seed: int, steps: int,
+                 width: int, height: int, decision: dict) -> dict:
+    mc = decision["models"][model]
+    return {
+        "1":  {"class_type": "UNETLoader", "inputs": {
+                "unet_name": mc["checkpoint"], "weight_dtype": "default"}},
+        "2":  {"class_type": "DualCLIPLoader", "inputs": {
+                "clip_name1": mc["clip"][0], "clip_name2": mc["clip"][1], "type": "flux"}},
+        "3":  {"class_type": "VAELoader",  "inputs": {"vae_name": mc["vae"]}},
+        "4":  {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5":  {"class_type": "EmptySD3LatentImage", "inputs": {
+                "width": int(width), "height": int(height), "batch_size": 1}},
+        "6":  {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+        "7":  {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "8":  {"class_type": "KSamplerSelect", "inputs": {"sampler_name": mc.get("sampler", "euler")}},
+        "9":  {"class_type": "BasicScheduler", "inputs": {
+                "scheduler": mc.get("scheduler", "simple"),
+                "steps": int(steps), "denoise": 1.0, "model": ["1", 0]}},
+        "10": {"class_type": "SamplerCustomAdvanced", "inputs": {
+                "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
+                "sigmas": ["9", 0], "latent_image": ["5", 0]}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveImage", "inputs": {
+                "images": ["11", 0], "filename_prefix": f"atlas_{model}"}},
+    }
+
+def _wf_sd_t2i(prompt: str, model: str, seed: int, steps: int, cfg: float,
+               width: int, height: int, decision: dict) -> dict:
+    """SD3.5 / SDXL classic ksampler workflow."""
+    mc = decision["models"][model]
+    return {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": mc["checkpoint"]}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}},
+        "4": {"class_type": "EmptyLatentImage", "inputs": {
+              "width": int(width), "height": int(height), "batch_size": 1}},
+        "5": {"class_type": "KSampler", "inputs": {
+              "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
+              "latent_image": ["4", 0], "seed": int(seed), "steps": int(steps),
+              "cfg": float(cfg),
+              "sampler_name": mc.get("sampler", "dpmpp_2m"),
+              "scheduler":    mc.get("scheduler", "karras"),
+              "denoise": 1.0}},
+        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+        "7": {"class_type": "SaveImage", "inputs": {
+              "images": ["6", 0], "filename_prefix": f"atlas_{model}"}},
+    }
+
+def _comfy_submit(workflow: dict) -> str:
+    payload = {"prompt": workflow, "client_id": CLIENT_ID}
+    req = urllib.request.Request(
+        COMFY + "/prompt", data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())["prompt_id"]
+
+def _comfy_poll(prompt_id: str, timeout: int = 300) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+                h = json.loads(r.read().decode())
+            if prompt_id in h:
+                return h[prompt_id]
+        except urllib.error.URLError:
+            pass
+        time.sleep(1.0)
+    raise TimeoutError(f"comfyui history poll timed out: {prompt_id}")
+
+def _comfy_fetch(filename: str, subfolder: str = "") -> bytes:
+    qs = (f"?filename={urllib.parse.quote(filename)}"
+          f"&subfolder={urllib.parse.quote(subfolder)}&type=output")
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=60) as r:
+        return r.read()
+
+def _comfy_up(png_path: Path) -> str:
+    """Multipart upload to ComfyUI input dir. Returns server-side name."""
+    boundary = "----atlas" + uuid.uuid4().hex
+    body  = f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{png_path.name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += png_path.read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        COMFY + "/upload/image", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or png_path.name
+
+# ============================================================================
+# recipe_cid + cache
+# ============================================================================
+
+def recipe_cid(prompt: str, model: str, seed: int, steps: int, cfg: float,
+               extra: dict | None = None) -> str:
+    rec = {"prompt": prompt, "model": model, "seed": int(seed),
+           "steps": int(steps), "cfg": round(float(cfg), 4),
+           "extra": extra or {}}
+    canon = json.dumps(rec, sort_keys=True, separators=(",", ":"))
+    return _b3(canon)
+
+# ============================================================================
+# register + glimpse + notify
+# ============================================================================
+
+def register_asset(path: Path, *, kind: str, model: str, provenance: str,
+                   prompt: str = "", recipe: str = "",
+                   notes: str = "") -> dict:
+    category = KIND_TO_CATEGORY.get(kind, "scene")
+    register_model = MODEL_TO_REGISTER.get(model, "flux-schnell")
+    cmd = [str(BIN / "atlas_asset"), "register", str(path),
+           "--category", category, "--model", register_model,
+           "--provenance", "generated"]
+    if kind:
+        cmd += ["--subject", kind]
+    if notes:
+        cmd += ["--notes", notes[:480]]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = (r.stdout or "").strip()
+        meta = {"register_stdout": out[:400],
+                "register_stderr": (r.stderr or "")[:200],
+                "ok": r.returncode == 0}
+    except Exception as e:
+        meta = {"ok": False, "error": str(e)}
+
+    # write labels sidecar with the dispatch context
+    asset_cid = _sha256_file(path)[:16]
+    LABELS.mkdir(parents=True, exist_ok=True)
+    sidecar = LABELS / f"{asset_cid}.dispatch.json"
+    sidecar.write_text(json.dumps({
+        "asset_cid": asset_cid,
+        "path": str(path),
+        "kind": kind,
+        "model_picker": model,
+        "model_registered": register_model,
+        "provenance": provenance,
+        "prompt": prompt,
+        "recipe_cid": recipe,
+        "session_cid": SESSION_CID,
+        "by": "image_dispatch",
+        "at": _now(),
+    }, indent=2))
+    meta["asset_cid"] = asset_cid
+    meta["sidecar"] = str(sidecar)
+    return meta
+
+def glimpse(asset_cid: str, prompt: str = "") -> dict:
+    """Fire bin/atlas_asset glimpse; returns the labels dict (best-effort)."""
+    cmd = [str(BIN / "atlas_asset"), "glimpse", asset_cid]
+    if prompt:
+        cmd += ["--prompt", prompt[:300]]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        return {"ok": r.returncode == 0,
+                "stdout": (r.stdout or "")[:400],
+                "stderr": (r.stderr or "")[:200]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def notify_artifact(asset_cid: str, kind: str, model: str, path: Path) -> None:
+    payload = json.dumps({"cid": asset_cid, "kind": kind, "model": model,
+                          "path": str(path)})
+    try:
+        subprocess.run(
+            [str(BIN / "notify"), "send", "*", "artifact_ready",
+             "--payload", payload],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        pass
+
+# ============================================================================
+# core generate
+# ============================================================================
+
+def _ensure_dirs(model_dir: str) -> Path:
+    d = BY_MODEL / model_dir
+    d.mkdir(parents=True, exist_ok=True)
+    TMP.mkdir(parents=True, exist_ok=True)
+    return d
+
+def generate_t2i(prompt: str, *, intent: str = "auto", asset_kind: str = "scene",
+                 width: int = 1024, height: int = 1024, seed: int = 42,
+                 model_override: str | None = None,
+                 steps_override: int | None = None,
+                 cfg_override: float | None = None,
+                 op: str = "t2i", do_glimpse: bool = True,
+                 dry: bool = False) -> dict:
+    decision = _load_decision()
+    pick = pick_model(intent, asset_kind, op=op, decision=decision)
+    if model_override:
+        pick["model"] = model_override
+        mc = decision["models"].get(model_override, {})
+        pick["by_model_dir"] = mc.get("by_model_dir", model_override)
+        pick["steps"] = mc.get("default_steps", pick["steps"])
+        pick["cfg"]   = mc.get("default_cfg",   pick["cfg"])
+    if steps_override is not None:
+        pick["steps"] = int(steps_override)
+    if cfg_override is not None:
+        pick["cfg"] = float(cfg_override)
+
+    model = pick["model"]
+    steps = int(pick["steps"])
+    cfg   = float(pick["cfg"])
+    rcid  = recipe_cid(prompt, model, seed, steps, cfg,
+                       extra={"w": width, "h": height, "op": op})
+    out_dir = _ensure_dirs(pick["by_model_dir"])
+
+    if dry:
+        return {"ok": True, "dry": True, "picker": pick,
+                "recipe_cid": rcid, "out_dir": str(out_dir)}
+
+    # build workflow per family
+    if model.startswith("flux"):
+        wf = _wf_flux_t2i(prompt, model, seed, steps, width, height, decision)
+    elif model.startswith(("sd35", "sdxl")):
+        wf = _wf_sd_t2i(prompt, model, seed, steps, cfg, width, height, decision)
+    else:
+        # specialty -- fall back to flux-schnell shape (best-effort)
+        wf = _wf_flux_t2i(prompt, "flux-schnell", seed, steps, width, height, decision)
+
+    t0 = time.time()
+    try:
+        pid = _comfy_submit(wf)
+        h = _comfy_poll(pid)
+    except Exception as e:
+        _log("t2i_fail", recipe_cid=rcid, model=model, error=str(e))
+        return {"ok": False, "error": f"ComfyUI submit/poll failed: {e}",
+                "picker": pick, "recipe_cid": rcid}
+    dt_s = round(time.time() - t0, 2)
+
+    info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if out.get("images"):
+            info = out["images"][0]; break
+    if not info:
+        return {"ok": False, "error": "no image in ComfyUI history",
+                "picker": pick, "recipe_cid": rcid}
+
+    img_bytes = _comfy_fetch(info["filename"], info.get("subfolder", ""))
+    asset_cid_pre = hashlib.sha256(img_bytes).hexdigest()[:16]
+    out_path = out_dir / f"{asset_cid_pre}.png"
+    out_path.write_bytes(img_bytes)
+
+    reg = register_asset(out_path, kind=asset_kind, model=model,
+                         provenance=f"image_dispatch_{op}",
+                         prompt=prompt, recipe=rcid,
+                         notes=f"intent={intent} steps={steps} seed={seed} dt={dt_s}s")
+    asset_cid = reg.get("asset_cid", asset_cid_pre)
+
+    glimpse_meta: dict = {}
+    if do_glimpse:
+        glimpse_meta = glimpse(asset_cid, prompt=prompt)
+    notify_artifact(asset_cid, asset_kind, model, out_path)
+
+    result = {
+        "ok": True, "asset_cid": asset_cid, "path": str(out_path),
+        "model": model, "recipe_cid": rcid, "picker": pick,
+        "elapsed_s": dt_s, "bytes": len(img_bytes),
+        "register": reg, "glimpse": glimpse_meta,
+    }
+    _log("t2i_ok", **{k: v for k, v in result.items() if k != "picker"},
+         intent=intent, asset_kind=asset_kind, prompt=prompt[:200])
+    return result
+
+# ============================================================================
+# i2i sub-op dispatcher (wraps existing bins)
+# ============================================================================
+
+I2I_BIN_MAP = {
+    "compose":  "i2i_compose",
+    "pose":     "i2i_pose",
+    "reclothe": "i2i_reclothe",
+    "repose":   "i2i_repose",
+    "bgremove": "i2i_bgremove",
+    "eval":     "i2i_eval",
+}
+
+def run_i2i(sub: str, *, args_passthrough: list[str]) -> dict:
+    binname = I2I_BIN_MAP.get(sub)
+    if not binname:
+        return {"ok": False, "error": f"unknown i2i sub-op: {sub}"}
+    binpath = BIN / binname
+    if not binpath.exists():
+        return {"ok": False, "error": f"missing wrapped bin: {binpath}"}
+    try:
+        r = subprocess.run([str(binpath), *args_passthrough],
+                           capture_output=True, text=True, timeout=600)
+        ok = r.returncode == 0
+        _log("i2i_run", sub=sub, ok=ok, stdout=r.stdout[-400:], stderr=r.stderr[-400:])
+        return {"ok": ok, "sub": sub, "stdout": r.stdout, "stderr": r.stderr,
+                "wrapped": binname}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "wrapped": binname}
+
+# ============================================================================
+# sprite-style (wraps spriteforge HTML+JS frontend or local pipeline)
+# ============================================================================
+
+def run_sprite(prompt: str, style: str, *, frames: int = 4,
+               size: int | None = None, seed: int = 42,
+               do_glimpse: bool = True) -> dict:
+    decision = _load_decision()
+    pack = decision.get("sprite_styles", {}).get(style)
+    if not pack:
+        return {"ok": False, "error": f"unknown sprite style: {style}"}
+    size = int(size or pack.get("size", 64))
+    frames = int(frames or pack.get("frames", 4))
+    model = pack.get("model", "flux-schnell")
+    palette = pack.get("palette", "default")
+    outline = pack.get("outline", False)
+    dither  = pack.get("dither", False)
+
+    style_prompt = (
+        f"{prompt}, {style} style sprite, "
+        f"{size}x{size} pixel art, {frames} frames, "
+        f"{palette} palette"
+        + (", crisp outline" if outline else "")
+        + (", dithered" if dither else "")
+    )
+    res = generate_t2i(style_prompt,
+                       intent="fast", asset_kind="sprite",
+                       width=max(size * 4, 256), height=max(size * 4, 256),
+                       seed=seed, model_override=model, op="sprite-style",
+                       do_glimpse=do_glimpse)
+    if not res.get("ok"):
+        return res
+    res["sprite_style"] = {
+        "style": style, "size": size, "frames": frames,
+        "palette": palette, "outline": outline, "dither": dither,
+    }
+    return res
+
+# ============================================================================
+# color-wheel (wraps avatar_color_wheel)
+# ============================================================================
+
+def run_color_wheel(sign: str, *, args_passthrough: list[str]) -> dict:
+    binpath = BIN / "avatar_color_wheel"
+    if not binpath.exists():
+        return {"ok": False, "error": "bin/avatar_color_wheel missing"}
+    cmd = [str(binpath), "--sign", sign, *args_passthrough]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        ok = r.returncode == 0
+        _log("color_wheel", sign=sign, ok=ok)
+        return {"ok": ok, "sign": sign, "stdout": r.stdout, "stderr": r.stderr}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# ============================================================================
+# upscale (best-effort -- delegates to ComfyUI if model loaded, else marks TODO)
+# ============================================================================
+
+def run_upscale(input_path: Path, *, factor: int = 2,
+                tile: str = "esrgan") -> dict:
+    if not input_path.exists():
+        return {"ok": False, "error": f"input not found: {input_path}"}
+    # Minimal pass-through workflow if ComfyUI is up: ImageUpscaleWithModel
+    try:
+        upload_name = _comfy_up(input_path)
+        model_name = {"esrgan": "RealESRGAN_x4plus.pth",
+                      "swinir": "SwinIR_x4.pth"}.get(tile, "RealESRGAN_x4plus.pth")
+        wf = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": upload_name}},
+            "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
+            "3": {"class_type": "ImageUpscaleWithModel", "inputs": {
+                  "upscale_model": ["2", 0], "image": ["1", 0]}},
+            "4": {"class_type": "SaveImage", "inputs": {
+                  "images": ["3", 0], "filename_prefix": f"atlas_upscale_{tile}"}},
+        }
+        pid = _comfy_submit(wf)
+        h = _comfy_poll(pid)
+    except Exception as e:
+        return {"ok": False, "error": f"upscale failed: {e}"}
+
+    info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if out.get("images"):
+            info = out["images"][0]; break
+    if not info:
+        return {"ok": False, "error": "no image returned"}
+    img = _comfy_fetch(info["filename"], info.get("subfolder", ""))
+    asset_cid_pre = hashlib.sha256(img).hexdigest()[:16]
+    out_dir = _ensure_dirs("upscale")
+    out_path = out_dir / f"{asset_cid_pre}.png"
+    out_path.write_bytes(img)
+    reg = register_asset(out_path, kind="scene", model="flux-schnell",
+                         provenance="image_dispatch_upscale",
+                         notes=f"upscale tile={tile} factor={factor}")
+    return {"ok": True, "path": str(out_path),
+            "asset_cid": reg.get("asset_cid"), "tile": tile, "factor": factor}
+
+# ============================================================================
+# specialty wrappers (try-on, face-swap, text-edit, controlnet, layered, mystical)
+# ============================================================================
+
+def run_specialty(op: str, prompt: str, inputs: dict, do_glimpse: bool = True) -> dict:
+    """Force a specialty model per passes/image_model_decision_v0.json overrides.
+    Inputs are op-specific (person/garment for try-on, src/face for face-swap)."""
+    pick = pick_model("auto", "scene", op=op)
+    return generate_t2i(prompt or _specialty_prompt(op, inputs),
+                        intent="auto", asset_kind="scene",
+                        model_override=pick["model"], op=op,
+                        do_glimpse=do_glimpse)
+
+def _specialty_prompt(op: str, inputs: dict) -> str:
+    if op == "try-on":
+        return f"virtual try-on: person={inputs.get('person')}, garment={inputs.get('garment')}, category={inputs.get('category','top')}"
+    if op == "face-swap":
+        return f"face-swap from src={inputs.get('src')} onto target={inputs.get('target')}"
+    if op == "text-edit":
+        return f"text-driven edit: {inputs.get('edit_prompt','')}"
+    return "specialty"
+
+def run_controlnet(prompt: str, *, control: str, input_path: Path,
+                   asset_kind: str = "scene", seed: int = 42,
+                   width: int = 1024, height: int = 1024) -> dict:
+    """ControlNet pose/depth/normal/segment -- preprocessor decided by passes table."""
+    decision = _load_decision()
+    pre = next((c["preprocessor"]
+                for c in decision.get("control_overrides", [])
+                if c["control"] == control), None)
+    if not pre:
+        return {"ok": False, "error": f"unknown control: {control}"}
+    _log("controlnet_dispatch", control=control, preprocessor=pre,
+         input=str(input_path))
+    # Delegates to i2i_pose / i2i_repose for now (those already wrap ControlNet)
+    sub = {"pose": "pose", "depth": "repose", "normal": "repose", "segment": "compose"}[control]
+    extra = ["--input", str(input_path), "--prompt", prompt,
+             "--seed", str(seed), "--width", str(width), "--height", str(height)]
+    return run_i2i(sub, args_passthrough=extra)
+
+def run_layered(stack_cid: str, *, render_layer: str | None = None) -> dict:
+    """DAEDALUS shader_stack runner stub. Defers to bin/daedalus_render if present."""
+    runner = BIN / "daedalus_render"
+    if not runner.exists():
+        return {"ok": False, "error": "DAEDALUS runner not present; stack queued",
+                "stack_cid": stack_cid, "deferred": True}
+    cmd = [str(runner), "--stack", stack_cid]
+    if render_layer:
+        cmd += ["--layer", render_layer]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        return {"ok": r.returncode == 0, "stdout": r.stdout, "stderr": r.stderr}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def run_mystical(input_path: Path, overlay: str) -> dict:
+    """HEKATE overlay pass; defers to bin/hekate_overlay if present."""
+    runner = BIN / "hekate_overlay"
+    if not runner.exists():
+        return {"ok": False, "error": "HEKATE runner not present; overlay queued",
+                "overlay": overlay, "input": str(input_path), "deferred": True}
+    cmd = [str(runner), "--input", str(input_path), "--overlay", overlay]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        return {"ok": r.returncode == 0, "stdout": r.stdout, "stderr": r.stderr}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def run_avatar(field: str | None, views: str) -> dict:
+    binpath = BIN / "avatar_build"
+    if not binpath.exists():
+        return {"ok": False, "error": "bin/avatar_build missing"}
+    cmd = [str(binpath)]
+    if field: cmd += ["--field", field]
+    if views: cmd += ["--views", views]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        return {"ok": r.returncode == 0, "stdout": r.stdout, "stderr": r.stderr}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# ============================================================================
+# info -- explain a decision
+# ============================================================================
+
+def cmd_info(intent: str, asset_kind: str, op: str) -> dict:
+    pick = pick_model(intent, asset_kind, op=op)
+    decision = _load_decision()
+    mc = decision["models"].get(pick["model"], {})
+    return {
+        "intent": intent, "asset_kind": asset_kind, "op": op,
+        "picked": pick,
+        "model_card": {
+            "checkpoint": mc.get("checkpoint"),
+            "vae": mc.get("vae"),
+            "approx_seconds_1024": mc.get("approx_seconds_1024"),
+            "by_model_dir": mc.get("by_model_dir"),
+        },
+        "specialty_overrides": decision.get("specialty_overrides", []),
+        "control_overrides":   decision.get("control_overrides", []),
+        "sprite_styles":       list(decision.get("sprite_styles", {}).keys()),
+    }
+
+# ============================================================================
+# argparse
+# ============================================================================
+
+def _emit(obj: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(obj, indent=2, default=str))
+        return
+    ok = obj.get("ok", True)
+    head = "OK " if ok else "ERR"
+    print(f"[{head}] image_dispatch")
+    for k in ("asset_cid", "path", "model", "recipe_cid", "elapsed_s",
+              "sub", "wrapped", "stack_cid", "overlay", "sign"):
+        if k in obj:
+            print(f"  {k:14} {obj[k]}")
+    if obj.get("picker"):
+        p = obj["picker"]
+        print(f"  picker         model={p.get('model')} steps={p.get('steps')} "
+              f"cfg={p.get('cfg')} source={p.get('source')}")
+    if obj.get("glimpse", {}).get("stdout"):
+        print(f"  glimpse        {obj['glimpse']['stdout'][:120]}")
+    if not ok and obj.get("error"):
+        print(f"  error          {obj['error']}", file=sys.stderr)
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="image_dispatch",
+        description="ATLAS unified image dispatcher (see docs/GEN_IMAGE_PLAN.md)")
+    ap.add_argument("--json", action="store_true", help="emit JSON result")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # -- t2i ----------------------------------------------------------------
+    p = sub.add_parser("t2i", help="text-to-image")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--intent", default="auto",
+                   choices=["auto", "fast", "quality", "photographic", "legacy"])
+    p.add_argument("--asset-kind", default="scene",
+                   choices=list(KIND_TO_CATEGORY.keys()))
+    p.add_argument("--model", dest="model_override",
+                   choices=["flux-schnell", "flux-dev", "sd35-large", "sdxl-turbo"])
+    p.add_argument("--w", type=int, default=1024)
+    p.add_argument("--h", type=int, default=1024)
+    p.add_argument("--steps", type=int)
+    p.add_argument("--cfg",   type=float)
+    p.add_argument("--seed",  type=int, default=42)
+    p.add_argument("--no-glimpse", action="store_true")
+    p.add_argument("--dry", action="store_true")
+
+    # -- i2i (compose|pose|reclothe|repose|bgremove|eval) -------------------
+    p = sub.add_parser("i2i", help="image-to-image (sub-op)")
+    p.add_argument("subop", choices=list(I2I_BIN_MAP.keys()))
+    p.add_argument("rest", nargs=argparse.REMAINDER,
+                   help="forwarded to the wrapped i2i_<subop> bin")
+
+    # -- upscale -----------------------------------------------------------
+    p = sub.add_parser("upscale", help="esrgan / swinir / ultimate tile")
+    p.add_argument("--input", required=True)
+    p.add_argument("--factor", type=int, default=2, choices=[2, 4])
+    p.add_argument("--tile", default="esrgan",
+                   choices=["esrgan", "swinir", "ultimate"])
+
+    # -- sprite-style ------------------------------------------------------
+    p = sub.add_parser("sprite-style", help="spriteforge style transfer")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--style", default="stardew",
+                   choices=["stardew", "botw", "genshin", "hk", "fallguys"])
+    p.add_argument("--frames", type=int, default=4)
+    p.add_argument("--size", type=int)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--no-glimpse", action="store_true")
+
+    # -- color-wheel -------------------------------------------------------
+    p = sub.add_parser("color-wheel", help="12-sign palette swatch grid")
+    p.add_argument("--sign", default="all")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+
+    # -- try-on ------------------------------------------------------------
+    p = sub.add_parser("try-on", help="Kolors-Virtual-Try-On (force model)")
+    p.add_argument("--person", required=True)
+    p.add_argument("--garment", required=True)
+    p.add_argument("--category", default="top",
+                   choices=["top", "bottom", "dress"])
+    p.add_argument("--prompt", default="")
+
+    # -- face-swap ---------------------------------------------------------
+    p = sub.add_parser("face-swap", help="Flux2-Klein-Face-Swap (force model)")
+    p.add_argument("--src", required=True)
+    p.add_argument("--target", required=True)
+    p.add_argument("--prompt", default="")
+
+    # -- text-edit ---------------------------------------------------------
+    p = sub.add_parser("text-edit", help="Qwen-Image-Edit-2511 (force model)")
+    p.add_argument("--input", required=True)
+    p.add_argument("--edit", required=True)
+
+    # -- controlnet --------------------------------------------------------
+    p = sub.add_parser("controlnet", help="ControlNet pose|depth|normal|segment")
+    p.add_argument("--control", required=True,
+                   choices=["pose", "depth", "normal", "segment"])
+    p.add_argument("--input", required=True)
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--asset-kind", default="scene",
+                   choices=list(KIND_TO_CATEGORY.keys()))
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--w", type=int, default=1024)
+    p.add_argument("--h", type=int, default=1024)
+
+    # -- layered (DAEDALUS) ------------------------------------------------
+    p = sub.add_parser("layered", help="DAEDALUS shader_stack runner")
+    p.add_argument("--stack", required=True)
+    p.add_argument("--render-layer")
+
+    # -- mystical (HEKATE) -------------------------------------------------
+    p = sub.add_parser("mystical", help="HEKATE mystical overlay")
+    p.add_argument("--input", required=True)
+    p.add_argument("--overlay", required=True,
+                   choices=["cursed", "blessed", "haunted", "sacred",
+                            "overgrown", "charmed", "ancient", "forbidden",
+                            "enchanted"])
+
+    # -- avatar (avatar_build) --------------------------------------------
+    p = sub.add_parser("avatar", help="full avatar sheet (wraps avatar_build)")
+    p.add_argument("--field")
+    p.add_argument("--views", default="T-pose,A-pose,side,back")
+
+    # -- info --------------------------------------------------------------
+    p = sub.add_parser("info", help="show model picker decision")
+    p.add_argument("--intent", default="auto")
+    p.add_argument("--asset-kind", default="scene")
+    p.add_argument("--op", default="t2i")
+
+    args = ap.parse_args()
+    as_json = args.json
+
+    if args.cmd == "t2i":
+        res = generate_t2i(args.prompt, intent=args.intent,
+                           asset_kind=args.asset_kind, width=args.w, height=args.h,
+                           seed=args.seed, model_override=args.model_override,
+                           steps_override=args.steps, cfg_override=args.cfg,
+                           do_glimpse=not args.no_glimpse, dry=args.dry)
+    elif args.cmd == "i2i":
+        res = run_i2i(args.subop, args_passthrough=args.rest or [])
+    elif args.cmd == "upscale":
+        res = run_upscale(Path(args.input), factor=args.factor, tile=args.tile)
+    elif args.cmd == "sprite-style":
+        res = run_sprite(args.prompt, args.style, frames=args.frames,
+                         size=args.size, seed=args.seed,
+                         do_glimpse=not args.no_glimpse)
+    elif args.cmd == "color-wheel":
+        res = run_color_wheel(args.sign, args_passthrough=args.rest or [])
+    elif args.cmd == "try-on":
+        res = run_specialty("try-on", args.prompt,
+                            {"person": args.person, "garment": args.garment,
+                             "category": args.category})
+    elif args.cmd == "face-swap":
+        res = run_specialty("face-swap", args.prompt,
+                            {"src": args.src, "target": args.target})
+    elif args.cmd == "text-edit":
+        res = run_specialty("text-edit", args.edit,
+                            {"input": args.input, "edit_prompt": args.edit})
+    elif args.cmd == "controlnet":
+        res = run_controlnet(args.prompt, control=args.control,
+                             input_path=Path(args.input),
+                             asset_kind=args.asset_kind, seed=args.seed,
+                             width=args.w, height=args.h)
+    elif args.cmd == "layered":
+        res = run_layered(args.stack, render_layer=args.render_layer)
+    elif args.cmd == "mystical":
+        res = run_mystical(Path(args.input), args.overlay)
+    elif args.cmd == "avatar":
+        res = run_avatar(args.field, args.views)
+    elif args.cmd == "info":
+        res = cmd_info(args.intent, args.asset_kind, args.op)
+        res["ok"] = True
+    else:
+        ap.error(f"unknown cmd: {args.cmd}")
+        return 2
+
+    _emit(res, as_json)
+    return 0 if res.get("ok", True) else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

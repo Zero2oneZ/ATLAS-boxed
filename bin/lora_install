@@ -1,0 +1,216 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_install — install PuLID-FLUX + ai-toolkit to unblock zeroshot + train.
+
+Idempotent. Skips already-done steps. Streams progress to a log file you can
+tail. Designed to be invoked from a foreground shell OR run in the background
+via run_in_background — output goes to the log either way.
+
+What it installs:
+  1. /home/tom/models/LTX2.3-Studio/comfyui/custom_nodes/ComfyUI-PuLID-Flux-Enhanced
+  2. /home/tom/models/LTX2.3-Studio/comfyui/models/pulid/pulid_flux_v0.9.1.safetensors    (~1.1 GB)
+  3. /home/tom/models/LTX2.3-Studio/comfyui/models/clip_vision/EVA02_CLIP_L_336_psz14_s6B.pt (~1.7 GB)
+  4. /data/Projects/ATLAS/.tools/ai-toolkit   (Ostris FLUX LoRA trainer + venv)
+
+Usage:
+  bin/lora_install                # do it
+  bin/lora_install --dry          # print plan only
+  bin/lora_install --check        # report what's done, no work
+  bin/lora_install --only pulid   # one stage only (pulid|aitoolkit)
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - atlas-comfy lives at /home/tom/models/LTX2.3-Studio/comfyui
+  - ATLAS venv is at /data/Projects/ATLAS/.venv (has huggingface_hub)
+  - GPU0 reserved for diffusion per the GPU governor; CUDA_VISIBLE_DEVICES=0
+  - PuLID-FLUX nodes register as: PulidFluxModelLoader, ApplyPulidFlux,
+    PulidFluxInsightFaceLoader, PulidFluxEvaClipLoader
+  - InsightFace antelopev2 (~250 MB) auto-pulls on first prompt; pre-cache
+    if you want to skip the first-call delay
+  - ai-toolkit invocation: python run.py <recipe.yaml> from inside its dir
+  - All downloads use huggingface_hub.hf_hub_download — gated models require
+    a valid token at ~/.cache/huggingface/token
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = Path("/home/tom/models/LTX2.3-Studio/comfyui")
+TOOLKIT = ATLAS / ".tools" / "ai-toolkit"
+LOG_P = ATLAS / "logs" / "lora_install.log"
+
+PULID_NODE_URL = "https://github.com/sipie800/ComfyUI-PuLID-Flux-Enhanced"
+PULID_NODE_DIR = COMFY / "custom_nodes" / "ComfyUI-PuLID-Flux-Enhanced"
+PULID_WEIGHTS_DIR = COMFY / "models" / "pulid"
+PULID_WEIGHTS_FILE = "pulid_flux_v0.9.1.safetensors"
+PULID_REPO = "guozinan/PuLID"
+
+EVA_CLIP_DIR = COMFY / "models" / "clip_vision"
+EVA_CLIP_FILE = "EVA02_CLIP_L_336_psz14_s6B.pt"
+EVA_CLIP_REPO = "QuanSun/EVA-CLIP"
+
+AITOOLKIT_URL = "https://github.com/ostris/ai-toolkit"
+
+
+def _ts():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(msg, *, also_stderr=False):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    line = f"[{_ts()}] {msg}"
+    print(line, flush=True)
+    open(LOG_P, "a").write(line + "\n")
+    if also_stderr:
+        print(line, file=sys.stderr, flush=True)
+
+
+def _state():
+    """Return dict of which install steps are already done."""
+    pulid_w = (PULID_WEIGHTS_DIR / PULID_WEIGHTS_FILE)
+    eva_w = (EVA_CLIP_DIR / EVA_CLIP_FILE)
+    aitk_venv = (TOOLKIT / "venv" / "bin" / "python")
+    aitk_runner = (TOOLKIT / "run.py")
+    return {
+        "pulid_node": PULID_NODE_DIR.exists(),
+        "pulid_weights": pulid_w.exists() and pulid_w.stat().st_size > 500_000_000,
+        "eva_clip": eva_w.exists() and eva_w.stat().st_size > 500_000_000,
+        "ai_toolkit_clone": TOOLKIT.exists() and aitk_runner.exists(),
+        "ai_toolkit_venv": aitk_venv.exists(),
+    }
+
+
+def _git_clone(url, dest):
+    _log(f"git clone {url}  →  {dest}")
+    rc = subprocess.call(["git", "clone", "--depth", "1", url, str(dest)])
+    if rc != 0:
+        _log(f"  ✗ git clone failed (rc={rc})", also_stderr=True)
+    return rc == 0
+
+
+def _hf_download(repo, filename, dest_dir):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / filename
+    if target.exists() and target.stat().st_size > 500_000_000:
+        _log(f"  · {filename} already present ({target.stat().st_size/1e9:.2f} GB)")
+        return target
+    _log(f"hf download {repo}::{filename}  →  {dest_dir}")
+    from huggingface_hub import hf_hub_download
+    path = hf_hub_download(repo_id=repo, filename=filename,
+                           local_dir=str(dest_dir),
+                           local_dir_use_symlinks=False)
+    p = Path(path)
+    _log(f"  ✓ {filename}  {p.stat().st_size/1e9:.2f} GB")
+    # ensure it landed at dest_dir/filename (huggingface_hub sometimes nests)
+    if p.parent != dest_dir:
+        try:
+            target.symlink_to(p)
+        except FileExistsError:
+            pass
+    return p
+
+
+def install_pulid():
+    _log("── stage 1: PuLID-FLUX node + weights")
+    if not PULID_NODE_DIR.exists():
+        if not _git_clone(PULID_NODE_URL, PULID_NODE_DIR):
+            return False
+    else:
+        _log(f"  · PuLID node already at {PULID_NODE_DIR}")
+    try:
+        _hf_download(PULID_REPO, PULID_WEIGHTS_FILE, PULID_WEIGHTS_DIR)
+    except Exception as e:
+        _log(f"  ✗ PuLID weight download failed: {e}", also_stderr=True)
+        return False
+    try:
+        _hf_download(EVA_CLIP_REPO, EVA_CLIP_FILE, EVA_CLIP_DIR)
+    except Exception as e:
+        _log(f"  ✗ EVA-CLIP download failed: {e}", also_stderr=True)
+        return False
+    return True
+
+
+def install_aitoolkit():
+    _log("── stage 2: ai-toolkit clone + venv")
+    if not TOOLKIT.exists():
+        if not _git_clone(AITOOLKIT_URL, TOOLKIT):
+            return False
+        subprocess.call(["git", "submodule", "update", "--init", "--recursive"], cwd=str(TOOLKIT))
+    else:
+        _log(f"  · ai-toolkit already at {TOOLKIT}")
+    venv_py = TOOLKIT / "venv" / "bin" / "python"
+    # ai-toolkit pins scipy==1.12 which has no wheels for Python 3.13 — we use
+    # atlas-comfy's 3.11 binary if available, else current interpreter.
+    PY311 = Path("/home/tom/models/LTX2.3-Studio/.venv/bin/python")
+    venv_base = str(PY311) if PY311.exists() else sys.executable
+    if not venv_py.exists():
+        _log(f"creating venv at {TOOLKIT}/venv  using {venv_base}")
+        rc = subprocess.call([venv_base, "-m", "venv", str(TOOLKIT / "venv")])
+        if rc != 0:
+            _log(f"  ✗ venv creation failed (rc={rc})", also_stderr=True)
+            return False
+        subprocess.call([str(venv_py), "-m", "pip", "install", "-q", "--upgrade",
+                         "pip", "wheel", "setuptools"])
+    else:
+        _log(f"  · ai-toolkit venv already present")
+    req = TOOLKIT / "requirements.txt"
+    if req.exists():
+        _log(f"pip install -r {req}  (this can take 5-10 min)")
+        rc = subprocess.call([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req)])
+        if rc != 0:
+            _log(f"  ✗ pip install rc={rc} — re-run later if interrupted", also_stderr=True)
+            return False
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true", help="print plan only")
+    ap.add_argument("--check", action="store_true", help="report state, no work")
+    ap.add_argument("--only", choices=("pulid", "aitoolkit"), help="run one stage")
+    args = ap.parse_args()
+
+    st = _state()
+    print("── install state ──")
+    for k, v in st.items():
+        print(f"  {'✓' if v else '·'}  {k}")
+    if args.check:
+        return
+
+    plan = []
+    if args.only is None or args.only == "pulid":
+        if not all(st[k] for k in ("pulid_node", "pulid_weights", "eva_clip")):
+            plan.append("pulid")
+    if args.only is None or args.only == "aitoolkit":
+        if not all(st[k] for k in ("ai_toolkit_clone", "ai_toolkit_venv")):
+            plan.append("aitoolkit")
+
+    if not plan:
+        print("\nall installs already complete.")
+        return
+
+    print(f"\nplan: {plan}")
+    print(f"log:  {LOG_P}")
+    if args.dry:
+        return
+
+    _log(f"begin install plan={plan}")
+    ok = True
+    if "pulid" in plan:
+        ok = install_pulid() and ok
+    if "aitoolkit" in plan:
+        ok = install_aitoolkit() and ok
+
+    _log("── final state ──")
+    for k, v in _state().items():
+        _log(f"  {'✓' if v else '·'}  {k}")
+
+    if ok:
+        _log("install complete; restarting atlas-comfy to pick up new nodes")
+        subprocess.call(["systemctl", "--user", "restart", "atlas-comfy"])
+        _log("done.")
+    else:
+        _log("install finished with failures — see above", also_stderr=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

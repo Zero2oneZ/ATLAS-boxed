@@ -1,0 +1,74 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codehash — code as a terse opcode with a DETERMINISTIC decompiler.
+
+Tom's idea: don't return verbose code, return a compact "hash" the frontier
+emits and a LOCAL decompiler expands. Unlike the prose codebook (in-context
+decode failed at 54%), CODE is rigid, so a fixed op-set round-trips losslessly.
+The payoff is on OUTPUT tokens (5x the price of input).
+
+GRAMMAR (v0 — pure functions):
+  OPCODE  = NAME '~' PARAMS '.' BODY
+  NAME    = identifier                         add~ab.+
+  PARAMS  = letters, one per param ('' = none) abc  -> a,b,c
+  BODY    =
+    <op>            fold op across all params  ab.+   -> a + b
+    <op><int>       op with a constant          a.+1   -> a + 1
+    <cmp>           compare 2 params (bool)      ab.>   -> a > b
+    mn | mx         min / max of params          ab.mx  -> max(a, b)
+    abs             absolute value of 1 param    a.abs  -> abs(a)
+  ops:  +  -  *  /  %  ^(pow)        cmp:  >  <  >=  <=  ==  !=
+
+USAGE:
+  codehash decode "add~ab.+"        # -> python source
+  codehash decode-file <opcodes>    # one opcode per line -> a .py module
+"""
+from __future__ import annotations
+import re, sys
+
+FOLD = {"+":"+","-":"-","*":"*","/":"/","%":"%","^":"**"}
+CMP  = {">":">","<":"<",">=":">=","<=":"<=","==":"==","!=":"!="}
+
+def _params(p: str) -> list[str]:
+    return list(p)
+
+def decode(op: str) -> str:
+    m = re.match(r"^([A-Za-z_]\w*)~([a-z]*)\.(.+)$", op.strip())
+    if not m:
+        raise ValueError(f"bad opcode: {op!r}")
+    name, praw, body = m.group(1), m.group(2), m.group(3)
+    ps = _params(praw)
+    sig = ", ".join(ps)
+    def fn(expr): return f"def {name}({sig}):\n    return {expr}"
+    # named forms
+    if body == "mn": return fn(f"min({', '.join(ps)})")
+    if body == "mx": return fn(f"max({', '.join(ps)})")
+    if body == "abs": return fn(f"abs({ps[0]})")
+    # comparison (2 params)
+    if body in CMP: return fn(f"{ps[0]} {CMP[body]} {ps[1]}")
+    # op + constant   e.g. "+1"
+    mc = re.match(r"^([+\-*/%^])(\d+)$", body)
+    if mc and ps:
+        opc = FOLD[mc.group(1)]
+        return fn(f"{ps[0]} {opc} {mc.group(2)}")
+    # fold op across all params  e.g. "+"
+    if body in FOLD and len(ps) >= 2:
+        return fn(f" {FOLD[body]} ".join(ps))
+    if body in FOLD and len(ps) == 1:
+        return fn(ps[0])  # identity-ish
+    raise ValueError(f"unsupported body {body!r} in {op!r}")
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__); sys.exit(1)
+    cmd = sys.argv[1]
+    if cmd == "decode":
+        print(decode(sys.argv[2]))
+    elif cmd == "decode-file":
+        for line in open(sys.argv[2]):
+            line = line.strip()
+            if line: print(decode(line) + "\n")
+    else:
+        print(__doc__); sys.exit(1)
+
+if __name__ == "__main__":
+    main()

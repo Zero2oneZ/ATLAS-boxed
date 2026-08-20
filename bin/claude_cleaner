@@ -1,0 +1,1391 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""claude_cleaner — cleanliness enforcer + CLEANLY_CLAUDE.md propagator.
+
+ATLAS is the bridge of the ship · projects are the body. This bin walks the
+project tree, drops a per-folder CLEANLY_CLAUDE.md (from the canonical
+template), audits cleanliness, scans for cross-folder API consumers, and
+emits a JSON tree-graph for the GUI.
+
+All DB writes are routed through `bin/atlas_cleanly emit` when present so a
+single CLI owns the ledger.  If `atlas_cleanly` is not yet installed,
+claude_cleaner falls back to a direct sqlite write against the documented
+schema (template §4) so propagation never blocks on infra.
+
+SUBCOMMANDS
+  propagate  [--root R] [--dry-run]      walk R · write CLEANLY_CLAUDE.md per dir
+  update     --path P                    regenerate one folder's CLEANLY_CLAUDE.md
+  audit      --path P                    check folder for cleanliness violations
+  scan-apis  [--root R]                  detect cross-folder consumers (py/js/rs)
+  tree-graph [--root R] [--out PATH]     emit JSON tree graph for the GUI
+  daemon     [--root R] [--poll-only] [--interval S] [--rate-limit S]
+                                         watch /data/Projects/ for file changes ·
+                                         emit `atlas_cleanly emit --kind file_edit`
+                                         per affected folder · inotify if available
+                                         else stat-poll fallback (default 30s)
+
+DEFAULTS
+  root          = /data/Projects/
+  template      = /data/Projects/ATLAS/intelligence/claude_cleaner/CLEANLY_CLAUDE.template.md
+  cleanly DB    = /data/Projects/ATLAS/.shared/cleanly/cleanly_changes.sqlite
+  tree-graph    = /data/Projects/ATLAS/intelligence/claude_cleaner/tree_graphs/latest.json
+  daemon log    = /data/Projects/ATLAS/intelligence/claude_cleaner/daemon.log
+  skip dirs     = .git node_modules target .venv __pycache__ .hf_cache
+                  + .cache .pytest_cache .mypy_cache .ruff_cache dist build
+                  + .next .nuxt .turbo .parcel-cache .gradle .idea .vscode
+                  + .runs .nerfstudio.venv .activation blender_python
+                  (kept narrow on purpose — extend via --skip)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+# ──────────────────────────────────────────────────────────────────────────
+# Constants
+# ──────────────────────────────────────────────────────────────────────────
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEMPLATE_PATH = ATLAS / "intelligence" / "claude_cleaner" / "CLEANLY_CLAUDE.template.md"
+TEMPLATE_DIR = ATLAS / "intelligence" / "claude_cleaner" / "templates"
+CLEANLY_DIR = ATLAS / ".shared" / "cleanly"
+DB_PATH = CLEANLY_DIR / "cleanly_changes.sqlite"
+TREE_GRAPH_DEFAULT = ATLAS / "intelligence" / "claude_cleaner" / "tree_graphs" / "latest.json"
+ATLAS_CLEANLY_BIN = ATLAS / "bin" / "atlas_cleanly"
+
+DEFAULT_ROOT = Path("/data/Projects/")
+
+# ──────────────────────────────────────────────────────────────────────────
+# Per-project variant selector (Wave 6 agent 16)
+# Maps project-root path → variant key. Variant key resolves to
+#   TEMPLATE_DIR/CLEANLY_CLAUDE.<key>.md  (falls back to base template if missing)
+# Order: more specific paths first; selector picks the longest matching prefix.
+# Projects not in this table (ATLAS itself · GentlyOS-Rusted-Metal · GitNexus · cc)
+# fall through to the base template.
+# ──────────────────────────────────────────────────────────────────────────
+PROJECT_VARIANTS = [
+    # (project_root_path, variant_key)
+    ("/data/Projects/gently",                "gently"),
+    ("/data/Projects/MediaLab",              "medialab"),
+    ("/data/Projects/trade-blob",            "trade-blob"),
+    ("/data/Projects/lyv-realty-ai",         "lyv-realty"),
+    ("/data/Projects/zero2onez",             "zero2onez"),
+    ("/home/tom/Projects/TrollzDotFun",      "trollzdotfun"),
+]
+
+SKIP_DIRS = {
+    ".git", "node_modules", "target", ".venv", "__pycache__", ".hf_cache",
+    ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "dist", "build", ".next", ".nuxt", ".turbo", ".parcel-cache",
+    ".gradle", ".idea", ".vscode",
+    # Wave 3 daemon additions — explicit per spec
+    ".runs", ".nerfstudio.venv", ".activation", "blender_python",
+    "site-packages", ".tox", ".eggs", ".coverage",
+    "ComfyUI", ".user_rag",  # large/append-heavy
+}
+
+# Daemon-specific paths and config
+DAEMON_LOG = ATLAS / "intelligence" / "claude_cleaner" / "daemon.log"
+DAEMON_RATE_LIMIT_SEC = 60  # max 1 emit per (folder, kind) per 60s
+DAEMON_POLL_INTERVAL_SEC = 30  # stat-poll fallback cadence
+# files that should never trigger emits (noise filter)
+DAEMON_SKIP_FILE_PATTERNS = (
+    ".swp", ".swo", "~", ".tmp", ".log", ".pyc",
+    ".sqlite-journal", ".sqlite-wal", ".sqlite-shm",
+    ".lock", ".pid",
+)
+
+CLEANLY_FILENAME = "CLEANLY_CLAUDE.md"
+
+# Python: from <pkg> import / import <pkg>
+PY_IMPORT_RE = re.compile(
+    r"^\s*(?:from\s+([a-zA-Z0-9_.]+)\s+import\s+|import\s+([a-zA-Z0-9_.]+))",
+    re.MULTILINE,
+)
+# JS/TS: require('x') / from 'x' / import 'x'
+JS_REQUIRE_RE = re.compile(r"""require\(\s*['"]([^'"]+)['"]\s*\)""")
+JS_IMPORT_RE = re.compile(r"""(?:^|\s)(?:import|from)\s+['"]([^'"]+)['"]""", re.MULTILINE)
+# Rust: use foo::bar
+RS_USE_RE = re.compile(r"^\s*use\s+([a-zA-Z0-9_:]+)", re.MULTILINE)
+
+# ──────────────────────────────────────────────────────────────────────────
+# Time / hashing helpers
+# ──────────────────────────────────────────────────────────────────────────
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha16(*parts: str) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# DB layer (direct sqlite fallback — atlas_cleanly will own this once shipped)
+# ──────────────────────────────────────────────────────────────────────────
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §1 (cleanly).
+# Single source of truth · master is a superset of this bin's old schema.
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    CLEANLY_DIR.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=10)
+    _apply_schema(c, sections=["cleanly"])
+    return c
+
+
+def _has_atlas_cleanly() -> bool:
+    return ATLAS_CLEANLY_BIN.exists() and os.access(ATLAS_CLEANLY_BIN, os.X_OK)
+
+
+def emit_change(path: str, kind: str, summary: str = "",
+                source_agent: str = "claude_cleaner",
+                target_api_break_risk: str = "none") -> str:
+    """Route through atlas_cleanly if present; else direct sqlite write."""
+    ts = _now()
+    change_id = _sha16(path, kind, ts)
+    if _has_atlas_cleanly():
+        try:
+            subprocess.run(
+                [str(ATLAS_CLEANLY_BIN), "emit",
+                 "--path", path, "--kind", kind,
+                 "--summary", summary, "--source", source_agent,
+                 "--target_api_break_risk", target_api_break_risk],
+                check=True, capture_output=True, text=True, timeout=10,
+            )
+            return change_id
+        except Exception as e:
+            print(f"[warn] atlas_cleanly emit failed ({e}); falling back to direct write",
+                  file=sys.stderr)
+    c = _conn()
+    c.execute(
+        "INSERT OR IGNORE INTO changes "
+        "(change_id, path, kind, ts, source_agent, summary, target_api_break_risk, emitted_by, prev_change_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (change_id, path, kind, ts, source_agent, summary,
+         target_api_break_risk, "claude_cleaner"),
+    )
+    c.commit()
+    c.close()
+    return change_id
+
+
+def upsert_folder(folder: Path, project_root: Path,
+                  owning_agent_cid: str = "",
+                  api_count: int = 0,
+                  consumer_count: int = 0) -> None:
+    c = _conn()
+    cleanly_present = (folder / CLEANLY_FILENAME).exists()
+    c.execute(
+        "INSERT INTO folders (folder_path, project_root, owning_agent_cid, "
+        "last_cleaned_ts, cleanly_claude_md_present, cleanly_claude_md_version, "
+        "consumer_count, api_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(folder_path) DO UPDATE SET "
+        "project_root=excluded.project_root, "
+        "owning_agent_cid=excluded.owning_agent_cid, "
+        "last_cleaned_ts=excluded.last_cleaned_ts, "
+        "cleanly_claude_md_present=excluded.cleanly_claude_md_present, "
+        "cleanly_claude_md_version=excluded.cleanly_claude_md_version, "
+        "consumer_count=excluded.consumer_count, "
+        "api_count=excluded.api_count",
+        (str(folder), str(project_root), owning_agent_cid, _now(),
+         cleanly_present, "v0", consumer_count, api_count),
+    )
+    c.commit()
+    c.close()
+
+
+def upsert_api(folder: str, signature: str, surface: str = "python_symbol",
+               version: str = "v0") -> str:
+    api_id = _sha16(folder, signature)
+    if _has_atlas_cleanly():
+        try:
+            subprocess.run(
+                [str(ATLAS_CLEANLY_BIN), "register-api",
+                 "--folder", folder, "--surface", surface,
+                 "--signature", signature, "--version", version],
+                check=True, capture_output=True, text=True, timeout=10,
+            )
+            return api_id
+        except Exception:
+            pass  # fall through to direct write
+    c = _conn()
+    c.execute(
+        "INSERT INTO apis (api_id, folder, surface, signature, version, consumers, last_changed_at) "
+        "VALUES (?, ?, ?, ?, ?, '[]', ?) "
+        "ON CONFLICT(api_id) DO UPDATE SET "
+        "surface=excluded.surface, signature=excluded.signature, "
+        "version=excluded.version, last_changed_at=excluded.last_changed_at",
+        (api_id, folder, surface, signature, version, _now()),
+    )
+    c.commit()
+    c.close()
+    return api_id
+
+
+def upsert_consumer(consumer_folder: str, consumed_folder: str,
+                    consumed_api_id: str = "", method: str = "grep") -> str:
+    cid = _sha16(consumer_folder, consumed_folder, consumed_api_id)
+    c = _conn()
+    c.execute(
+        "INSERT OR IGNORE INTO consumers "
+        "(consumer_id, consumer_folder, consumed_folder, consumed_api_id, detected_at, detection_method) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (cid, consumer_folder, consumed_folder, consumed_api_id, _now(), method),
+    )
+    c.commit()
+    c.close()
+    return cid
+
+
+def query_folder(folder: str) -> dict:
+    c = _conn()
+    cur = c.execute(
+        "SELECT folder_path, project_root, owning_agent_cid, last_cleaned_ts, "
+        "cleanly_claude_md_present, api_count, consumer_count "
+        "FROM folders WHERE folder_path=?", (folder,)
+    )
+    row = cur.fetchone()
+    if not row:
+        c.close()
+        return {}
+    cur = c.execute(
+        "SELECT signature FROM apis WHERE folder=? ORDER BY signature LIMIT 100",
+        (folder,))
+    apis = [r[0] for r in cur.fetchall()]
+    cur = c.execute(
+        "SELECT DISTINCT consumer_folder FROM consumers WHERE consumed_folder=?",
+        (folder,))
+    consumers = [r[0] for r in cur.fetchall()]
+    c.close()
+    return {
+        "folder_path": row[0],
+        "project_root": row[1],
+        "owning_agent_cid": row[2] or "",
+        "last_cleaned_ts": row[3] or "",
+        "cleanly_claude_md_present": bool(row[4]),
+        "api_count": row[5] or 0,
+        "consumer_count": row[6] or 0,
+        "apis": apis,
+        "consumers": consumers,
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Tree walk
+# ──────────────────────────────────────────────────────────────────────────
+
+def _walk(root: Path, extra_skip: Iterable[str] = ()) -> Iterable[Path]:
+    skip = set(SKIP_DIRS) | set(extra_skip)
+    root = root.resolve()
+    if not root.is_dir():
+        return
+    yield root
+    for cur, dirs, _files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        for d in dirs:
+            yield Path(cur) / d
+
+
+def _project_root_for(folder: Path) -> Path:
+    """Heuristic: nearest parent containing .git or CLAUDE.md, else folder itself."""
+    for p in [folder] + list(folder.parents):
+        if (p / ".git").exists() or (p / "CLAUDE.md").exists():
+            return p
+    return folder
+
+
+def _render_template(template: str, folder: Path, state: dict) -> str:
+    api_lines = state.get("apis") or []
+    consumer_lines = state.get("consumers") or []
+
+    if api_lines:
+        api_block = "\n".join(f"  - `{a}`" for a in api_lines[:50])
+    else:
+        api_block = "  - _(none detected · run `bin/claude_cleaner scan-apis` to populate)_"
+
+    if consumer_lines:
+        cons_block = "\n".join(f"  - `{c}`" for c in consumer_lines[:50])
+    else:
+        cons_block = "  - _(no consumers known)_"
+
+    ts = _now()
+    return (template
+            .replace("{{FOLDER_PATH}}", str(folder))
+            .replace("{{PROJECT_ROOT}}", str(state.get("project_root") or _project_root_for(folder)))
+            .replace("{{OWNING_AGENT_CID}}", state.get("owning_agent_cid") or "(unassigned)")
+            .replace("{{LAST_CLEANED_TS}}", state.get("last_cleaned_ts") or "(never)")
+            .replace("{{API_SURFACE_LIST}}", api_block)
+            .replace("{{CONSUMERS_LIST}}", cons_block)
+            .replace("{{REGENERATED_TS}}", ts))
+
+
+def _load_template() -> str:
+    """Load the base template (back-compat shim — variant-aware loader is `_load_template_for`)."""
+    if not TEMPLATE_PATH.exists():
+        sys.exit(f"[fatal] template not found: {TEMPLATE_PATH}")
+    return TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+def _select_variant_key(folder: Path) -> Optional[str]:
+    """Return variant key (e.g. 'gently') for folder, or None if folder
+    is not inside any registered project root.
+
+    Picks the LONGEST matching prefix so nested roots win over generic ones.
+    Uses string-prefix matching after resolving to absolute paths.
+    """
+    try:
+        resolved = str(folder.resolve())
+    except (OSError, RuntimeError):
+        resolved = str(folder)
+    best_match: Optional[tuple[int, str]] = None
+    for root_path, key in PROJECT_VARIANTS:
+        # Match if folder == root OR folder is under root (boundary-safe)
+        if resolved == root_path or resolved.startswith(root_path.rstrip("/") + "/"):
+            length = len(root_path)
+            if best_match is None or length > best_match[0]:
+                best_match = (length, key)
+    return best_match[1] if best_match else None
+
+
+def _load_template_for(folder: Path) -> tuple[str, str]:
+    """Variant-aware template loader.
+
+    Returns (template_text, variant_key) where variant_key is 'base' if no
+    project variant matched OR the matched variant file is missing on disk
+    (graceful degradation — propagate never blocks on a missing variant).
+    """
+    key = _select_variant_key(folder)
+    if key:
+        variant_path = TEMPLATE_DIR / f"CLEANLY_CLAUDE.{key}.md"
+        if variant_path.exists():
+            return variant_path.read_text(encoding="utf-8"), key
+        # Variant key matched but file missing — log to stderr and fall through
+        print(f"[warn] variant '{key}' selected for {folder} but {variant_path} "
+              f"missing · falling back to base template", file=sys.stderr)
+    return _load_template(), "base"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: propagate
+# ──────────────────────────────────────────────────────────────────────────
+
+def _top_level_project(folder: Path, root: Path) -> str:
+    """Return the top-level project name under root.
+
+    root=/data/Projects, folder=/data/Projects/gently/crates/x → 'gently'.
+    folder==root → '_ROOT_'.
+    """
+    try:
+        rel = folder.resolve().relative_to(root.resolve())
+    except ValueError:
+        return "_OUTSIDE_"
+    parts = rel.parts
+    if not parts:
+        return "_ROOT_"
+    return parts[0]
+
+
+def cmd_propagate(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    template = _load_template()
+    written = 0
+    skipped_existing = 0
+    skipped_perm = 0
+    would_write = []
+
+    # Per-project counters (used in both dry-run and live mode for --report)
+    by_project_would_write: dict = {}
+    by_project_existing: dict = {}
+    by_project_perm: dict = {}
+    skip_reasons: dict = {
+        "existing_identical": 0,
+        "permission_denied": 0,
+        "non_writable_parent": 0,
+    }
+
+    for folder in _walk(root, args.skip):
+        out = folder / CLEANLY_FILENAME
+        proj = _top_level_project(folder, root)
+        state = query_folder(str(folder))
+        if not state:
+            state = {"project_root": str(_project_root_for(folder))}
+        content = _render_template(template, folder, state)
+
+        # Pre-flight: classify what WOULD happen even in dry-run mode
+        existed = out.exists()
+        if existed:
+            try:
+                existing = out.read_text(encoding="utf-8", errors="ignore")
+                ex_norm = re.sub(r"last regenerated: .*$", "", existing, flags=re.MULTILINE)
+                new_norm = re.sub(r"last regenerated: .*$", "", content, flags=re.MULTILINE)
+                if ex_norm == new_norm and not args.force:
+                    skipped_existing += 1
+                    by_project_existing[proj] = by_project_existing.get(proj, 0) + 1
+                    skip_reasons["existing_identical"] += 1
+                    continue
+            except (PermissionError, OSError):
+                pass  # fall through
+
+        # Writable check (parent dir must be writable to count as "would write")
+        try:
+            if not os.access(folder, os.W_OK):
+                skipped_perm += 1
+                by_project_perm[proj] = by_project_perm.get(proj, 0) + 1
+                skip_reasons["non_writable_parent"] += 1
+                continue
+        except OSError:
+            skipped_perm += 1
+            by_project_perm[proj] = by_project_perm.get(proj, 0) + 1
+            skip_reasons["non_writable_parent"] += 1
+            continue
+
+        if args.dry_run:
+            would_write.append(str(out))
+            by_project_would_write[proj] = by_project_would_write.get(proj, 0) + 1
+            continue
+
+        try:
+            existed_before = out.exists()
+            out.write_text(content, encoding="utf-8")
+        except (PermissionError, OSError):
+            skipped_perm += 1
+            by_project_perm[proj] = by_project_perm.get(proj, 0) + 1
+            skip_reasons["permission_denied"] += 1
+            continue
+        upsert_folder(folder, Path(state.get("project_root") or root))
+        emit_change(str(out),
+                    "file_add" if not existed_before else "file_edit",
+                    summary=f"propagate CLEANLY_CLAUDE.md v0 → {folder.name}")
+        written += 1
+        by_project_would_write[proj] = by_project_would_write.get(proj, 0) + 1
+
+    # Sort by_project dicts by count desc
+    def _sorted(d):
+        return dict(sorted(d.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    by_project_sorted = _sorted(by_project_would_write)
+    existing_sorted = _sorted(by_project_existing)
+    perm_sorted = _sorted(by_project_perm)
+
+    summary = {
+        "dry_run": bool(args.dry_run),
+        "root": str(root),
+        "total": (len(would_write) if args.dry_run else written),
+        "would_write_count": len(would_write),
+        "written": written,
+        "skipped_existing_identical": skipped_existing,
+        "skipped_permission_denied": skipped_perm,
+        "by_project": by_project_sorted,
+        "by_project_existing_identical": existing_sorted,
+        "by_project_permission_denied": perm_sorted,
+        "skip_reasons": skip_reasons,
+        "top5_projects": list(by_project_sorted.items())[:5],
+    }
+    if args.dry_run:
+        summary["sample"] = would_write[:20]
+
+    # --report writes the full plan (including per-folder list in dry-run)
+    if args.report:
+        rep_path = Path(args.report).resolve()
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        report_payload = dict(summary)
+        if args.dry_run:
+            report_payload["would_write_paths"] = would_write
+        rep_path.write_text(json.dumps(report_payload, indent=2), encoding="utf-8")
+        summary["report_path"] = str(rep_path)
+
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: update
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_update(args: argparse.Namespace) -> int:
+    folder = Path(args.path).resolve()
+    if not folder.is_dir():
+        sys.exit(f"[fatal] not a directory: {folder}")
+    template = _load_template()
+    state = query_folder(str(folder))
+    if not state:
+        state = {"project_root": str(_project_root_for(folder))}
+    content = _render_template(template, folder, state)
+    out = folder / CLEANLY_FILENAME
+    existed = out.exists()
+    out.write_text(content, encoding="utf-8")
+    upsert_folder(folder, Path(state.get("project_root") or folder))
+    cid = emit_change(str(out),
+                      "file_edit" if existed else "file_add",
+                      summary=f"update CLEANLY_CLAUDE.md for {folder}")
+    print(json.dumps({"folder": str(folder), "wrote": str(out), "change_id": cid}, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: audit
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    folder = Path(args.path).resolve()
+    if not folder.is_dir():
+        sys.exit(f"[fatal] not a directory: {folder}")
+
+    violations = []
+    children = list(folder.iterdir())
+    loose_files = [c for c in children if c.is_file()]
+    subdirs = [c for c in children if c.is_dir() and c.name not in SKIP_DIRS]
+
+    if len(loose_files) > 50:
+        violations.append({"kind": "loose_file_overflow", "count": len(loose_files),
+                           "threshold": 50})
+    if not (folder / CLEANLY_FILENAME).exists():
+        violations.append({"kind": "missing_cleanly_claude_md"})
+    if not (folder / "README.md").exists() and not (folder / "CLAUDE.md").exists():
+        violations.append({"kind": "missing_readme_or_claude_md"})
+
+    # naming: directories should not contain whitespace
+    for d in subdirs:
+        if " " in d.name:
+            violations.append({"kind": "whitespace_in_dirname", "name": d.name})
+
+    abandoned = [d for d in subdirs if not any(d.iterdir())]
+    if len(abandoned) > 10:
+        violations.append({"kind": "abandoned_subdir_overflow",
+                           "count": len(abandoned), "threshold": 10})
+
+    report = {
+        "folder": str(folder),
+        "ts": _now(),
+        "loose_files": len(loose_files),
+        "subdirs": len(subdirs),
+        "violations": violations,
+        "clean": not violations,
+    }
+    # atlas_cleanly's allowed kinds don't include audit_* — log as file_edit on the folder
+    if violations:
+        emit_change(str(folder), "file_edit",
+                    summary=f"audit: {len(violations)} violation(s)",
+                    target_api_break_risk="none")
+    else:
+        emit_change(str(folder), "file_edit", summary="audit: 0 violations")
+    print(json.dumps(report, indent=2))
+    return 0 if not violations else 1
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: scan-apis
+# ──────────────────────────────────────────────────────────────────────────
+
+def _module_to_path(module: str, root: Path) -> Optional[Path]:
+    """Best-effort: 'foo.bar' → root/foo/bar.py or root/foo/bar/."""
+    parts = module.split(".")
+    candidate = root.joinpath(*parts)
+    if candidate.is_dir():
+        return candidate
+    py = candidate.with_suffix(".py")
+    if py.exists():
+        return py
+    return None
+
+
+def cmd_scan_apis(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    writes = 0
+    files_scanned = 0
+    consumer_edges = 0
+    api_count = 0
+
+    py_files, js_files, rs_files = [], [], []
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        for f in files:
+            p = Path(cur) / f
+            if f.endswith(".py"): py_files.append(p)
+            elif f.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")): js_files.append(p)
+            elif f.endswith(".rs"): rs_files.append(p)
+
+    # ── pass 1: enumerate API surface (one row per public top-level symbol per .py file)
+    for p in py_files:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        files_scanned += 1
+        for m in re.finditer(r"^(?:def|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)", txt, re.MULTILINE):
+            name = m.group(1)
+            if name.startswith("_"):
+                continue
+            sig = f"{p.stem}.{name}"
+            upsert_api(str(p.parent), sig, surface="python_symbol")
+            api_count += 1
+            writes += 1
+
+    # ── pass 2: detect consumer edges (cross-folder imports)
+    folder_index_py = {}  # module name → folder
+    for p in py_files:
+        rel = p.relative_to(root) if str(p).startswith(str(root)) else p
+        folder_index_py.setdefault(p.stem, str(p.parent))
+
+    for p in py_files:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for m in PY_IMPORT_RE.finditer(txt):
+            module = m.group(1) or m.group(2) or ""
+            top = module.split(".")[0]
+            if not top or top in ("os", "sys", "re", "json", "datetime", "pathlib",
+                                  "subprocess", "hashlib", "argparse", "time",
+                                  "sqlite3", "typing", "collections", "itertools",
+                                  "functools", "math", "random"):
+                continue
+            consumed = folder_index_py.get(top)
+            if not consumed:
+                continue
+            consumer_folder = str(p.parent)
+            if consumed == consumer_folder:
+                continue
+            upsert_consumer(consumer_folder, consumed, method="grep_py_import")
+            consumer_edges += 1
+            writes += 1
+            # echo as a change so the ledger sees the wiring (use allowed kind)
+            emit_change(consumer_folder, "api_change",
+                        summary=f"consumer detected: imports {top} from {consumed}")
+
+    # ── JS: require / import
+    for p in js_files:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        files_scanned += 1
+        for rx in (JS_REQUIRE_RE, JS_IMPORT_RE):
+            for m in rx.finditer(txt):
+                ref = m.group(1)
+                if not ref.startswith((".", "/")):
+                    continue  # node_modules / absolute pkgs ignored
+                target = (p.parent / ref).resolve()
+                target_folder = target if target.is_dir() else target.parent
+                if str(target_folder) == str(p.parent):
+                    continue
+                upsert_consumer(str(p.parent), str(target_folder), method="grep_js_import")
+                consumer_edges += 1
+                writes += 1
+
+    # ── Rust: use crate paths
+    for p in rs_files:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        files_scanned += 1
+        for m in RS_USE_RE.finditer(txt):
+            path = m.group(1)
+            top = path.split("::")[0]
+            if top in ("std", "core", "alloc", "self", "super", "crate"):
+                continue
+            # heuristic: treat top as a sibling crate dir
+            candidate = root / top
+            if not candidate.is_dir():
+                continue
+            if str(candidate) == str(p.parent):
+                continue
+            upsert_consumer(str(p.parent), str(candidate), method="grep_rust_use")
+            consumer_edges += 1
+            writes += 1
+
+    print(json.dumps({
+        "root": str(root),
+        "files_scanned": files_scanned,
+        "apis_upserted": api_count,
+        "consumer_edges": consumer_edges,
+        "db_writes": writes,
+    }, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: tree-graph
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_tree_graph(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    out = Path(args.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    nodes, edges = [], []
+    c = _conn()
+    for folder in _walk(root, args.skip):
+        cur = c.execute(
+            "SELECT signature FROM apis WHERE folder=?", (str(folder),))
+        apis = [r[0] for r in cur.fetchall()]
+        nodes.append({
+            "folder": str(folder),
+            "name": folder.name,
+            "depth": len(folder.relative_to(root).parts),
+            "apis": apis,
+            "has_cleanly_md": (folder / CLEANLY_FILENAME).exists(),
+        })
+    cur = c.execute(
+        "SELECT consumer_folder, consumed_folder, detection_method "
+        "FROM consumers WHERE consumer_folder LIKE ? OR consumed_folder LIKE ?",
+        (f"{root}%", f"{root}%"))
+    for row in cur.fetchall():
+        edges.append({"from": row[0], "to": row[1], "method": row[2]})
+    c.close()
+
+    graph = {
+        "root": str(root),
+        "generated_at": _now(),
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "nodes": nodes,
+        "edges": edges,
+    }
+    out.write_text(json.dumps(graph, indent=2), encoding="utf-8")
+    print(json.dumps({"out": str(out),
+                      "nodes": len(nodes), "edges": len(edges)}, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommand: daemon (Wave 3 — real watcher)
+# ──────────────────────────────────────────────────────────────────────────
+
+def _daemon_log(msg: str) -> None:
+    """Append-only daemon log (best-effort · never raises)."""
+    try:
+        DAEMON_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with DAEMON_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"[{_now()}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _daemon_should_skip_file(name: str) -> bool:
+    """Filter noisy filenames (editor swap files, lock files, etc.)."""
+    if name.startswith(".") and name not in ("CLAUDE.md", "CLEANLY_CLAUDE.md"):
+        # dotfiles other than known doctrine — skip
+        if name not in (".gitignore", ".env"):
+            return True
+    for pat in DAEMON_SKIP_FILE_PATTERNS:
+        if name.endswith(pat):
+            return True
+    return False
+
+
+def _daemon_path_in_skip(p: Path, skip: set) -> bool:
+    """True if any path component is in skip set."""
+    for part in p.parts:
+        if part in skip:
+            return True
+    return False
+
+
+def _daemon_enumerate_watch_dirs(root: Path, skip: set):
+    """Yield every directory under root (excluding skip)."""
+    if not root.is_dir():
+        return
+    yield root
+    for cur, dirs, _files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for d in dirs:
+            full = Path(cur) / d
+            yield full
+
+
+def _daemon_baseline(root: Path, skip: set) -> dict:
+    """Build path → mtime baseline for stat-poll mode."""
+    baseline = {}
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            if _daemon_should_skip_file(f):
+                continue
+            p = Path(cur) / f
+            try:
+                baseline[str(p)] = p.stat().st_mtime
+            except OSError:
+                continue
+    return baseline
+
+
+def _daemon_emit(folder: Path, kind: str, summary: str,
+                 last_emit: dict, rate_limit_sec: int) -> bool:
+    """Rate-limited emit. Returns True if emit was sent."""
+    key = (str(folder), kind)
+    now = time.time()
+    last = last_emit.get(key, 0.0)
+    if now - last < rate_limit_sec:
+        return False
+    last_emit[key] = now
+    try:
+        cid = emit_change(str(folder), kind, summary=summary,
+                          source_agent="claude_cleaner_daemon")
+        _daemon_log(f"emit kind={kind} folder={folder} cid={cid} summary={summary!r}")
+        return True
+    except Exception as e:
+        _daemon_log(f"emit FAILED kind={kind} folder={folder} err={e!r}")
+        return False
+
+
+def _daemon_run_inotify(root: Path, skip: set, rate_limit_sec: int,
+                        stop_after_sec: Optional[float] = None) -> dict:
+    """inotify_simple mode. Returns stats dict on exit."""
+    from inotify_simple import INotify, flags as iflags  # type: ignore
+
+    inot = INotify()
+    watch_flags = (iflags.MODIFY | iflags.CREATE | iflags.DELETE
+                   | iflags.MOVED_TO | iflags.MOVED_FROM | iflags.CLOSE_WRITE)
+    wd_to_path: dict = {}
+
+    # Add watches for every dir under root
+    n_dirs = 0
+    for d in _daemon_enumerate_watch_dirs(root, skip):
+        try:
+            wd = inot.add_watch(str(d), watch_flags)
+            wd_to_path[wd] = d
+            n_dirs += 1
+        except OSError as e:
+            _daemon_log(f"add_watch FAILED dir={d} err={e!r}")
+    _daemon_log(f"inotify ready · watching {n_dirs} dirs under {root}")
+
+    last_emit: dict = {}
+    emits = 0
+    events_seen = 0
+    deadline = (time.time() + stop_after_sec) if stop_after_sec else None
+
+    try:
+        while True:
+            if deadline and time.time() >= deadline:
+                break
+            timeout_ms = 1000  # 1-second tick so we can honor deadline
+            if deadline:
+                remaining = max(0, int((deadline - time.time()) * 1000))
+                timeout_ms = min(timeout_ms, max(50, remaining))
+            try:
+                events = inot.read(timeout=timeout_ms)
+            except Exception as e:
+                _daemon_log(f"inotify.read err={e!r}")
+                events = []
+            for ev in events:
+                events_seen += 1
+                folder = wd_to_path.get(ev.wd)
+                if not folder:
+                    continue
+                name = ev.name or ""
+                if name and _daemon_should_skip_file(name):
+                    continue
+                # If a new dir was created — add a watch for it
+                if (ev.mask & iflags.CREATE) and (ev.mask & iflags.ISDIR):
+                    new_dir = folder / name
+                    if name not in skip and not _daemon_path_in_skip(new_dir, skip):
+                        try:
+                            wd = inot.add_watch(str(new_dir), watch_flags)
+                            wd_to_path[wd] = new_dir
+                            _daemon_log(f"watch+ {new_dir}")
+                        except OSError:
+                            pass
+                # Emit on file_edit (rate-limited per (folder, kind))
+                if _daemon_emit(folder, "file_edit",
+                                summary="auto-detected",
+                                last_emit=last_emit,
+                                rate_limit_sec=rate_limit_sec):
+                    emits += 1
+    finally:
+        try:
+            inot.close()
+        except Exception:
+            pass
+
+    return {
+        "mode": "inotify",
+        "dirs_watched": n_dirs,
+        "events_seen": events_seen,
+        "emits": emits,
+        "rate_limit_sec": rate_limit_sec,
+    }
+
+
+def _daemon_run_poll(root: Path, skip: set, rate_limit_sec: int,
+                     interval_sec: int,
+                     stop_after_sec: Optional[float] = None) -> dict:
+    """Stat-poll fallback mode."""
+    _daemon_log(f"poll mode · interval={interval_sec}s root={root}")
+    baseline = _daemon_baseline(root, skip)
+    _daemon_log(f"baseline: {len(baseline)} files")
+    last_emit: dict = {}
+    emits = 0
+    cycles = 0
+    deadline = (time.time() + stop_after_sec) if stop_after_sec else None
+
+    while True:
+        if deadline and time.time() >= deadline:
+            break
+        # Sleep in 1-sec slices so deadline is honored
+        slept = 0
+        while slept < interval_sec:
+            if deadline and time.time() >= deadline:
+                break
+            time.sleep(1)
+            slept += 1
+        if deadline and time.time() >= deadline:
+            break
+
+        cycles += 1
+        current = _daemon_baseline(root, skip)
+        changed_folders = set()
+
+        for path, mtime in current.items():
+            old = baseline.get(path)
+            if old is None or mtime != old:
+                changed_folders.add(str(Path(path).parent))
+        for path in baseline.keys() - current.keys():
+            changed_folders.add(str(Path(path).parent))
+
+        for folder in changed_folders:
+            if _daemon_emit(Path(folder), "file_edit",
+                            summary="auto-detected",
+                            last_emit=last_emit,
+                            rate_limit_sec=rate_limit_sec):
+                emits += 1
+
+        baseline = current
+
+    return {
+        "mode": "poll",
+        "interval_sec": interval_sec,
+        "cycles": cycles,
+        "baseline_size": len(baseline),
+        "emits": emits,
+        "rate_limit_sec": rate_limit_sec,
+    }
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        sys.exit(f"[fatal] root not a directory: {root}")
+    skip = set(SKIP_DIRS) | set(args.skip or [])
+
+    # Decide mode
+    use_inotify = False
+    if not args.poll_only:
+        try:
+            import inotify_simple  # noqa: F401
+            use_inotify = True
+        except ImportError:
+            use_inotify = False
+
+    DAEMON_LOG.parent.mkdir(parents=True, exist_ok=True)
+    _daemon_log(f"daemon start · root={root} mode={'inotify' if use_inotify else 'poll'} "
+                f"rate_limit={args.rate_limit}s poll_interval={args.interval}s "
+                f"stop_after={args.stop_after}")
+
+    # Full sweep to establish baseline (whether inotify or poll)
+    sweep_start = time.time()
+    baseline_count = 0
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        baseline_count += len(files)
+    _daemon_log(f"baseline sweep: {baseline_count} files in {time.time()-sweep_start:.2f}s")
+
+    stop_after = float(args.stop_after) if args.stop_after else None
+    try:
+        if use_inotify:
+            stats = _daemon_run_inotify(root, skip, args.rate_limit, stop_after)
+        else:
+            stats = _daemon_run_poll(root, skip, args.rate_limit, args.interval, stop_after)
+    except KeyboardInterrupt:
+        _daemon_log("daemon interrupted (SIGINT)")
+        stats = {"mode": "inotify" if use_inotify else "poll", "interrupted": True}
+
+    stats["baseline_files"] = baseline_count
+    stats["root"] = str(root)
+    _daemon_log(f"daemon exit · stats={json.dumps(stats)}")
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# quality_audit · Wave 6 agent 17/30
+# ──────────────────────────────────────────────────────────────────────────
+
+# Recognise template placeholders that were never substituted.
+_PLACEHOLDER_TOKENS = (
+    "{{FOLDER_PATH}}", "{{PROJECT_ROOT}}", "{{OWNING_AGENT_CID}}",
+    "{{LAST_CLEANED_TS}}", "{{API_SURFACE_LIST}}", "{{CONSUMERS_LIST}}",
+)
+
+# Patterns that indicate a field exists but has NO real content.
+_API_EMPTY_TOKENS = (
+    "_(none detected)_",
+    "_(none yet)_",
+    "(none)",
+)
+_CONSUMERS_EMPTY_TOKENS = (
+    "_(not yet scanned",
+    "_(none yet)_",
+    "(none)",
+)
+
+
+def _quality_extract_jurisdiction(text: str) -> dict:
+    """Parse §1 jurisdiction block · return field map."""
+    out = {
+        "folder": None, "project_root": None, "owning_agent": None,
+        "last_cleaned": None, "api_surface": [], "consumers": [],
+        "raw_api_block": "", "raw_consumers_block": "",
+    }
+    # split sections by '## §'
+    sec_re = re.compile(r"^## §1[^\n]*$", re.MULTILINE)
+    m = sec_re.search(text)
+    if not m:
+        return out
+    start = m.end()
+    # end at next §
+    next_sec = re.search(r"^## §", text[start:], re.MULTILINE)
+    end = start + next_sec.start() if next_sec else len(text)
+    body = text[start:end]
+
+    # field lines
+    def _grab(label):
+        rgx = re.compile(rf"\*\*{re.escape(label)}\*\*\s*:\s*`([^`]*)`")
+        mm = rgx.search(body)
+        return mm.group(1).strip() if mm else None
+
+    out["folder"] = _grab("Folder")
+    out["project_root"] = _grab("Project root")
+    out["owning_agent"] = _grab(r"Owning agent (if any)")
+    out["last_cleaned"] = _grab("Last cleaned")
+
+    # API surface list — lines after **API surface**: up to **Consumers**
+    api_m = re.search(r"\*\*API surface\*\*:\s*\n(.*?)(?=\n- \*\*Consumers|\Z)",
+                      body, re.DOTALL)
+    if api_m:
+        out["raw_api_block"] = api_m.group(1).strip()
+        for ln in api_m.group(1).splitlines():
+            s = ln.strip().lstrip("-").strip()
+            if not s or s.startswith("_("):
+                continue
+            out["api_surface"].append(s)
+    cons_m = re.search(r"\*\*Consumers\*\*[^:\n]*:\s*\n(.*?)(?=\Z)", body, re.DOTALL)
+    if cons_m:
+        out["raw_consumers_block"] = cons_m.group(1).strip()
+        for ln in cons_m.group(1).splitlines():
+            s = ln.strip().lstrip("-").strip()
+            if not s or s.startswith("_("):
+                continue
+            out["consumers"].append(s)
+    return out
+
+
+def _quality_score_file(path: Path) -> dict:
+    """Score one CLEANLY_CLAUDE.md · return per-file row."""
+    rec: dict = {
+        "path": str(path),
+        "project": None,
+        "exists": path.is_file(),
+        "size_bytes": 0,
+        "placeholders_unsubstituted": [],
+        "folder_set": False,
+        "folder_matches_dir": False,
+        "project_root_set": False,
+        "owning_agent_set": False,
+        "owning_agent_unassigned": False,
+        "last_cleaned_set": False,
+        "api_count": 0,
+        "api_empty_marker": False,
+        "consumers_count": 0,
+        "consumers_empty_marker": False,
+        "consumers_grep_evidence": False,
+        "is_template_only": False,
+        "has_real_content": False,
+        "failure_modes": [],
+    }
+    if not rec["exists"]:
+        rec["failure_modes"].append("file_missing")
+        return rec
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        rec["failure_modes"].append(f"read_error:{e}")
+        return rec
+    rec["size_bytes"] = len(text)
+
+    # placeholders never substituted
+    for tok in _PLACEHOLDER_TOKENS:
+        if tok in text:
+            rec["placeholders_unsubstituted"].append(tok)
+    if rec["placeholders_unsubstituted"]:
+        rec["failure_modes"].append("placeholders_unsubstituted")
+
+    # parse §1
+    j = _quality_extract_jurisdiction(text)
+    rec["folder_set"] = bool(j["folder"]) and j["folder"] not in ("", "{{FOLDER_PATH}}")
+    rec["project_root_set"] = bool(j["project_root"]) and "{{" not in (j["project_root"] or "")
+    rec["owning_agent_set"] = bool(j["owning_agent"])
+    rec["owning_agent_unassigned"] = (j["owning_agent"] or "").strip() in (
+        "(unassigned)", "", "{{OWNING_AGENT_CID}}",
+    )
+    rec["last_cleaned_set"] = bool(j["last_cleaned"]) and j["last_cleaned"] not in (
+        "(never)", "{{LAST_CLEANED_TS}}", "",
+    )
+
+    parent = path.parent.resolve()
+    if rec["folder_set"]:
+        try:
+            rec["folder_matches_dir"] = Path(j["folder"]).resolve() == parent
+        except Exception:
+            rec["folder_matches_dir"] = False
+
+    rec["api_count"] = len(j["api_surface"])
+    rec["api_empty_marker"] = any(t in j["raw_api_block"] for t in _API_EMPTY_TOKENS)
+    rec["consumers_count"] = len(j["consumers"])
+    rec["consumers_empty_marker"] = any(
+        t in j["raw_consumers_block"] for t in _CONSUMERS_EMPTY_TOKENS
+    )
+
+    # project label (top dir under /data/Projects/)
+    try:
+        rel = parent.relative_to(Path("/data/Projects"))
+        rec["project"] = rel.parts[0] if rel.parts else "(root)"
+    except Exception:
+        rec["project"] = "(external)"
+
+    # consumers grep evidence — cheap test: does any sibling project import
+    # this folder's basename? Only run for small/cheap folders to avoid
+    # walking huge trees. We approximate by checking if the parent dir
+    # name appears in any neighbour's *.py/*.js/*.rs grep.
+    if rec["consumers_count"] == 0 and rec["consumers_empty_marker"]:
+        rec["failure_modes"].append("consumers_field_blank")
+        basename = parent.name
+        if basename and len(basename) > 3 and "/" not in basename:
+            try:
+                # cap with timeout + 1 hit suffices
+                proc = subprocess.run(
+                    ["grep", "-rlI", "--include=*.py", "--include=*.js",
+                     "--include=*.ts", "--include=*.rs",
+                     "-e", f"from {basename} ",
+                     "-e", f"import {basename}",
+                     "-e", f"require('{basename}",
+                     "-e", f"use {basename}::",
+                     "/data/Projects"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                hits = [h for h in proc.stdout.splitlines() if h]
+                # exclude self
+                hits = [h for h in hits if not h.startswith(str(parent))]
+                if hits:
+                    rec["consumers_grep_evidence"] = True
+                    rec["failure_modes"].append("consumers_missed_real_importers")
+            except (subprocess.TimeoutExpired, Exception):
+                pass
+
+    if rec["api_count"] == 0 and rec["api_empty_marker"]:
+        rec["failure_modes"].append("api_surface_empty")
+    if rec["owning_agent_unassigned"]:
+        rec["failure_modes"].append("owner_unassigned")
+    if not rec["last_cleaned_set"]:
+        rec["failure_modes"].append("never_cleaned")
+    if not rec["folder_matches_dir"] and rec["folder_set"]:
+        rec["failure_modes"].append("folder_path_mismatch")
+
+    # template-only: §1 has zero real content beyond folder path itself.
+    real_signals = (
+        rec["api_count"] > 0,
+        rec["consumers_count"] > 0,
+        rec["owning_agent_set"] and not rec["owning_agent_unassigned"],
+    )
+    rec["has_real_content"] = any(real_signals)
+    rec["is_template_only"] = not rec["has_real_content"]
+    return rec
+
+
+def cmd_quality_audit(args: argparse.Namespace) -> int:
+    files = []
+    if args.from_file:
+        for ln in Path(args.from_file).read_text().splitlines():
+            ln = ln.strip()
+            if ln:
+                files.append(Path(ln))
+    else:
+        # gather every CLEANLY_CLAUDE.md under root, sample N
+        root = Path(args.root)
+        found = []
+        for p in root.rglob(CLEANLY_FILENAME):
+            # honour skip dirs
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            found.append(p)
+        if args.sample and args.sample < len(found):
+            import random
+            random.seed(args.seed)
+            files = random.sample(found, args.sample)
+        else:
+            files = found
+
+    rows = []
+    for f in files:
+        rows.append(_quality_score_file(f))
+
+    n = len(rows)
+    template_only = sum(1 for r in rows if r["is_template_only"])
+    real_content = sum(1 for r in rows if r["has_real_content"])
+
+    # failure mode tally
+    mode_counts: dict = {}
+    for r in rows:
+        for m in r["failure_modes"]:
+            mode_counts[m] = mode_counts.get(m, 0) + 1
+    top_modes = sorted(mode_counts.items(), key=lambda x: -x[1])
+
+    # per-project breakdown
+    proj_stats: dict = {}
+    for r in rows:
+        pj = r["project"] or "(unknown)"
+        s = proj_stats.setdefault(pj, {
+            "total": 0, "template_only": 0, "real_content": 0,
+            "api_avg": 0.0, "consumers_avg": 0.0,
+            "_api_sum": 0, "_cons_sum": 0,
+        })
+        s["total"] += 1
+        if r["is_template_only"]:
+            s["template_only"] += 1
+        if r["has_real_content"]:
+            s["real_content"] += 1
+        s["_api_sum"] += r["api_count"]
+        s["_cons_sum"] += r["consumers_count"]
+    for pj, s in proj_stats.items():
+        s["api_avg"] = round(s["_api_sum"] / max(s["total"], 1), 2)
+        s["consumers_avg"] = round(s["_cons_sum"] / max(s["total"], 1), 2)
+        s["template_only_pct"] = round(100 * s["template_only"] / max(s["total"], 1), 1)
+        del s["_api_sum"]; del s["_cons_sum"]
+
+    report = {
+        "schema": "claude_cleaner.quality_audit.v0",
+        "generated_at": _now(),
+        "root": str(args.root),
+        "sample_requested": args.sample,
+        "sample_actual": n,
+        "summary": {
+            "files_audited": n,
+            "template_only": template_only,
+            "real_content": real_content,
+            "template_only_pct": round(100 * template_only / max(n, 1), 1),
+            "real_content_pct": round(100 * real_content / max(n, 1), 1),
+        },
+        "top_failure_modes": [
+            {"mode": m, "count": c, "pct": round(100 * c / max(n, 1), 1)}
+            for m, c in top_modes
+        ],
+        "per_project": proj_stats,
+        "files": rows,
+    }
+
+    out_path = Path(args.report) if args.report else None
+    if out_path:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2))
+        print(f"wrote report: {out_path}")
+    else:
+        print(json.dumps(report, indent=2))
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# CLI
+# ──────────────────────────────────────────────────────────────────────────
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude_cleaner",
+                                 description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("propagate", help="walk R · write CLEANLY_CLAUDE.md per dir")
+    p.add_argument("--root", default=str(DEFAULT_ROOT))
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="rewrite even if existing body is identical")
+    p.add_argument("--report", default=None,
+                   help="write per-folder plan + per-project counts to JSON path")
+    p.add_argument("--skip", nargs="*", default=[],
+                   help="extra dir names to skip (in addition to defaults)")
+
+    p = sub.add_parser("update", help="regenerate one folder's CLEANLY_CLAUDE.md")
+    p.add_argument("--path", required=True)
+
+    p = sub.add_parser("audit", help="check folder for cleanliness violations")
+    p.add_argument("--path", required=True)
+
+    p = sub.add_parser("scan-apis", help="detect cross-folder consumers (py/js/rs)")
+    p.add_argument("--root", default=str(DEFAULT_ROOT))
+
+    p = sub.add_parser("tree-graph", help="emit JSON tree graph for the GUI")
+    p.add_argument("--root", default=str(DEFAULT_ROOT))
+    p.add_argument("--out", default=str(TREE_GRAPH_DEFAULT))
+    p.add_argument("--skip", nargs="*", default=[])
+
+    p = sub.add_parser("daemon", help="watch root for file changes · emit per folder")
+    p.add_argument("--root", default=str(DEFAULT_ROOT),
+                   help="root to watch (default /data/Projects/)")
+    p.add_argument("--poll-only", action="store_true",
+                   help="force stat-poll mode even if inotify_simple is available")
+    p.add_argument("--interval", type=int, default=DAEMON_POLL_INTERVAL_SEC,
+                   help="stat-poll interval in seconds (default 30)")
+    p.add_argument("--rate-limit", type=int, default=DAEMON_RATE_LIMIT_SEC,
+                   help="min seconds between emits for same (folder, kind) (default 60)")
+    p.add_argument("--skip", nargs="*", default=[],
+                   help="extra dir names to skip")
+    p.add_argument("--stop-after", type=float, default=None,
+                   help="exit after N seconds (for smoke tests · default: run forever)")
+
+    p = sub.add_parser("quality_audit",
+                       help="sample N CLEANLY_CLAUDE.md files · score real-vs-template content")
+    p.add_argument("--root", default=str(DEFAULT_ROOT),
+                   help="root to walk (default /data/Projects/)")
+    p.add_argument("--sample", type=int, default=50,
+                   help="random sample size (default 50)")
+    p.add_argument("--seed", type=int, default=170623,
+                   help="random seed (default 170623 · Wave 6 agent 17)")
+    p.add_argument("--from-file", default=None,
+                   help="audit explicit list of paths (one per line) · skips sampling")
+    p.add_argument("--report", default=None,
+                   help="JSON report output path (default: stdout)")
+
+    args = ap.parse_args(argv)
+    handlers = {
+        "propagate": cmd_propagate,
+        "update":    cmd_update,
+        "audit":     cmd_audit,
+        "scan-apis": cmd_scan_apis,
+        "tree-graph": cmd_tree_graph,
+        "daemon":    cmd_daemon,
+        "quality_audit": cmd_quality_audit,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

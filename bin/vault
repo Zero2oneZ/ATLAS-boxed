@@ -1,0 +1,232 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""vault — offline, local secrets + local-AI settings. Never touches the network or inference.
+
+Design constraints (all enforced):
+  * OFFLINE — refuses to run if the machine is online (unless --force). "Turn off wifi."
+  * NOT LOGGED — this bin NEVER writes secret values (or any values) into CCU / genesis /
+    events / the ledger. Secrets never pass through inference. It stands entirely alone.
+  * STDIN ONLY — secret values are read from stdin, never argv (argv leaks via ps + history).
+  * RIGHT PRIMITIVE per kind:
+      password  -> one-way salted hash (scrypt). You verify it; you can't read it back.
+      api_key / oauth / secret / card -> reversible AEAD (encrypt-at-rest), retrievable to USE.
+  * AT REST — vault at ~/.atlas_vault/vault.json (mode 0600), out of the repo, never in git.
+
+Crypto (stdlib only — no AES lib on this box): scrypt KDF from your master passphrase →
+k_enc|k_mac. Encryption = HMAC-SHA256 keystream (CTR) with encrypt-then-HMAC authentication
+(constant-time verify). This is a sound construction over vetted primitives; the gold
+standard is AES-256-GCM via the `cryptography` lib (see secrets_store.py) — install it and
+vault can upgrade. Passphrase via getpass (interactive) or VAULT_PASSPHRASE env (automation).
+
+USAGE (secret value piped on stdin, never on the command line):
+  vault init                                  set master passphrase, create the vault
+  echo -n "<value>" | vault set NAME --kind api_key|oauth|secret|card|password
+  vault get NAME                              decrypt + print (retrievable kinds only)
+  echo -n "<candidate>" | vault verify NAME   check a password (verify-only kinds)
+  vault list                                  names + kinds only — NEVER values
+  vault rm NAME
+  vault hw show | vault hw set --gpu 1 --ollama http://localhost:11434 --keepalive 30m
+"""
+from __future__ import annotations
+import argparse, base64, hashlib, hmac, json, os, socket, sys, time
+from getpass import getpass
+from pathlib import Path
+
+VDIR = Path.home() / ".atlas_vault"
+VAULT = VDIR / "vault.json"
+HWCFG = VDIR / "hw.json"
+
+
+def _online() -> bool:
+    for host in ("1.1.1.1", "8.8.8.8"):
+        try:
+            s = socket.create_connection((host, 53), timeout=1); s.close(); return True
+        except OSError:
+            continue
+    return False
+
+
+def _assert_offline(force: bool):
+    if _online() and not force:
+        sys.exit("REFUSING: machine is ONLINE. Turn off wifi/ethernet and retry "
+                 "(or --force to override — not recommended for real secrets).")
+
+
+def _b(x: bytes) -> str: return base64.b64encode(x).decode()
+def _u(x: str) -> bytes: return base64.b64decode(x)
+
+
+def _passphrase() -> bytes:
+    p = os.environ.get("VAULT_PASSPHRASE")
+    if not p:
+        p = getpass("vault master passphrase: ")
+    if not p:
+        sys.exit("empty passphrase")
+    return p.encode()
+
+
+def _kdf(passphrase: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    dk = hashlib.scrypt(passphrase, salt=salt, n=2 ** 14, r=8, p=1, dklen=64)
+    return dk[:32], dk[32:]                              # k_enc, k_mac
+
+
+def _keystream(k_enc: bytes, nonce: bytes, n: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < n:
+        out += hmac.new(k_enc, nonce + ctr.to_bytes(8, "big"), hashlib.sha256).digest()
+        ctr += 1
+    return bytes(out[:n])
+
+
+def _encrypt(k_enc: bytes, k_mac: bytes, plaintext: bytes) -> dict:
+    nonce = os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(plaintext, _keystream(k_enc, nonce, len(plaintext))))
+    tag = hmac.new(k_mac, nonce + ct, hashlib.sha256).digest()   # encrypt-then-MAC
+    return {"nonce": _b(nonce), "ct": _b(ct), "tag": _b(tag)}
+
+
+def _decrypt(k_enc: bytes, k_mac: bytes, rec: dict) -> bytes:
+    nonce, ct, tag = _u(rec["nonce"]), _u(rec["ct"]), _u(rec["tag"])
+    if not hmac.compare_digest(hmac.new(k_mac, nonce + ct, hashlib.sha256).digest(), tag):
+        sys.exit("AUTH FAIL — wrong passphrase or tampered vault")
+    return bytes(a ^ b for a, b in zip(ct, _keystream(k_enc, nonce, len(ct))))
+
+
+def _load() -> dict:
+    return json.loads(VAULT.read_text()) if VAULT.exists() else {}
+
+
+def _save(v: dict):
+    VDIR.mkdir(mode=0o700, exist_ok=True)
+    VAULT.write_text(json.dumps(v, indent=2))
+    os.chmod(VAULT, 0o600)
+
+
+def _read_secret_stdin() -> bytes:
+    if sys.stdin.isatty():
+        return getpass("secret value (hidden): ").encode()
+    return sys.stdin.buffer.read().rstrip(b"\n")
+
+
+def cmd_init(a):
+    _assert_offline(a.force)
+    if VAULT.exists():
+        sys.exit("vault already exists")
+    salt = os.urandom(32)
+    k_enc, k_mac = _kdf(_passphrase(), salt)
+    # store a verifier (encrypt a known token) so a wrong passphrase is caught early
+    v = {"_meta": {"salt": _b(salt), "created": int(time.time()),
+                   "verifier": _encrypt(k_enc, k_mac, b"atlas-vault-ok")}, "secrets": {}}
+    _save(v)
+    print(json.dumps({"vault": str(VAULT), "mode": "0600", "offline": True,
+                      "note": "master passphrase set · secrets encrypted at rest · never logged"}))
+
+
+def _open(a):
+    v = _load()
+    if not v:
+        sys.exit("no vault — run: vault init")
+    salt = _u(v["_meta"]["salt"])
+    k_enc, k_mac = _kdf(_passphrase(), salt)
+    _decrypt(k_enc, k_mac, v["_meta"]["verifier"])       # aborts on wrong passphrase
+    return v, k_enc, k_mac
+
+
+def cmd_set(a):
+    _assert_offline(a.force)
+    v, k_enc, k_mac = _open(a)
+    secret = _read_secret_stdin()
+    if a.kind == "password":                              # verify-only → one-way salted hash
+        salt = os.urandom(16)
+        h = hashlib.scrypt(secret, salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+        v["secrets"][a.name] = {"kind": "password", "salt": _b(salt), "hash": _b(h),
+                                "at": int(time.time())}
+    else:                                                 # retrievable → encrypt at rest
+        v["secrets"][a.name] = {"kind": a.kind, **_encrypt(k_enc, k_mac, secret),
+                                "at": int(time.time())}
+    _save(v)
+    print(json.dumps({"set": a.name, "kind": a.kind,
+                      "stored": "salted-hash (one-way)" if a.kind == "password" else "encrypted (retrievable)"}))
+
+
+def cmd_get(a):
+    _assert_offline(a.force)
+    v, k_enc, k_mac = _open(a)
+    rec = v["secrets"].get(a.name)
+    if not rec:
+        sys.exit(f"no secret {a.name!r}")
+    if rec["kind"] == "password":
+        sys.exit("password kind is verify-only — use `vault verify`, it can't be read back")
+    sys.stdout.buffer.write(_decrypt(k_enc, k_mac, rec))  # raw to stdout, no newline noise
+
+
+def cmd_verify(a):
+    _assert_offline(a.force)
+    v, _, _ = _open(a)
+    rec = v["secrets"].get(a.name)
+    if not rec or rec["kind"] != "password":
+        sys.exit("no such password")
+    cand = _read_secret_stdin()
+    h = hashlib.scrypt(cand, salt=_u(rec["salt"]), n=2 ** 14, r=8, p=1, dklen=32)
+    ok = hmac.compare_digest(h, _u(rec["hash"]))
+    print(json.dumps({"verify": a.name, "match": ok}))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_list(a):
+    v = _load()
+    if not v:
+        sys.exit("no vault")
+    print(json.dumps({"secrets": [{"name": n, "kind": r["kind"],
+                                   "added": time.strftime("%Y-%m-%d", time.gmtime(r["at"]))}
+                                  for n, r in v.get("secrets", {}).items()],
+                      "note": "names + kinds only — values never shown here or logged"}, indent=2))
+
+
+def cmd_rm(a):
+    v = _load(); v.get("secrets", {}).pop(a.name, None); _save(v)
+    print(json.dumps({"removed": a.name}))
+
+
+def cmd_hw(a):
+    if a.sub == "set":
+        cfg = json.loads(HWCFG.read_text()) if HWCFG.exists() else {}
+        for k in ("gpu", "ollama", "lmstudio", "keepalive"):
+            val = getattr(a, k, None)
+            if val is not None:
+                cfg[k] = val
+        if a.models:
+            cfg["models_in_memory"] = a.models.split(",")
+        VDIR.mkdir(mode=0o700, exist_ok=True); HWCFG.write_text(json.dumps(cfg, indent=2))
+        print(json.dumps({"hw_config": cfg, "hint": "export CUDA_VISIBLE_DEVICES=<gpu> · OLLAMA_KEEP_ALIVE=<keepalive>"}))
+    else:
+        cfg = json.loads(HWCFG.read_text()) if HWCFG.exists() else {}
+        gpus = os.popen("nvidia-smi --query-gpu=index,name,memory.total,memory.used "
+                        "--format=csv,noheader 2>/dev/null").read().strip() or "(no nvidia-smi)"
+        online = _online()
+        print(json.dumps({"config": cfg, "gpus": gpus.splitlines(),
+                          "network": "ONLINE" if online else "offline"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="vault")
+    ap.add_argument("--force", action="store_true", help="override the offline check (not recommended)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    s = sub.add_parser("set"); s.add_argument("name")
+    s.add_argument("--kind", default="secret", choices=["api_key", "oauth", "secret", "card", "password"])
+    sub.add_parser("get").add_argument("name")
+    sub.add_parser("verify").add_argument("name")
+    sub.add_parser("list"); sub.add_parser("rm").add_argument("name")
+    hw = sub.add_parser("hw"); hws = hw.add_subparsers(dest="sub", required=True)
+    hws.add_parser("show")
+    hset = hws.add_parser("set")
+    hset.add_argument("--gpu"); hset.add_argument("--ollama"); hset.add_argument("--lmstudio")
+    hset.add_argument("--keepalive"); hset.add_argument("--models")
+    a = ap.parse_args()
+    {"init": cmd_init, "set": cmd_set, "get": cmd_get, "verify": cmd_verify,
+     "list": cmd_list, "rm": cmd_rm, "hw": cmd_hw}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

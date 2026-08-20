@@ -1,0 +1,871 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""color_word_loop — color wheel words → ASCII → binary → black/white hex → RGB.
+
+USAGE:
+  color_word_loop words                          # list standard words
+  color_word_loop encode <word>                  # encode one word
+  color_word_loop cycle --rounds 24 --output passes/COLOR_WORD_LOOP.json
+  color_word_loop dom-chunks --rounds 24 --output passes/DOM_CHUNK_COLORS.json
+  color_word_loop recover --input passes/DOM_CHUNK_COLORS.json
+  color_word_loop emit --format svg|bb|json
+
+Env:
+  ATLAS                default /data/Projects/ATLAS
+  ATLAS_SESSION_CID    current session id
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+COLOR_WHEEL_PATH = ATLAS / "passes" / "color_wheel_v0.json"
+OUT_JSON = ATLAS / "passes" / "COLOR_WORD_LOOP.json"
+OUT_SVG = ATLAS / "passes" / "COLOR_WORD_LOOP.svg"
+OUT_BB = ATLAS / "bb" / "color_word_loop.bb"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "color_word_loop",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _load_words() -> list[str]:
+    if not COLOR_WHEEL_PATH.exists():
+        return []
+    data = json.loads(COLOR_WHEEL_PATH.read_text(encoding="utf-8"))
+    words = set()
+    for sign in data.get("color_wheel_zodiac", []):
+        for k in ("sign", "color_name", "element", "complement"):
+            v = sign.get(k)
+            if v:
+                for part in v.replace("/", " ").split():
+                    words.add(part.lower())
+        for t in sign.get("triad", []):
+            words.add(t.lower())
+    for planet, info in data.get("planetary_color_chain", {}).items():
+        words.add(planet.lower())
+        for k in ("king", "queen"):
+            v = info.get(k)
+            if v:
+                for part in v.replace("/", " ").split():
+                    words.add(part.lower())
+    for note in data.get("doctrine_notes", {}).values():
+        if isinstance(note, str):
+            for w in re.findall(r"[a-zA-Z]+", note):
+                words.add(w.lower())
+    return sorted(words)
+
+
+def _word_to_ascii_hex(word: str) -> str:
+    return word.encode("utf-8", errors="ignore").hex()
+
+
+def _hex_to_binary(hex_str: str) -> str:
+    return "".join(format(int(ch, 16), "04b") for ch in hex_str)
+
+
+def _binary_to_hex(binary: str) -> str:
+    bits = "".join(ch for ch in binary if ch in "01")
+    return "".join(format(int(bits[i:i + 4], 2), "x") for i in range(0, len(bits), 4))
+
+
+def _split_black_white(binary: str) -> tuple[str, str]:
+    """Split 256-bit binary into two 128-bit halves → black + white hex keys.
+
+    If the word's binary is shorter than 256 bits, repeat and reverse it so
+    both black and white halves carry real word entropy instead of zeros.
+    """
+    if not binary:
+        binary = "0"
+    # expand to at least 256 bits by repeating, reversing every other copy
+    expanded = ""
+    while len(expanded) < 256:
+        chunk = binary if len(expanded) // len(binary) % 2 == 0 else binary[::-1]
+        expanded += chunk
+    bits = expanded[:256]
+    black_bits = bits[:128]
+    white_bits = bits[128:]
+    black_hex = _binary_to_hex(black_bits).ljust(32, "0")
+    white_hex = _binary_to_hex(white_bits).ljust(32, "0")
+    return black_hex, white_hex
+
+
+def _rgb_from_pair(black_hex: str, white_hex: str) -> str:
+    """Derive RGB from black/white 32-char hex pair using first 6 chars XOR."""
+    black_6 = black_hex[:6]
+    white_6 = white_hex[:6]
+    rgb = "".join(format(int(a, 16) ^ int(b, 16), "x") for a, b in zip(black_6, white_6))
+    return "#" + rgb.lower()
+
+
+def _encode_word(word: str, flip_offset: int = 0, meta: dict = None) -> dict:
+    ascii_hex = _word_to_ascii_hex(word)
+    binary = _hex_to_binary(ascii_hex)
+    if flip_offset > 0:
+        binary = binary[flip_offset * 4:] + binary[:flip_offset * 4]
+    black, white = _split_black_white(binary)
+    rgb = _rgb_from_pair(black, white)
+    enc = {
+        "word": word,
+        "ascii_hex": ascii_hex,
+        "binary": binary,
+        "black_hex": black,
+        "white_hex": white,
+        "derived_rgb": rgb,
+        "flip_offset": flip_offset,
+        "original_ascii_hex": ascii_hex,
+        "original_binary": binary,
+        "original_black": black,
+        "original_white": white,
+    }
+    if meta:
+        enc.update(meta)
+    return enc
+
+
+def _encode_from_rgb(rgb: str) -> dict:
+    """Feedback loop: take a #rrggbb color, treat its hex as ASCII, then binary."""
+    hex_payload = rgb.lstrip("#")
+    ascii_hex = "".join(format(ord(c), "02x") for c in hex_payload)
+    binary = _hex_to_binary(ascii_hex)
+    black, white = _split_black_white(binary)
+    return ascii_hex, binary, black, white
+
+
+def _cycle(items, max_rounds: int = 24) -> tuple[list[dict], int, set[str]]:
+    """Iterative cleanup: re-encode colliding labels by RGB→ASCII→binary→RGB flip.
+
+    Each round:
+      1. Encode every remaining label → RGB.
+      2. Labels with a unique RGB this round are kept.
+      3. Colliders are mutated: take their current derived RGB, feed it back
+         through ASCII/binary, derive a new RGB, and stay in the pool.
+      4. Labels still colliding after max_rounds are pulled (dropped).
+
+    `items` can be a list of strings or a list of dicts with 'chunk'/'word' key.
+    """
+    # normalize items to (label, meta) pairs
+    pool_items: dict[str, dict] = {}
+    for it in items:
+        if isinstance(it, dict):
+            label = it.get("chunk", it.get("word", ""))
+            meta = {k: v for k, v in it.items() if k not in ("chunk", "word")}
+        else:
+            label = str(it)
+            meta = {}
+        pool_items[label] = meta
+
+    # state: label -> list of previous derived rgbs (feedback chain)
+    pool: dict[str, list[str]] = {w: [] for w in pool_items}
+    table: list[dict] = []
+    seen_rgbs: set[str] = set()
+    for round_no in range(1, max_rounds + 1):
+        # encode every label; if it has a feedback chain, use the last RGB as input
+        encoded = {}
+        for w, chain in pool.items():
+            meta = pool_items.get(w, {})
+            if chain:
+                last_rgb = chain[-1]
+                ascii_hex, binary, black, white = _encode_from_rgb(last_rgb)
+                enc = {
+                    "word": w,
+                    "ascii_hex": ascii_hex,
+                    "binary": binary,
+                    "black_hex": black,
+                    "white_hex": white,
+                    "derived_rgb": _rgb_from_pair(black, white),
+                    "flip_offset": len(chain),
+                    "feedback_chain": list(chain),
+                }
+            else:
+                enc = _encode_word(w, meta=meta)
+            encoded[w] = enc
+
+        # count RGB collisions this round
+        rgb_counts: dict[str, list[str]] = {}
+        for w, enc in encoded.items():
+            rgb_counts.setdefault(enc["derived_rgb"], []).append(w)
+
+        kept_this_round: list[dict] = []
+        next_pool: dict[str, list[str]] = {}
+        for rgb, ws in rgb_counts.items():
+            if len(ws) == 1:
+                w = ws[0]
+                if rgb not in seen_rgbs:
+                    kept_this_round.append(encoded[w])
+                    seen_rgbs.add(rgb)
+            else:
+                # colliders feed their current RGB back into the chain
+                for w in ws:
+                    next_pool[w] = pool.get(w, []) + [encoded[w]["derived_rgb"]]
+
+        if kept_this_round:
+            table.extend(kept_this_round)
+
+        if not next_pool:
+            break  # no more collisions
+        pool = next_pool
+    else:
+        # max rounds reached: pull remaining colliders as best-effort
+        for w, chain in pool.items():
+            meta = pool_items.get(w, {})
+            if chain:
+                last_rgb = chain[-1]
+                ascii_hex, binary, black, white = _encode_from_rgb(last_rgb)
+                enc = {
+                    "word": w,
+                    "ascii_hex": ascii_hex,
+                    "binary": binary,
+                    "black_hex": black,
+                    "white_hex": white,
+                    "derived_rgb": _rgb_from_pair(black, white),
+                    "flip_offset": len(chain),
+                    "feedback_chain": list(chain),
+                }
+            else:
+                enc = _encode_word(w, meta=meta)
+            rgb = enc["derived_rgb"]
+            if rgb not in seen_rgbs:
+                table.append(enc)
+                seen_rgbs.add(rgb)
+
+    return table, round_no, seen_rgbs
+
+
+def _build_svg(table: list[dict], title: str = "COLOR_WORD_LOOP") -> str:
+    cols = 6
+    size = 96
+    gap = 12
+    rows = (len(table) + cols - 1) // cols
+    w = cols * (size + gap) + gap
+    h = rows * (size + gap * 2) + 60
+    cells = []
+    for i, enc in enumerate(table):
+        cx = gap + (i % cols) * (size + gap)
+        cy = 50 + (i // cols) * (size + gap * 2)
+        label = enc.get("chunk", enc["word"])
+        cells.append(
+            f'<rect x="{cx}" y="{cy}" width="{size//2}" height="{size}" fill="#{enc["black_hex"][:6]}" stroke="#222"/>'
+            f'<rect x="{cx + size//2}" y="{cy}" width="{size//2}" height="{size}" fill="#{enc["white_hex"][:6]}" stroke="#222"/>'
+            f'<text x="{cx + size/2}" y="{cy + size + 14}" text-anchor="middle" fill="#fff" font-size="10">{label} {enc["derived_rgb"]}</text>'
+        )
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <rect width="{w}" height="{h}" fill="#05070c"/>
+  <text x="10" y="30" fill="#e6edf3" font-size="16" font-weight="700">{title} · {len(table)} unique RGBs</text>
+  {"\n".join(cells)}
+</svg>
+'''
+
+
+def _build_bb(table: list[dict], name: str = "color_word_loop") -> str:
+    lines = [f"# {name}.bb — words → black/white → RGB"]
+    lines.append(f"let word_count {len(table)}")
+    lines.append(f"let unique_rgb_count {len(set(e['derived_rgb'] for e in table))}")
+    lines.append(f"let generated_at {int(datetime.datetime.now(datetime.timezone.utc).timestamp())}")
+    for i, enc in enumerate(table[:32]):
+        label = enc.get("chunk", enc["word"])
+        lines.append(f"let word_{i}_hash {int(hashlib.sha256(label.encode()).hexdigest()[:8], 16)}")
+        lines.append(f"let rgb_{i}_hash {int(enc['derived_rgb'][1:9], 16)}")
+    lines.append("emit word_count word_count")
+    lines.append("emit unique_rgb_count unique_rgb_count")
+    lines.append("emit generated_at generated_at")
+    for i in range(min(len(table), 32)):
+        lines.append(f"emit word_{i}_hash word_{i}_hash")
+        lines.append(f"emit rgb_{i}_hash rgb_{i}_hash")
+    return "\n".join(lines) + "\n"
+
+
+def _build_recovery_svg(report: dict, title: str = "DOM_CHUNK_RECOVERY") -> str:
+    """Green/yellow/red grid showing truthy, hex-flipped, and unrecovered chunks."""
+    truthy = report.get("truthy_recovered", [])
+    flipped = report.get("hex_flipped_recovered", [])
+    unrec = report.get("unrecovered", [])
+    total = report.get("total", 0)
+    rate = report.get("recovery_rate", 0.0)
+
+    # single row of status chips
+    cols = max(1, min(total, 12))
+    chip_w = 78
+    chip_h = 28
+    gap = 6
+    rows_needed = (total + cols - 1) // cols if cols else 1
+    w = cols * (chip_w + gap) + gap + 16
+    h = rows_needed * (chip_h + gap) + gap + 90
+
+    cells = []
+    all_items = (
+        [(r, "truthy") for r in truthy]
+        + [(r, "flipped") for r in flipped]
+        + [(r, "unrecovered") for r in unrec]
+    )
+    for i, (item, kind) in enumerate(all_items):
+        cx = gap + 8 + (i % cols) * (chip_w + gap)
+        cy = 80 + (i // cols) * (chip_h + gap)
+        color = {"truthy": "#2ea043", "flipped": "#e8b64c", "unrecovered": "#f85149"}[kind]
+        label = item.get("label", "?")
+        rgb = item.get("derived_rgb", "")
+        cells.append(
+            f'<rect x="{cx}" y="{cy}" width="{chip_w}" height="{chip_h}" rx="6" fill="{color}" opacity="0.85" stroke="#222"/>'
+            f'<text x="{cx + chip_w/2}" y="{cy + chip_h/2 + 4}" text-anchor="middle" fill="#05070c" font-size="11" font-weight="600">{label[:10]}</text>'
+            f'<title>{label} {rgb} ({kind})</title>'
+        )
+
+    legend_y = 40
+    legend = (
+        f'<rect x="14" y="{legend_y}" width="14" height="14" rx="3" fill="#2ea043"/>'
+        f'<text x="34" y="{legend_y + 11}" fill="#e6edf3" font-size="12">truthy ({len(truthy)})</text>'
+        f'<rect x="110" y="{legend_y}" width="14" height="14" rx="3" fill="#e8b64c"/>'
+        f'<text x="130" y="{legend_y + 11}" fill="#e6edf3" font-size="12">hex-flipped ({len(flipped)})</text>'
+        f'<rect x="240" y="{legend_y}" width="14" height="14" rx="3" fill="#f85149"/>'
+        f'<text x="260" y="{legend_y + 11}" fill="#e6edf3" font-size="12">unrecovered ({len(unrec)})</text>'
+    )
+
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <rect width="{w}" height="{h}" fill="#05070c"/>
+  <text x="14" y="28" fill="#e6edf3" font-size="16" font-weight="700">{title} · {total} chunks · recovery {rate:.2%}</text>
+  {legend}
+  {"\n  ".join(cells)}
+</svg>
+'''
+
+
+def cmd_words(args):
+    words = _load_words()
+    print(json.dumps({"count": len(words), "words": words}, indent=2))
+
+
+def cmd_encode(args):
+    enc = _encode_word(args.word.lower())
+    print(json.dumps(enc, indent=2))
+
+
+def _load_dom_chunks(session_cid: str) -> list[dict]:
+    p = ATLAS / "stores" / "browser_dom_memory" / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    data = json.loads(p.read_text(encoding="utf-8"))
+    for cell in reversed(data.get("cells", [])):
+        if cell.get("action") == "chunks":
+            chunks = cell.get("chunks", [])
+            return [{"chunk": c.get("chunk", ""), "wheel_color": c.get("wheel_color", "#808080"), "wheel_sign": c.get("wheel_sign", "?")} for c in chunks if c.get("chunk")]
+    return []
+
+
+def _hamming_hex(a: str, b: str) -> float:
+    """Normalized hamming distance between two hex strings."""
+    max_len = max(len(a), len(b), 1)
+    a = (a + "0" * max_len)[:max_len]
+    b = (b + "0" * max_len)[:max_len]
+    bits = sum(format(int(x, 16) ^ int(y, 16), "x").count("1") for x, y in zip(a, b))
+    return round(bits / (max_len * 4), 4)
+
+
+def _reverse_one(rgb: str, label: str = "") -> dict:
+    """Take a derived RGB and run it backward through the loop."""
+    hex_payload = rgb.lstrip("#")
+    ascii_hex = "".join(format(ord(c), "02x") for c in hex_payload)
+    binary = _hex_to_binary(ascii_hex)
+    black, white = _split_black_white(binary)
+    recoded_rgb = _rgb_from_pair(black, white)
+    original_ascii = _word_to_ascii_hex(label)
+    distance = _hamming_hex(ascii_hex, original_ascii) if label else 1.0
+    return {
+        "reverse_ascii_hex": ascii_hex,
+        "reverse_binary": binary,
+        "reverse_black": black,
+        "reverse_white": white,
+        "reverse_rgb": recoded_rgb,
+        "reverse_matches": rgb == recoded_rgb,
+        "distance_to_original_ascii": distance,
+    }
+
+
+def _reverse_analysis(table: list[dict]) -> list[dict]:
+    """Take each derived RGB, feed it back through ASCII/binary/hex, compare to original word/chunk."""
+    out = []
+    for enc in table:
+        label = enc.get("chunk", enc["word"])
+        rgb = enc["derived_rgb"]
+        rec = _reverse_one(rgb, label)
+        out.append({
+            "label": label,
+            "original_rgb": rgb,
+            "original_ascii_hex": enc.get("original_ascii_hex", ""),
+            "reverse_ascii_hex": rec["reverse_ascii_hex"],
+            "reverse_binary": rec["reverse_binary"][:64],
+            "reverse_black": rec["reverse_black"][:6],
+            "reverse_white": rec["reverse_white"][:6],
+            "reverse_rgb": rec["reverse_rgb"],
+            "matches": rec["reverse_matches"],
+            "distance_to_original_ascii": rec["distance_to_original_ascii"],
+        })
+    return out
+
+
+def cmd_cycle(args):
+    words = _load_words()
+    table, rounds, seen_rgbs = _cycle(words, args.rounds)
+    out = {
+        "generated_at": _iso(),
+        "rounds": rounds,
+        "word_count": len(words),
+        "unique_rgb_count": len(seen_rgbs),
+        "table": table,
+    }
+    out_path = Path(args.output)
+    out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    _log_event("color_word_loop.run", {
+        "rounds": rounds,
+        "word_count": len(words),
+        "unique_rgb_count": len(seen_rgbs),
+        "output": str(out_path),
+    })
+    print(json.dumps({"ok": True, "rounds": rounds, "unique_rgb_count": len(seen_rgbs), "path": str(out_path)}, indent=2))
+
+
+def cmd_emit(args):
+    src = Path(args.input) if args.input else OUT_JSON
+    if not src.exists():
+        print(json.dumps({"ok": False, "error": "run cycle first"}))
+        sys.exit(1)
+    data = json.loads(src.read_text(encoding="utf-8"))
+    table = data.get("table", [])
+    if args.format == "svg":
+        out = Path(args.output) if args.output else OUT_SVG
+        title = data.get("title", "COLOR_WORD_LOOP")
+        out.write_text(_build_svg(table, title), encoding="utf-8")
+        _log_event("color_word_loop.dom", {"path": str(out)})
+        print(json.dumps({"ok": True, "path": str(out)}))
+    elif args.format == "bb":
+        out = Path(args.output) if args.output else OUT_BB
+        name = data.get("name", "color_word_loop")
+        out.write_text(_build_bb(table, name), encoding="utf-8")
+        _log_event("color_word_loop.bb", {"path": str(out)})
+        print(json.dumps({"ok": True, "path": str(out)}))
+    else:
+        print(json.dumps({"ok": True, "path": str(src)}))
+
+
+def cmd_dom_chunks(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    chunks = _load_dom_chunks(session)
+    if not chunks:
+        print(json.dumps({"ok": False, "error": "no chunks found for session; run browser_dom_memory chunks first"}))
+        sys.exit(1)
+    # start each chunk with its wheel color as the initial RGB seed
+    table, rounds, seen_rgbs = _cycle(chunks, args.rounds)
+    reverse = _reverse_analysis(table)
+    out = {
+        "title": "DOM_CHUNK_COLORS",
+        "name": "dom_chunk_colors",
+        "session": session,
+        "generated_at": _iso(),
+        "rounds": rounds,
+        "chunk_count": len(chunks),
+        "unique_rgb_count": len(seen_rgbs),
+        "table": table,
+        "reverse_analysis": reverse,
+    }
+    out_path = Path(args.output)
+    out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    _log_event("color_word_loop.dom_chunks", {
+        "session": session,
+        "rounds": rounds,
+        "chunk_count": len(chunks),
+        "unique_rgb_count": len(seen_rgbs),
+        "output": str(out_path),
+    })
+    print(json.dumps({"ok": True, "rounds": rounds, "unique_rgb_count": len(seen_rgbs), "path": str(out_path)}, indent=2))
+
+
+def _build_truth_indexes(table: list[dict]) -> dict[str, dict[str, list[dict]]]:
+    """Index every entry by every truth value we might recover from.
+
+    Returns {field: {value: [enc, ...]}} for original_ascii_hex,
+    original_binary, original_black, original_white, derived_rgb, word/chunk,
+    and a special "truth_by_rgb" keyed by derived RGB holding the original
+    chunk data (the ground-truth lookup table the forced-hex loop searches).
+    """
+    indexes = {
+        "original_ascii_hex": {},
+        "original_binary": {},
+        "original_black": {},
+        "original_white": {},
+        "derived_rgb": {},
+        "truth_by_rgb": {},
+        "label": {},
+    }
+    for enc in table:
+        label = enc.get("chunk", enc["word"])
+        for truth_field, live_field in (
+            ("original_ascii_hex", "ascii_hex"),
+            ("original_binary", "binary"),
+            ("original_black", "black_hex"),
+            ("original_white", "white_hex"),
+        ):
+            key = enc.get(truth_field, "") or enc.get(live_field, "")
+            if key:
+                indexes[truth_field].setdefault(key, []).append(enc)
+        rgb = enc.get("derived_rgb", "")
+        if rgb:
+            indexes["derived_rgb"].setdefault(rgb, []).append(enc)
+            # truth_by_rgb: one canonical original entry per RGB
+            indexes["truth_by_rgb"].setdefault(rgb, []).append({
+                "label": label,
+                "original_ascii_hex": enc.get("original_ascii_hex", "") or enc.get("ascii_hex", ""),
+                "original_binary": enc.get("original_binary", "") or enc.get("binary", ""),
+                "original_black": enc.get("original_black", "") or enc.get("black_hex", ""),
+                "original_white": enc.get("original_white", "") or enc.get("white_hex", ""),
+                "derived_rgb": rgb,
+            })
+        indexes["label"].setdefault(label, []).append(enc)
+    return indexes
+
+
+def _mutate_rgb(rgb: str) -> list[str]:
+    """Produce small deterministic mutations of a derived RGB.
+
+    Used to recover chunks that fell into a collision and got flipped.
+    """
+    rgb = rgb.lstrip("#").lower()
+    if len(rgb) != 6:
+        return []
+    out = []
+    # rotate hex one char
+    out.append("#" + rgb[1:] + rgb[0])
+    out.append("#" + rgb[-1] + rgb[:-1])
+    # swap adjacent pairs
+    out.append("#" + rgb[2:4] + rgb[0:2] + rgb[4:6])
+    out.append("#" + rgb[0:2] + rgb[4:6] + rgb[2:4])
+    # invert each byte
+    out.append("#" + "".join(format(0xff ^ int(rgb[i:i+2], 16), "02x") for i in range(0, 6, 2)))
+    # bitwise NOT of whole channel
+    out.append("#" + "".join(format(0xff - int(rgb[i:i+2], 16), "02x") for i in range(0, 6, 2)))
+    # uppercase flavor (same numeric value, different ASCII path)
+    out.append("#" + rgb.upper())
+    return out
+
+
+def _try_recover(enc: dict, indexes: dict, allow_mutations: bool = True) -> dict | None:
+    """Given one table entry, try to find the original chunk by any reverse path.
+
+    Paths tried, in order:
+      1. Direct truth match: the derived RGB exists in truth_by_rgb.
+      2. Direct self-consistency: the stored derived RGB equals the
+         recomputed XOR of the entry's own original_black/original_white halves.
+      3. Brute XOR lookup: scan the truth table for an (original_black,
+         original_white) pair whose first-6-char XOR equals the derived RGB.
+         If exactly one label matches, recover via that pair.
+      4. ASCII reverse path: treat the RGB hex characters as ASCII, re-derive
+         black/white/RGB, and match against truth indexes.
+      5. (only if allow_mutations=True) Mutations of the derived RGB, then
+         repeat paths 3 and 4. These recoveries are categorized as hex_flipped.
+
+    Returns a dict with keys: recovered, via, category, original_label,
+    match_entry, reverse_values (optional), mutated_rgb (optional).
+    Category is either "truthy" or "hex_flipped".
+    """
+    label = enc.get("chunk", enc["word"])
+    rgb = enc.get("derived_rgb", "")
+    if not rgb or not label:
+        return None
+
+    def _check_xor(target_rgb: str, tag: str) -> dict | None:
+        matches = []
+        for cand in indexes.get("label", {}).values():
+            for match in cand:
+                mlabel = match.get("chunk", match["word"])
+                black_6 = match.get("original_black", "")[:6]
+                white_6 = match.get("original_white", "")[:6]
+                if not black_6 or not white_6:
+                    continue
+                xor = "".join(format(int(a, 16) ^ int(b, 16), "x") for a, b in zip(black_6, white_6))
+                if "#" + xor == target_rgb and mlabel == label:
+                    matches.append(match)
+        if len(matches) == 1:
+            return {
+                "recovered": True,
+                "via": f"xor-{tag}",
+                "original_label": label,
+                "match_entry": matches[0],
+            }
+        return None
+
+    def _check_ascii_reverse(target_rgb: str, tag: str) -> dict | None:
+        rev = _reverse_one(target_rgb, label)
+        for field, key_field in (
+            ("reverse_ascii_hex", "original_ascii_hex"),
+            ("reverse_binary", "original_binary"),
+            ("reverse_black", "original_black"),
+            ("reverse_white", "original_white"),
+            ("reverse_rgb", "derived_rgb"),
+        ):
+            val = rev[field]
+            for match in indexes.get(key_field, {}).get(val, []):
+                mlabel = match.get("chunk", match["word"])
+                if mlabel == label:
+                    return {
+                        "recovered": True,
+                        "via": f"{tag}-{key_field}",
+                        "original_label": label,
+                        "reverse_values": rev,
+                        "match_entry": match,
+                    }
+        return None
+
+    # Path 1: direct truth_by_rgb lookup (forced-hex ground truth)
+    truth = indexes.get("truth_by_rgb", {}).get(rgb, [])
+    for t in truth:
+        if t["label"] == label:
+            return {
+                "recovered": True,
+                "via": "truth_by_rgb",
+                "category": "truthy",
+                "original_label": label,
+                "match_entry": t,
+            }
+
+    # Path 2: self XOR check
+    own_black = (enc.get("original_black") or enc.get("black_hex", ""))[:6]
+    own_white = (enc.get("original_white") or enc.get("white_hex", ""))[:6]
+    if own_black and own_white:
+        own_xor = "#" + "".join(format(int(a, 16) ^ int(b, 16), "x") for a, b in zip(own_black, own_white))
+        if own_xor == rgb:
+            return {
+                "recovered": True,
+                "via": "self_xor",
+                "category": "truthy",
+                "original_label": label,
+                "match_entry": enc,
+            }
+
+    # Path 3: brute XOR lookup against the whole truth table
+    hit = _check_xor(rgb, "direct")
+    if hit:
+        hit["category"] = "truthy"
+        return hit
+
+    # Path 4: ASCII reverse path
+    hit = _check_ascii_reverse(rgb, "ascii")
+    if hit:
+        hit["category"] = "truthy"
+        return hit
+
+    # Path 5: mutations (hex-flipped recovery)
+    if allow_mutations:
+        for mut in _mutate_rgb(rgb):
+            hit = _check_xor(mut, f"mut")
+            if hit:
+                hit["category"] = "hex_flipped"
+                hit["mutated_rgb"] = mut
+                return hit
+            hit = _check_ascii_reverse(mut, f"mut")
+            if hit:
+                hit["category"] = "hex_flipped"
+                hit["mutated_rgb"] = mut
+                return hit
+    return None
+
+
+def _recover_table(table: list[dict], max_rounds: int = 8) -> dict:
+    """Run full recovery analysis with iterative forced-hex looping.
+
+    Algorithm:
+      - Build truth indexes once.
+      - Round 0: try truthy recovery on every entry (no mutations).
+      - Round 1..max_rounds: for still-unrecovered entries, try mutations.
+        Any newly recovered entry is removed from the pending pool and added
+        to hex_flipped_recovered. Stop when a round adds zero new recoveries.
+      - Remaining pending entries become unrecovered.
+    """
+    indexes = _build_truth_indexes(table)
+    pending = []
+    seen = set()
+    for enc in table:
+        label = enc.get("chunk", enc["word"])
+        key = (label, enc.get("derived_rgb"))
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(enc)
+
+    truthy_recovered = []
+    hex_flipped_recovered = []
+    unrecovered = []
+    round_stats = []
+
+    # Round 0: truthy only
+    still_pending = []
+    for enc in pending:
+        result = _try_recover(enc, indexes, allow_mutations=False)
+        if result and result.get("category") == "truthy":
+            truthy_recovered.append(_make_recovery_record(enc, result))
+        else:
+            still_pending.append(enc)
+    pending = still_pending
+    round_stats.append({"round": 0, "mode": "truthy", "newly_recovered": len(truthy_recovered), "remaining": len(pending)})
+
+    # Rounds 1..n: mutation recovery
+    for round_no in range(1, max_rounds + 1):
+        if not pending:
+            break
+        newly_recovered = 0
+        still_pending = []
+        for enc in pending:
+            result = _try_recover(enc, indexes, allow_mutations=True)
+            if result and result.get("category") == "hex_flipped":
+                hex_flipped_recovered.append(_make_recovery_record(enc, result))
+                newly_recovered += 1
+            else:
+                still_pending.append(enc)
+        pending = still_pending
+        round_stats.append({"round": round_no, "mode": "mutation", "newly_recovered": newly_recovered, "remaining": len(pending)})
+        if newly_recovered == 0:
+            break
+
+    for enc in pending:
+        label = enc.get("chunk", enc["word"])
+        unrecovered.append({
+            "label": label,
+            "derived_rgb": enc.get("derived_rgb"),
+            "ascii_hex": enc.get("ascii_hex", ""),
+            "binary": enc.get("binary", "")[:64],
+            "flip_offset": enc.get("flip_offset", 0),
+            "feedback_chain": enc.get("feedback_chain", []),
+        })
+
+    total = len(truthy_recovered) + len(hex_flipped_recovered) + len(unrecovered)
+    recovered_count = len(truthy_recovered) + len(hex_flipped_recovered)
+    return {
+        "recovered_count": recovered_count,
+        "truthy_recovered_count": len(truthy_recovered),
+        "hex_flipped_recovered_count": len(hex_flipped_recovered),
+        "unrecovered_count": len(unrecovered),
+        "total": total,
+        "recovery_rate": round(recovered_count / total, 6) if total else 0.0,
+        "truthy_recovered": truthy_recovered,
+        "hex_flipped_recovered": hex_flipped_recovered,
+        "unrecovered": unrecovered,
+        "round_stats": round_stats,
+    }
+
+
+def _make_recovery_record(enc: dict, result: dict) -> dict:
+    """Normalize a recovery result into the report record shape."""
+    rec = {
+        "label": enc.get("chunk", enc["word"]),
+        "derived_rgb": enc.get("derived_rgb"),
+        "via": result["via"],
+        "category": result.get("category", "truthy"),
+        "original_ascii_hex": result["match_entry"].get("original_ascii_hex", "") or result["match_entry"].get("ascii_hex", ""),
+        "round_flip_offset": enc.get("flip_offset", 0),
+    }
+    if "mutated_rgb" in result:
+        rec["mutated_rgb"] = result["mutated_rgb"]
+    if "reverse_values" in result:
+        rec["reverse_ascii_hex"] = result["reverse_values"]["reverse_ascii_hex"]
+        rec["reverse_binary"] = result["reverse_values"]["reverse_binary"][:64]
+    return rec
+
+
+def cmd_recover(args):
+    src = Path(args.input)
+    if not src.exists():
+        print(json.dumps({"ok": False, "error": "input table not found"}))
+        sys.exit(1)
+    data = json.loads(src.read_text(encoding="utf-8"))
+    table = data.get("table", [])
+    if not table:
+        print(json.dumps({"ok": False, "error": "empty table"}))
+        sys.exit(1)
+    report = _recover_table(table, max_rounds=args.rounds)
+    report["generated_at"] = _iso()
+    report["source"] = str(src)
+    report["title"] = data.get("title", "unknown")
+    report["session"] = data.get("session", "unknown")
+
+    json_path = Path(args.output)
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    svg_path = Path(args.svg_output) if args.svg_output else json_path.with_suffix(".svg")
+    svg_path.write_text(_build_recovery_svg(report, title=data.get("title", "DOM_CHUNK_RECOVERY")), encoding="utf-8")
+
+    _log_event("color_word_loop.recovery", {
+        "source": str(src),
+        "truthy_recovered": report["truthy_recovered_count"],
+        "hex_flipped_recovered": report["hex_flipped_recovered_count"],
+        "unrecovered": report["unrecovered_count"],
+        "total": report["total"],
+        "recovery_rate": report["recovery_rate"],
+        "json_output": str(json_path),
+        "svg_output": str(svg_path),
+    })
+    print(json.dumps({
+        "ok": True,
+        "truthy_recovered": report["truthy_recovered_count"],
+        "hex_flipped_recovered": report["hex_flipped_recovered_count"],
+        "unrecovered": report["unrecovered_count"],
+        "total": report["total"],
+        "recovery_rate": report["recovery_rate"],
+        "json_path": str(json_path),
+        "svg_path": str(svg_path),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="color_word_loop — color wheel words → ASCII/binary/hex/RGB")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("words", help="list standard words from color_wheel_v0.json")
+    p.set_defaults(func=cmd_words)
+
+    p = sub.add_parser("encode", help="encode one word")
+    p.add_argument("word")
+    p.set_defaults(func=cmd_encode)
+
+    p = sub.add_parser("cycle", help="run iterative pull loop")
+    p.add_argument("--rounds", type=int, default=24)
+    p.add_argument("--output", default=str(OUT_JSON))
+    p.set_defaults(func=cmd_cycle)
+
+    p = sub.add_parser("dom-chunks", help="encode DOM text chunks from browser_dom_memory through color loop")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--rounds", type=int, default=24)
+    p.add_argument("--output", default=str(ATLAS / "passes" / "DOM_CHUNK_COLORS.json"))
+    p.set_defaults(func=cmd_dom_chunks)
+
+    p = sub.add_parser("emit", help="emit svg|bb|json artifact")
+    p.add_argument("--format", choices=["svg", "bb", "json"], default="json")
+    p.add_argument("--input")
+    p.add_argument("--output")
+    p.set_defaults(func=cmd_emit)
+
+    p = sub.add_parser("recover", help="recover original chunks from a stored color table")
+    p.add_argument("--input", default=str(ATLAS / "passes" / "DOM_CHUNK_COLORS.json"))
+    p.add_argument("--output", default=str(ATLAS / "passes" / "DOM_CHUNK_RECOVERY.json"))
+    p.add_argument("--svg-output", default=str(ATLAS / "passes" / "DOM_CHUNK_RECOVERY.svg"))
+    p.add_argument("--rounds", type=int, default=8, help="max mutation rounds")
+    p.set_defaults(func=cmd_recover)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

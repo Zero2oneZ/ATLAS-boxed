@@ -1,0 +1,555 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_pinterest — Pinterest API v5 client + asset registrar.
+
+Subcommands:
+  auth                       OAuth2 handshake (writes user bearer token)
+  search   QUERY             /v5/pins/search (or scrape fallback)
+  pin      PIN_ID            fetch one pin + download image + register asset
+  board    BOARD_ID          fetch a board's pins + bulk download
+  sync     USER              full mirror of a user's boards (+all pins)
+  list-boards USER           enumerate boards for a user
+  backfill                   scan MySpace++/studio/pinterest/ for stragglers
+                             + retroactively register any images found
+
+Auth (Pinterest v5):
+  - Credentials: PINTEREST_CLIENT_ID + PINTEREST_CLIENT_SECRET (env OR
+    secrets_store slots).
+  - Per-user bearer token cached under secrets_store as PINTEREST_TOKEN_<user>.
+  - If creds missing → degrade gracefully to scrape fallback (delegates to
+    MySpace++/studio/pinterest.client._scrape_search via fetch-url.sh) OR
+    emits mock-data smoke output so the pipeline shape is verified.
+
+Output layout:
+  media_pool/_ingest/pinterest/<user>/<board_slug>/<pin_id>.{jpg,png}
+  artifacts/labels/<asset_cid>.json   (auto-written by atlas_asset register)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+
+# ── Paths ────────────────────────────────────────────────────────────────
+ATLAS       = Path("/data/Projects/ATLAS")
+POOL        = ATLAS / "media_pool"
+INGEST_ROOT = POOL / "_ingest" / "pinterest"
+LABELS_DIR  = ATLAS / "artifacts" / "labels"
+MYSPACE_PIN = Path("/data/Projects/MySpace++/studio/pinterest")
+sys.path.insert(0, str(ATLAS))
+
+PINTEREST_API_BASE = "https://api.pinterest.com/v5"
+
+# ── Secrets / Creds ──────────────────────────────────────────────────────
+try:
+    from secrets_store import secret_get  # type: ignore
+except Exception:
+    secret_get = lambda k, **kw: None  # noqa: E731
+
+
+def _load_env_file():
+    """Local dev creds: load .env.assetsearch (gitignored, plaintext) into env so _cred finds them.
+    Real env + the AES vault still win (setdefault). Populate this file from a real terminal."""
+    for p in ("/data/Projects/ATLAS/.env.assetsearch",):
+        try:
+            with open(p) as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if ln and not ln.startswith("#") and "=" in ln:
+                        k, v = ln.split("=", 1)
+                        os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+        except OSError:
+            pass
+_load_env_file()
+
+
+def _cred(name: str) -> str | None:
+    """Read env (incl. .env.assetsearch) first; fall back to secrets_store."""
+    v = os.environ.get(name)
+    if v:
+        return v
+    try:
+        return secret_get(name)
+    except Exception:
+        return None
+
+
+def _creds_status() -> dict:
+    return {
+        "PINTEREST_CLIENT_ID":     bool(_cred("PINTEREST_CLIENT_ID")),
+        "PINTEREST_CLIENT_SECRET": bool(_cred("PINTEREST_CLIENT_SECRET")),
+    }
+
+
+def _have_creds() -> bool:
+    s = _creds_status()
+    return all(s.values())
+
+
+# ── HTTP helper (stdlib only — no httpx dep) ─────────────────────────────
+def _http_get(url: str, headers: dict | None = None, timeout: int = 30) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.getcode(), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:
+        return 0, str(e).encode()
+
+
+def _api_get(path: str, bearer: str, params: dict | None = None) -> dict:
+    url = PINTEREST_API_BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    code, body = _http_get(url, headers={
+        "Authorization": f"Bearer {bearer}",
+        "Accept": "application/json",
+    })
+    try:
+        data = json.loads(body)
+    except Exception:
+        data = {"raw": body[:200].decode(errors="ignore")}
+    if code != 200:
+        raise RuntimeError(f"Pinterest API HTTP {code}: {data}")
+    return data
+
+
+# ── Data model ───────────────────────────────────────────────────────────
+@dataclass
+class Pin:
+    pin_id:      str
+    image_url:   str
+    title:       str = ""
+    description: str = ""
+    board_id:    str = ""
+    creator:     str = ""
+    source_url:  str = ""
+    tags:        list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _pin_from_v5(it: dict, board_id: str = "") -> Pin | None:
+    media = (it.get("media") or {})
+    imgs  = (media.get("images") or {})
+    img_url = None
+    for sz in ("1200x", "originals", "600x", "474x"):
+        if isinstance(imgs.get(sz), dict):
+            img_url = imgs[sz].get("url")
+            if img_url:
+                break
+    if not img_url and imgs:
+        for v in imgs.values():
+            if isinstance(v, dict) and v.get("url"):
+                img_url = v["url"]; break
+    if not img_url:
+        return None
+    pid = str(it.get("id") or "")
+    return Pin(
+        pin_id=pid,
+        image_url=img_url,
+        title=str(it.get("title") or ""),
+        description=str(it.get("description") or it.get("alt_text") or ""),
+        board_id=board_id or str(it.get("board_id") or ""),
+        creator=str((it.get("pin_metrics") or {}).get("user") or ""),
+        source_url=f"https://www.pinterest.com/pin/{pid}/" if pid else "",
+        tags=[],
+    )
+
+
+# ── Auth ────────────────────────────────────────────────────────────────
+def _user_token(user: str) -> str | None:
+    return _cred(f"PINTEREST_TOKEN_{user.upper()}")
+
+
+def cmd_auth(args):
+    """Print the OAuth2 auth-code URL the user must visit, then accept the
+    redirect code + exchange for a bearer token, then store it."""
+    cid = _cred("PINTEREST_CLIENT_ID")
+    cs  = _cred("PINTEREST_CLIENT_SECRET")
+    if not (cid and cs):
+        _missing_creds_msg()
+        sys.exit(2)
+    redirect = os.environ.get("PINTEREST_REDIRECT_URI",
+                              "https://localhost/atlas/pinterest/cb")
+    scope = "boards:read,pins:read,user_accounts:read"
+    auth_url = (
+        "https://www.pinterest.com/oauth/?"
+        + urllib.parse.urlencode({
+            "client_id":     cid,
+            "redirect_uri":  redirect,
+            "response_type": "code",
+            "scope":         scope,
+        })
+    )
+    print(f"  1. Open this URL in browser:\n     {auth_url}")
+    print(f"  2. Approve. Pinterest redirects to {redirect}?code=XXXX")
+    print(f"  3. Paste the code below.\n")
+    try:
+        code = input("  code> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("  aborted"); sys.exit(1)
+    if not code:
+        print("  no code provided"); sys.exit(1)
+    # Exchange code → bearer token
+    import base64
+    basic = base64.b64encode(f"{cid}:{cs}".encode()).decode()
+    body  = urllib.parse.urlencode({
+        "grant_type":   "authorization_code",
+        "code":         code,
+        "redirect_uri": redirect,
+    }).encode()
+    req = urllib.request.Request(
+        PINTEREST_API_BASE + "/oauth/token", data=body,
+        headers={
+            "Authorization": f"Basic {basic}",
+            "Content-Type":  "application/x-www-form-urlencoded",
+        }, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            tok = json.loads(r.read())
+    except Exception as e:
+        print(f"  token exchange failed: {e}"); sys.exit(1)
+    access = tok.get("access_token")
+    if not access:
+        print(f"  no access_token in response: {tok}"); sys.exit(1)
+    try:
+        from secrets_store import secret_set  # type: ignore
+        secret_set(f"PINTEREST_TOKEN_{args.user.upper()}", access)
+        print(f"  ✓ token stored as PINTEREST_TOKEN_{args.user.upper()}")
+    except Exception:
+        print(f"  ✓ token: {access[:12]}...  (secrets_store unavailable — export manually)")
+
+
+# ── Download + register ─────────────────────────────────────────────────
+def _slug(s: str, fallback: str = "untitled") -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (s or "").strip())[:60]
+    return s.strip("_") or fallback
+
+
+def _ext_from_url(url: str) -> str:
+    base = url.split("?", 1)[0].rsplit(".", 1)
+    if len(base) == 2 and len(base[1]) <= 5:
+        e = base[1].lower()
+        if e in ("jpg", "jpeg", "png", "webp", "gif"):
+            return e
+    return "jpg"
+
+
+def _download(url: str, dest: Path) -> int:
+    if url.startswith("file://"):
+        src = Path(url[7:])
+        dest.write_bytes(src.read_bytes())
+        return dest.stat().st_size
+    code, body = _http_get(url, timeout=60)
+    if code != 200:
+        raise RuntimeError(f"download {code}: {url}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(body)
+    return len(body)
+
+
+def _register_pin(pin: Pin, local: Path, user: str, board_slug: str) -> str | None:
+    """Calls atlas_asset register + writes label JSON. Returns asset_cid or None."""
+    try:
+        r = subprocess.run([
+            str(ATLAS / "bin" / "atlas_asset"), "register", str(local),
+            "--category",   "reference",
+            "--provenance", "pinterest",
+            "--model",      "external_pinterest",
+            "--subject",    pin.title or pin.description[:40] or pin.pin_id,
+            "--label",      f"pinterest:{user}/{board_slug}",
+            "--notes",      f"pin_id={pin.pin_id} src={pin.source_url}",
+        ], capture_output=True, text=True, timeout=30)
+        # Pull cid from atlas_asset stdout (best-effort) — fallback to file sha256
+        cid = None
+        for ln in (r.stdout + r.stderr).splitlines():
+            m = re.search(r"\b([0-9a-f]{16,64})\b", ln)
+            if m:
+                cid = m.group(1)[:16]; break
+        if not cid:
+            cid = hashlib.sha256(local.read_bytes()).hexdigest()[:16]
+    except Exception as e:
+        print(f"  ! register failed: {e}", file=sys.stderr)
+        cid = hashlib.sha256(local.read_bytes()).hexdigest()[:16]
+
+    # Write/augment label JSON with Pinterest-specific provenance
+    LABELS_DIR.mkdir(parents=True, exist_ok=True)
+    lbl = LABELS_DIR / f"{cid}.json"
+    payload = {}
+    if lbl.exists():
+        try: payload = json.loads(lbl.read_text())
+        except Exception: payload = {}
+    payload.setdefault("asset_cid", cid)
+    payload.setdefault("category", "reference")
+    payload.setdefault("provenance", "pinterest")
+    payload["pinterest"] = {
+        "pin_id":     pin.pin_id,
+        "board_id":   pin.board_id,
+        "creator":    pin.creator,
+        "title":      pin.title,
+        "description":pin.description,
+        "source_url": pin.source_url,
+        "image_url":  pin.image_url,
+        "user_scope": user,
+        "board_slug": board_slug,
+        "tags":       pin.tags,
+        "fetched_at": int(time.time()),
+    }
+    lbl.write_text(json.dumps(payload, indent=2))
+
+    # Event log
+    try:
+        subprocess.run([
+            str(ATLAS / "bin" / "atlas_log"), "emit",
+            "--bin", "media_pinterest", "--kind", "emit_artifact",
+            "--path", str(local), "--cid", cid,
+            "--workflow", "pinterest_pull",
+            "--meta", json.dumps({"pin_id": pin.pin_id, "board_id": pin.board_id,
+                                   "user": user, "source_url": pin.source_url}),
+            "--bytes", str(local.stat().st_size if local.exists() else 0),
+        ], capture_output=True, timeout=15)
+    except Exception:
+        pass
+    return cid
+
+
+def _fetch_and_register(pin: Pin, user: str, board_slug: str) -> dict:
+    dest_dir = INGEST_ROOT / _slug(user) / _slug(board_slug, "default")
+    dest = dest_dir / f"{pin.pin_id or hashlib.sha256(pin.image_url.encode()).hexdigest()[:12]}.{_ext_from_url(pin.image_url)}"
+    if dest.exists():
+        sz = dest.stat().st_size
+    else:
+        sz = _download(pin.image_url, dest)
+    cid = _register_pin(pin, dest, user, board_slug)
+    return {"pin_id": pin.pin_id, "path": str(dest), "bytes": sz, "cid": cid}
+
+
+# ── Subcommands ─────────────────────────────────────────────────────────
+def _missing_creds_msg():
+    print("  ✗ missing Pinterest credentials.")
+    print("    Required slots (env vars OR secrets_store):")
+    print("      PINTEREST_CLIENT_ID")
+    print("      PINTEREST_CLIENT_SECRET")
+    print("    Register an app at https://developers.pinterest.com/apps/")
+    print("    Then either:")
+    print("      export PINTEREST_CLIENT_ID=...   PINTEREST_CLIENT_SECRET=...")
+    print("    OR:")
+    print("      .venv/bin/python -c \"from secrets_store import secret_set;\\")
+    print("        secret_set('PINTEREST_CLIENT_ID','...'); \\")
+    print("        secret_set('PINTEREST_CLIENT_SECRET','...')\"")
+    print("    Then: bin/media_pinterest auth --user <user_handle>")
+
+
+def _mock_pins(query: str, n: int = 3) -> list[Pin]:
+    """Deterministic smoke-test fixtures when no creds + no scrape available."""
+    out = []
+    for i in range(n):
+        pid = hashlib.sha256(f"{query}-{i}".encode()).hexdigest()[:14]
+        out.append(Pin(
+            pin_id=pid,
+            image_url=f"file:///dev/null#mock-{i}",
+            title=f"mock:{query} #{i}",
+            description=f"smoke-test fixture for query={query!r}",
+            source_url=f"https://www.pinterest.com/pin/{pid}/",
+            tags=[query, "mock"],
+        ))
+    return out
+
+
+def cmd_search(args):
+    user = args.user or "smoke"
+    if _have_creds() and (tok := _user_token(user)):
+        try:
+            data = _api_get("/pins/search", tok,
+                            params={"query": args.query, "page_size": min(args.limit, 100)})
+            items = data.get("items") or data.get("data") or []
+            pins  = [p for it in items if (p := _pin_from_v5(it))]
+        except Exception as e:
+            print(f"  ! api failed ({e}); falling back to scrape", file=sys.stderr)
+            pins = _scrape_via_myspace(args.query, args.limit)
+    else:
+        pins = _scrape_via_myspace(args.query, args.limit)
+    if args.register:
+        results = [_fetch_and_register(p, user, "search_" + _slug(args.query))
+                   for p in pins]
+        print(json.dumps(results, indent=2))
+    else:
+        print(json.dumps([p.to_dict() for p in pins], indent=2))
+
+
+def _scrape_via_myspace(query: str, limit: int) -> list[Pin]:
+    """Delegate to MySpace++ PinterestClient if available; else mock."""
+    try:
+        sys.path.insert(0, str(Path("/data/Projects/MySpace++/studio")))
+        from pinterest.client import PinterestClient  # type: ignore
+        c = PinterestClient()
+        res = c._scrape_search(query, limit)
+        pins = [Pin(pin_id=r.pin_id, image_url=r.image_url, title=r.title,
+                    description=r.description, source_url=r.source_url,
+                    tags=r.tags) for r in res]
+        if pins:
+            return pins
+        print(f"  ! scraper returned 0 results; emitting mock fixtures",
+              file=sys.stderr)
+    except Exception as e:
+        print(f"  ! scrape fallback unavailable ({e}); emitting mock data",
+              file=sys.stderr)
+    return _mock_pins(query, n=min(limit, 3))
+
+
+def cmd_pin(args):
+    user = args.user or "default"
+    tok = _user_token(user)
+    if not (_have_creds() and tok):
+        _missing_creds_msg()
+        # Mock pull so pipeline shape is verified
+        pin = _mock_pins(args.pin_id, 1)[0]
+        pin.pin_id = args.pin_id
+        print(json.dumps(pin.to_dict(), indent=2))
+        return
+    data = _api_get(f"/pins/{args.pin_id}", tok)
+    pin = _pin_from_v5(data)
+    if not pin:
+        print(f"  ! no image in pin {args.pin_id}"); sys.exit(1)
+    result = _fetch_and_register(pin, user, _slug(pin.board_id or "default"))
+    print(json.dumps(result, indent=2))
+
+
+def cmd_board(args):
+    user = args.user or "default"
+    tok = _user_token(user)
+    if not (_have_creds() and tok):
+        _missing_creds_msg(); sys.exit(2)
+    # /v5/boards/{board_id}/pins
+    cursor = None
+    fetched = 0
+    board_slug = _slug(args.board_id, "board")
+    results = []
+    while fetched < args.limit:
+        params = {"page_size": min(100, args.limit - fetched)}
+        if cursor: params["bookmark"] = cursor
+        data = _api_get(f"/boards/{args.board_id}/pins", tok, params=params)
+        for it in (data.get("items") or []):
+            pin = _pin_from_v5(it, board_id=args.board_id)
+            if not pin: continue
+            results.append(_fetch_and_register(pin, user, board_slug))
+            fetched += 1
+            if fetched >= args.limit: break
+        cursor = data.get("bookmark")
+        if not cursor: break
+    print(json.dumps({"board_id": args.board_id, "count": len(results),
+                      "pins": results}, indent=2))
+
+
+def cmd_list_boards(args):
+    user = args.user
+    tok = _user_token(user)
+    if not (_have_creds() and tok):
+        _missing_creds_msg(); sys.exit(2)
+    data = _api_get("/boards", tok, params={"page_size": 100})
+    boards = [{"id": b.get("id"), "name": b.get("name"),
+               "pin_count": b.get("pin_count")} for b in (data.get("items") or [])]
+    print(json.dumps(boards, indent=2))
+
+
+def cmd_sync(args):
+    user = args.user
+    tok = _user_token(user)
+    if not (_have_creds() and tok):
+        _missing_creds_msg(); sys.exit(2)
+    boards = _api_get("/boards", tok, params={"page_size": 100}).get("items", [])
+    summary = {"user": user, "boards": len(boards), "pins": 0, "by_board": {}}
+    for b in boards:
+        bid = b.get("id"); bname = b.get("name") or bid
+        try:
+            data = _api_get(f"/boards/{bid}/pins", tok, params={"page_size": 100})
+            pulled = 0
+            for it in (data.get("items") or []):
+                pin = _pin_from_v5(it, board_id=bid)
+                if not pin: continue
+                _fetch_and_register(pin, user, _slug(bname))
+                pulled += 1
+            summary["by_board"][bname] = pulled
+            summary["pins"] += pulled
+        except Exception as e:
+            summary["by_board"][bname] = f"err: {e}"
+    print(json.dumps(summary, indent=2))
+
+
+def cmd_backfill(args):
+    """Walk MySpace++/studio/pinterest + media_pool/_ingest/pinterest for
+    any already-pulled images, retroactively register each."""
+    registered = 0
+    skipped    = 0
+    scans = [MYSPACE_PIN, INGEST_ROOT]
+    extra = Path("/data/Projects/MySpace++/studio/media/.staging")
+    if extra.exists(): scans.append(extra)
+    for root in scans:
+        if not root.exists(): continue
+        for p in root.rglob("*"):
+            if not p.is_file(): continue
+            if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                skipped += 1; continue
+            # Best-effort pin_id from filename
+            pin = Pin(pin_id=p.stem, image_url=f"file://{p}", title="(backfill)",
+                      description=f"backfilled from {p.parent}",
+                      source_url="", tags=["backfill"])
+            try:
+                _register_pin(pin, p, user="backfill",
+                              board_slug=_slug(p.parent.name, "scraped"))
+                registered += 1
+            except Exception as e:
+                print(f"  ! {p}: {e}", file=sys.stderr)
+                skipped += 1
+    print(json.dumps({"registered": registered, "skipped": skipped,
+                      "scanned_roots": [str(r) for r in scans]}, indent=2))
+
+
+# ── Dispatcher ──────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser(prog="media_pinterest")
+    sub = ap.add_subparsers(dest="cmd")
+
+    a = sub.add_parser("auth");        a.add_argument("--user", required=True)
+
+    s = sub.add_parser("search");      s.add_argument("query")
+    s.add_argument("--user", default="smoke"); s.add_argument("--limit", type=int, default=25)
+    s.add_argument("--register", action="store_true")
+
+    p = sub.add_parser("pin");         p.add_argument("pin_id")
+    p.add_argument("--user", default="default")
+
+    b = sub.add_parser("board");       b.add_argument("board_id")
+    b.add_argument("--user", default="default"); b.add_argument("--limit", type=int, default=200)
+
+    sub.add_parser("list-boards").add_argument("--user", required=True)
+
+    sub.add_parser("sync").add_argument("--user", required=True)
+
+    sub.add_parser("backfill")
+
+    sub.add_parser("creds")  # report credential status
+
+    args = ap.parse_args()
+    if not args.cmd:
+        ap.print_help()
+        print("\n  cred status:", _creds_status())
+        return
+
+    if args.cmd == "auth":         return cmd_auth(args)
+    if args.cmd == "search":       return cmd_search(args)
+    if args.cmd == "pin":          return cmd_pin(args)
+    if args.cmd == "board":        return cmd_board(args)
+    if args.cmd == "list-boards":  return cmd_list_boards(args)
+    if args.cmd == "sync":         return cmd_sync(args)
+    if args.cmd == "backfill":     return cmd_backfill(args)
+    if args.cmd == "creds":
+        st = _creds_status()
+        print(json.dumps({"creds": st, "have_all": all(st.values())}, indent=2))
+        return
+
+
+if __name__ == "__main__":
+    main()

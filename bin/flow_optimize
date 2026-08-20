@@ -1,0 +1,296 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""flow_optimize — intent-driven scoring of the 8 workflow_dag flows for a given case.
+
+Per memory `tool-chain-optimization-per-case`: given (case, intent), score every
+flow against an intent-specific rubric · recommend branch overrides · surface
+missing prereqs · suggest the next cheapest unlock to enable a higher-scoring flow.
+
+Intents (initial · refine empirically):
+  consistent — max character consistency · favors LoRA + charsheet + per-look seeds
+  lifelike   — max realism · favors high steps + LTX i2v + photoreal style + sun/mars
+  stylized   — max stylization · favors anime/painterly/cinematic + adjective_style
+  fast       — min wall-clock · favors short flows + cached recipe_cid hits
+  cheap      — min GPU steps · favors CPU-only paths + cached hits
+
+USAGE:
+  bin/flow_optimize <case> --intent consistent
+  bin/flow_optimize <case> --intent lifelike --json
+  bin/flow_optimize marissa --intent stylized --top 3
+"""
+import argparse, json, os, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DAG_PATH       = ATLAS / "passes" / "workflow_dag_v0.jsonl"
+SUBSTRATE_PATH = ATLAS / "passes" / "substrate.merged.json"
+CASES_DIR      = ATLAS / "loras" / "datasets"
+
+INTENTS = ["consistent", "lifelike", "stylized", "fast", "cheap"]
+
+
+def load_dag() -> dict:
+    out = {"steps": {}, "flows": {}, "branches": {}}
+    for line in DAG_PATH.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try: r = json.loads(line)
+        except json.JSONDecodeError: continue
+        k = r.get("_kind")
+        if k == "step":   out["steps"][r["step_id"]] = r
+        elif k == "flow": out["flows"][r["name"]] = r
+        elif k == "branch": out["branches"][r["name"]] = r
+    return out
+
+
+def case_state(case: str) -> dict:
+    """Scan the case directory + general bundles to determine what's done."""
+    cdir = CASES_DIR / case
+    state = {
+        "exists":           cdir.exists(),
+        "consent_signed":   False,
+        "has_raw":          False,
+        "has_cropped":      False,
+        "has_charsheet":    False,
+        "has_lora":         False,
+        "has_attributes":   False,
+        "has_zeroshot":     False,
+        "has_renders":      False,
+        "has_variation":    False,
+        "case_dir":         str(cdir) if cdir.exists() else None,
+    }
+    if not cdir.exists(): return state
+    # consent
+    cj = cdir / "consent.json"
+    if cj.exists():
+        try:
+            d = json.loads(cj.read_text())
+            state["consent_signed"] = bool(d.get("signed", False) or d.get("consent_signed", False))
+        except Exception: pass
+    state["has_raw"]        = (cdir / "raw").exists() and any((cdir / "raw").iterdir())
+    state["has_cropped"]    = (cdir / "cropped").exists() and any((cdir / "cropped").iterdir())
+    state["has_charsheet"]  = bool(list(cdir.glob("**/charsheet*.png")))
+    state["has_lora"]       = (ATLAS / "loras" / f"{case}.safetensors").exists()
+    state["has_attributes"] = (cdir / "attributes.json").exists()
+    state["has_zeroshot"]   = (cdir / "zeroshot").exists() and any((cdir / "zeroshot").iterdir())
+    state["has_renders"]    = (cdir / "renders").exists() and any((cdir / "renders").iterdir())
+    state["has_variation"]  = bool(list(cdir.glob("**/variation*"))) or bool(list(cdir.glob("**/spread*")))
+    return state
+
+
+def runtime(flow: dict, dag: dict) -> int:
+    """Resolve composite step references (e.g. FLOW_avatar_field inside another)."""
+    rt = 0
+    seen = set()
+    def walk(name):
+        if name in seen: return 0
+        seen.add(name)
+        if name in dag["flows"]:
+            return sum(walk(s) for s in dag["flows"][name].get("steps", []))
+        step = dag["steps"].get(name)
+        if step: return int(step.get("runtime_s", 0))
+        return 0
+    for s in flow.get("steps", []):
+        rt += walk(s)
+    return rt or int(flow.get("runtime_s", 0))
+
+
+def gpu_steps(flow: dict, dag: dict) -> int:
+    count = 0; seen = set()
+    def walk(name):
+        nonlocal count
+        if name in seen: return
+        seen.add(name)
+        if name in dag["flows"]:
+            for s in dag["flows"][name].get("steps", []): walk(s)
+            return
+        step = dag["steps"].get(name)
+        if step and step.get("gpu"): count += 1
+    for s in flow.get("steps", []): walk(s)
+    return count
+
+
+# ── intent scorers ──────────────────────────────────────────────────────
+
+def score_consistent(flow, dag, state) -> tuple[float, list[str]]:
+    score, notes = 0.0, []
+    name = flow.get("name") or ""
+    if "character_full" in name:
+        score += 100; notes.append("+100 full S01→S10 + lora_train (max consistency)")
+    elif "3d_rigged" in name:
+        score += 70; notes.append("+70 rigged GLB (deterministic skeleton)")
+    elif "field" in name:
+        score += 40; notes.append("+40 field-placed (deterministic seeds via gen_embed)")
+    elif "wheel" in name:
+        score += 30; notes.append("+30 12-hue turntable (consistent across rotation)")
+    # case state bonuses
+    if state["has_lora"]:        score += 50; notes.append("+50 trained LoRA present")
+    if state["has_charsheet"]:   score += 20; notes.append("+20 charsheet exists")
+    if state["has_attributes"]:  score += 15; notes.append("+15 attributes.json deterministic")
+    if state["consent_signed"]:  score += 5;  notes.append("+5 consent signed (unlocks variation_stage)")
+    return score, notes
+
+
+def score_lifelike(flow, dag, state) -> tuple[float, list[str]]:
+    score, notes = 0.0, []
+    name = flow.get("name") or ""
+    if "video" in name:           score += 60; notes.append("+60 LTX i2v motion")
+    elif "3d_rigged" in name:     score += 40; notes.append("+40 rigged + posable")
+    elif "3d_static" in name:     score += 30; notes.append("+30 3D mesh")
+    elif "field" in name:         score += 25; notes.append("+25 field-placed avatar")
+    elif "image_only" in name:    score += 15; notes.append("+15 baseline FLUX still")
+    # photoreal default
+    score += 20; notes.append("+20 photoreal style assumed (override --style)")
+    if state["has_lora"]:         score += 15; notes.append("+15 LoRA improves realism per-case")
+    return score, notes
+
+
+def score_stylized(flow, dag, state) -> tuple[float, list[str]]:
+    score, notes = 0.0, []
+    name = flow.get("name") or ""
+    if "wheel" in name:           score += 60; notes.append("+60 360° hue turntable (stylization showcase)")
+    elif "field" in name:         score += 45; notes.append("+45 field-driven style modulation")
+    elif "image_only" in name:    score += 30; notes.append("+30 quickest stylized still")
+    elif "video" in name:         score += 25; notes.append("+25 stylized motion")
+    else:                         score += 10
+    score += 20; notes.append("+20 style flag unlocks anime|painterly|cinematic|game_asset")
+    return score, notes
+
+
+def score_fast(flow, dag, state) -> tuple[float, list[str]]:
+    rt = runtime(flow, dag) or 1
+    score = max(0.0, 200.0 - rt / 2.0)
+    notes = [f"runtime ~{rt}s · score = 200 - rt/2"]
+    if rt <= 30:  score += 30; notes.append("+30 sub-30s flow")
+    if rt <= 90:  score += 10; notes.append("+10 under 90s")
+    return score, notes
+
+
+def score_cheap(flow, dag, state) -> tuple[float, list[str]]:
+    gpu = gpu_steps(flow, dag)
+    rt = runtime(flow, dag) or 1
+    score = max(0.0, 100.0 - gpu * 10) + max(0.0, 100.0 - rt / 5)
+    notes = [f"gpu_steps={gpu} · runtime={rt}s · score = (100-gpu×10) + (100-rt/5)"]
+    return score, notes
+
+
+SCORERS = {
+    "consistent": score_consistent, "lifelike": score_lifelike,
+    "stylized":   score_stylized,   "fast":     score_fast,
+    "cheap":      score_cheap,
+}
+
+
+def branch_overrides_for(intent: str) -> dict:
+    return {
+        "consistent": {"output_target": "rigged_glb", "lora_focus": "both_parallel",
+                       "scene_render_mode": "controlnet_partial_rotation"},
+        "lifelike":   {"output_target": "video_mp4", "scene_render_mode": "img2img_cascade",
+                       "video_motion": "subject_action"},
+        "stylized":   {"output_target": "static_png", "scene_render_mode": "zero123_true_rotation"},
+        "fast":       {"output_target": "static_png"},
+        "cheap":      {"output_target": "static_png", "mesh_resolution": "128"},
+    }.get(intent, {})
+
+
+def missing_prereqs_for(intent: str, state: dict) -> list[str]:
+    miss = []
+    if intent == "consistent":
+        if not state["has_lora"]:       miss.append("trained LoRA (run lora_intake + lora_train)")
+        if not state["has_charsheet"]:  miss.append("charsheet (run S07_charsheet)")
+        if not state["consent_signed"]: miss.append("consent.json signed (gates variation)")
+    if intent == "lifelike":
+        if not state["has_attributes"]: miss.append("attributes.json (run case_attributes)")
+    return miss
+
+
+def cheapest_unlock(intent: str, state: dict, dag: dict) -> dict | None:
+    if intent == "consistent" and not state["has_lora"]:
+        return {"step": "lora_train", "unlocks": "+50 score", "runtime_s": 1800,
+                "prereq": "lora_intake (run on raw photos in loras/datasets/<case>/raw/)"}
+    if intent == "consistent" and not state["has_charsheet"]:
+        return {"step": "S07_charsheet", "unlocks": "+20 score", "runtime_s": 60,
+                "prereq": "S06_character_json (run case_attributes)"}
+    if intent == "lifelike" and not state["has_attributes"]:
+        return {"step": "case_attributes", "unlocks": "+15 score", "runtime_s": 1,
+                "prereq": "S01_bg_null + S02_pose_normalize on input image"}
+    return None
+
+
+def optimize(case: str, intent: str, top_n: int = 1) -> dict:
+    if intent not in SCORERS: sys.exit(f"intent must be one of {INTENTS}")
+    dag = load_dag()
+    state = case_state(case)
+    scorer = SCORERS[intent]
+    scored = []
+    for name, flow in dag["flows"].items():
+        s, notes = scorer(flow, dag, state)
+        scored.append({
+            "flow":          name,
+            "score":         round(s, 1),
+            "runtime_s":     runtime(flow, dag),
+            "gpu_steps":     gpu_steps(flow, dag),
+            "ends_in":       flow.get("ends_in"),
+            "score_notes":   notes,
+        })
+    scored.sort(key=lambda r: -r["score"])
+    return {
+        "case":              case,
+        "intent":            intent,
+        "case_state":        state,
+        "recommended_flow":  scored[0]["flow"] if scored else None,
+        "score":             scored[0]["score"] if scored else 0,
+        "expected_runtime_s":scored[0]["runtime_s"] if scored else 0,
+        "branch_overrides":  branch_overrides_for(intent),
+        "missing_prereqs":   missing_prereqs_for(intent, state),
+        "cheapest_unlock":   cheapest_unlock(intent, state, dag),
+        "top_n":             scored[:top_n],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("case")
+    ap.add_argument("--intent", required=True, choices=INTENTS)
+    ap.add_argument("--top", type=int, default=3, help="show top N flows")
+    ap.add_argument("--json", action="store_true", help="emit full JSON")
+    args = ap.parse_args()
+
+    rec = optimize(args.case, args.intent, top_n=args.top)
+    if args.json:
+        print(json.dumps(rec, indent=2)); return
+
+    print(f"\n┌─ flow_optimize · case={args.case} · intent={args.intent} ────────────────")
+    if not rec["case_state"]["exists"]:
+        print(f"│ ⚠ case directory does not exist · scoring without case state")
+    else:
+        st = rec["case_state"]
+        flags = " ".join(f"{k}={'✓' if v else '✗'}" for k, v in st.items() if k.startswith("has_") or k == "consent_signed")
+        print(f"│ case state: {flags}")
+    print(f"├─ recommendation ────────────────────────────────────────────────")
+    print(f"│ {rec['recommended_flow']}  score={rec['score']}  runtime~{rec['expected_runtime_s']}s")
+    if rec["branch_overrides"]:
+        print(f"│ branch overrides:")
+        for k, v in rec["branch_overrides"].items():
+            print(f"│   {k:<22s} = {v}")
+    if rec["missing_prereqs"]:
+        print(f"│ missing prereqs:")
+        for m in rec["missing_prereqs"]:
+            print(f"│   ✗ {m}")
+    if rec["cheapest_unlock"]:
+        u = rec["cheapest_unlock"]
+        print(f"│ cheapest unlock:")
+        print(f"│   step:     {u['step']}  (~{u['runtime_s']}s)")
+        print(f"│   unlocks:  {u['unlocks']}")
+        print(f"│   prereq:   {u['prereq']}")
+    print(f"├─ top {args.top} flows ────────────────────────────────────────────────")
+    for i, f in enumerate(rec["top_n"], 1):
+        print(f"│ {i}. {f['flow']:<30s}  score={f['score']:>5.1f}  runtime~{f['runtime_s']:>5}s  gpu_steps={f['gpu_steps']}")
+        print(f"│      ends_in: {f['ends_in']}")
+        for n in f["score_notes"][:3]:
+            print(f"│      · {n}")
+    print(f"└─────────────────────────────────────────────────────────────────")
+
+
+if __name__ == "__main__":
+    main()

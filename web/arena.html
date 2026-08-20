@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ATLAS ARENA · Multi-Agent Debate Visualization</title>
+<style>
+:root {
+  --bg: #0a0a0f;
+  --panel: #12121a;
+  --accent: #6c5ce7;
+  --text: #e0e0e0;
+  --muted: #888;
+  --border: #1f1f33;
+  --ghost: rgba(100,100,120,0.08);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow: hidden;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+header {
+  height: 44px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 12px;
+  font-size: 13px;
+}
+header h1 { font-size: 14px; font-weight: 600; color: var(--accent); }
+header .badge {
+  background: var(--border);
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+header button {
+  background: var(--border);
+  border: 1px solid #2a2a44;
+  color: var(--text);
+  padding: 4px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11px;
+}
+header button:hover { background: #1f1f33; }
+header button.active { background: var(--accent); color: #fff; }
+#arena-container {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+}
+#arena-svg {
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+#arena-svg:active { cursor: grabbing; }
+#inspector {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 280px;
+  background: rgba(10,10,15,0.92);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+  display: none;
+  max-height: 80vh;
+  overflow-y: auto;
+}
+#inspector h3 { font-size: 13px; margin-bottom: 8px; color: var(--accent); }
+#inspector .row { display: flex; justify-content: space-between; margin: 4px 0; }
+#inspector .label { color: var(--muted); }
+#inspector .value { color: var(--text); text-align: right; }
+#inspector .bar-bg {
+  background: var(--border);
+  height: 4px;
+  border-radius: 2px;
+  margin-top: 4px;
+}
+#inspector .bar-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+}
+#status-bar {
+  height: 28px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 16px;
+  font-size: 11px;
+  color: var(--muted);
+}
+#status-bar .live-dot {
+  width: 6px; height: 6px;
+  background: #00b894;
+  border-radius: 50%;
+  display: inline-block;
+  animation: pulse 2s infinite;
+}
+@keyframes pulse {
+  0% { opacity: 1; }
+  50% { opacity: 0.3; }
+  100% { opacity: 1; }
+}
+.domain-filter {
+  display: flex;
+  gap: 6px;
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>ATLAS ARENA</h1>
+  <span class="badge" id="node-count">0 nodes</span>
+  <span class="badge" id="edge-count">0 edges</span>
+  <span class="badge" id="hitl-count">0 HITL</span>
+  <div class="domain-filter" id="domain-filters"></div>
+  <button onclick="arena.fetchSnapshot()">⟳ Refresh</button>
+  <button onclick="arena.toggleLive()" id="live-btn">● Live</button>
+  <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+    Min opacity
+    <input type="range" id="opacity-slider" min="0" max="100" value="20" style="width:80px;" oninput="arena.setMinOpacity(this.value/100)">
+    <span id="opacity-val">0.2</span>
+  </label>
+</header>
+<div id="arena-container">
+  <svg id="arena-svg" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid meet">
+    <defs>
+      <radialGradient id="bg-grad" cx="50%" cy="50%" r="70%">
+        <stop offset="0%" stop-color="#0f0f1a" />
+        <stop offset="100%" stop-color="#050510" />
+      </radialGradient>
+      <filter id="glow">
+        <feGaussianBlur stdDeviation="2.5" result="blur" />
+        <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <filter id="strong-glow">
+        <feGaussianBlur stdDeviation="5" result="blur" />
+        <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#bg-grad)" />
+    <g id="edges-layer"></g>
+    <g id="nodes-layer"></g>
+    <g id="labels-layer"></g>
+  </svg>
+  <div id="inspector">
+    <h3 id="insp-title">Node</h3>
+    <div id="insp-content"></div>
+    <div id="insp-actions" style="margin-top:12px;display:none;"></div>
+  </div>
+  <div id="hitl-panel" style="position:absolute;bottom:40px;right:12px;width:280px;background:rgba(10,10,15,0.92);border:1px solid var(--border);border-radius:8px;padding:12px;font-size:11px;backdrop-filter:blur(8px);display:none;max-height:40vh;overflow-y:auto;">
+    <h4 style="font-size:12px;color:#fdcb6e;margin-bottom:8px;">⏸ HITL Queue</h4>
+    <div id="hitl-list"></div>
+  </div>
+</div>
+<div id="status-bar">
+  <span><span class="live-dot"></span> <span id="conn-status">Connected</span></span>
+  <span id="last-update">—</span>
+</div>
+
+<script>
+// ─── Arena client ───────────────────────────────────────────────────────────
+const API_BASE = 'http://127.0.0.1:7804';
+
+class ArenaViewer {
+  constructor() {
+    this.svg = document.getElementById('arena-svg');
+    this.edgesLayer = document.getElementById('edges-layer');
+    this.nodesLayer = document.getElementById('nodes-layer');
+    this.labelsLayer = document.getElementById('labels-layer');
+    this.inspector = document.getElementById('inspector');
+    this.inspContent = document.getElementById('insp-content');
+    this.inspTitle = document.getElementById('insp-title');
+    this.minOpacity = 0.2;
+    this.live = true;
+    this.liveTimer = null;
+    this.nodes = [];
+    this.edges = [];
+    this.selectedId = null;
+    this.domains = new Set();
+    this.activeDomains = new Set();
+    this.pan = { x: 0, y: 0, scale: 1 };
+    this.dragging = false;
+    this.lastMouse = { x: 0, y: 0 };
+    this.layoutMap = new Map(); // node_id -> {x, y}
+    this.initPanZoom();
+    this.fetchSnapshot();
+    this.startLive();
+  }
+
+  async fetchSnapshot() {
+    try {
+      const url = `${API_BASE}/api/arena/snapshot?min_opacity=${this.minOpacity}`;
+      const r = await fetch(url);
+      const data = await r.json();
+      if (data.ok) {
+        this.nodes = data.nodes || [];
+        this.edges = data.edges || [];
+        this.domains = new Set(this.nodes.map(n => n.domain));
+        if (this.activeDomains.size === 0) this.domains.forEach(d => this.activeDomains.add(d));
+        this.buildFilters();
+        this.layoutNodes();
+        this.render();
+        this.updateStats(data.summary || {});
+        document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
+        document.getElementById('conn-status').textContent = 'Connected';
+        this.fetchHitlQueue();
+      }
+    } catch (e) {
+      document.getElementById('conn-status').textContent = 'Offline';
+      console.error('Arena fetch failed:', e);
+    }
+  }
+
+  buildFilters() {
+    const container = document.getElementById('domain-filters');
+    container.innerHTML = '';
+    const domainColors = {
+      nixstring: '#6c5ce7', xonnel: '#fdcb6e', homerender3d: '#00b894',
+      lennox: '#e17055', capeann: '#0984e3', marblehead: '#74b9ff',
+      sailfish: '#00cec9', granite: '#a29bfe', baystateguild: '#55efc4',
+      treasurecoastguild: '#ffeaa7', landlordbureau: '#fab1a0',
+      stewardassurance: '#ff7675'
+    };
+    Array.from(this.domains).sort().forEach(d => {
+      const btn = document.createElement('button');
+      btn.textContent = d;
+      btn.style.borderLeft = `3px solid ${domainColors[d] || '#888'}`;
+      if (this.activeDomains.has(d)) btn.classList.add('active');
+      btn.onclick = () => {
+        if (this.activeDomains.has(d)) this.activeDomains.delete(d);
+        else this.activeDomains.add(d);
+        btn.classList.toggle('active');
+        this.render();
+      };
+      container.appendChild(btn);
+    });
+  }
+
+  layoutNodes() {
+    // Simple force-directed-ish layout: group by domain in vertical bands
+    const domains = Array.from(this.domains).sort();
+    const bandW = 1200 / Math.max(1, domains.length);
+    const domainOffset = {};
+    domains.forEach((d, i) => { domainOffset[d] = i * bandW + bandW / 2; });
+
+    const domainCounts = {};
+    this.nodes.forEach(n => {
+      const d = n.domain;
+      if (!domainCounts[d]) domainCounts[d] = 0;
+      const x = domainOffset[d] + (Math.random() - 0.5) * bandW * 0.6;
+      const y = 80 + domainCounts[d] * 70 + (Math.random() - 0.5) * 30;
+      domainCounts[d]++;
+      this.layoutMap.set(n.id, { x, y });
+    });
+  }
+
+  render() {
+    this.edgesLayer.innerHTML = '';
+    this.nodesLayer.innerHTML = '';
+    this.labelsLayer.innerHTML = '';
+
+    // Filter
+    const visibleNodes = this.nodes.filter(n => this.activeDomains.has(n.domain) && n.opacity >= this.minOpacity);
+    const visibleIds = new Set(visibleNodes.map(n => n.id));
+    const visibleEdges = this.edges.filter(e => visibleIds.has(e.source) && visibleIds.has(e.target));
+
+    // Render edges
+    visibleEdges.forEach(e => {
+      const s = this.layoutMap.get(e.source);
+      const t = this.layoutMap.get(e.target);
+      if (!s || !t) return;
+      const el = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      el.setAttribute('x1', s.x);
+      el.setAttribute('y1', s.y);
+      el.setAttribute('x2', t.x);
+      el.setAttribute('y2', t.y);
+      el.setAttribute('stroke', '#2a2a44');
+      el.setAttribute('stroke-width', Math.max(0.5, Math.min(8, e.stroke_width || 1)));
+      el.setAttribute('opacity', Math.max(0.1, Math.min(1, e.opacity || 0.5)));
+      if (e.kind === 'debate') {
+        el.setAttribute('stroke', '#6c5ce7');
+        el.setAttribute('stroke-dasharray', '4,4');
+      } else if (e.kind === 'boost') {
+        el.setAttribute('stroke', '#00b894');
+      }
+      this.edgesLayer.appendChild(el);
+    });
+
+    // Render nodes
+    visibleNodes.forEach(n => {
+      const pos = this.layoutMap.get(n.id);
+      if (!pos) return;
+      const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      g.setAttribute('class', 'arena-node');
+      g.style.cursor = 'pointer';
+      g.onclick = (ev) => { ev.stopPropagation(); this.selectNode(n); };
+
+      const size = Math.max(4, Math.min(60, n.size || 20));
+      const fill = n.fill || '#888';
+      const op = Math.max(0.1, Math.min(1, n.opacity || 1));
+
+      let shape;
+      if (n.shape === 'circle') {
+        shape = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        shape.setAttribute('cx', pos.x);
+        shape.setAttribute('cy', pos.y);
+        shape.setAttribute('r', size / 2);
+      } else if (n.shape === 'rect') {
+        shape = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        shape.setAttribute('x', pos.x - size / 2);
+        shape.setAttribute('y', pos.y - size / 2.5);
+        shape.setAttribute('width', size);
+        shape.setAttribute('height', size * 0.8);
+        shape.setAttribute('rx', 3);
+      } else {
+        // Default circle for other shapes (hex, diamond, star, triangle, cross)
+        shape = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        shape.setAttribute('cx', pos.x);
+        shape.setAttribute('cy', pos.y);
+        shape.setAttribute('r', size / 2);
+      }
+      shape.setAttribute('fill', fill);
+      shape.setAttribute('opacity', op);
+      if (n.status === 'hitl_pending') {
+        shape.setAttribute('stroke', '#fdcb6e');
+        shape.setAttribute('stroke-width', '2');
+      }
+      if (op > 0.8 && n.engagement_score > 0.5) {
+        shape.setAttribute('filter', 'url(#glow)');
+      }
+
+      // Frequency pulse animation
+      if ((n.frequency || 0) > 2) {
+        const anim = document.createElementNS('http://www.w3.org/2000/svg', 'animate');
+        anim.setAttribute('attributeName', 'opacity');
+        anim.setAttribute('values', `${op};${Math.min(1, op + 0.2)};${op}`);
+        anim.setAttribute('dur', `${Math.max(0.5, 3 - (n.frequency || 0) / 5)}s`);
+        anim.setAttribute('repeatCount', 'indefinite');
+        shape.appendChild(anim);
+      }
+
+      g.appendChild(shape);
+      this.nodesLayer.appendChild(g);
+
+      // Label
+      if (size > 15) {
+        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        text.setAttribute('x', pos.x);
+        text.setAttribute('y', pos.y + size / 2 + 12);
+        text.setAttribute('text-anchor', 'middle');
+        text.setAttribute('fill', '#aaa');
+        text.setAttribute('font-size', '9');
+        text.textContent = (n.description || n.kind).slice(0, 20);
+        this.labelsLayer.appendChild(text);
+      }
+    });
+  }
+
+  selectNode(node) {
+    this.selectedId = node.id;
+    this.inspector.style.display = 'block';
+    this.inspTitle.textContent = `${node.kind}: ${node.id.slice(0, 12)}`;
+    this.inspContent.innerHTML = `
+      <div class="row"><span class="label">Domain</span><span class="value">${node.domain}</span></div>
+      <div class="row"><span class="label">Scope</span><span class="value">${node.scope}</span></div>
+      <div class="row"><span class="label">Shape</span><span class="value">${node.shape}</span></div>
+      <div class="row"><span class="label">Status</span><span class="value">${node.status}</span></div>
+      <div class="row"><span class="label">Opacity</span><span class="value">${(node.opacity || 0).toFixed(2)}</span></div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${(node.opacity||0)*100}%;background:${node.fill||'#888'}"></div></div>
+      <div class="row"><span class="label">Size</span><span class="value">${(node.size || 0).toFixed(1)}px</span></div>
+      <div class="row"><span class="label">Frequency</span><span class="value">${(node.frequency || 0).toFixed(1)}</span></div>
+      <div class="row"><span class="label">Volume</span><span class="value">${(node.volume || 0).toFixed(1)}</span></div>
+      <div class="row"><span class="label">Tokens</span><span class="value">${node.tokens_consumed || 0}</span></div>
+      <div class="row"><span class="label">Novel DP</span><span class="value">${node.novel_dp_count || 0}</span></div>
+      <div class="row"><span class="label">Engagement</span><span class="value">${(node.engagement_score || 0).toFixed(3)}</span></div>
+      <div style="margin-top:8px;color:var(--muted);font-size:10px;word-break:break-all;">${node.description || ''}</div>
+    `;
+
+    // HITL actions
+    const actionsDiv = document.getElementById('insp-actions');
+    if (node.status === 'hitl_pending') {
+      actionsDiv.style.display = 'block';
+      actionsDiv.innerHTML = `
+        <div style="font-size:10px;color:#fdcb6e;margin-bottom:6px;">⏸ HITL Gate — Action Required</div>
+        <div style="display:flex;gap:6px;">
+          <button onclick="arena.hitlDecide('${node.id}', 'approve')" style="flex:1;background:#00b894;border:none;color:#fff;padding:6px 0;border-radius:4px;font-size:11px;cursor:pointer;">[EMOJI] Approve</button>
+          <button onclick="arena.hitlDecide('${node.id}', 'deny')" style="flex:1;background:#e17055;border:none;color:#fff;padding:6px 0;border-radius:4px;font-size:11px;cursor:pointer;">[EMOJI] Deny</button>
+          <button onclick="arena.hitlDecide('${node.id}', 'defer')" style="flex:1;background:#636e72;border:none;color:#fff;padding:6px 0;border-radius:4px;font-size:11px;cursor:pointer;">⏳ Defer</button>
+        </div>
+      `;
+    } else {
+      actionsDiv.style.display = 'none';
+      actionsDiv.innerHTML = '';
+    }
+  }
+
+  async hitlDecide(nodeId, decision) {
+    try {
+      const r = await fetch(`${API_BASE}/api/arena/hitl`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: decision, node_id: nodeId })
+      });
+      const data = await r.json();
+      if (data.ok) {
+        this.fetchSnapshot();
+        this.fetchHitlQueue();
+      }
+    } catch (e) {
+      console.error('HITL decide failed:', e);
+    }
+  }
+
+  async hitlRequest(nodeId, assignee) {
+    try {
+      const r = await fetch(`${API_BASE}/api/arena/hitl`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'request', node_id: nodeId, assignee: assignee || '' })
+      });
+      const data = await r.json();
+      if (data.ok) {
+        this.fetchSnapshot();
+        this.fetchHitlQueue();
+      }
+    } catch (e) {
+      console.error('HITL request failed:', e);
+    }
+  }
+
+  async fetchHitlQueue() {
+    try {
+      const r = await fetch(`${API_BASE}/api/arena/hitl?status=pending`);
+      const data = await r.json();
+      const list = document.getElementById('hitl-list');
+      const panel = document.getElementById('hitl-panel');
+      if (!data.ok || !data.queue || data.queue.length === 0) {
+        panel.style.display = 'none';
+        return;
+      }
+      panel.style.display = 'block';
+      list.innerHTML = data.queue.map(h => `
+        <div style="background:rgba(255,255,255,0.03);border-radius:4px;padding:8px;margin-bottom:6px;border-left:3px solid #fdcb6e;">
+          <div style="font-size:10px;color:#e0e0e0;margin-bottom:4px;">${h.description || h.node_id}</div>
+          <div style="display:flex;gap:4px;">
+            <button onclick="arena.hitlDecide('${h.node_id}', 'approve')" style="flex:1;background:#00b894;border:none;color:#fff;padding:4px 0;border-radius:3px;font-size:10px;cursor:pointer;">[EMOJI]</button>
+            <button onclick="arena.hitlDecide('${h.node_id}', 'deny')" style="flex:1;background:#e17055;border:none;color:#fff;padding:4px 0;border-radius:3px;font-size:10px;cursor:pointer;">[EMOJI]</button>
+            <button onclick="arena.hitlDecide('${h.node_id}', 'defer')" style="flex:1;background:#636e72;border:none;color:#fff;padding:4px 0;border-radius:3px;font-size:10px;cursor:pointer;">⏳</button>
+          </div>
+        </div>
+      `).join('');
+    } catch (e) {
+      console.error('Fetch HITL queue failed:', e);
+    }
+  }
+
+  updateStats(summary) {
+    document.getElementById('node-count').textContent = `${summary.total_nodes || 0} nodes`;
+    document.getElementById('edge-count').textContent = `${summary.total_edges || 0} edges`;
+    document.getElementById('hitl-count').textContent = `${summary.pending_hitl || 0} HITL`;
+  }
+
+  setMinOpacity(v) {
+    this.minOpacity = v;
+    document.getElementById('opacity-val').textContent = v.toFixed(2);
+    this.render();
+  }
+
+  toggleLive() {
+    this.live = !this.live;
+    const btn = document.getElementById('live-btn');
+    btn.textContent = this.live ? '● Live' : '○ Paused';
+    btn.style.color = this.live ? '#00b894' : '#888';
+    if (this.live) this.startLive();
+    else clearInterval(this.liveTimer);
+  }
+
+  startLive() {
+    if (this.liveTimer) clearInterval(this.liveTimer);
+    this.liveTimer = setInterval(() => this.fetchSnapshot(), 3000);
+  }
+
+  // ── Pan / Zoom ────────────────────────────────────────────────────────────
+  initPanZoom() {
+    let startPan = { x: 0, y: 0 };
+    this.svg.addEventListener('mousedown', (e) => {
+      this.dragging = true;
+      startPan = { x: e.clientX, y: e.clientY };
+      this.lastMouse = { x: e.clientX, y: e.clientY };
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!this.dragging) return;
+      const dx = e.clientX - this.lastMouse.x;
+      const dy = e.clientY - this.lastMouse.y;
+      this.pan.x += dx;
+      this.pan.y += dy;
+      this.applyTransform();
+      this.lastMouse = { x: e.clientX, y: e.clientY };
+    });
+    window.addEventListener('mouseup', () => { this.dragging = false; });
+    this.svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 0.9 : 1.1;
+      this.pan.scale *= factor;
+      this.applyTransform();
+    });
+    this.svg.addEventListener('click', (e) => {
+      if (e.target === this.svg || e.target.tagName === 'rect') {
+        this.inspector.style.display = 'none';
+        this.selectedId = null;
+      }
+    });
+  }
+
+  applyTransform() {
+    const g = this.svg.querySelector('g') || this.svg;
+    // Apply transform to the layers
+    [this.edgesLayer, this.nodesLayer, this.labelsLayer].forEach(layer => {
+      layer.setAttribute('transform', `translate(${this.pan.x},${this.pan.y}) scale(${this.pan.scale})`);
+    });
+  }
+}
+
+const arena = new ArenaViewer();
+</script>
+</body>
+</html>

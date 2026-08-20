@@ -1,0 +1,187 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""yt_chain — concat a sequence of clips (yt_clip outputs OR raw paths) into ONE.
+
+Used by the chat-side YouTube card when the user adds multiple segments
+(from one or more videos) to a chain and clicks "stitch."
+
+Usage:
+  bin/yt_chain --clip A.mp4 --clip B.mp4 --clip C.mp4 \
+               --label montage_2026_06_22
+
+  bin/yt_chain --segments-json segments.json --label montage_X
+        # segments.json = [{"url": "...", "start": s, "end": s}, ...]
+        # → calls bin/yt_clip per row first, then stitches.
+
+  bin/yt_chain --estimate --segments-json segments.json
+        # JSON estimate (no work)
+
+Output:
+  media_pool/chains/<label>__<chain_cid>.mp4 + .meta.json
+
+Stitch strategy:
+  1. Try ffmpeg concat-demuxer on the input list (stream-copy, instant) —
+     works if all clips share codec/timebase/format. yt_clip outputs
+     are uniform (same source), so this is almost always the fast path.
+  2. Fallback to filter-graph concat (re-encode) when codecs differ.
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+CHAINS_DIR = POOL / "chains"
+LOG_P = ATLAS / "logs" / "yt_chain.jsonl"
+BIN = ATLAS / "bin"
+
+
+def _ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    open(LOG_P, "a").write(json.dumps({"ts": _ts(), "event": event, **kw}, default=str) + "\n")
+
+def _slug(s, n=60):
+    import re
+    s = re.sub(r"[^\w\s-]", "", (s or "")).strip().lower()
+    return (re.sub(r"[\s_-]+", "_", s)[:n] or "chain")
+
+
+def estimate_segments(segments_json):
+    """Sum of bin/yt_clip estimates per segment + a fixed stitch overhead."""
+    total_dl = 0
+    total_cut = 0
+    seg_breakdown = []
+    seen_urls = set()
+    for s in segments_json:
+        url = s["url"]; start = float(s["start"]); end = float(s["end"])
+        # use yt_clip --estimate per segment (already accounts for cache)
+        r = subprocess.run(
+            [str(BIN/"yt_clip"), url, "--segment", f"{start}-{end}", "--estimate"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode != 0:
+            seg_breakdown.append({"url": url, "start": start, "end": end,
+                                  "error": r.stderr[:200]})
+            continue
+        d = json.loads(r.stdout)
+        per = d["per_segment"][0]
+        # download only counts once per URL (cache reused across segments)
+        if url not in seen_urls:
+            total_dl += d.get("download_s", 0); seen_urls.add(url)
+        total_cut += per["total_s"]
+        seg_breakdown.append({"url": url, "start": start, "end": end,
+                              "duration_s": per["duration_s"],
+                              "cut_s": per["cut_s"],
+                              "cached_kind": d.get("cached_kind")})
+    stitch_s = 0.5 + 0.005 * sum(s.get("duration_s", 0) for s in seg_breakdown)
+    return {
+        "download_s": round(total_dl, 1),
+        "cut_total_s": round(total_cut, 1),
+        "stitch_s":   round(stitch_s, 1),
+        "total_s":    round(total_dl + total_cut + stitch_s, 1),
+        "per_segment": seg_breakdown,
+    }
+
+
+def materialize_segments(segments_json, label):
+    """Run bin/yt_clip per row, return ordered list of resulting clip paths."""
+    paths = []
+    for i, s in enumerate(segments_json, 1):
+        url = s["url"]; start = float(s["start"]); end = float(s["end"])
+        clip_label = f"{label}_seg{i:02d}"
+        r = subprocess.run(
+            [str(BIN/"yt_clip"), url, "--segment", f"{start}-{end}",
+             "--label", clip_label],
+            capture_output=True, text=True, timeout=1800,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"segment {i} cut failed: {r.stderr[-400:]}")
+        d = json.loads(r.stdout)
+        if not d.get("clips"):
+            raise RuntimeError(f"segment {i} produced no clip")
+        paths.append(d["clips"][0]["clip_path"])
+    return paths
+
+
+def stitch(clip_paths, label):
+    """Try concat-demuxer (stream-copy); fallback to filter-graph concat."""
+    CHAINS_DIR.mkdir(parents=True, exist_ok=True)
+    chain_cid = hashlib.sha256(("|".join(clip_paths)).encode()).hexdigest()[:12]
+    out_path = CHAINS_DIR / f"{_slug(label)}__{chain_cid}.mp4"
+    list_p = CHAINS_DIR / f".{chain_cid}.txt"
+    list_p.write_text("\n".join(f"file '{p}'" for p in clip_paths))
+
+    # 1) try stream-copy concat
+    cmd = ["ffmpeg", "-y", "-loglevel", "error",
+           "-f", "concat", "-safe", "0", "-i", str(list_p),
+           "-c", "copy", str(out_path)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    if r.returncode != 0:
+        # 2) re-encode
+        inputs = []
+        for p in clip_paths: inputs += ["-i", p]
+        n = len(clip_paths)
+        filt = "".join(f"[{i}:v:0][{i}:a:0]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", *inputs,
+               "-filter_complex", filt, "-map", "[v]", "-map", "[a]",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+               "-c:a", "aac", "-b:a", "160k", str(out_path)]
+        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if r2.returncode != 0:
+            raise RuntimeError(f"stitch failed: {r2.stderr[-400:]}")
+    list_p.unlink(missing_ok=True)
+    return out_path, chain_cid
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--clip", action="append",
+                    help="path to a clip; repeat. Order = order in chain.")
+    ap.add_argument("--segments-json",
+                    help="JSON array of {url,start,end}. Each is cut via yt_clip then stitched.")
+    ap.add_argument("--label", default="chain")
+    ap.add_argument("--estimate", action="store_true")
+    ap.add_argument("--verbose", "-v", action="store_true")
+    args = ap.parse_args()
+
+    segments = None
+    if args.segments_json:
+        if args.segments_json == "-":
+            segments = json.load(sys.stdin)
+        else:
+            segments = json.loads(Path(args.segments_json).read_text())
+
+    if args.estimate:
+        if not segments: ap.error("--estimate requires --segments-json")
+        print(json.dumps(estimate_segments(segments), indent=2)); return
+
+    if segments is not None:
+        if args.verbose: print(f"  · materialize {len(segments)} segment(s) via yt_clip")
+        paths = materialize_segments(segments, args.label)
+    elif args.clip:
+        paths = args.clip
+    else:
+        ap.error("provide --clip ... or --segments-json")
+
+    if args.verbose:
+        for p in paths: print(f"    + {p}")
+        print(f"  · stitch {len(paths)} clip(s)")
+    out, cid = stitch(paths, args.label)
+    rec = {
+        "schema": "yt_chain_v0",
+        "cid": cid,
+        "label": args.label,
+        "clips": paths,
+        "out_path": str(out),
+        "created_at": _ts(),
+    }
+    meta_p = out.with_suffix(".mp4.meta.json")
+    meta_p.write_text(json.dumps(rec, indent=2))
+    rec["meta_path"] = str(meta_p)
+    _log("yt_chain_stitch", cid=cid, label=args.label,
+         clip_count=len(paths), out_path=str(out))
+    print(json.dumps(rec, indent=2))
+
+
+if __name__ == "__main__":
+    main()

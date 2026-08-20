@@ -1,0 +1,1793 @@
+#!/usr/bin/env python3
+"""
+atlas_cleanly — source-of-truth DB CLI for the cleanly contract.
+
+Backs `CLEANLY_CLAUDE.template.md` §4 schema at:
+  /data/Projects/ATLAS/.shared/cleanly/cleanly_changes.sqlite
+
+Four tables (append-only): changes · apis · folders · consumers.
+
+Subcommands:
+  init                       create DB + tables
+  emit                       append a change row (auto-bumps folder counters)
+  consumers --path P         list everything that depends on P
+  status [--path P]          folder + cleanly_claude_md state + counts
+  subscribe [--path P] [--kind K] [--from_folder F]
+                             register a subscription · folder (--path) OR
+                             kind (--kind, fires across all folders) OR
+                             both (narrow filter · kind AND folder).
+                             Wave 6 agent 10/30 (2026-06-23): kind-based
+                             subscriptions let security/GPU/ledger agents
+                             listen to a typed event-class instead of a tree.
+  apis [--folder F]          list known API surfaces
+  register-api               add an API row to the surface index
+  tree-graph [--root R]      emit JSON tree of folder + api + consumer edges
+  audit                      full DB stats + top 10 churned folders + top 10 APIs
+  enrich [--root R]          reconciliation pass · refresh folders + back-fill apis
+  rollup --by K [--since T]  aggregated change-counts (kind|folder|hour|day)
+                             · cached 60s in stores/events.sqlite:recipes
+
+Conventions:
+  - hashes: sha256[:16]  (matches the rest of ATLAS bins · canon §"Hash convention TODAY")
+  - timestamps: ISO-8601 UTC with microseconds + trailing Z
+  - JSON output is the default for machine-readable subcommands
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+DB_PATH = Path("/data/Projects/ATLAS/.shared/cleanly/cleanly_changes.sqlite")
+TEMPLATE_PATH = Path(
+    "/data/Projects/ATLAS/intelligence/claude_cleaner/CLEANLY_CLAUDE.template.md"
+)
+CLEANLY_CLAUDE_FILENAME = "CLEANLY_CLAUDE.md"
+
+#
+# Canonical enumeration lives at /data/Projects/ATLAS/canon/cleanly_kinds_v0.json
+# (registered in canon/INDEX.json) — keep this set in sync with that file.
+#
+VALID_KINDS = {
+    # filesystem
+    "file_add",
+    "file_edit",
+    "file_delete",
+    "dir_add",
+    "dir_delete",
+    "rename",
+    "move",
+    # contract
+    "api_change",
+    "api_deprecation_planned",
+    "deprecation",
+    # maintenance / bookkeeping
+    "cleanup",
+    "subscribe",
+    # audit (audit_failed is legacy alias; audit_violation is canonical going forward)
+    "audit_failed",
+    "audit_violation",
+    # compute (Wave 4)
+    "gpu_reserve",
+    "gpu_release",
+    # token (Wave 4 · BitwizeX BWZX per canon/token_canon_v0.json)
+    "mint_token",
+    "burn_token",
+}
+
+VALID_RISK = {"none", "low", "medium", "high"}
+
+# ----------------------------------------------------------------------------
+# DEBOUNCE / COALESCE CONSTANTS (Wave 5 agent 04/30)
+# ----------------------------------------------------------------------------
+# Repeat (folder, kind) events within DEBOUNCE_WINDOW_S are folded onto the
+# most-recent live row of the same bucket. Earlier rows stay on disk but get
+# tagged with `superseded_by = <new_change_id>`; the live row's
+# `coalesce_count` increments and its `summary` is replaced with a digest of
+# the form "edited 3x in 12s · last: <new>". Append-only doctrine preserved:
+# nothing is deleted · UI consumers simply filter `superseded_by IS NULL`.
+#
+# Kinds explicitly EXEMPT from coalescing (every emit must be visible):
+#   api_change · api_deprecation_planned · deprecation · audit_failed ·
+#   audit_violation · mint_token · burn_token · gpu_reserve · gpu_release
+DEBOUNCE_WINDOW_S = 30
+COALESCE_EXEMPT_KINDS = {
+    "api_change",
+    "api_deprecation_planned",
+    "deprecation",
+    "audit_failed",
+    "audit_violation",
+    "mint_token",
+    "burn_token",
+    "gpu_reserve",
+    "gpu_release",
+}
+
+# ----------------------------------------------------------------------------
+# AUTO-BROADCAST (Wave 6 agent 12/30)
+# ----------------------------------------------------------------------------
+# Tom: cleanly emit MUST auto-fire bin/notify broadcast for HIGH-severity kinds
+# so live sessions in other terminals get an immediate ping (not just a DB row).
+# Low-severity kinds (file_add · file_edit · subscribe · cleanup · etc.) are
+# polled from the cleanly DB on subscriber demand — broadcasting them would
+# saturate the notify channel.
+#
+# Override:
+#   --no-broadcast → suppress auto-broadcast on a high-severity kind
+#   --broadcast    → FORCE broadcast on a low-severity kind (e.g. a file_add
+#                    Tom wants live subscribers to know about)
+#
+# Naming convention: notify kind = "cleanly_<cleanly_kind>" so subscribers can
+# bin/notify subscribe --kind cleanly_deprecation (etc.) without colliding
+# with native artifact_ready / plan_change / etc. kinds.
+AUTO_BROADCAST_KINDS = {
+    "deprecation",
+    "api_deprecation_planned",
+    "api_change",
+    "audit_violation",
+    "audit_failed",
+    "mint_token",
+    "burn_token",
+    "gpu_reserve",
+    "gpu_release",
+}
+NOTIFY_BIN = "/data/Projects/ATLAS/bin/notify"
+
+
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _sha16(*parts: str) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+def _project_root_for(path: str) -> str:
+    """Heuristic: /data/Projects/<X>/... → /data/Projects/<X>. Else the path itself."""
+    p = Path(path).resolve()
+    parts = p.parts
+    try:
+        i = parts.index("Projects")
+        if i + 1 < len(parts):
+            return str(Path(*parts[: i + 2]))
+    except ValueError:
+        pass
+    return str(p if p.is_dir() else p.parent)
+
+
+def _folder_for(path: str) -> str:
+    p = Path(path)
+    return str(p if p.is_dir() else p.parent)
+
+
+def _debounce_bucket(path: str) -> str:
+    """The (folder, kind) bucket key used by the W5 debounce/coalesce logic.
+
+    DIFFERENT from `_folder_for`: this never returns the path itself even when
+    is_dir() — it always goes one level up. That collapses a bulk pass over
+    231 sibling subfolders into one parent-folder bucket so the sidebar feed
+    shows a single 'edited 231x in 45s' row instead of 231 separate ones.
+
+    Special-case '.' / '/' / Path.root → return as-is to avoid escaping.
+    """
+    p = Path(path)
+    if str(p) in {".", "/"}:
+        return str(p)
+    return str(p.parent)
+
+
+def _conn() -> sqlite3.Connection:
+    if not DB_PATH.parent.exists():
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH))
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §1 (cleanly).
+# ALTER TABLE migrations (W5 debounce + W6 kind-based subscriptions) are folded
+# into _atlas_db_init._MIGRATIONS["cleanly"] · run automatically by apply_schema.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _ensure_schema(c: sqlite3.Connection) -> None:
+    _apply_schema(c, sections=["cleanly"])
+
+
+# ----------------------------------------------------------------------------
+# debounce helpers
+# ----------------------------------------------------------------------------
+def _parse_ts(ts: str) -> datetime:
+    """Parse the project's ISO-8601 timestamps · tolerant of:
+      - canonical:        2026-06-24T03:09:40.123456Z
+      - second-precision: 2026-06-24T03:09:40Z
+      - explicit offset:  2026-06-24T01:58:50.591418+00:00
+    Always returns a tz-aware UTC datetime.
+    """
+    s = ts.strip()
+    # fromisoformat doesn't accept trailing 'Z' on Python ≤3.10; normalize it.
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except Exception:
+        # last-ditch: maybe second precision with no fractional component
+        dt = datetime.strptime(ts.rstrip("Z"), "%Y-%m-%dT%H:%M:%S")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _coalesce_into_recent(
+    c: sqlite3.Connection,
+    path: str,
+    kind: str,
+    new_ts: str,
+    new_summary: str | None,
+    window_s: int = DEBOUNCE_WINDOW_S,
+) -> dict[str, Any] | None:
+    """If a LIVE row exists for the same (folder(path), kind) bucket within
+    window_s before new_ts, absorb the new emit into it.
+
+    NOTE: bucket is (folder, kind) — not (raw_path, kind) — so that 20 rapid
+    edits across different files in the same folder collapse to one feed row.
+    The row keeps its original `path` (the first one seen in the window); the
+    summary digest records "coalesced Nx" so the feed stays scannable.
+
+    Returns a dict {coalesced_into, new_count, window_age_s} on hit, or None
+    on miss (caller proceeds with a normal INSERT).
+    """
+    bucket = _debounce_bucket(path)
+    bucket_prefix = bucket.rstrip("/") + "/"
+    row = c.execute(
+        """SELECT change_id, ts, coalesce_count, summary, path
+             FROM changes
+            WHERE (path = ? OR path LIKE ?)
+              AND kind = ?
+              AND superseded_by IS NULL
+            ORDER BY ts DESC
+            LIMIT 1""",
+        (bucket, bucket_prefix + "%", kind),
+    ).fetchone()
+    if not row:
+        return None
+    # Verify the candidate truly sits in the same bucket (LIKE may match
+    # /data/Projects/ATLAS-foo if bucket == /data/Projects/ATLAS).
+    if _debounce_bucket(row["path"]) != bucket and row["path"] != bucket:
+        return None
+    try:
+        age = (_parse_ts(new_ts) - _parse_ts(row["ts"])).total_seconds()
+    except Exception:
+        return None
+    if age > window_s or age < 0:
+        return None
+
+    new_count = (row["coalesce_count"] or 1) + 1
+    last_snippet = (new_summary or "").strip().replace("\n", " ")
+    if len(last_snippet) > 80:
+        last_snippet = last_snippet[:77] + "..."
+    digest = f"coalesced {new_count}x in {age:.0f}s · last: {last_snippet or '(no summary)'}"
+    c.execute(
+        "UPDATE changes SET coalesce_count = ?, summary = ?, ts = ? WHERE change_id = ?",
+        (new_count, digest, new_ts, row["change_id"]),
+    )
+    return {
+        "coalesced_into": row["change_id"],
+        "new_count": new_count,
+        "window_age_s": round(age, 2),
+    }
+
+
+_FUNC_NAME_RE = None  # lazy-compiled
+
+
+def _extract_function_names(summary: str) -> list[str]:
+    """Pull plausible function / surface names out of a free-text summary.
+
+    Matches: `name`, name(), def name, fn name, function name, class Name,
+    method name, imports name from ... — de-duped, first-seen order preserved.
+    """
+    global _FUNC_NAME_RE
+    import re
+    if _FUNC_NAME_RE is None:
+        _FUNC_NAME_RE = re.compile(
+            r"`([A-Za-z_][A-Za-z0-9_]{2,})`"                          # backticked
+            r"|([A-Za-z_][A-Za-z0-9_]{2,})\s*\("                      # name(
+            r"|(?:def|fn|function|class|method)\s+([A-Za-z_][A-Za-z0-9_]{2,})"
+            r"|imports\s+([A-Za-z_][A-Za-z0-9_]{2,})"
+        )
+    if not summary:
+        return []
+    seen: dict[str, None] = {}
+    for m in _FUNC_NAME_RE.finditer(summary):
+        for g in m.groups():
+            if g and g not in seen:
+                seen[g] = None
+    return list(seen.keys())
+
+
+def _upsert_api(
+    c: sqlite3.Connection,
+    folder: str,
+    surface: str,
+    *,
+    signature: str | None = None,
+    version: str | None = None,
+    ts: str | None = None,
+) -> tuple[str, str]:
+    """Idempotent UPSERT into apis. Returns (api_id, 'inserted'|'updated')."""
+    api_id = _sha16(folder, surface)
+    ts = ts or _iso_now()
+    existing = c.execute("SELECT api_id FROM apis WHERE api_id = ?", (api_id,)).fetchone()
+    if existing:
+        c.execute(
+            """UPDATE apis SET
+                 signature=COALESCE(?, signature),
+                 version=COALESCE(?, version),
+                 last_changed_at=?
+               WHERE api_id=?""",
+            (signature, version, ts, api_id),
+        )
+        return api_id, "updated"
+    c.execute(
+        """INSERT INTO apis
+             (api_id, folder, surface, signature, version, consumers, last_changed_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (api_id, folder, surface, signature, version, "[]", ts),
+    )
+    return api_id, "inserted"
+
+
+def _touch_folder(c: sqlite3.Connection, folder: str, project_root: str | None = None) -> None:
+    """Insert folder row if missing + refresh cleanly_claude_md state + counts."""
+    if project_root is None:
+        project_root = _project_root_for(folder)
+    cleanly_md = Path(folder) / CLEANLY_CLAUDE_FILENAME
+    present = cleanly_md.exists()
+    version = None
+    if present:
+        # Pull `Template version: v0` line if present
+        try:
+            for line in cleanly_md.read_text(errors="replace").splitlines():
+                if "Template version" in line:
+                    version = line.split("Template version:")[-1].strip().split("·")[0].strip()
+                    break
+        except Exception:
+            pass
+
+    api_count = c.execute(
+        "SELECT COUNT(*) FROM apis WHERE folder = ?", (folder,)
+    ).fetchone()[0]
+    consumer_count = c.execute(
+        "SELECT COUNT(*) FROM consumers WHERE consumed_folder = ?", (folder,)
+    ).fetchone()[0]
+
+    existing = c.execute(
+        "SELECT folder_path FROM folders WHERE folder_path = ?", (folder,)
+    ).fetchone()
+    if existing:
+        c.execute(
+            """UPDATE folders SET
+                 project_root=?,
+                 cleanly_claude_md_present=?,
+                 cleanly_claude_md_version=?,
+                 consumer_count=?,
+                 api_count=?
+               WHERE folder_path=?""",
+            (project_root, int(present), version, consumer_count, api_count, folder),
+        )
+    else:
+        c.execute(
+            """INSERT INTO folders
+                 (folder_path, project_root, owning_agent_cid,
+                  last_cleaned_ts, cleanly_claude_md_present,
+                  cleanly_claude_md_version, consumer_count, api_count)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                folder,
+                project_root,
+                None,
+                None,
+                int(present),
+                version,
+                consumer_count,
+                api_count,
+            ),
+        )
+
+
+def _print(obj: Any) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2, sort_keys=True, default=str))
+    sys.stdout.write("\n")
+
+
+# ----------------------------------------------------------------------------
+# W6 agent 10/30: emit-time notification dispatch
+# ----------------------------------------------------------------------------
+NOTIF_DB = Path("/data/Projects/ATLAS/stores/events.sqlite")
+
+
+def _dispatch_notify(c: sqlite3.Connection, path: str, kind: str,
+                     change_id: str, ts: str, summary: str | None) -> list[dict[str, Any]]:
+    """After a row is inserted into `changes`, find every consumer that wants
+    to know about it and post a notification.
+
+    Match rules (UNION):
+      * folder match  → consumed_folder == folder(path)
+      * kind   match  → consumed_kind   == kind  (across all folders)
+      * narrow match  → BOTH (kind AND folder) set on the same row
+
+    Rows are written into `stores/events.sqlite:notifications` so the existing
+    `bin/notify watch` loop picks them up — no new wire, no shell-out. If the
+    notifications DB doesn't exist (fresh checkout) we silently skip dispatch.
+    """
+    folder = _folder_for(path)
+    hits = c.execute(
+        """SELECT consumer_id, consumer_folder, consumed_folder,
+                  consumed_kind, notify_session, detection_method
+             FROM consumers
+            WHERE (consumed_folder = ? AND (consumed_kind IS NULL OR consumed_kind = ?))
+               OR (consumed_kind   = ? AND  consumed_folder IS NULL)""",
+        (folder, kind, kind),
+    ).fetchall()
+    if not hits:
+        return []
+
+    if not NOTIF_DB.exists():
+        return [dict(h) | {"notified": False, "reason": "notif_db_missing"} for h in hits]
+
+    posted: list[dict[str, Any]] = []
+    try:
+        nc = sqlite3.connect(str(NOTIF_DB), timeout=2.0)
+        # Phase D: schema canonicalized in db/schema/000_master.sql §2 (events).
+        _apply_schema(nc, sections=["events"])
+        from_session = os.environ.get("ATLAS_SESSION_CID") or os.environ.get("USER")
+        for h in hits:
+            payload = {
+                "change_id": change_id,
+                "path": path,
+                "folder": folder,
+                "kind": kind,
+                "summary": summary,
+                "consumer_id": h["consumer_id"],
+                "match": (
+                    "kind+folder" if (h["consumed_kind"] and h["consumed_folder"])
+                    else "kind" if h["consumed_kind"]
+                    else "folder"
+                ),
+            }
+            meta = {"source": "atlas_cleanly.emit", "consumer_folder": h["consumer_folder"]}
+            cur = nc.execute(
+                """INSERT INTO notifications
+                     (ts_iso, from_session, to_session, kind, payload_json, meta_json)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    ts,
+                    from_session,
+                    h["notify_session"],  # may be NULL · NULL = broadcast (watch shows it)
+                    f"cleanly.{kind}",
+                    json.dumps(payload, default=str),
+                    json.dumps(meta, default=str),
+                ),
+            )
+            posted.append({
+                "consumer_id": h["consumer_id"],
+                "consumer_folder": h["consumer_folder"],
+                "to_session": h["notify_session"],
+                "notif_id": cur.lastrowid,
+                "match": payload["match"],
+            })
+        nc.commit()
+        nc.close()
+    except Exception as e:
+        return [dict(h) | {"notified": False, "reason": f"dispatch_error: {e}"} for h in hits]
+    return posted
+
+
+# ----------------------------------------------------------------------------
+# W6 agent 12/30: AUTO-BROADCAST to all live sessions for HIGH-severity kinds
+# ----------------------------------------------------------------------------
+# Complements W6 agent 10/30 (`_dispatch_notify`):
+#   * 10/30 → fan-out to REGISTERED consumers (consumers table edges)
+#   * 12/30 → broadcast to EVERY live session (status='live' in sessions table)
+#             for the 9 high-severity kinds.
+#
+# Without 12/30 a deprecation only pings folders that ALREADY subscribed —
+# but a deprecation by definition matters to consumers who don't yet realise
+# they depend on the surface. Broadcast catches them.
+def _auto_broadcast(kind: str, path: str, change_id: str, summary: str | None,
+                    coalesced: bool, force: bool, suppress: bool) -> dict[str, Any]:
+    """Decide + invoke bin/notify broadcast.
+
+    Decision matrix:
+      suppress (--no-broadcast)              → skip · reason=suppressed
+      force (--broadcast)                    → always · regardless of kind
+      kind in AUTO_BROADCAST_KINDS           → always · reason=high_severity
+      otherwise                              → skip · reason=low_severity
+    Returns a small dict for the emit output (never raises · best-effort).
+    """
+    if suppress:
+        return {"broadcast": False, "reason": "suppressed_by_flag"}
+    if not force and kind not in AUTO_BROADCAST_KINDS:
+        return {"broadcast": False, "reason": "low_severity_kind"}
+
+    notify_kind = f"cleanly_{kind}"
+    payload = {
+        "change_id": change_id,
+        "path": path,
+        "cleanly_kind": kind,
+        "summary": summary,
+        "coalesced": coalesced,
+        "source": "atlas_cleanly.emit",
+    }
+    try:
+        # Fire-and-forget subprocess · keep emit fast.
+        # notify broadcast is idempotent · safe to call from every emit.
+        cp = subprocess.run(
+            [NOTIFY_BIN, "broadcast",
+             "--kind", notify_kind,
+             "--payload", json.dumps(payload, default=str)],
+            capture_output=True, text=True, timeout=5.0,
+        )
+        if cp.returncode != 0:
+            return {"broadcast": False,
+                    "reason": "notify_returncode",
+                    "kind": notify_kind,
+                    "stderr": (cp.stderr or "")[:200]}
+        # notify prints a JSON envelope · pull the live session count out of it.
+        try:
+            j = json.loads(cp.stdout)
+            count = int(j.get("count", 0))
+        except Exception:
+            count = -1
+        return {
+            "broadcast": True,
+            "kind": notify_kind,
+            "reason": "high_severity" if not force else "forced",
+            "live_session_count": count,
+        }
+    except Exception as e:
+        return {"broadcast": False, "reason": f"exception: {e}"}
+
+
+# ----------------------------------------------------------------------------
+# subcommands
+# ----------------------------------------------------------------------------
+def cmd_init(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+    info = {
+        "ok": True,
+        "db_path": str(DB_PATH),
+        "tables": [
+            r["name"]
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+        ],
+        "ts": _iso_now(),
+    }
+    c.close()
+    _print(info)
+    return 0
+
+
+def cmd_emit(args: argparse.Namespace) -> int:
+    if args.kind not in VALID_KINDS:
+        _print({"ok": False, "error": f"invalid kind '{args.kind}'", "valid": sorted(VALID_KINDS)})
+        return 2
+    if args.target_api_break_risk and args.target_api_break_risk not in VALID_RISK:
+        _print(
+            {
+                "ok": False,
+                "error": f"invalid risk '{args.target_api_break_risk}'",
+                "valid": sorted(VALID_RISK),
+            }
+        )
+        return 2
+
+    c = _conn()
+    _ensure_schema(c)
+
+    ts = _iso_now()
+    change_id = _sha16(args.path, args.kind, ts)
+
+    # --- W5 debounce: fold (path, kind) repeats within DEBOUNCE_WINDOW_S onto
+    # the most-recent live row. Exempt kinds (api_change, audit_violation, ...)
+    # always insert. `--no-debounce` bypasses for callers that need every emit.
+    coalesced: dict[str, Any] | None = None
+    if not args.no_debounce and args.kind not in COALESCE_EXEMPT_KINDS:
+        coalesced = _coalesce_into_recent(c, args.path, args.kind, ts, args.summary)
+        if coalesced is not None:
+            # W6 agent 10/30: coalesced emits STILL fire a dispatch · subscribers
+            # should hear about every absorbed beat even though the DB row was
+            # rolled up. (Without this, kind-subscribers miss bursty traffic.)
+            notified = _dispatch_notify(
+                c, args.path, args.kind, coalesced["coalesced_into"], ts, args.summary
+            )
+            c.commit()
+            # W6 agent 12/30: broadcast hook. Coalesced rows are by definition
+            # repeats of a previously-broadcast kind · respect --broadcast for
+            # explicit overrides, otherwise rely on the standard kind gate.
+            broadcast = _auto_broadcast(
+                args.kind, args.path, coalesced["coalesced_into"], args.summary,
+                coalesced=True,
+                force=getattr(args, "broadcast", False),
+                suppress=getattr(args, "no_broadcast", False),
+            )
+            out = {
+                "ok": True,
+                "coalesced": True,
+                "change_id": coalesced["coalesced_into"],
+                "new_coalesce_count": coalesced["new_count"],
+                "window_age_s": coalesced["window_age_s"],
+                "path": args.path,
+                "kind": args.kind,
+                "ts": ts,
+                "folder_touched": _folder_for(args.path),
+                "apis_upserted": [],
+                "notified_consumers": notified,
+                "broadcast": broadcast,
+            }
+            c.close()
+            _print(out)
+            return 0
+
+    prev = c.execute(
+        "SELECT change_id FROM changes WHERE path = ? ORDER BY ts DESC LIMIT 1",
+        (args.path,),
+    ).fetchone()
+    prev_id = prev["change_id"] if prev else None
+
+    c.execute(
+        """INSERT INTO changes
+             (change_id, path, kind, ts, source_agent, summary,
+              target_api_break_risk, emitted_by, prev_change_id,
+              superseded_by, coalesce_count)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            change_id,
+            args.path,
+            args.kind,
+            ts,
+            args.source,
+            args.summary,
+            args.target_api_break_risk,
+            args.emitted_by or os.environ.get("ATLAS_SESSION_CID") or os.environ.get("USER"),
+            prev_id,
+            None,
+            1,
+        ),
+    )
+
+    folder = _folder_for(args.path)
+
+    # ENRICHMENT HOOK · api_change rows mint apis-table entries from the summary.
+    upserted_apis: list[dict[str, str]] = []
+    if args.kind == "api_change" and args.summary:
+        for surface in _extract_function_names(args.summary):
+            api_id, action = _upsert_api(c, folder, surface, ts=ts)
+            upserted_apis.append({"api_id": api_id, "surface": surface, "action": action})
+
+    # Folder UPSERT runs LAST so api_count/consumer_count reflect the new api rows.
+    _touch_folder(c, folder)
+
+    # W6 agent 10/30: dispatch to folder- AND kind-matched consumers.
+    notified = _dispatch_notify(c, args.path, args.kind, change_id, ts, args.summary)
+    c.commit()
+
+    # W6 agent 12/30: broadcast to ALL live sessions for HIGH-severity kinds.
+    # Low-severity kinds need --broadcast to opt in · use --no-broadcast to mute.
+    broadcast = _auto_broadcast(
+        args.kind, args.path, change_id, args.summary,
+        coalesced=False,
+        force=getattr(args, "broadcast", False),
+        suppress=getattr(args, "no_broadcast", False),
+    )
+
+    out = {
+        "ok": True,
+        "change_id": change_id,
+        "prev_change_id": prev_id,
+        "path": args.path,
+        "kind": args.kind,
+        "ts": ts,
+        "folder_touched": folder,
+        "apis_upserted": upserted_apis,
+        "notified_consumers": notified,
+        "broadcast": broadcast,
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_consumers(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+    folder = _folder_for(args.path)
+    # Direct edges where this folder is the consumed_folder
+    direct = [
+        dict(r)
+        for r in c.execute(
+            "SELECT * FROM consumers WHERE consumed_folder = ? ORDER BY detected_at",
+            (folder,),
+        )
+    ]
+    # Also any API whose `consumers` JSON array references this path
+    api_hits: list[dict[str, Any]] = []
+    for r in c.execute("SELECT * FROM apis WHERE folder = ?", (folder,)):
+        try:
+            arr = json.loads(r["consumers"]) if r["consumers"] else []
+        except Exception:
+            arr = []
+        if arr:
+            api_hits.append(
+                {
+                    "api_id": r["api_id"],
+                    "surface": r["surface"],
+                    "consumers": arr,
+                }
+            )
+
+    out = {
+        "ok": True,
+        "folder": folder,
+        "direct_count": len(direct),
+        "api_count": len(api_hits),
+        "direct": direct,
+        "via_apis": api_hits,
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+    if args.path:
+        folder = _folder_for(args.path)
+        _touch_folder(c, folder)
+        c.commit()
+        row = c.execute(
+            "SELECT * FROM folders WHERE folder_path = ?", (folder,)
+        ).fetchone()
+        last_change = c.execute(
+            "SELECT ts, kind, summary FROM changes WHERE path LIKE ? AND superseded_by IS NULL ORDER BY ts DESC LIMIT 1",
+            (folder + "%",),
+        ).fetchone()
+        out = {
+            "ok": True,
+            "folder": dict(row) if row else None,
+            "last_change": dict(last_change) if last_change else None,
+        }
+    else:
+        totals = {
+            "folders": c.execute("SELECT COUNT(*) FROM folders").fetchone()[0],
+            "changes": c.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
+            "changes_live": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NULL").fetchone()[0],
+            "changes_superseded": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NOT NULL").fetchone()[0],
+            "apis": c.execute("SELECT COUNT(*) FROM apis").fetchone()[0],
+            "consumers": c.execute("SELECT COUNT(*) FROM consumers").fetchone()[0],
+            "folders_with_cleanly_md": c.execute(
+                "SELECT COUNT(*) FROM folders WHERE cleanly_claude_md_present = 1"
+            ).fetchone()[0],
+        }
+        # `recent` feeds the sidebar feed: only show LIVE rows, hide superseded.
+        recent = [
+            dict(r)
+            for r in c.execute(
+                "SELECT change_id, path, kind, ts, summary, coalesce_count "
+                "FROM changes WHERE superseded_by IS NULL ORDER BY ts DESC LIMIT 10"
+            )
+        ]
+        out = {"ok": True, "db_path": str(DB_PATH), "totals": totals, "recent": recent}
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_subscribe(args: argparse.Namespace) -> int:
+    """Register a subscription. Three modes (W6 agent 10/30):
+
+      --path P              folder subscription (legacy · matches any kind in P)
+      --kind K              kind subscription   (matches K across ALL folders)
+      --path P --kind K     narrow filter       (kind K AND inside folder P)
+
+    Each subscription captures $ATLAS_SESSION_CID into `consumers.notify_session`
+    so emit-time dispatch can address the right terminal. Without that env var
+    the row is still useful — emit posts a broadcast notification (NULL
+    to_session · `notify watch` shows it to whoever is listening).
+    """
+    if not args.path and not args.kind:
+        _print({"ok": False, "error": "subscribe requires --path OR --kind (or both)"})
+        return 2
+    if args.kind and args.kind not in VALID_KINDS:
+        _print({"ok": False, "error": f"invalid kind '{args.kind}'", "valid": sorted(VALID_KINDS)})
+        return 2
+
+    c = _conn()
+    _ensure_schema(c)
+
+    consumer_folder = args.from_folder or os.environ.get("PWD") or os.getcwd()
+    consumed_folder = _folder_for(args.path) if args.path else None
+    consumed_kind = args.kind
+    notify_session = os.environ.get("ATLAS_SESSION_CID")
+    detected_at = _iso_now()
+    # consumer_id mixes folder AND kind so kind-only · folder-only · narrow
+    # subscriptions all get distinct rows (no idempotent collision).
+    consumer_id = _sha16(
+        consumer_folder,
+        consumed_folder or "*",
+        consumed_kind or "*",
+        "subscribe",
+    )
+
+    existing = c.execute(
+        "SELECT consumer_id FROM consumers WHERE consumer_id = ?", (consumer_id,)
+    ).fetchone()
+    if existing:
+        # Refresh notify_session in case the same scope re-subscribed from a
+        # new terminal · keeps dispatch addressed to the live session.
+        c.execute(
+            "UPDATE consumers SET notify_session = COALESCE(?, notify_session) WHERE consumer_id = ?",
+            (notify_session, consumer_id),
+        )
+        out_status = "already_subscribed"
+    else:
+        c.execute(
+            """INSERT INTO consumers
+                 (consumer_id, consumer_folder, consumed_folder,
+                  consumed_api_id, consumed_kind, detected_at,
+                  detection_method, notify_session)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                consumer_id,
+                consumer_folder,
+                consumed_folder,
+                None,
+                consumed_kind,
+                detected_at,
+                "manual",
+                notify_session,
+            ),
+        )
+        out_status = "subscribed"
+
+    # Chain-emit a subscribe change so the audit trail reflects it. Parked on
+    # consumed_folder when set · else on consumer_folder so kind-only subs
+    # still appear in the chain.
+    chain_path = consumed_folder or consumer_folder
+    ts = _iso_now()
+    change_id = _sha16(chain_path, "subscribe", ts)
+    parts = []
+    if consumed_folder: parts.append(f"folder={consumed_folder}")
+    if consumed_kind:   parts.append(f"kind={consumed_kind}")
+    summary_text = f"{consumer_folder} subscribed · " + " · ".join(parts)
+
+    coalesced = None
+    if not args.no_debounce:
+        coalesced = _coalesce_into_recent(c, chain_path, "subscribe", ts, summary_text)
+
+    if coalesced is None:
+        prev = c.execute(
+            "SELECT change_id FROM changes WHERE path=? ORDER BY ts DESC LIMIT 1",
+            (chain_path,),
+        ).fetchone()
+        c.execute(
+            """INSERT INTO changes
+                 (change_id, path, kind, ts, source_agent, summary,
+                  target_api_break_risk, emitted_by, prev_change_id,
+                  superseded_by, coalesce_count)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                change_id,
+                chain_path,
+                "subscribe",
+                ts,
+                None,
+                summary_text,
+                "none",
+                os.environ.get("ATLAS_SESSION_CID") or os.environ.get("USER"),
+                prev["change_id"] if prev else None,
+                None,
+                1,
+            ),
+        )
+    else:
+        change_id = coalesced["coalesced_into"]
+
+    if consumed_folder:
+        _touch_folder(c, consumed_folder)
+    _touch_folder(c, consumer_folder)
+    c.commit()
+
+    out = {
+        "ok": True,
+        "status": out_status,
+        "mode": (
+            "kind+folder" if (consumed_folder and consumed_kind)
+            else "kind" if consumed_kind
+            else "folder"
+        ),
+        "consumer_id": consumer_id,
+        "consumer_folder": consumer_folder,
+        "consumed_folder": consumed_folder,
+        "consumed_kind": consumed_kind,
+        "notify_session": notify_session,
+        "change_id": change_id,
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_apis(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+    if args.folder:
+        rows = c.execute(
+            "SELECT * FROM apis WHERE folder = ? ORDER BY surface",
+            (_folder_for(args.folder),),
+        ).fetchall()
+    else:
+        rows = c.execute("SELECT * FROM apis ORDER BY folder, surface").fetchall()
+    out = {
+        "ok": True,
+        "count": len(rows),
+        "apis": [dict(r) for r in rows],
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_register_api(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+    folder = _folder_for(args.folder)
+    api_id = _sha16(folder, args.surface)
+    ts = _iso_now()
+
+    consumers_json = "[]"
+    if args.consumers:
+        try:
+            arr = json.loads(args.consumers)
+            if not isinstance(arr, list):
+                raise ValueError("not a list")
+            consumers_json = json.dumps(arr)
+        except Exception as e:
+            _print({"ok": False, "error": f"--consumers must be JSON list: {e}"})
+            return 2
+
+    existing = c.execute("SELECT api_id FROM apis WHERE api_id = ?", (api_id,)).fetchone()
+    if existing:
+        c.execute(
+            """UPDATE apis SET
+                 signature=COALESCE(?, signature),
+                 version=COALESCE(?, version),
+                 consumers=?,
+                 last_changed_at=?
+               WHERE api_id=?""",
+            (args.signature, args.version, consumers_json, ts, api_id),
+        )
+        action = "updated"
+    else:
+        c.execute(
+            """INSERT INTO apis
+                 (api_id, folder, surface, signature, version, consumers, last_changed_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (api_id, folder, args.surface, args.signature, args.version, consumers_json, ts),
+        )
+        action = "inserted"
+
+    # Materialize each consumer path as a consumers-table row too
+    try:
+        for cpath in json.loads(consumers_json):
+            cfolder = _folder_for(str(cpath))
+            cid = _sha16(cfolder, folder, api_id)
+            row = c.execute(
+                "SELECT consumer_id FROM consumers WHERE consumer_id=?", (cid,)
+            ).fetchone()
+            if not row:
+                c.execute(
+                    """INSERT INTO consumers
+                         (consumer_id, consumer_folder, consumed_folder,
+                          consumed_api_id, detected_at, detection_method)
+                       VALUES (?,?,?,?,?,?)""",
+                    (cid, cfolder, folder, api_id, ts, "manual"),
+                )
+                _touch_folder(c, cfolder)
+    except Exception:
+        pass
+
+    _touch_folder(c, folder)
+    c.commit()
+
+    out = {"ok": True, "action": action, "api_id": api_id, "folder": folder}
+    c.close()
+    _print(out)
+    return 0
+
+
+def cmd_tree_graph(args: argparse.Namespace) -> int:
+    """Emit a JSON tree of folders + their APIs + consumer edges for the GUI."""
+    c = _conn()
+    _ensure_schema(c)
+
+    if args.root:
+        root = _folder_for(args.root)
+        folders = c.execute(
+            "SELECT * FROM folders WHERE folder_path LIKE ? ORDER BY folder_path",
+            (root + "%",),
+        ).fetchall()
+    else:
+        root = None
+        folders = c.execute(
+            "SELECT * FROM folders ORDER BY folder_path"
+        ).fetchall()
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    for f in folders:
+        folder_path = f["folder_path"]
+        apis = [
+            dict(r)
+            for r in c.execute(
+                "SELECT api_id, surface, signature, version FROM apis WHERE folder = ?",
+                (folder_path,),
+            )
+        ]
+        change_count = c.execute(
+            "SELECT COUNT(*) FROM changes WHERE path LIKE ? AND superseded_by IS NULL",
+            (folder_path + "%",),
+        ).fetchone()[0]
+        nodes.append(
+            {
+                "id": folder_path,
+                "type": "folder",
+                "project_root": f["project_root"],
+                "cleanly_claude_md_present": bool(f["cleanly_claude_md_present"]),
+                "api_count": f["api_count"],
+                "consumer_count": f["consumer_count"],
+                "change_count": change_count,
+                "apis": apis,
+            }
+        )
+
+    cons_rows = c.execute(
+        "SELECT consumer_folder, consumed_folder, consumed_api_id, detection_method FROM consumers"
+    ).fetchall()
+    for r in cons_rows:
+        if root and not (
+            r["consumer_folder"].startswith(root) or r["consumed_folder"].startswith(root)
+        ):
+            continue
+        edges.append(
+            {
+                "from": r["consumer_folder"],
+                "to": r["consumed_folder"],
+                "api_id": r["consumed_api_id"],
+                "detection_method": r["detection_method"],
+            }
+        )
+
+    out = {
+        "ok": True,
+        "root": root,
+        "ts": _iso_now(),
+        "nodes": nodes,
+        "edges": edges,
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+def _parse_since(s: str | None) -> str | None:
+    """Accept ISO-8601 OR shortcuts (1hr · 1day · 7day · 30day · Ndays · Nh) → ISO string."""
+    if not s:
+        return None
+    s = s.strip()
+    # already looks like ISO?  (contains 'T' or '-' near front and any digit-letter mix)
+    if "T" in s and (s.endswith("Z") or "+" in s[-6:] or "-" in s[10:]):
+        return s
+    # shortcut form like "1day" "7day" "30day" "1hr" "24h" "60m"
+    import re as _re
+    m = _re.fullmatch(r"(\d+)\s*(s|sec|second|secs|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)", s.lower())
+    if not m:
+        return s  # let caller deal with it; sqlite TEXT compare still works lex on ISO
+    n = int(m.group(1)); unit = m.group(2)
+    from datetime import timedelta
+    if unit.startswith("s"):
+        delta = timedelta(seconds=n)
+    elif unit.startswith("m") and unit != "month":
+        delta = timedelta(minutes=n)
+    elif unit.startswith("h"):
+        delta = timedelta(hours=n)
+    else:
+        delta = timedelta(days=n)
+    return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _recipes_cache_get(recipe_cid: str, ttl_sec: int) -> dict[str, Any] | None:
+    """Return cached output dict if recipe_cid is fresh (≤ ttl_sec) else None."""
+    events_db = Path("/data/Projects/ATLAS/stores/events.sqlite")
+    if not events_db.exists():
+        return None
+    try:
+        c = sqlite3.connect(str(events_db), timeout=2.0)
+        c.row_factory = sqlite3.Row
+        row = c.execute(
+            "SELECT output_cid, computed_at, params_json FROM recipes WHERE recipe_cid=?",
+            (recipe_cid,),
+        ).fetchone()
+        c.close()
+        if not row:
+            return None
+        # output_cid carries the JSON payload for these lightweight rollups
+        # (under 16k bytes typical), tagged by computed_at freshness check.
+        from datetime import datetime as _dt
+        try:
+            then = _dt.strptime(row["computed_at"].replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z")
+        except Exception:
+            try:
+                then = _dt.strptime(row["computed_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+        age = (datetime.now(timezone.utc) - then).total_seconds()
+        if age > ttl_sec:
+            return None
+        try:
+            payload = json.loads(row["output_cid"])
+            if isinstance(payload, dict):
+                payload["_cache_hit"] = True
+                payload["_cache_age_s"] = round(age, 2)
+                return payload
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _recipes_cache_put(recipe_cid: str, workflow_kind: str, inputs: list[str],
+                       params: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Persist payload (as JSON string in output_cid slot — small rollup payloads
+    fit comfortably; this keeps the recipes table single-purpose without a new
+    column).  REPLACE so we always refresh computed_at on re-run."""
+    events_db = Path("/data/Projects/ATLAS/stores/events.sqlite")
+    if not events_db.parent.exists():
+        return
+    try:
+        c = sqlite3.connect(str(events_db), timeout=2.0)
+        # Phase D: schema canonicalized in db/schema/000_master.sql §2 (events).
+        _apply_schema(c, sections=["events"])
+        c.execute(
+            """INSERT OR REPLACE INTO recipes
+                 (recipe_cid, workflow_kind, inputs_json, params_json,
+                  output_cid, computed_at, dt_ms, bin)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                recipe_cid,
+                workflow_kind,
+                json.dumps(inputs, sort_keys=True),
+                json.dumps(params, sort_keys=True),
+                json.dumps(payload, sort_keys=True, default=str),
+                _iso_now(),
+                None,
+                "atlas_cleanly",
+            ),
+        )
+        c.commit()
+        c.close()
+    except Exception:
+        pass
+
+
+def cmd_rollup(args: argparse.Namespace) -> int:
+    """Aggregate stats from `changes`. Modes: kind · folder · hour · day.
+
+    Optional `--since <iso|Nday|Nhr>` filter · 60s recipe-cache via events.sqlite.
+    Cache can be bypassed with `--no-cache`.
+    """
+    by = (args.by or "kind").lower()
+    if by not in {"kind", "folder", "hour", "day"}:
+        _print({"ok": False, "error": f"--by must be one of kind|folder|hour|day, got {args.by!r}"})
+        return 2
+
+    since_iso = _parse_since(args.since) if args.since else None
+    limit = int(args.limit or 0)
+
+    cache_inputs = [by, since_iso or "", str(limit)]
+    recipe_cid = _sha16("rollup", *cache_inputs)
+    if not args.no_cache:
+        hit = _recipes_cache_get(recipe_cid, ttl_sec=60)
+        if hit is not None:
+            _print(hit)
+            return 0
+
+    c = _conn()
+    _ensure_schema(c)
+
+    # Rollups hide superseded rows by default · pass --include-superseded to see all.
+    where_parts: list[str] = []
+    params: list[Any] = []
+    if since_iso:
+        where_parts.append("ts >= ?")
+        params.append(since_iso)
+    if not getattr(args, "include_superseded", False):
+        where_parts.append("superseded_by IS NULL")
+    where = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
+    if by == "kind":
+        rows = c.execute(
+            f"SELECT kind, COUNT(*) AS n FROM changes{where} GROUP BY kind ORDER BY n DESC",
+            params,
+        ).fetchall()
+        buckets = {r["kind"]: r["n"] for r in rows}
+    elif by == "folder":
+        # Bucket by the change row's resolved folder (dirname of `path`).
+        # Done in SQL via substr trick to avoid pulling all rows into Python:
+        rows = c.execute(
+            f"""SELECT COALESCE(NULLIF(rtrim(substr(path,1,length(path)-length(replace(path,'/','')) - length(substr(path, length(path)-length(replace(path,'/',''))+1))),'/'), ''), path) AS folder, COUNT(*) AS n
+                  FROM changes{where}
+                 GROUP BY folder
+                 ORDER BY n DESC""",
+            params,
+        ).fetchall()
+        # Fallback: do dirname in Python — more reliable than the SQL gymnastics above.
+        rows = c.execute(
+            f"SELECT path, COUNT(*) AS n FROM changes{where} GROUP BY path ORDER BY n DESC",
+            params,
+        ).fetchall()
+        folder_counts: dict[str, int] = {}
+        for r in rows:
+            folder_counts[_folder_for(r["path"])] = folder_counts.get(_folder_for(r["path"]), 0) + r["n"]
+        ordered = sorted(folder_counts.items(), key=lambda kv: kv[1], reverse=True)
+        if limit:
+            ordered = ordered[:limit]
+        buckets = dict(ordered)
+    elif by == "hour":
+        # ISO ts is sortable + sliceable: 2026-06-23T14:xx → first 13 chars + ":00:00Z"
+        rows = c.execute(
+            f"""SELECT substr(ts,1,13) || ':00:00Z' AS bucket, COUNT(*) AS n
+                  FROM changes{where}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC""",
+            params,
+        ).fetchall()
+        buckets = {r["bucket"]: r["n"] for r in rows}
+    else:  # day
+        rows = c.execute(
+            f"""SELECT substr(ts,1,10) AS bucket, COUNT(*) AS n
+                  FROM changes{where}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC""",
+            params,
+        ).fetchall()
+        buckets = {r["bucket"]: r["n"] for r in rows}
+
+    total = sum(buckets.values())
+    # For kind/folder modes: rank by count desc.  For hour/day: keep chronological.
+    if by in {"kind", "folder"}:
+        top = [{"key": k, "count": v}
+               for k, v in sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0]))]
+    else:
+        top = [{"key": k, "count": v} for k, v in buckets.items()]
+    out = {
+        "ok": True,
+        "by": by,
+        "since": since_iso,
+        "limit": limit or None,
+        "total": total,
+        "buckets": buckets,
+        "top": top,
+        "n_buckets": len(buckets),
+        "ts": _iso_now(),
+        "recipe_cid": recipe_cid,
+        "_cache_hit": False,
+    }
+    c.close()
+
+    if not args.no_cache:
+        _recipes_cache_put(
+            recipe_cid,
+            "cleanly_rollup",
+            cache_inputs,
+            {"by": by, "since": since_iso, "limit": limit},
+            out,
+        )
+
+    _print(out)
+    return 0
+
+
+def cmd_enrich(args: argparse.Namespace) -> int:
+    """Full reconciliation pass.
+
+    Walks every distinct folder implied by `changes.path` AND every folder
+    already in the `folders` table, then:
+      - re-runs `_touch_folder` (refreshes cleanly_claude_md_present + version
+        + consumer_count + api_count)
+      - back-fills missing apis rows by scanning historical api_change summaries
+      - refreshes api last_changed_at against the newest matching change row
+
+    Idempotent. Safe to run repeatedly. Optional `--root <path>` scopes the
+    pass to folders beneath one tree.
+    """
+    c = _conn()
+    _ensure_schema(c)
+    t0 = _iso_now()
+
+    # ----- 1. collect candidate folders -----
+    folders: set[str] = set()
+    if args.root:
+        root = _folder_for(args.root)
+        for r in c.execute(
+            "SELECT DISTINCT path FROM changes WHERE path LIKE ?", (root + "%",)
+        ):
+            folders.add(_folder_for(r["path"]))
+        for r in c.execute(
+            "SELECT folder_path FROM folders WHERE folder_path LIKE ?", (root + "%",)
+        ):
+            folders.add(r["folder_path"])
+    else:
+        for r in c.execute("SELECT DISTINCT path FROM changes"):
+            folders.add(_folder_for(r["path"]))
+        for r in c.execute("SELECT folder_path FROM folders"):
+            folders.add(r["folder_path"])
+
+    # ----- 2. back-fill apis from historical api_change rows -----
+    apis_inserted = 0
+    apis_updated = 0
+    apis_scanned = 0
+    if args.root:
+        api_change_rows = c.execute(
+            "SELECT path, ts, summary FROM changes WHERE kind='api_change' AND path LIKE ? AND summary IS NOT NULL",
+            (args.root + "%",),
+        ).fetchall()
+    else:
+        api_change_rows = c.execute(
+            "SELECT path, ts, summary FROM changes WHERE kind='api_change' AND summary IS NOT NULL"
+        ).fetchall()
+
+    for r in api_change_rows:
+        folder = _folder_for(r["path"])
+        for surface in _extract_function_names(r["summary"]):
+            apis_scanned += 1
+            _api_id, action = _upsert_api(c, folder, surface, ts=r["ts"])
+            if action == "inserted":
+                apis_inserted += 1
+            else:
+                apis_updated += 1
+
+    # ----- 3. refresh apis.last_changed_at against newest change rows -----
+    apis_ts_refreshed = 0
+    for r in c.execute("SELECT api_id, folder, last_changed_at FROM apis"):
+        if args.root and not r["folder"].startswith(args.root):
+            continue
+        newest = c.execute(
+            "SELECT ts FROM changes WHERE path LIKE ? ORDER BY ts DESC LIMIT 1",
+            (r["folder"] + "%",),
+        ).fetchone()
+        if newest and (not r["last_changed_at"] or newest["ts"] > r["last_changed_at"]):
+            c.execute(
+                "UPDATE apis SET last_changed_at=? WHERE api_id=?",
+                (newest["ts"], r["api_id"]),
+            )
+            apis_ts_refreshed += 1
+
+    # ----- 4. refresh every folder row (cleanly_claude_md + counts) -----
+    folders_refreshed = 0
+    cleanly_md_present_before = c.execute(
+        "SELECT COUNT(*) FROM folders WHERE cleanly_claude_md_present = 1"
+    ).fetchone()[0]
+    for folder in sorted(folders):
+        _touch_folder(c, folder)
+        folders_refreshed += 1
+    cleanly_md_present_after = c.execute(
+        "SELECT COUNT(*) FROM folders WHERE cleanly_claude_md_present = 1"
+    ).fetchone()[0]
+
+    c.commit()
+
+    totals = {
+        "folders": c.execute("SELECT COUNT(*) FROM folders").fetchone()[0],
+        "apis": c.execute("SELECT COUNT(*) FROM apis").fetchone()[0],
+        "consumers": c.execute("SELECT COUNT(*) FROM consumers").fetchone()[0],
+        "changes": c.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
+    }
+    c.close()
+
+    out = {
+        "ok": True,
+        "root": args.root,
+        "started_at": t0,
+        "finished_at": _iso_now(),
+        "folders_refreshed": folders_refreshed,
+        "apis_scanned": apis_scanned,
+        "apis_inserted": apis_inserted,
+        "apis_updated": apis_updated,
+        "apis_ts_refreshed": apis_ts_refreshed,
+        "cleanly_md_present_before": cleanly_md_present_before,
+        "cleanly_md_present_after": cleanly_md_present_after,
+        "cleanly_md_delta": cleanly_md_present_after - cleanly_md_present_before,
+        "totals_after": totals,
+    }
+    _print(out)
+    return 0
+
+
+def cmd_backfill_coalesce(args: argparse.Namespace) -> int:
+    """Walk historical `changes` rows · coalesce same (path, kind) runs within
+    DEBOUNCE_WINDOW_S onto the LAST row of each run · tag earlier rows with
+    `superseded_by = <kept change_id>`.
+
+    Append-only doctrine preserved:
+      - we NEVER DELETE — only tag with superseded_by
+      - api_change & all COALESCE_EXEMPT_KINDS are left untouched
+      - operates in chronological order, processing rows oldest-first
+
+    Flags:
+      --window-s N         override the default 30s window
+      --dry-run            print the plan, do not write
+      --root PATH          scope to changes whose path starts with PATH
+    """
+    window_s = args.window_s or DEBOUNCE_WINDOW_S
+    c = _conn()
+    _ensure_schema(c)
+
+    where = "WHERE superseded_by IS NULL"
+    params: list[Any] = []
+    if args.root:
+        where += " AND path LIKE ?"
+        params.append(args.root + "%")
+    exempt_clause = ",".join(["?"] * len(COALESCE_EXEMPT_KINDS))
+    where += f" AND kind NOT IN ({exempt_clause})"
+    params.extend(sorted(COALESCE_EXEMPT_KINDS))
+
+    rows = c.execute(
+        f"SELECT change_id, path, kind, ts, summary, coalesce_count "
+        f"FROM changes {where} ORDER BY ts ASC",
+        params,
+    ).fetchall()
+
+    # Bucket by (folder(path), kind). Process chronologically — when we see a
+    # bucket's first row, open a "live" entry; subsequent rows in the same
+    # bucket within window_s of the bucket's most-recent row get appended to
+    # the same run. A row that arrives > window_s after the run's tail starts
+    # a fresh run for that bucket. (Matches the live emit's rolling window.)
+    runs: list[list[dict[str, Any]]] = []
+    open_run_by_bucket: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        rec = dict(r)
+        rec["_ts_dt"] = _parse_ts(rec["ts"])
+        bucket = (_debounce_bucket(rec["path"]), rec["kind"])
+        existing = open_run_by_bucket.get(bucket)
+        if existing is not None:
+            age = (rec["_ts_dt"] - existing[-1]["_ts_dt"]).total_seconds()
+            if age <= window_s:
+                existing.append(rec)
+                continue
+            # window closed · flush the prior run if multi-row
+            if len(existing) > 1:
+                runs.append(existing)
+        open_run_by_bucket[bucket] = [rec]
+    # flush remaining open runs
+    for run in open_run_by_bucket.values():
+        if len(run) > 1:
+            runs.append(run)
+
+    plan = []
+    superseded_total = 0
+    for run in runs:
+        keep = run[-1]
+        absorb_ids = [r["change_id"] for r in run[:-1]]
+        plan.append({
+            "path": keep["path"],
+            "kind": keep["kind"],
+            "kept_change_id": keep["change_id"],
+            "absorbs": len(absorb_ids),
+            "span_s": round((run[-1]["_ts_dt"] - run[0]["_ts_dt"]).total_seconds(), 2),
+        })
+        superseded_total += len(absorb_ids)
+
+    if args.dry_run:
+        out = {
+            "ok": True,
+            "dry_run": True,
+            "window_s": window_s,
+            "root": args.root,
+            "scanned_rows": len(rows),
+            "runs_found": len(runs),
+            "would_supersede": superseded_total,
+            "preview": plan[:10],
+        }
+        c.close()
+        _print(out)
+        return 0
+
+    # Apply: for each run, tag every row except the last with superseded_by =
+    # last.change_id, and inflate last's coalesce_count + rewrite its summary.
+    applied = 0
+    for run in runs:
+        keep = run[-1]
+        absorb_ids = [r["change_id"] for r in run[:-1]]
+        new_count = sum(r["coalesce_count"] or 1 for r in run)
+        span_s = (run[-1]["_ts_dt"] - run[0]["_ts_dt"]).total_seconds()
+        last_snippet = (keep["summary"] or "").strip().replace("\n", " ")
+        if len(last_snippet) > 80:
+            last_snippet = last_snippet[:77] + "..."
+        digest = f"coalesced {new_count}x in {span_s:.0f}s · last: {last_snippet or '(no summary)'}"
+        c.execute(
+            "UPDATE changes SET coalesce_count = ?, summary = ? WHERE change_id = ?",
+            (new_count, digest, keep["change_id"]),
+        )
+        c.executemany(
+            "UPDATE changes SET superseded_by = ? WHERE change_id = ?",
+            [(keep["change_id"], aid) for aid in absorb_ids],
+        )
+        applied += len(absorb_ids)
+    c.commit()
+
+    totals_after = {
+        "changes": c.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
+        "changes_live": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NULL").fetchone()[0],
+        "changes_superseded": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NOT NULL").fetchone()[0],
+    }
+    c.close()
+
+    out = {
+        "ok": True,
+        "window_s": window_s,
+        "root": args.root,
+        "scanned_rows": len(rows),
+        "runs_collapsed": len(runs),
+        "rows_superseded": applied,
+        "totals_after": totals_after,
+        "exempt_kinds_skipped": sorted(COALESCE_EXEMPT_KINDS),
+    }
+    _print(out)
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    c = _conn()
+    _ensure_schema(c)
+
+    totals = {
+        "folders": c.execute("SELECT COUNT(*) FROM folders").fetchone()[0],
+        "changes": c.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
+        "changes_live": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NULL").fetchone()[0],
+        "changes_superseded": c.execute("SELECT COUNT(*) FROM changes WHERE superseded_by IS NOT NULL").fetchone()[0],
+        "apis": c.execute("SELECT COUNT(*) FROM apis").fetchone()[0],
+        "consumers": c.execute("SELECT COUNT(*) FROM consumers").fetchone()[0],
+        "folders_with_cleanly_md": c.execute(
+            "SELECT COUNT(*) FROM folders WHERE cleanly_claude_md_present = 1"
+        ).fetchone()[0],
+    }
+
+    # Top 10 most-changed folders (LIVE rows only; superseded rows excluded).
+    folders = c.execute("SELECT folder_path FROM folders").fetchall()
+    churn: list[dict[str, Any]] = []
+    for r in folders:
+        n = c.execute(
+            "SELECT COUNT(*) FROM changes WHERE path LIKE ? AND superseded_by IS NULL",
+            (r["folder_path"] + "%",),
+        ).fetchone()[0]
+        if n:
+            churn.append({"folder": r["folder_path"], "change_count": n})
+    churn.sort(key=lambda x: x["change_count"], reverse=True)
+
+    # Top 10 APIs by consumer count (real rows in consumers table)
+    api_rows = c.execute(
+        """SELECT a.api_id, a.folder, a.surface,
+                  (SELECT COUNT(*) FROM consumers c WHERE c.consumed_api_id = a.api_id) AS n
+             FROM apis a
+            ORDER BY n DESC
+            LIMIT 10"""
+    ).fetchall()
+    top_apis = [dict(r) for r in api_rows]
+
+    kind_breakdown = [
+        {"kind": r["kind"], "count": r["n"]}
+        for r in c.execute(
+            "SELECT kind, COUNT(*) AS n FROM changes WHERE superseded_by IS NULL GROUP BY kind ORDER BY n DESC"
+        )
+    ]
+    kind_breakdown_all = [
+        {"kind": r["kind"], "count": r["n"]}
+        for r in c.execute(
+            "SELECT kind, COUNT(*) AS n FROM changes GROUP BY kind ORDER BY n DESC"
+        )
+    ]
+
+    risk_breakdown = [
+        {"risk": r["target_api_break_risk"], "count": r["n"]}
+        for r in c.execute(
+            """SELECT COALESCE(target_api_break_risk,'unset') AS target_api_break_risk,
+                      COUNT(*) AS n
+                 FROM changes
+                GROUP BY target_api_break_risk
+                ORDER BY n DESC"""
+        )
+    ]
+
+    out = {
+        "ok": True,
+        "db_path": str(DB_PATH),
+        "ts": _iso_now(),
+        "totals": totals,
+        "top_changed_folders": churn[:10],
+        "top_apis_by_consumers": top_apis,
+        "change_kind_breakdown": kind_breakdown,
+        "change_kind_breakdown_including_superseded": kind_breakdown_all,
+        "risk_breakdown": risk_breakdown,
+    }
+    c.close()
+    _print(out)
+    return 0
+
+
+# ----------------------------------------------------------------------------
+# argparse wiring
+# ----------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="atlas_cleanly",
+        description="Source-of-truth DB CLI for the ATLAS cleanly contract.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="create DB + tables")
+
+    pe = sub.add_parser("emit", help="append a change row")
+    pe.add_argument("--path", required=True)
+    pe.add_argument("--kind", required=True, help=f"one of {sorted(VALID_KINDS)}")
+    pe.add_argument("--summary", default=None)
+    pe.add_argument("--source", default=None, help="source_agent cid")
+    pe.add_argument("--target_api_break_risk", default=None, help="none|low|medium|high")
+    pe.add_argument("--emitted_by", default=None)
+    pe.add_argument(
+        "--no-debounce",
+        dest="no_debounce",
+        action="store_true",
+        help="bypass the 30s (folder,kind) coalescing window · forces an INSERT",
+    )
+    # W6 agent 12/30 · auto-broadcast control
+    pe.add_argument(
+        "--no-broadcast",
+        dest="no_broadcast",
+        action="store_true",
+        help=("suppress the auto-fire bin/notify broadcast for HIGH-severity kinds "
+              "(deprecation · api_change · audit_violation · mint/burn_token · "
+              "gpu_reserve/release · etc.) · DB row still appends"),
+    )
+    pe.add_argument(
+        "--broadcast",
+        dest="broadcast",
+        action="store_true",
+        help=("FORCE bin/notify broadcast even for LOW-severity kinds "
+              "(file_add · file_edit · subscribe · cleanup) · use when subscribers "
+              "should know about a routine event"),
+    )
+
+    pc = sub.add_parser("consumers", help="list everything that depends on P")
+    pc.add_argument("--path", required=True)
+
+    ps = sub.add_parser("status", help="folder + cleanly_claude_md state + counts")
+    ps.add_argument("--path", default=None)
+
+    psub = sub.add_parser(
+        "subscribe",
+        help="register a folder · kind · or folder+kind subscription",
+        description=(
+            "W6 agent 10/30 (2026-06-23): --kind subscribes across ALL folders "
+            "for a given typed event-class (audit_violation · gpu_reserve · "
+            "mint_token · ...). --path subscribes to a folder (legacy). "
+            "Pass both for a narrow (kind AND folder) filter. "
+            "At least one of --path / --kind is required."
+        ),
+    )
+    psub.add_argument("--path", default=None, help="folder to watch (legacy)")
+    psub.add_argument(
+        "--kind",
+        default=None,
+        help=f"kind to watch across all folders · one of {sorted(VALID_KINDS)}",
+    )
+    psub.add_argument("--from_folder", default=None)
+    psub.add_argument(
+        "--no-debounce",
+        dest="no_debounce",
+        action="store_true",
+        help="bypass the 30s (folder,kind) coalescing window for the chain emit",
+    )
+
+    pa = sub.add_parser("apis", help="list known API surfaces")
+    pa.add_argument("--folder", default=None)
+
+    pr = sub.add_parser("register-api", help="add an API to the surface index")
+    pr.add_argument("--folder", required=True)
+    pr.add_argument("--surface", required=True)
+    pr.add_argument("--signature", default=None)
+    pr.add_argument("--version", default=None)
+    pr.add_argument("--consumers", default="[]", help='JSON array, e.g. \'["path/a","path/b"]\'')
+
+    pt = sub.add_parser("tree-graph", help="emit JSON tree of folder + api + consumer edges")
+    pt.add_argument("--root", default=None)
+
+    sub.add_parser("audit", help="full DB stats + top churn + top APIs")
+
+    pbf = sub.add_parser(
+        "backfill-coalesce",
+        help="W5 one-shot: tag historical duplicate (path,kind) runs with superseded_by",
+    )
+    pbf.add_argument("--window-s", dest="window_s", type=int, default=DEBOUNCE_WINDOW_S,
+                     help=f"coalesce window (default {DEBOUNCE_WINDOW_S}s)")
+    pbf.add_argument("--root", default=None, help="scope to changes whose path starts with ROOT")
+    pbf.add_argument("--dry-run", dest="dry_run", action="store_true",
+                     help="show what WOULD happen · no writes")
+
+    pen = sub.add_parser(
+        "enrich",
+        help="full reconciliation pass · refresh folders + back-fill apis from change history",
+    )
+    pen.add_argument("--root", default=None, help="scope to folders under one path (optional)")
+
+    pro = sub.add_parser("rollup", help="aggregated stats from changes (by kind|folder|hour|day)")
+    pro.add_argument("--by", default="kind", help="kind|folder|hour|day")
+    pro.add_argument("--since", default=None,
+                     help="ISO-8601 OR shortcut (1hr · 24h · 1day · 7day · 30day)")
+    pro.add_argument("--limit", type=int, default=0,
+                     help="cap output buckets (0 = no cap; ignored for hour/day)")
+    pro.add_argument("--no-cache", dest="no_cache", action="store_true",
+                     help="bypass the 60s recipes-cache read+write")
+    pro.add_argument("--include-superseded", dest="include_superseded", action="store_true",
+                     help="include W5-debounced rows (default hides them)")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    dispatch = {
+        "init": cmd_init,
+        "emit": cmd_emit,
+        "consumers": cmd_consumers,
+        "status": cmd_status,
+        "subscribe": cmd_subscribe,
+        "apis": cmd_apis,
+        "register-api": cmd_register_api,
+        "tree-graph": cmd_tree_graph,
+        "audit": cmd_audit,
+        "rollup": cmd_rollup,
+        "enrich": cmd_enrich,
+        "backfill-coalesce": cmd_backfill_coalesce,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

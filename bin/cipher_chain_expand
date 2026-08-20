@@ -1,0 +1,299 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_chain_expand · spec docs/CIPHER_CHAIN_EXPANSION.md §2.1
+Fan a plaintext seed through WordNet (synonym/antonym/hypernym/hyponym) +
+case/punct variants, then re-encrypt each variant through every cipher in
+CIPHER_REGISTRY. One real solve → ~1,100 synthetic training rows.
+
+Subcommands:
+  pair    --plaintext <text> --cipher <id>     fan-out a known pair
+  chain   --chain-id <cid>                      walk chains/<cid>.jsonl
+  batch   --matrix <jsonl> [--limit N]          batch over keyboard_matrix
+  status                                         counts + last-built
+"""
+import argparse, base64, hashlib, importlib.util, json, os, random, re, sys, time
+from pathlib import Path
+from collections import Counter
+
+# NixOS bootstrap (matches atlas-server.service)
+_NIX_GCC = "/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib"
+if _NIX_GCC not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = _NIX_GCC + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+ATLAS = Path("/data/Projects/ATLAS")
+CORPUS_PATH = ATLAS / "dataset" / "cipher_ai" / "expansion_corpus.jsonl"
+CHAINS_DIR  = ATLAS / "chains"
+
+# ── re-use CIPHER_REGISTRY from cipher_keyboard_matrix (no duplication) ─────
+import importlib.machinery
+_loader = importlib.machinery.SourceFileLoader("_ckm", str(ATLAS / "bin" / "cipher_keyboard_matrix"))
+_spec   = importlib.util.spec_from_loader("_ckm", _loader)
+_ckm    = importlib.util.module_from_spec(_spec); _loader.exec_module(_ckm)
+CIPHER_REGISTRY = _ckm.CIPHER_REGISTRY
+featurize = _ckm.featurize
+
+# ── NLTK setup (download corpora on demand, silent) ─────────────────────────
+import nltk
+for pkg in ("wordnet", "omw-1.4", "words", "punkt_tab"):
+    try: nltk.data.find(f"corpora/{pkg}" if pkg != "punkt_tab" else f"tokenizers/{pkg}")
+    except LookupError:
+        nltk.download(pkg, quiet=True)
+from nltk.corpus import wordnet as wn
+from nltk.corpus import words as nltk_words
+WORDS_SET = set(w.lower() for w in nltk_words.words())   # ~236K lowercase
+
+# ── fan-out primitives ──────────────────────────────────────────────────────
+WORD_RE = re.compile(r"[A-Za-z']+")
+
+def tokenize(s: str) -> list[tuple[int,int,str]]:
+    """Return (start, end, word) tuples preserving positions."""
+    return [(m.start(), m.end(), m.group()) for m in WORD_RE.finditer(s)]
+
+def english_sensibility(s: str) -> float:
+    toks = [t.lower() for _,_,t in tokenize(s)]
+    if not toks: return 0.0
+    return sum(1 for t in toks if t in WORDS_SET) / len(toks)
+
+def wordnet_variants(word: str, kinds: set[str], cap: int = 8) -> dict[str, list[tuple[str,str]]]:
+    """Returns {kind: [(variant, wordnet_lemma_id), ...]}."""
+    out = {k: [] for k in kinds}
+    seen = {word.lower()}
+    for syn in wn.synsets(word):
+        if "synonym" in kinds:
+            for lem in syn.lemmas():
+                v = lem.name().replace("_", " ")
+                if v.lower() != word.lower() and v.lower() not in seen and " " not in v:
+                    out["synonym"].append((v, f"{syn.name()}/{lem.name()}"))
+                    seen.add(v.lower())
+        if "antonym" in kinds:
+            for lem in syn.lemmas():
+                for ant in lem.antonyms():
+                    v = ant.name().replace("_", " ")
+                    if v.lower() not in seen and " " not in v:
+                        out["antonym"].append((v, f"{ant.synset().name()}/{ant.name()}"))
+                        seen.add(v.lower())
+        if "hypernym" in kinds:
+            for hyp in syn.hypernyms():
+                for lem in hyp.lemmas():
+                    v = lem.name().replace("_", " ")
+                    if v.lower() not in seen and " " not in v:
+                        out["hypernym"].append((v, f"{hyp.name()}/{lem.name()}"))
+                        seen.add(v.lower())
+        if "hyponym" in kinds:
+            for hyp in syn.hyponyms()[:3]:
+                for lem in hyp.lemmas()[:2]:
+                    v = lem.name().replace("_", " ")
+                    if v.lower() not in seen and " " not in v:
+                        out["hyponym"].append((v, f"{hyp.name()}/{lem.name()}"))
+                        seen.add(v.lower())
+    for k in kinds:
+        out[k] = out[k][:cap]
+    return out
+
+def case_variants(text: str) -> list[tuple[str,str]]:
+    return [(text.upper(), "case_upper"), (text.lower(), "case_lower"), (text.title(), "case_title")]
+
+def punct_variants(text: str) -> list[tuple[str,str]]:
+    no_punct = re.sub(r"[^\w\s]", "", text)
+    dense    = re.sub(r"\s+", "", text)
+    sparse   = re.sub(r"\s+", "   ", text)
+    return [(no_punct, "punct_strip"), (dense, "punct_dense"), (sparse, "punct_sparse")]
+
+def expand_seed(seed: str, kinds: set[str], cap_variants: int = 50,
+                sensibility_floor: float = 0.5) -> list[dict]:
+    """Return list of {variant, kind, expanded_word, wordnet_lemma, similarity_to_seed}."""
+    variants = []
+    toks = tokenize(seed)
+    # Word-substitution variants
+    wn_kinds = kinds & {"synonym", "antonym", "hypernym", "hyponym"}
+    if wn_kinds:
+        for i, (s, e, w) in enumerate(toks):
+            fanout = wordnet_variants(w, wn_kinds, cap=4)
+            for kind, candidates in fanout.items():
+                for v, lemma_id in candidates:
+                    # preserve original case
+                    if w.isupper(): v = v.upper()
+                    elif w.istitle(): v = v.title()
+                    variant_text = seed[:s] + v + seed[e:]
+                    if english_sensibility(variant_text) >= sensibility_floor:
+                        variants.append({
+                            "variant": variant_text, "kind": kind,
+                            "expanded_word": f"{w}→{v}",
+                            "wordnet_lemma": lemma_id,
+                            "similarity_to_seed": 1.0 - (1.0/max(1,len(toks))),
+                        })
+    # Case + punct variants
+    if "case_variant" in kinds:
+        for v, k in case_variants(seed):
+            if v != seed:
+                variants.append({"variant": v, "kind": k, "expanded_word": "(whole)",
+                                 "wordnet_lemma": None, "similarity_to_seed": 1.0})
+    if "punct_variant" in kinds:
+        for v, k in punct_variants(seed):
+            if v != seed:
+                variants.append({"variant": v, "kind": k, "expanded_word": "(whole)",
+                                 "wordnet_lemma": None, "similarity_to_seed": 0.9})
+    # Cap with deterministic shuffle for diversity
+    if len(variants) > cap_variants:
+        rng = random.Random(hashlib.blake2b(seed.encode(), digest_size=8).digest())
+        rng.shuffle(variants)
+        variants = variants[:cap_variants]
+    return variants
+
+# ── emission ────────────────────────────────────────────────────────────────
+def emit_rows(seed: str, cipher_id: str, kinds: set[str], cap_variants: int,
+              sensibility_floor: float, out_handle) -> int:
+    """Generate variants → re-encrypt with every cipher → write rows. Return N rows."""
+    variants = expand_seed(seed, kinds, cap_variants, sensibility_floor)
+    n = 0
+    now = int(time.time())
+    for vobj in variants:
+        for cid, meta in CIPHER_REGISTRY.items():
+            try:
+                ct = meta["fn"](vobj["variant"])
+            except Exception as e:
+                ct = None
+            row = {
+                "row_cid": hashlib.blake2b(
+                    f"{seed}|{vobj['variant']}|{cid}".encode(), digest_size=16
+                ).hexdigest(),
+                "seed_plaintext": seed,
+                "seed_source_cipher": cipher_id,
+                "variant_plaintext": vobj["variant"],
+                "expansion_kind": vobj["kind"],
+                "expanded_word": vobj["expanded_word"],
+                "wordnet_lemma": vobj["wordnet_lemma"],
+                "similarity_to_seed": round(vobj["similarity_to_seed"], 4),
+                "chain": [{"op": "encrypt", "cipher": cid, "params": {}}],
+                "variant_ciphertext": ct,
+                "cipher_family": meta["family"],
+                "english_sensibility": round(english_sensibility(vobj["variant"]), 4),
+                "difficulty": difficulty_tag(vobj["kind"], 1),
+                "generated_at": now,
+            }
+            out_handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            n += 1
+    return n
+
+def difficulty_tag(kind: str, chain_depth: int) -> str:
+    if kind in {"case_variant", "punct_variant"}: base = "trivial"
+    elif kind == "synonym":                       base = "easy"
+    elif kind == "antonym":                       base = "medium"
+    elif kind in {"hypernym", "hyponym"}:         base = "hard"
+    else:                                          base = "adversarial"
+    return f"{base}_depth{chain_depth}"
+
+# ── subcommands ─────────────────────────────────────────────────────────────
+DEFAULT_KINDS = {"synonym", "antonym", "hypernym", "hyponym", "case_variant", "punct_variant"}
+
+def cmd_pair(args):
+    if args.plaintext_file:
+        seed = Path(args.plaintext_file).read_text().strip()
+    else:
+        seed = args.plaintext
+    if not seed:
+        print("✗ no plaintext provided"); sys.exit(1)
+    CORPUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with CORPUS_PATH.open("a") as f:
+        n = emit_rows(seed, args.cipher or "(unknown)", DEFAULT_KINDS,
+                      args.cap_variants, args.sensibility_floor, f)
+    print(f"  ✓ seed: {seed[:60]}{'...' if len(seed)>60 else ''}")
+    print(f"  ✓ wrote {n} rows to {CORPUS_PATH}")
+    # Show 3-sample preview
+    variants = expand_seed(seed, DEFAULT_KINDS, args.cap_variants, args.sensibility_floor)[:3]
+    print(f"  sample variants (of {len(variants)} kept · {n//len(CIPHER_REGISTRY)} total):")
+    for v in variants:
+        print(f"    [{v['kind']:14s}] {v['variant']}    ({v['expanded_word']})")
+
+def cmd_chain(args):
+    chain_path = CHAINS_DIR / f"{args.chain_id}.jsonl"
+    if not chain_path.exists():
+        print(f"✗ chain not found: {chain_path}"); sys.exit(1)
+    CORPUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    n_total = 0
+    with CORPUS_PATH.open("a") as f:
+        for ln in chain_path.read_text().splitlines():
+            if not ln.strip(): continue
+            try: row = json.loads(ln)
+            except: continue
+            # Expand any plaintext-shaped field
+            for fld in ("plaintext", "output", "result", "decoded"):
+                if fld in row and isinstance(row[fld], str) and len(row[fld]) >= 3:
+                    n_total += emit_rows(row[fld], row.get("cipher", "unknown"),
+                                          DEFAULT_KINDS, args.cap_variants,
+                                          args.sensibility_floor, f)
+    print(f"  ✓ walked chain {args.chain_id} · wrote {n_total} rows")
+
+def cmd_batch(args):
+    mp = Path(args.matrix)
+    if not mp.exists(): print(f"✗ matrix not found: {mp}"); sys.exit(1)
+    CORPUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    n_total = 0; n_seeds = 0
+    seen_seeds = set()
+    with CORPUS_PATH.open("a") as f:
+        for ln in mp.read_text().splitlines():
+            if not ln.strip(): continue
+            try: row = json.loads(ln)
+            except: continue
+            seed = row.get("input_str") or row.get("output_raw") or ""
+            if not seed or len(seed) < 3 or seed in seen_seeds: continue
+            # Only seeds with at least 2 dictionary words (skip per-char rows)
+            if english_sensibility(seed) < 0.5: continue
+            if len(tokenize(seed)) < 2: continue
+            seen_seeds.add(seed)
+            n_total += emit_rows(seed, row.get("cipher_id", "?"), DEFAULT_KINDS,
+                                  args.cap_variants, args.sensibility_floor, f)
+            n_seeds += 1
+            if args.limit and n_seeds >= args.limit: break
+    print(f"  ✓ batched {n_seeds} seeds from {mp} · wrote {n_total} rows")
+
+def cmd_status(args):
+    n = 0; unique_seeds = set(); kinds_count = Counter(); ciphers_count = Counter()
+    if CORPUS_PATH.exists():
+        for ln in CORPUS_PATH.read_text().splitlines():
+            if not ln.strip(): continue
+            try: r = json.loads(ln)
+            except: continue
+            n += 1
+            unique_seeds.add(r.get("seed_plaintext"))
+            kinds_count[r.get("expansion_kind")] += 1
+            for op in r.get("chain", []):
+                ciphers_count[op.get("cipher")] += 1
+    print(f"  corpus path : {CORPUS_PATH}  {'✓' if CORPUS_PATH.exists() else '✗'}")
+    print(f"  total rows  : {n}")
+    print(f"  unique seeds: {len(unique_seeds)}")
+    print(f"  by kind     : {dict(kinds_count.most_common())}")
+    print(f"  by cipher   : {dict(ciphers_count.most_common(8))}")
+    print(f"  wordnet     : {len(list(wn.all_synsets()))} synsets loaded")
+    print(f"  words corpus: {len(WORDS_SET)} entries")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("pair")
+    s.add_argument("--plaintext", default=None)
+    s.add_argument("--plaintext-file", default=None)
+    s.add_argument("--cipher", default=None, help="cipher_id this seed was decrypted from")
+    s.add_argument("--cap-variants", type=int, default=50)
+    s.add_argument("--sensibility-floor", type=float, default=0.5)
+    s.set_defaults(func=cmd_pair)
+
+    s = sub.add_parser("chain")
+    s.add_argument("--chain-id", required=True)
+    s.add_argument("--cap-variants", type=int, default=50)
+    s.add_argument("--sensibility-floor", type=float, default=0.5)
+    s.set_defaults(func=cmd_chain)
+
+    s = sub.add_parser("batch")
+    s.add_argument("--matrix", required=True)
+    s.add_argument("--limit", type=int, default=10)
+    s.add_argument("--cap-variants", type=int, default=50)
+    s.add_argument("--sensibility-floor", type=float, default=0.5)
+    s.set_defaults(func=cmd_batch)
+
+    s = sub.add_parser("status"); s.set_defaults(func=cmd_status)
+    args = ap.parse_args(); args.func(args)
+
+if __name__ == "__main__":
+    main()

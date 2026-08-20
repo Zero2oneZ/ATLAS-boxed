@@ -1,0 +1,347 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""recipe_to_bb — compile passes/particle_recipes_v0 entries → .bb program.
+
+Per atlas-bb-clotting-runtime + new bb_particle_schema_v0. Each recipe firing =
+one bb_particle_burst subtree (bb_loop spawn → N bb_node particles → bb_elem
+update + bb_emit triangle quads). CID of subtree = recipe instance identity.
+Cached forever. Engine-agnostic (Godot/Blender/WebGL/WGPU/CUDA/LED-strip).
+
+Subcommands:
+  compile <recipe_name> [--trigger-value <v>] [--seed N] [--frames 0-N]
+                             emit .bb AST (text or JSON)
+  emit <recipe_name> --frame <n> [--target <engine>]
+                             emit one frame's triangle vertex buffer
+  list                       all available recipes
+  count <recipe_name>        triangle count for a typical burst
+  bench <recipe_name>        compile + emit timing
+  serve [--port 9088]        HTTP /compile/<r> /emit/<r>/<frame>/<target>
+"""
+from __future__ import annotations
+import argparse, hashlib, json, math, random, sys, time
+from pathlib import Path
+
+RECIPES_PATH = Path("/data/Projects/ATLAS/passes/particle_recipes_v0.json")
+SCHEMA_PATH = Path("/data/Projects/ATLAS/passes/bb_particle_schema_v0.json")
+
+_RECIPES = None
+def recipes():
+    global _RECIPES
+    if _RECIPES is None:
+        _RECIPES = json.loads(RECIPES_PATH.read_text())
+    return _RECIPES
+
+
+def blake_hex(data: bytes, n: int = 16) -> str:
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:n]
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=n // 2).hexdigest()
+
+
+def get_recipe(name: str):
+    d = recipes()
+    # particle_recipes_v0.json has recipes as TOP-LEVEL keys (not nested under "recipes")
+    if name in d and not name.startswith("_"):
+        return d[name]
+    return None
+
+
+def recipe_names():
+    return [k for k in recipes() if not k.startswith("_")]
+
+
+def particle_count_for(rec: dict) -> int:
+    """Estimate particle count from physics.spawn_rate_per_sec × lifetime_sec."""
+    phys = rec.get("physics", {})
+    sr = phys.get("spawn_rate_per_sec", 12)
+    lt = phys.get("lifetime_sec", 1.0)
+    return int(sr * lt)
+
+
+def compile_recipe(rec_name: str, trigger_value: float = 1.0, seed: int = 42,
+                    emit_region_uv2: str = "left_cheek_apple") -> dict:
+    """Emit a .bb particle burst subtree as a Python dict (serializable to JSON or text)."""
+    rec = get_recipe(rec_name)
+    if not rec: return {"error": f"recipe {rec_name} not found"}
+
+    recipe_cid = blake_hex(json.dumps(rec, sort_keys=True).encode())
+    fire_at_ms = int(time.time() * 1000)
+    burst_canonical = json.dumps({
+        "recipe_cid": recipe_cid,
+        "trigger_driver_value": trigger_value,
+        "fire_at_ms": fire_at_ms,
+        "seed": seed,
+        "emit_region_uv2": emit_region_uv2
+    }, sort_keys=True).encode()
+    burst_cid = blake_hex(burst_canonical)
+
+    n = particle_count_for(rec)
+    particle = rec.get("particle", {})
+    physics = rec.get("physics", {})
+    trigger = rec.get("trigger", {})
+
+    rng = random.Random(seed)
+    particles = []
+    for i in range(n):
+        ang = rng.uniform(0, 2 * math.pi)
+        spread = rng.uniform(0.3, 1.0)
+        pos = [math.cos(ang) * spread, math.sin(ang) * spread, 0]
+        vel_kind = physics.get("velocity_y", "rise")
+        v_speed = physics.get("velocity_y_speed", 1.0)
+        vy = +v_speed if vel_kind == "rise" else (-v_speed if vel_kind == "fall" else 0)
+        jit = physics.get("velocity_jitter", 0.3)
+        vel = [rng.uniform(-jit, jit), vy + rng.uniform(-jit, jit), 0]
+        particles.append({
+            "_kind": "bb_node_particle",
+            "hard": {
+                "shape": particle.get("shape", "quad_billboard"),
+                "color_hex": particle.get("color_hex", "#FFFFFF"),
+                "size_px_initial": particle.get("size_px_initial", 12),
+                "alpha_initial": particle.get("alpha_initial", 1.0)
+            },
+            "soft": {
+                "position": [round(p, 4) for p in pos],
+                "velocity": [round(v, 4) for v in vel],
+                "lifetime_remaining_sec": physics.get("lifetime_sec", 1.0),
+                "size_px_current": particle.get("size_px_initial", 12),
+                "alpha_current": particle.get("alpha_initial", 1.0)
+            },
+            "children": [
+                {"_kind": "bb_elem_update", "expressions": [
+                    "position += velocity * dt",
+                    "lifetime_remaining_sec -= dt",
+                    f"size_px_current = size_px_initial - {particle.get('size_px_decay', 0.5)} * progress",
+                    "alpha_current *= fade_factor_per_frame",
+                    "if lifetime_remaining_sec <= 0: cull"
+                ]},
+                {"_kind": "bb_emit_triangle_quad",
+                  "triangle_count": 2, "vertex_count": 4, "indices": [0,1,2,0,2,3]}
+            ]
+        })
+
+    burst = {
+        "_kind": "bb_particle_burst",
+        "_cid": burst_cid,
+        "attrs": {
+            "recipe_cid": recipe_cid, "recipe_name": rec_name,
+            "trigger_driver_value": trigger_value,
+            "fire_at_ms": fire_at_ms, "seed": seed,
+            "emit_region_uv2": emit_region_uv2
+        },
+        "children": [{
+            "_kind": "bb_loop_spawn",
+            "attrs": {
+                "count": n,
+                "rate_per_sec": physics.get("spawn_rate_per_sec", 12),
+                "lifetime_sec": physics.get("lifetime_sec", 1.0),
+                "ease": physics.get("fade", "linear")
+            },
+            "children": particles
+        }],
+        "_stats": {
+            "particle_count": n,
+            "triangle_count": n * 2,
+            "vertex_count": n * 4,
+            "engine_targets_supported": ["godot", "blender", "comfyui", "webgl", "wgpu", "cuda", "led_strip_ble"]
+        }
+    }
+    return burst
+
+
+def emit_frame(rec_name: str, frame_idx: int, target: str = "webgl",
+               trigger_value: float = 1.0, seed: int = 42) -> dict:
+    """Emit per-frame vertex buffer for the target engine."""
+    burst = compile_recipe(rec_name, trigger_value, seed)
+    if "error" in burst: return burst
+    rec = get_recipe(rec_name)
+    phys = rec.get("physics", {})
+    lt = phys.get("lifetime_sec", 1.0)
+    fps = 60
+    dt = 1.0 / fps
+    t = frame_idx * dt
+    progress = min(t / lt, 1.0)
+
+    vertices = []
+    indices = []
+    alive_count = 0
+    for p in burst["children"][0]["children"]:
+        soft = p["soft"]
+        hard = p["hard"]
+        lifetime_remaining = soft["lifetime_remaining_sec"] - t
+        if lifetime_remaining <= 0:
+            continue
+        alive_count += 1
+        # Integrate position
+        x = soft["position"][0] + soft["velocity"][0] * t
+        y = soft["position"][1] + soft["velocity"][1] * t
+        z = soft["position"][2] + soft["velocity"][2] * t
+        sz = hard["size_px_initial"] * (lifetime_remaining / lt)
+        alpha = hard["alpha_initial"] * (lifetime_remaining / lt)
+        base = len(vertices)
+        half = sz / 2
+        c = hard["color_hex"]
+        vertices.append({"pos": [round(x - half, 3), round(y - half, 3), z], "uv": [0, 0], "color": c, "alpha": round(alpha, 3)})
+        vertices.append({"pos": [round(x + half, 3), round(y - half, 3), z], "uv": [1, 0], "color": c, "alpha": round(alpha, 3)})
+        vertices.append({"pos": [round(x + half, 3), round(y + half, 3), z], "uv": [1, 1], "color": c, "alpha": round(alpha, 3)})
+        vertices.append({"pos": [round(x - half, 3), round(y + half, 3), z], "uv": [0, 1], "color": c, "alpha": round(alpha, 3)})
+        indices.extend([base, base+1, base+2, base, base+2, base+3])
+
+    frame_cid = blake_hex((burst["_cid"] + str(frame_idx)).encode())
+    return {
+        "_kind": "bb_emit_frame",
+        "_cid": frame_cid,
+        "burst_cid": burst["_cid"],
+        "recipe_name": rec_name,
+        "frame_idx": frame_idx,
+        "frame_t_sec": round(t, 4),
+        "target_engine": target,
+        "stats": {
+            "particles_alive": alive_count,
+            "triangle_count": len(indices) // 3,
+            "vertex_count": len(vertices),
+            "vertex_bytes_approx": len(vertices) * 32
+        },
+        "vertices_sample": vertices[:8],
+        "indices_sample": indices[:24],
+        "_truncated_for_demo": len(vertices) > 8
+    }
+
+
+def cmd_compile(args):
+    out = compile_recipe(args.recipe_name,
+                          trigger_value=args.trigger_value,
+                          seed=args.seed,
+                          emit_region_uv2=args.emit_region)
+    if args.text_format:
+        # Render as bb-text format
+        if "error" in out: print(json.dumps(out)); sys.exit(2)
+        lines = [f"bb_particle_burst[cid={out['_cid']}, recipe={args.recipe_name}, seed={args.seed}]:"]
+        lp = out["children"][0]
+        lines.append(f"  bb_loop[count={lp['attrs']['count']}, rate={lp['attrs']['rate_per_sec']}/s, lifetime={lp['attrs']['lifetime_sec']}s]:")
+        lines.append(f"    bb_node particle × {lp['attrs']['count']} (each):")
+        if lp['children']:
+            ex = lp['children'][0]
+            lines.append(f"      hard: shape={ex['hard']['shape']} color={ex['hard']['color_hex']} size={ex['hard']['size_px_initial']}")
+            lines.append(f"      soft: pos={ex['soft']['position']} vel={ex['soft']['velocity']} lt={ex['soft']['lifetime_remaining_sec']}")
+            lines.append(f"      bb_elem_update: pos+=vel*dt · lifetime-=dt · cull on <=0")
+            lines.append(f"      bb_emit_triangle_quad: 2 triangles · 4 vertices")
+        lines.append(f"  total: {out['_stats']['particle_count']} particles · {out['_stats']['triangle_count']} triangles · {out['_stats']['vertex_count']} verts")
+        print("\n".join(lines))
+    else:
+        print(json.dumps(out, indent=2))
+
+
+def cmd_emit(args):
+    out = emit_frame(args.recipe_name, args.frame, args.target,
+                      trigger_value=args.trigger_value, seed=args.seed)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_list(args):
+    keys = [k for k in recipe_names()]
+    print(json.dumps({"count": len(keys), "recipes": keys}, indent=2))
+
+
+def cmd_count(args):
+    rec = get_recipe(args.recipe_name)
+    if not rec: print(json.dumps({"error":"recipe not found"})); sys.exit(2)
+    n = particle_count_for(rec)
+    print(json.dumps({"recipe": args.recipe_name,
+                       "particle_count": n,
+                       "triangle_count": n * 2,
+                       "vertex_count": n * 4,
+                       "vertex_bytes_approx": n * 4 * 32}, indent=2))
+
+
+def cmd_bench(args):
+    t0 = time.time()
+    burst = compile_recipe(args.recipe_name)
+    t_compile = (time.time() - t0) * 1000
+    t1 = time.time()
+    for f in range(60):
+        emit_frame(args.recipe_name, f)
+    t_60frames = (time.time() - t1) * 1000
+    print(json.dumps({
+        "recipe": args.recipe_name,
+        "compile_ms": round(t_compile, 2),
+        "render_60frames_ms": round(t_60frames, 2),
+        "per_frame_ms": round(t_60frames / 60, 3),
+        "particle_count": burst.get("_stats",{}).get("particle_count"),
+        "triangle_count_per_frame": burst.get("_stats",{}).get("triangle_count")
+    }, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/list", "/compile/<recipe>",
+                            "/emit/<recipe>/<frame>?target=webgl|godot|blender", "/count/<recipe>"]})
+                if parts[0] == "list":
+                    return self._json(200, {"recipes": recipe_names()})
+                if parts[0] == "compile" and len(parts) == 2:
+                    seed = int((q.get("seed") or ["42"])[0])
+                    return self._json(200, compile_recipe(parts[1], seed=seed))
+                if parts[0] == "emit" and len(parts) >= 3:
+                    target = (q.get("target") or ["webgl"])[0]
+                    return self._json(200, emit_frame(parts[1], int(parts[2]), target))
+                if parts[0] == "count" and len(parts) == 2:
+                    class A: recipe_name = parts[1]
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf): cmd_count(A)
+                    return self._json(200, json.loads(buf.getvalue()))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    recipes()  # warm
+    print(f"🔺 recipe_to_bb serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("compile"); p.add_argument("recipe_name")
+    p.add_argument("--trigger-value", type=float, default=1.0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--emit-region", default="left_cheek_apple")
+    p.add_argument("--text-format", action="store_true")
+    p.set_defaults(func=cmd_compile)
+    p = sub.add_parser("emit"); p.add_argument("recipe_name"); p.add_argument("--frame", type=int, required=True)
+    p.add_argument("--target", default="webgl"); p.add_argument("--trigger-value", type=float, default=1.0)
+    p.add_argument("--seed", type=int, default=42); p.set_defaults(func=cmd_emit)
+    sub.add_parser("list").set_defaults(func=cmd_list)
+    p = sub.add_parser("count"); p.add_argument("recipe_name"); p.set_defaults(func=cmd_count)
+    p = sub.add_parser("bench"); p.add_argument("recipe_name"); p.set_defaults(func=cmd_bench)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9088); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

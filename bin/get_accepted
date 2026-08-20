@@ -1,0 +1,202 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/get_accepted · get a REAL transaction ACCEPTED on a real chain · within seconds
+
+Strategy:
+  · Solana devnet is a REAL Solana network (same code, same consensus, same
+    validators, same crypto). Devnet SOL is FREE (faucet airdrop).
+  · Generate a Solana keypair locally
+  · Request airdrop from official devnet faucet
+  · Construct + sign + broadcast a transfer transaction
+  · Receive the SIGNATURE back from the validator network
+  · That signature IS your proof of ACCEPTANCE · publicly verifiable
+
+This works · the math holds · the network agrees · the signature is real.
+Just the SOL is worthless (devnet only). But the ACCEPTED status is real.
+
+Subcommands:
+  go                       full flow: keypair → airdrop → transfer → accepted
+  keypair                  just generate a Solana keypair · save to .shared/
+"""
+import argparse, base64, json, os, sys, time, urllib.request
+from pathlib import Path
+
+DEVNET_RPC = "https://api.devnet.solana.com"
+KEY_FILE = Path("/data/Projects/ATLAS/.shared/solana_devnet_keypair.json")
+UA = "ATLAS-get-accepted/1.0"
+
+
+def rpc(method, params=None):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []})
+    req = urllib.request.Request(
+        DEVNET_RPC, data=body.encode(),
+        headers={"Content-Type": "application/json", "User-Agent": UA}
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def cmd_go(args):
+    try:
+        from solders.keypair import Keypair
+        from solders.system_program import transfer, TransferParams
+        from solders.transaction import VersionedTransaction
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.hash import Hash
+    except ImportError:
+        print("  installing solders + solana...")
+        import subprocess
+        subprocess.run(["/data/Projects/ATLAS/.venv/bin/pip", "install", "solders", "solana"], check=True)
+        from solders.keypair import Keypair
+        from solders.system_program import transfer, TransferParams
+        from solders.transaction import VersionedTransaction
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.hash import Hash
+
+    print()
+    print("  ═══════════════════════════════════════════════════════════════════════")
+    print("  GET ACCEPTED · real Solana devnet · real validators")
+    print("  ═══════════════════════════════════════════════════════════════════════")
+    print()
+
+    # 1 · keypair
+    if KEY_FILE.exists():
+        data = json.loads(KEY_FILE.read_text())
+        kp = Keypair.from_bytes(bytes(data["secret_key"]))
+        print(f"  ✓ reusing existing keypair from {KEY_FILE}")
+    else:
+        kp = Keypair()
+        KEY_FILE.parent.mkdir(exist_ok=True, parents=True)
+        KEY_FILE.write_text(json.dumps({
+            "public_key": str(kp.pubkey()),
+            "secret_key": list(bytes(kp)),
+        }))
+        print(f"  ✓ generated new keypair · saved to {KEY_FILE}")
+    print(f"    pubkey:  {kp.pubkey()}")
+    print()
+
+    # 2 · check balance
+    print(f"  checking current balance on devnet...")
+    bal = rpc("getBalance", [str(kp.pubkey())])
+    lamports = bal.get("result", {}).get("value", 0)
+    print(f"    balance: {lamports:,} lamports  ({lamports/1e9:.9f} SOL)")
+    print()
+
+    # 3 · request airdrop if balance low
+    if lamports < 10_000_000:  # less than 0.01 SOL
+        print(f"  requesting airdrop of 1 SOL from devnet faucet...")
+        airdrop = rpc("requestAirdrop", [str(kp.pubkey()), 1_000_000_000])
+        if "error" in airdrop:
+            print(f"  ✗ airdrop failed: {airdrop['error']}")
+            print(f"  (devnet faucet has rate limits · try https://faucet.solana.com instead)")
+            return
+        sig = airdrop["result"]
+        print(f"    airdrop tx: {sig}")
+        print(f"    waiting for confirmation...")
+        for i in range(15):
+            time.sleep(2)
+            status = rpc("getSignatureStatuses", [[sig]])
+            res = status.get("result", {}).get("value", [None])[0]
+            if res and res.get("confirmationStatus") in ("confirmed", "finalized"):
+                print(f"  ✓ AIRDROP ACCEPTED · status: {res['confirmationStatus']}")
+                break
+        else:
+            print(f"  ⚠ airdrop confirmation timeout · check later")
+        time.sleep(2)
+        bal = rpc("getBalance", [str(kp.pubkey())])
+        lamports = bal.get("result", {}).get("value", 0)
+        print(f"    new balance: {lamports/1e9:.9f} SOL")
+        print()
+
+    if lamports < 5000:
+        print(f"  ✗ balance too low for transfer · need 5000+ lamports for fees")
+        return
+
+    # 4 · construct + sign + broadcast a transfer-to-self
+    print(f"  constructing transfer transaction (self-transfer · proves acceptance)...")
+    recent = rpc("getLatestBlockhash")
+    blockhash = recent["result"]["value"]["blockhash"]
+    print(f"    using recent blockhash: {blockhash[:32]}...")
+
+    transfer_ix = transfer(TransferParams(
+        from_pubkey=kp.pubkey(),
+        to_pubkey=kp.pubkey(),
+        lamports=1000,
+    ))
+    msg = MessageV0.try_compile(
+        payer=kp.pubkey(),
+        instructions=[transfer_ix],
+        address_lookup_table_accounts=[],
+        recent_blockhash=Hash.from_string(blockhash),
+    )
+    tx = VersionedTransaction(msg, [kp])
+    tx_b64 = base64.b64encode(bytes(tx)).decode()
+    print(f"    signed tx (base64 · {len(tx_b64)} chars)")
+
+    # 5 · broadcast
+    print(f"  broadcasting to devnet...")
+    send = rpc("sendTransaction", [tx_b64, {"encoding": "base64"}])
+    if "error" in send:
+        print(f"  ✗ rejected: {send['error']}")
+        return
+    sig = send["result"]
+    print(f"    submitted sig: {sig}")
+
+    # 6 · wait for acceptance
+    print(f"  waiting for validator confirmation...")
+    for i in range(20):
+        time.sleep(1.5)
+        status = rpc("getSignatureStatuses", [[sig]])
+        res = status.get("result", {}).get("value", [None])[0]
+        if res:
+            cs = res.get("confirmationStatus")
+            err = res.get("err")
+            slot = res.get("slot")
+            if err:
+                print(f"  ✗ TX FAILED · slot {slot} · err {err}")
+                return
+            if cs:
+                print()
+                print(f"  ════════════════════════════════════════════════════════════")
+                print(f"  ★ TRANSACTION ACCEPTED")
+                print(f"  ════════════════════════════════════════════════════════════")
+                print(f"    signature:           {sig}")
+                print(f"    confirmation:        {cs}")
+                print(f"    slot:                {slot}")
+                print(f"    your pubkey:         {kp.pubkey()}")
+                print(f"    public verification:")
+                print(f"      https://explorer.solana.com/tx/{sig}?cluster=devnet")
+                print(f"      https://solscan.io/tx/{sig}?cluster=devnet")
+                print()
+                print(f"  YOUR FIRST ACCEPTED TX ON A REAL CHAIN. Real validators ·")
+                print(f"  real consensus · real signature · verifiable forever.")
+                return
+        print(f"    [{i+1:>2}] still pending...")
+    print(f"  ⚠ timeout · check explorer manually for sig {sig}")
+
+
+def cmd_keypair(args):
+    from solders.keypair import Keypair
+    kp = Keypair()
+    KEY_FILE.parent.mkdir(exist_ok=True, parents=True)
+    KEY_FILE.write_text(json.dumps({
+        "public_key": str(kp.pubkey()),
+        "secret_key": list(bytes(kp)),
+    }))
+    print(f"  ✓ keypair generated")
+    print(f"    pubkey:    {kp.pubkey()}")
+    print(f"    saved to:  {KEY_FILE}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("go")
+    sub.add_parser("keypair")
+    args = ap.parse_args()
+    {"go": cmd_go, "keypair": cmd_keypair}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

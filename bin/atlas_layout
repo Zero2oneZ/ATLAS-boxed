@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+# atlas_layout — interactive ASCII tree layout designer with AI refactor
+# Usage: atlas_layout [new|load <layout.json>|search <term>]
+# ---------------------------------------------------------------------------
+# Prompt style: [root] → [folder{desc}](file{desc}){desc}
+# Navigation:   @!@<id>  or  t <id>   to change target
+# AI refactor:  ai "put all media folders inside something"
+# Export:       save [path]  →  layout.json + build_plan
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+ATLAS_ROOT="${ATLAS_ROOT:-/data/Projects/ATLAS}"
+PROJECTS_ROOT="${PROJECTS_ROOT:-/data/Projects}"
+OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+ATLAS_LAYOUT_MODEL="${ATLAS_LAYOUT_MODEL:-qwen3.5:27b}"
+HISTORY_FILE="${ATLAS_ROOT}/.atlas_layout_history"
+
+# Ensure python3 is available
+if ! command -v python3 &>/dev/null; then
+    echo "ERROR: python3 not found" >&2
+    exit 1
+fi
+
+PY_SCRIPT=$(mktemp /tmp/atlas_layout.XXXXXX.py)
+trap 'rm -f "$PY_SCRIPT"' EXIT INT TERM
+
+cat > "$PY_SCRIPT" <<'PYEOF'
+import json
+import os
+import re
+import readline
+import subprocess
+import sys
+import textwrap
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# ---------------------------------------------------------------------------
+# Config from env
+# ---------------------------------------------------------------------------
+ATLAS_ROOT = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+PROJECTS_ROOT = os.environ.get("PROJECTS_ROOT", "/data/Projects")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+MODEL = os.environ.get("ATLAS_LAYOUT_MODEL", "qwen3.5:27b")
+
+# ANSI codes
+C = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "magenta": "\033[35m",
+    "cyan": "\033[36m",
+    "white": "\033[37m",
+    "gray": "\033[90m",
+    "bg_blue": "\033[44m\033[37m",
+}
+
+# ---------------------------------------------------------------------------
+# Tree node helpers
+# ---------------------------------------------------------------------------
+def new_node(name: str, kind: str = "folder", description: str = "", parent_id: Optional[int] = None) -> dict:
+    return {
+        "id": None,  # assigned later
+        "name": name,
+        "kind": kind,  # folder | file
+        "description": description,
+        "parent_id": parent_id,
+        "children": [],
+    }
+
+class LayoutEngine:
+    def __init__(self):
+        self.next_id = 0
+        self.root = self._mkid(new_node("root", "folder", "ATLAS root"))
+        self.target_id = self.root["id"]
+        self.nodes: Dict[int, dict] = {self.root["id"]: self.root}
+        self.ai_revisions: List[str] = []
+
+    def _mkid(self, node: dict) -> dict:
+        node["id"] = self.next_id
+        self.next_id += 1
+        return node
+
+    def node(self, nid: int) -> Optional[dict]:
+        return self.nodes.get(nid)
+
+    def target(self) -> dict:
+        return self.nodes[self.target_id]
+
+    def add_child(self, parent_id: int, name: str, kind: str = "folder", description: str = "") -> dict:
+        parent = self.nodes[parent_id]
+        child = self._mkid(new_node(name, kind, description, parent_id))
+        parent["children"].append(child)
+        self.nodes[child["id"]] = child
+        return child
+
+    def move(self, node_id: int, new_parent_id: int) -> bool:
+        node = self.nodes.get(node_id)
+        new_parent = self.nodes.get(new_parent_id)
+        if not node or not new_parent:
+            return False
+        if new_parent_id == node_id:
+            return False
+        # prevent moving parent into its own descendant
+        if self._is_ancestor(node_id, new_parent_id):
+            return False
+        # remove from old parent
+        old_parent = self.nodes.get(node.get("parent_id"))
+        if old_parent:
+            old_parent["children"] = [c for c in old_parent["children"] if c["id"] != node_id]
+        # add to new
+        node["parent_id"] = new_parent_id
+        new_parent["children"].append(node)
+        return True
+
+    def _is_ancestor(self, ancestor_id: int, child_id: int) -> bool:
+        node = self.nodes.get(child_id)
+        while node and node.get("parent_id") is not None:
+            if node["parent_id"] == ancestor_id:
+                return True
+            node = self.nodes.get(node["parent_id"])
+        return False
+
+    def delete(self, node_id: int) -> bool:
+        if node_id == self.root["id"]:
+            return False
+        node = self.nodes.get(node_id)
+        if not node:
+            return False
+        parent = self.nodes.get(node.get("parent_id"))
+        if parent:
+            parent["children"] = [c for c in parent["children"] if c["id"] != node_id]
+        self._purge(node)
+        if self.target_id == node_id:
+            self.target_id = self.root["id"]
+        return True
+
+    def _purge(self, node: dict):
+        for c in node.get("children", [])[:]:
+            self._purge(c)
+        self.nodes.pop(node["id"], None)
+
+    def rename(self, node_id: int, new_name: str) -> bool:
+        n = self.nodes.get(node_id)
+        if n:
+            n["name"] = new_name
+            return True
+        return False
+
+    def describe(self, node_id: int, desc: str) -> bool:
+        n = self.nodes.get(node_id)
+        if n:
+            n["description"] = desc
+            return True
+        return False
+
+    def breadcrumb(self) -> str:
+        parts = []
+        nid = self.target_id
+        chain = []
+        while nid is not None:
+            chain.insert(0, nid)
+            nid = self.nodes[nid].get("parent_id")
+        for i, nid in enumerate(chain):
+            n = self.nodes[nid]
+            desc = n.get("description", "")
+            if i == len(chain) - 1:
+                # current target
+                if n["kind"] == "folder":
+                    parts.append(f"[{n['name']}{'{'+desc+'}' if desc else ''}]")
+                else:
+                    parts.append(f"({n['name']}{'{'+desc+'}' if desc else ''})")
+            else:
+                if n["kind"] == "folder":
+                    parts.append(f"[{n['name']}{'{'+desc+'}' if desc else ''}]")
+                else:
+                    parts.append(f"({n['name']}{'{'+desc+'}' if desc else ''})")
+        sep = f"{C['dim']} → {C['reset']}"
+        return sep.join(parts)
+
+    def _ascii(self, node: dict, prefix: str = "", is_last: bool = True) -> List[str]:
+        lines = []
+        icon = "📁" if node["kind"] == "folder" else "📄"
+        color = C["cyan"] if node["kind"] == "folder" else C["white"]
+        marker = f"{C['yellow']}[{node['id']}]{C['reset']}"
+        name = f"{color}{node['name']}{C['reset']}"
+        desc = f" {C['gray']}{{{node['description']}}}{C['reset']}" if node.get("description") else ""
+        lines.append(f"{prefix}{marker} {icon} {name}{desc}")
+        children = node.get("children", [])
+        for i, child in enumerate(children):
+            child_is_last = i == len(children) - 1
+            branch = "└── " if child_is_last else "├── "
+            extension = "    " if child_is_last else "│   "
+            lines.extend(self._ascii(child, prefix + branch, child_is_last))
+        return lines
+
+    def ascii_tree(self) -> str:
+        lines = self._ascii(self.root, "", True)
+        return "\n".join(lines)
+
+    def load_real_dir(self, real_path: str, parent_id: Optional[int] = None, max_depth: int = 4):
+        """Recursively scan a real filesystem path into the tree."""
+        if parent_id is None:
+            parent_id = self.target_id
+        base = Path(real_path).resolve()
+        if not base.exists():
+            print(f"{C['red']}Path not found: {real_path}{C['reset']}")
+            return
+        SKIP = {
+            ".git", "node_modules", "__pycache__", ".venv", ".pytest_cache",
+            ".mypy_cache", ".ruff_cache", ".cache", "dist", "build", "vendor",
+            "third_party", ".next", "target", ".cargo", ".claude", ".nix",
+        }
+        def walk(path: Path, pid: int, depth: int):
+            if depth > max_depth:
+                return
+            try:
+                entries = sorted(path.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+            except PermissionError:
+                return
+            for e in entries:
+                if e.name.startswith(".") or e.name in SKIP:
+                    continue
+                kind = "folder" if e.is_dir() else "file"
+                child = self.add_child(pid, e.name, kind)
+                if e.is_dir() and depth < max_depth:
+                    walk(e, child["id"], depth + 1)
+        walk(base, parent_id, 1)
+
+    def search_projects(self, term: str) -> List[str]:
+        """Search ATLAS + Projects for paths matching term."""
+        results = []
+        for root in [ATLAS_ROOT, PROJECTS_ROOT]:
+            if not Path(root).exists():
+                continue
+            try:
+                # use find + grep for speed
+                cmd = ["find", root, "-maxdepth", "4", "-iname", f"*{term}*"]
+                out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=15)
+                for line in out.strip().split("\n"):
+                    if line:
+                        results.append(line)
+            except Exception:
+                pass
+        return results[:50]
+
+    def to_json(self) -> dict:
+        def export(n: dict) -> dict:
+            return {
+                "id": n["id"],
+                "name": n["name"],
+                "kind": n["kind"],
+                "description": n.get("description", ""),
+                "children": [export(c) for c in n.get("children", [])],
+            }
+        return {
+            "meta": {
+                "created": datetime.now(timezone.utc).isoformat(),
+                "generator": "atlas_layout",
+                "version": "1.0",
+                "model": MODEL,
+                "ai_revisions": self.ai_revisions,
+            },
+            "tree": export(self.root),
+            "flat_index": {str(k): {
+                "id": v["id"],
+                "name": v["name"],
+                "kind": v["kind"],
+                "description": v.get("description", ""),
+                "parent_id": v.get("parent_id"),
+            } for k, v in self.nodes.items()},
+        }
+
+    def build_plan(self) -> List[str]:
+        """Generate shell commands to realize this layout."""
+        cmds = [f"# Build plan generated by atlas_layout"]
+        def walk(n: dict, base: str):
+            path = f"{base}/{n['name']}"
+            if n["kind"] == "folder":
+                cmds.append(f'mkdir -p "{path}"')
+                for c in n.get("children", []):
+                    walk(c, path)
+            else:
+                cmds.append(f'touch "{path}"  # {n.get("description", "")}')
+        for c in self.root.get("children", []):
+            walk(c, ".")
+        return cmds
+
+    def apply_ai_tree(self, new_tree_dict: dict):
+        """Replace current tree with AI-generated one."""
+        self.next_id = 0
+        self.nodes = {}
+        def ingest(d: dict, parent_id: Optional[int] = None):
+            node = self._mkid(new_node(d["name"], d.get("kind", "folder"), d.get("description", ""), parent_id))
+            self.nodes[node["id"]] = node
+            for cd in d.get("children", []):
+                child = ingest(cd, node["id"])
+                node["children"].append(child)
+            return node
+        self.root = ingest(new_tree_dict)
+        self.target_id = self.root["id"]
+
+# ---------------------------------------------------------------------------
+# Ollama AI integration
+# ---------------------------------------------------------------------------
+def ollama_chat(prompt: str, model: str = MODEL, stream: bool = False) -> str:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": stream,
+        "options": {"temperature": 0.3},
+    }
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"{OLLAMA_URL}/api/chat",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            body = resp.read().decode()
+            # Ollama streams lines; for non-stream we still may get one JSON object
+            if stream:
+                # accumulate
+                texts = []
+                for line in body.strip().split("\n"):
+                    if line:
+                        try:
+                            obj = json.loads(line)
+                            texts.append(obj.get("message", {}).get("content", ""))
+                        except Exception:
+                            pass
+                return "".join(texts)
+            else:
+                obj = json.loads(body)
+                return obj.get("message", {}).get("content", "")
+    except Exception as e:
+        return f"ERROR: {e}"
+
+def ai_refactor(engine: LayoutEngine, user_prompt: str) -> bool:
+    tree_json = json.dumps(engine.to_json()["tree"], indent=2)
+    full_prompt = textwrap.dedent(f"""\
+        You are a filesystem architect AI. Given the current virtual directory tree and a user instruction,
+        return ONLY a valid JSON object (no markdown fences, no extra prose) with this exact shape:
+
+        {{
+          "tree": {{ /* the reorganized tree, same schema as input */ }},
+          "build_plan": [ /* ordered shell commands to realize it */ ],
+          "notes": "string explaining changes"
+        }}
+
+        The tree schema for each node is: {{"name": str, "kind": "folder"|"file", "description": str, "children": [...]}}
+
+        User instruction: {user_prompt}
+
+        Current tree:
+        {tree_json}
+    """)
+    print(f"{C['dim']}Thinking via {MODEL}…{C['reset']}", end="", flush=True)
+    response = ollama_chat(full_prompt)
+    print(f"\r{C['green']}Done.{C['reset']}          ")
+
+    # strip markdown fences if any
+    cleaned = re.sub(r"^```json\s*", "", response.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"```\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+
+    try:
+        result = json.loads(cleaned)
+        if "tree" in result:
+            engine.apply_ai_tree(result["tree"])
+            engine.ai_revisions.append(f"{datetime.now(timezone.utc).isoformat()}: {user_prompt}")
+            print(f"{C['green']}AI refactor applied.{C['reset']}")
+            if result.get("notes"):
+                print(f"{C['cyan']}Notes:{C['reset']} {result['notes']}")
+            return True
+        else:
+            print(f"{C['red']}AI response missing 'tree'.{C['reset']}")
+            return False
+    except json.JSONDecodeError as e:
+        print(f"{C['red']}Failed to parse AI response: {e}{C['reset']}")
+        # write raw response for debug
+        debug_path = Path(ATLAS_ROOT) / ".atlas_layout_ai_raw.json"
+        debug_path.write_text(response, encoding="utf-8")
+        print(f"{C['gray']}Raw response saved to {debug_path}{C['reset']}")
+        return False
+
+# ---------------------------------------------------------------------------
+# Command dispatch
+# ---------------------------------------------------------------------------
+def print_help():
+    h = f"""
+{C['bold']}Commands:{C['reset']}
+  a <name> [desc]          Add folder under current target
+  af <name> [desc]         Add file under current target
+  d <id> <desc>            Set description on node
+  m <id> <new_parent_id>   Move node under new parent
+  r <id> <new_name>        Rename node
+  del <id>                 Delete node (and descendants)
+  t <id>   or   @!@<id>    Change target to node id
+  scan <path>              Scan real folder into current target
+  search <term>            Search ATLAS/Projects and offer to add
+  ai "<prompt>"            Ask AI to refactor tree
+  save [path]              Export layout.json (default: ./layout.json)
+  plan                     Show build_plan shell commands
+  json                     Pretty-print current JSON
+  clear                    Clear screen + redraw
+  h | help                 Show this help
+  q | quit                 Save layout.json and quit
+"""
+    print(h)
+
+def run_interactive(engine: LayoutEngine, init_mode: str = "new"):
+    if init_mode == "new":
+        pass
+
+    readline.parse_and_bind("tab: complete")
+    histfile = Path(ATLAS_ROOT) / ".atlas_layout_history"
+    if histfile.exists():
+        try:
+            readline.read_history_file(str(histfile))
+        except Exception:
+            pass
+
+    def redraw():
+        print("\033[2J\033[H", end="")  # clear + home
+        print(f"{C['bg_blue']}  atlas_layout  {C['reset']} {C['dim']}| target: {engine.target_id} | nodes: {len(engine.nodes)}{C['reset']}")
+        print(engine.ascii_tree())
+        print()
+        print(f"{C['dim']}{'─'*60}{C['reset']}")
+        print(f"{C['bold']}{engine.breadcrumb()}{C['reset']}")
+
+    redraw()
+
+    while True:
+        try:
+            raw = input(f"{C['yellow']}>{C['reset']} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raw = "q"
+        if not raw:
+            continue
+
+        # @!@ shortcut
+        if raw.startswith("@!@"):
+            raw = "t " + raw[3:]
+
+        parts = raw.split(None, 2)
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        if cmd in ("q", "quit", "exit"):
+            path = args[0] if args else "layout.json"
+            data = engine.to_json()
+            data["build_plan"] = engine.build_plan()
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            print(f"{C['green']}Saved → {path}{C['reset']}")
+            try:
+                readline.write_history_file(str(histfile))
+            except Exception:
+                pass
+            break
+
+        elif cmd == "h" or cmd == "help":
+            print_help()
+
+        elif cmd == "clear":
+            redraw()
+
+        elif cmd == "json":
+            print(json.dumps(engine.to_json(), indent=2, ensure_ascii=False))
+
+        elif cmd == "plan":
+            for line in engine.build_plan():
+                print(line)
+
+        elif cmd == "a":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: a <name> [description]{C['reset']}")
+                continue
+            name = args[0]
+            desc = args[1] if len(args) > 1 else ""
+            nid = engine.add_child(engine.target_id, name, "folder", desc)["id"]
+            print(f"Added folder [{nid}] {name}")
+            redraw()
+
+        elif cmd == "af":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: af <name> [description]{C['reset']}")
+                continue
+            name = args[0]
+            desc = args[1] if len(args) > 1 else ""
+            nid = engine.add_child(engine.target_id, name, "file", desc)["id"]
+            print(f"Added file [{nid}] {name}")
+            redraw()
+
+        elif cmd == "d":
+            if len(args) < 2:
+                print(f"{C['red']}Usage: d <id> <description>{C['reset']}")
+                continue
+            try:
+                nid = int(args[0])
+            except ValueError:
+                print("id must be integer")
+                continue
+            desc = args[1]
+            if engine.describe(nid, desc):
+                print(f"Described [{nid}]")
+                redraw()
+            else:
+                print(f"{C['red']}Node not found{C['reset']}")
+
+        elif cmd == "m":
+            if len(args) < 2:
+                print(f"{C['red']}Usage: m <id> <new_parent_id>{C['reset']}")
+                continue
+            try:
+                nid, pid = int(args[0]), int(args[1])
+            except ValueError:
+                print("ids must be integers")
+                continue
+            if engine.move(nid, pid):
+                print(f"Moved [{nid}] under [{pid}]")
+                redraw()
+            else:
+                print(f"{C['red']}Move failed (cycle or missing node){C['reset']}")
+
+        elif cmd == "r":
+            if len(args) < 2:
+                print(f"{C['red']}Usage: r <id> <new_name>{C['reset']}")
+                continue
+            try:
+                nid = int(args[0])
+            except ValueError:
+                print("id must be integer")
+                continue
+            if engine.rename(nid, args[1]):
+                print(f"Renamed [{nid}]")
+                redraw()
+            else:
+                print(f"{C['red']}Node not found{C['reset']}")
+
+        elif cmd == "del":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: del <id>{C['reset']}")
+                continue
+            try:
+                nid = int(args[0])
+            except ValueError:
+                print("id must be integer")
+                continue
+            if engine.delete(nid):
+                print(f"Deleted [{nid}]")
+                redraw()
+            else:
+                print(f"{C['red']}Cannot delete root or missing node{C['reset']}")
+
+        elif cmd == "t":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: t <id>  (or @!@<id>){C['reset']}")
+                continue
+            try:
+                nid = int(args[0])
+            except ValueError:
+                print("id must be integer")
+                continue
+            if nid in engine.nodes:
+                engine.target_id = nid
+                redraw()
+            else:
+                print(f"{C['red']}Node not found{C['reset']}")
+
+        elif cmd == "scan":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: scan <path>{C['reset']}")
+                continue
+            path = args[0]
+            print(f"Scanning {path} …")
+            engine.load_real_dir(path)
+            redraw()
+
+        elif cmd == "search":
+            if len(args) < 1:
+                print(f"{C['red']}Usage: search <term>{C['reset']}")
+                continue
+            term = args[0]
+            results = engine.search_projects(term)
+            if not results:
+                print(f"{C['yellow']}No results for '{term}'{C['reset']}")
+                continue
+            print(f"{C['cyan']}Found {len(results)} results:{C['reset']}")
+            for i, r in enumerate(results[:20], 1):
+                print(f"  {i}. {r}")
+            print(f"{C['dim']}Type 'load <num>' to add one, or 'loadall' to add top 5{C['reset']}")
+            # Simple inline add
+            pick = input("Add which (num or path, or blank to skip): ").strip()
+            if pick.isdigit():
+                idx = int(pick) - 1
+                if 0 <= idx < len(results):
+                    engine.load_real_dir(results[idx])
+                    print(f"Loaded {results[idx]}")
+                    redraw()
+            elif pick:
+                engine.load_real_dir(pick)
+                redraw()
+
+        elif cmd == "ai":
+            prompt = raw[2:].strip().strip('"').strip("'")
+            if not prompt:
+                print(f"{C['red']}Usage: ai \"<prompt>\"{C['reset']}")
+                continue
+            print(f"{C['magenta']}Asking AI: {prompt}{C['reset']}")
+            ai_refactor(engine, prompt)
+            redraw()
+
+        elif cmd == "save":
+            path = args[0] if args else "layout.json"
+            data = engine.to_json()
+            data["build_plan"] = engine.build_plan()
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            print(f"{C['green']}Saved → {path}{C['reset']}")
+
+        else:
+            print(f"{C['red']}Unknown command: {cmd}{C['reset']} (try 'help')")
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+def main():
+    args = sys.argv[1:]
+    engine = LayoutEngine()
+    mode = "new"
+
+    if args:
+        if args[0] == "load" and len(args) > 1:
+            path = args[1]
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            engine.apply_ai_tree(data.get("tree", data))
+            mode = "loaded"
+            print(f"Loaded layout from {path}")
+        elif args[0] == "search" and len(args) > 1:
+            term = args[1]
+            results = engine.search_projects(term)
+            print(f"Found {len(results)} paths matching '{term}':")
+            for r in results[:20]:
+                print(f"  {r}")
+            sys.exit(0)
+        elif args[0] == "scan" and len(args) > 1:
+            engine.load_real_dir(args[1])
+            mode = "scanned"
+        else:
+            # treat any path as scan target
+            p = Path(args[0])
+            if p.exists() and p.is_dir():
+                engine.load_real_dir(str(p))
+                mode = "scanned"
+
+    run_interactive(engine, mode)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+exec python3 "$PY_SCRIPT" "$@"

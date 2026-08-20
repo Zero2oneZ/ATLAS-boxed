@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""tool_rag — break down the ATLAS tool surface and vectorize it into a RAG.
+
+"Vectorize the tools in RAG." This indexes ATLAS's whole executable surface so
+the chat / an agent / a cascade can ask "which tool does X?" in natural language
+and get the right `bin/` script back, ranked by semantic similarity.
+
+Sources broken down (the "app"):
+  1. bin/*            — 336 CLI tools (name + docstring/comment header)
+  2. atoms/tools.json — runtime toggles (bash / lasso / mcp surfaces)
+  3. addons/mcp_tool/*.json — MCP tool definitions (name + description + schema)
+
+Embeddings reuse what's already built and live: rag_bridge.embed() →
+ollama nomic-embed-text (768-dim, local, free). The sqlite-vec path in
+vector_db.py is dormant here (sqlite_vec + sentence_transformers not installed),
+so we deliberately route through the working local embedder per ATLAS doctrine
+("USE WHAT IS BUILT"). Same store shape as rag_bridge: packed float32 blobs +
+in-process cosine top-k (336 rows · trivially fast · no index server needed).
+
+Subcommands:
+  tool_rag index [--rebuild]   scan all sources · embed · upsert
+  tool_rag query "<text>" [-k N] [--source bin|toggle|mcp]
+  tool_rag stats
+  tool_rag get <name>
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+ATLAS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ATLAS))
+
+# Reuse the live local embedder + packing/cosine helpers — do NOT reinvent.
+from rag_bridge import embed, _pack, _unpack, _cos, EMBED_DIM  # noqa: E402
+
+STORE_DIR = ATLAS / ".tool_rag"
+DB_PATH = STORE_DIR / "tools.sqlite"
+
+
+# ─── store ──────────────────────────────────────────────────────────────────
+def _db() -> sqlite3.Connection:
+    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STORE_DIR, 0o700)
+    except Exception:
+        pass
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""CREATE TABLE IF NOT EXISTS tools (
+        tool_cid    TEXT PRIMARY KEY,   -- stable id = source:name
+        source      TEXT NOT NULL,      -- bin | toggle | mcp
+        name        TEXT NOT NULL,
+        kind        TEXT,               -- python|bash|mcp|lasso|...
+        path        TEXT,
+        description TEXT,
+        doc_text    TEXT,               -- the exact text that was embedded
+        embedding   BLOB,
+        ts          INTEGER NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tools_source ON tools(source)")
+    conn.commit()
+    return conn
+
+
+# ─── break-down: extract one doc per tool from each source ───────────────────
+def _bin_doc(path: str) -> str | None:
+    """First docstring line (python) or first comment line (bash)."""
+    try:
+        txt = open(path, encoding="utf-8", errors="replace").read(4000)
+    except Exception:
+        return None
+    m = re.search(r'"""(.+?)"""', txt, re.S)
+    if m:
+        first = m.group(1).strip().split("\n")[0]
+        return first[:200]
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if s.startswith("#!"):
+            continue
+        if s.startswith("#"):
+            return s.lstrip("#").strip()[:200]
+        if s:
+            break
+    return None
+
+
+def _scan_bin():
+    out = []
+    for p in sorted(glob.glob(str(ATLAS / "bin" / "*"))):
+        name = os.path.basename(p)
+        if name.startswith("_") or name.startswith("."):
+            continue  # private helpers / dotfiles
+        if not os.path.isfile(p) or not os.access(p, os.X_OK):
+            continue
+        kind = "python" if open(p, "rb").read(2) == b"#!" and b"python" in open(p, "rb").read(80) else "bash"
+        desc = _bin_doc(p) or ""
+        out.append({
+            "source": "bin", "name": name, "kind": kind,
+            "path": f"bin/{name}", "description": desc,
+            "doc_text": f"{name} [{kind} tool] — {desc}",
+        })
+    return out
+
+
+def _scan_toggles():
+    out = []
+    p = ATLAS / "atoms" / "tools.json"
+    try:
+        toggles = json.load(open(p)).get("toggles", [])
+    except Exception:
+        return out
+    for t in toggles:
+        name = t.get("id", "?")
+        kind = t.get("kind", "")
+        desc = t.get("desc", "")
+        label = t.get("label", name)
+        out.append({
+            "source": "toggle", "name": name, "kind": kind,
+            "path": "atoms/tools.json", "description": desc,
+            "doc_text": f"{label} [{kind} toggle] — {desc}. command: {t.get('cmd','')}",
+        })
+    return out
+
+
+def _scan_mcp():
+    out = []
+    for p in sorted(glob.glob(str(ATLAS / "addons" / "mcp_tool" / "*.json"))):
+        try:
+            d = json.load(open(p))
+        except Exception:
+            continue
+        name = d.get("name") or os.path.splitext(os.path.basename(p))[0]
+        desc = d.get("description") or d.get("desc") or ""
+        params = d.get("parameters") or d.get("inputSchema") or {}
+        props = ", ".join((params.get("properties") or {}).keys()) if isinstance(params, dict) else ""
+        out.append({
+            "source": "mcp", "name": name, "kind": "mcp",
+            "path": f"addons/mcp_tool/{os.path.basename(p)}", "description": desc,
+            "doc_text": f"{name} [MCP tool] — {desc}. params: {props}",
+        })
+    return out
+
+
+def _scan_all():
+    return _scan_bin() + _scan_toggles() + _scan_mcp()
+
+
+# ─── commands ────────────────────────────────────────────────────────────────
+def cmd_index(args):
+    conn = _db()
+    if args.rebuild:
+        conn.execute("DELETE FROM tools")
+        conn.commit()
+    have = {r[0] for r in conn.execute("SELECT tool_cid FROM tools")}
+    tools = _scan_all()
+    now = int(time.time())
+    n_new = n_skip = n_err = 0
+    t0 = time.time()
+    for i, t in enumerate(tools):
+        cid = f"{t['source']}:{t['name']}"
+        if cid in have and not args.rebuild:
+            n_skip += 1
+            continue
+        try:
+            emb = embed(t["doc_text"])
+        except Exception as e:
+            n_err += 1
+            print(f"  ! embed failed for {cid}: {e}", file=sys.stderr)
+            continue
+        conn.execute(
+            "INSERT OR REPLACE INTO tools "
+            "(tool_cid, source, name, kind, path, description, doc_text, embedding, ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, t["source"], t["name"], t["kind"], t["path"],
+             t["description"], t["doc_text"], _pack(emb), now))
+        n_new += 1
+        if n_new % 25 == 0:
+            conn.commit()
+            print(f"  ... {n_new} embedded ({i+1}/{len(tools)})", file=sys.stderr)
+    conn.commit()
+    dt = time.time() - t0
+    print(json.dumps({
+        "ok": True, "scanned": len(tools), "embedded": n_new,
+        "skipped_existing": n_skip, "errors": n_err,
+        "dim": EMBED_DIM, "seconds": round(dt, 1), "db": str(DB_PATH),
+    }, indent=2))
+
+
+def cmd_query(args):
+    conn = _db()
+    q_emb = embed(args.text)
+    sql = "SELECT source, name, kind, path, description, embedding FROM tools"
+    a = []
+    if args.source:
+        sql += " WHERE source=?"
+        a.append(args.source)
+    rows = conn.execute(sql, a).fetchall()
+    if not rows:
+        print("no tools indexed — run: bin/tool_rag index", file=sys.stderr)
+        return
+    scored = []
+    for src, name, kind, path, desc, blob in rows:
+        scored.append((_cos(q_emb, _unpack(blob)),
+                       {"source": src, "name": name, "kind": kind,
+                        "path": path, "description": desc}))
+    scored.sort(reverse=True, key=lambda x: x[0])
+    hits = [{**h, "score": round(s, 4)} for s, h in scored[:args.k]]
+    if args.json:
+        print(json.dumps(hits, indent=2))
+    else:
+        for h in hits:
+            print(f"{h['score']:.3f}  {h['name']:<22} [{h['source']}/{h['kind']}]  {h['path']}")
+            if h["description"]:
+                print(f"         {h['description']}")
+
+
+def cmd_stats(args):
+    conn = _db()
+    by = conn.execute("SELECT source, COUNT(*) FROM tools GROUP BY source").fetchall()
+    n = conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0]
+    last = conn.execute("SELECT MAX(ts) FROM tools").fetchone()[0]
+    print(json.dumps({
+        "total": n, "by_source": {s: c for s, c in by},
+        "dim": EMBED_DIM, "last_indexed": last, "db": str(DB_PATH),
+    }, indent=2))
+
+
+def cmd_get(args):
+    conn = _db()
+    rows = conn.execute(
+        "SELECT source, name, kind, path, description, doc_text FROM tools WHERE name=?",
+        (args.name,)).fetchall()
+    if not rows:
+        print(f"no tool named {args.name!r} indexed", file=sys.stderr)
+        sys.exit(1)
+    for src, name, kind, path, desc, doc in rows:
+        print(json.dumps({"source": src, "name": name, "kind": kind,
+                          "path": path, "description": desc, "doc_text": doc}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="tool_rag", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("index", help="scan all sources · embed · upsert")
+    p.add_argument("--rebuild", action="store_true", help="wipe + re-embed everything")
+    p.set_defaults(fn=cmd_index)
+
+    p = sub.add_parser("query", help="semantic tool search")
+    p.add_argument("text")
+    p.add_argument("-k", type=int, default=8)
+    p.add_argument("--source", choices=["bin", "toggle", "mcp"])
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_query)
+
+    p = sub.add_parser("stats", help="store stats")
+    p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("get", help="show one tool's indexed record")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_get)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

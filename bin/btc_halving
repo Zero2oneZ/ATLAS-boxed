@@ -1,0 +1,162 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/btc_halving · BTC halving schedule + current epoch position (no network)
+
+The Bitcoin protocol halves the block reward every 210,000 blocks.
+Halving block heights (deterministic from genesis):
+
+  Genesis        block       0  · reward 50.00000000 BTC  · 2009-01-03 18:15:05 UTC
+  Halving 1      block 210,000  · reward 25.00000000 BTC  · 2012-11-28
+  Halving 2      block 420,000  · reward 12.50000000 BTC  · 2016-07-09
+  Halving 3      block 630,000  · reward  6.25000000 BTC  · 2020-05-11
+  Halving 4      block 840,000  · reward  3.12500000 BTC  · 2024-04-20
+  Halving 5      block 1,050,000· reward  1.56250000 BTC  · ~2028 (projected)
+  Halving 6      block 1,260,000· reward  0.78125000 BTC  · ~2032 (projected)
+
+Subcommands:
+  schedule [--max N]              show first N halvings + reward + approx date
+  current [--height H]            given (or default-tip) block height · show epoch + position
+  first-half [--height H]         compute the start/mid/end of current epoch's first half
+  next-cycle [--height H]         compute boundaries of the NEXT halving epoch
+"""
+import argparse, json, sys
+from datetime import datetime, timezone
+
+HALVING_INTERVAL = 210_000
+KNOWN_TIMESTAMPS = {
+    0:      ("2009-01-03 18:15:05 UTC", 50.0),
+    210000: ("2012-11-28 15:24:38 UTC", 25.0),
+    420000: ("2016-07-09 16:46:13 UTC", 12.5),
+    630000: ("2020-05-11 19:23:43 UTC", 6.25),
+    840000: ("2024-04-20 00:09:27 UTC", 3.125),
+}
+TARGET_BLOCK_SECONDS = 600
+
+
+def reward_at_epoch(epoch):
+    return 50.0 / (2 ** epoch)
+
+
+def projected_date(block_height):
+    """Project a future block's approximate date assuming 10-min average"""
+    if block_height in KNOWN_TIMESTAMPS:
+        return KNOWN_TIMESTAMPS[block_height][0]
+    last_known = max(h for h in KNOWN_TIMESTAMPS if h <= block_height) if any(h <= block_height for h in KNOWN_TIMESTAMPS) else 0
+    last_date_str, _ = KNOWN_TIMESTAMPS[last_known]
+    last_date = datetime.strptime(last_date_str.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    delta_blocks = block_height - last_known
+    projected_seconds = delta_blocks * TARGET_BLOCK_SECONDS
+    from datetime import timedelta
+    proj = last_date + timedelta(seconds=projected_seconds)
+    return proj.strftime("%Y-%m-%d %H:%M:%S UTC") + " (PROJECTED)"
+
+
+def epoch_of(height):
+    return height // HALVING_INTERVAL
+
+
+def epoch_start(epoch):
+    return epoch * HALVING_INTERVAL
+
+
+def epoch_end(epoch):
+    return (epoch + 1) * HALVING_INTERVAL
+
+
+def epoch_midpoint(epoch):
+    return epoch_start(epoch) + HALVING_INTERVAL // 2
+
+
+def position_in_epoch(height):
+    e = epoch_of(height)
+    return height - epoch_start(e), HALVING_INTERVAL
+
+
+def get_tip():
+    import requests
+    r = requests.get("https://mempool.space/api/blocks/tip/height",
+                     headers={"User-Agent": "ATLAS-btc-halving/1.0"}, timeout=15)
+    r.raise_for_status()
+    return int(r.text.strip())
+
+
+def cmd_schedule(args):
+    print(f"  {'EPOCH':>5} {'HALVING BLOCK':>14}  {'REWARD (BTC)':>13}  {'DATE':<35s}")
+    for e in range(args.max + 1):
+        h = epoch_start(e)
+        rew = reward_at_epoch(e)
+        date = projected_date(h)
+        marker = "★" if e == 0 else " "
+        print(f"  {marker}{e:>4} {h:>14,d}  {rew:>13.8f}  {date}")
+
+
+def cmd_current(args):
+    h = args.height if args.height is not None else get_tip()
+    e = epoch_of(h); pos, ival = position_in_epoch(h)
+    pct = 100 * pos / ival
+    info = {
+        "current_height": h,
+        "current_epoch": e,
+        "epoch_start": epoch_start(e),
+        "epoch_end": epoch_end(e),
+        "epoch_midpoint": epoch_midpoint(e),
+        "position_in_epoch": pos,
+        "interval": ival,
+        "fraction_complete": round(pct, 4),
+        "is_in_first_half": pos < ival // 2,
+        "current_reward_btc": reward_at_epoch(e),
+        "next_reward_btc": reward_at_epoch(e + 1),
+        "next_halving_block": epoch_end(e),
+        "next_halving_projected_date": projected_date(epoch_end(e)),
+        "blocks_to_next_halving": epoch_end(e) - h,
+    }
+    print(json.dumps(info, indent=2))
+
+
+def cmd_first_half(args):
+    h = args.height if args.height is not None else get_tip()
+    e = epoch_of(h)
+    out = {
+        "epoch": e,
+        "first_half_start": epoch_start(e),
+        "first_half_end": epoch_midpoint(e),
+        "first_half_start_date": projected_date(epoch_start(e)),
+        "first_half_end_date": projected_date(epoch_midpoint(e)),
+        "blocks_in_first_half": HALVING_INTERVAL // 2,
+        "your_position_within_first_half": h - epoch_start(e) if h <= epoch_midpoint(e) else None,
+        "current_height_is_past_midpoint": h > epoch_midpoint(e),
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_next_cycle(args):
+    h = args.height if args.height is not None else get_tip()
+    e = epoch_of(h)
+    next_e = e + 1
+    out = {
+        "current_epoch": e,
+        "next_epoch": next_e,
+        "next_epoch_start_block": epoch_start(next_e),
+        "next_epoch_end_block": epoch_end(next_e),
+        "next_epoch_midpoint": epoch_midpoint(next_e),
+        "next_epoch_start_date_projected": projected_date(epoch_start(next_e)),
+        "next_epoch_end_date_projected": projected_date(epoch_end(next_e)),
+        "reward_during_next_epoch_btc": reward_at_epoch(next_e),
+        "blocks_until_next_epoch_starts": epoch_start(next_e) - h,
+    }
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("schedule"); p.add_argument("--max", type=int, default=10)
+    p = sub.add_parser("current"); p.add_argument("--height", type=int, default=None)
+    p = sub.add_parser("first-half"); p.add_argument("--height", type=int, default=None)
+    p = sub.add_parser("next-cycle"); p.add_argument("--height", type=int, default=None)
+    args = ap.parse_args()
+    {"schedule": cmd_schedule, "current": cmd_current,
+     "first-half": cmd_first_half, "next-cycle": cmd_next_cycle}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

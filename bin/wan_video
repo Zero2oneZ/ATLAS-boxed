@@ -1,0 +1,193 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""wan_video — Wan2.1-T2V-14B text-to-video for Layer 8 animation cycles.
+
+Sibling to bin/ltx_video (which does image-to-video). Wan2.1 is text-to-
+video — accepts a motion prompt + optional image ref. Used for the
+avatar's Layer 8 animation cycles (idle / walk / talk / smile / etc.)
+when a more dynamic motion vocabulary than LTX-Video is needed.
+
+The underlying inference runs via the upstream Wan-Video/Wan2.1 repo's
+`generate.py` (Diffusers + ComfyUI integration are still TBD upstream
+per the README). Run `bin/wan_install` first.
+
+Usage:
+  bin/wan_video --prompt "subject standing still with subtle breathing motion"
+                --client <case>
+                --motion-id idle_breath
+                [--seconds 5] [--res 480p|720p]
+                [--seed 42] [--gpu 1]
+                [--dry] [--verbose]
+
+  bin/wan_video --batch <motions.txt> --client <case>   # one prompt per line
+
+Output: loras/datasets/<case>/avatar/layer8_animations/<motion_id>.mp4
+
+RECREATE NOTES:
+  - Wan2.1 weights at /data/Projects/MediaLab/video/wan21-t2v-14b/
+  - Wan repo at /data/Projects/ATLAS/.tools/Wan2.1/
+  - The repo's generate.py CLI:
+      python generate.py --task t2v-14B --size <hxw>
+                         --ckpt_dir <weights>
+                         --prompt "..." --base_seed N
+                         --save_file <out.mp4>
+  - Deterministic seed via sha256(case|motion_id|prompt) XOR seed_base.
+  - Attribute clause from attributes.json prepended (case → identity).
+  - GPU pinning via CUDA_VISIBLE_DEVICES (default 1; GPU0 reserved for
+    atlas-comfy diffusion).
+  - Render time: ~2-4 min for 5s 480p on a single 3090 Ti (warm).
+  - Layer 8 of the 10-layer avatar build. Animation_cycles requirement
+    in asset_completeness rubric is satisfied by ANY MP4 in
+    layer8_animations/ (LTX or Wan).
+"""
+import argparse, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+WAN_DIR = ATLAS / ".tools" / "Wan2.1"
+WAN_PY = WAN_DIR / "venv" / "bin" / "python"
+WEIGHTS = Path("/data/Projects/MediaLab/video/wan21-t2v-14b")
+LOG_P = ATLAS / "logs" / "wan_video.jsonl"
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+def _load_attribute_clause(case):
+    """Reuse case_attributes loader (NixOS-safe import)."""
+    try:
+        import importlib.util as _iu, importlib.machinery as _im
+        loader = _im.SourceFileLoader(
+            "case_attributes", str(ATLAS / "bin" / "case_attributes"))
+        spec = _iu.spec_from_loader("case_attributes", loader)
+        m = _iu.module_from_spec(spec); loader.exec_module(m)
+        return m.build_clause(m.load(case)) or ""
+    except Exception:
+        return ""
+
+
+def _det_seed(case, motion_id, prompt, base):
+    h = hashlib.sha256(f"{case}|{motion_id}|{prompt[:128]}".encode()).hexdigest()
+    return (base ^ int(h[:8], 16)) & 0x7FFFFFFF
+
+
+def _comfy_env():
+    """Inherit atlas-comfy.service LD_LIBRARY_PATH so torch/numpy load."""
+    env = os.environ.copy()
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", "atlas-comfy",
+                            "-p", "Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=", 1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+    except Exception:
+        pass
+    return env
+
+
+def _preflight():
+    issues = []
+    if not WAN_DIR.exists() or not (WAN_DIR / "generate.py").exists():
+        issues.append("Wan2.1 repo not cloned — run bin/wan_install")
+    if not WAN_PY.exists():
+        issues.append("Wan venv missing — run bin/wan_install")
+    if not (WEIGHTS / "diffusion_pytorch_model.safetensors.index.json").exists():
+        issues.append(f"Wan weights missing at {WEIGHTS}")
+    return issues
+
+
+def render_one(case, motion_id, prompt, *, seconds=5, res="480p",
+               seed_base=42, gpu="1", verbose=False, dry=False):
+    issues = _preflight()
+    if issues:
+        sys.exit("\n".join(f"  ✗ {x}" for x in issues))
+
+    clause = _load_attribute_clause(case)
+    full_prompt = ((clause + ". ") if clause else "") + prompt
+    seed = _det_seed(case, motion_id, full_prompt, seed_base)
+
+    size = "832*480" if res == "480p" else "1280*720"
+
+    out_dir = ATLAS / "loras" / "datasets" / case / "avatar" / "layer8_animations"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{motion_id}.mp4"
+
+    if verbose or dry:
+        print(f"  case:    {case}")
+        print(f"  motion:  {motion_id}")
+        print(f"  prompt:  {full_prompt}")
+        print(f"  seed:    {seed}")
+        print(f"  size:    {size}   seconds: {seconds}   gpu: {gpu}")
+        print(f"  output:  {out_path}")
+
+    if dry: return out_path, None
+
+    cmd = [
+        str(WAN_PY), str(WAN_DIR / "generate.py"),
+        "--task", "t2v-14B",
+        "--size", size,
+        "--ckpt_dir", str(WEIGHTS),
+        "--prompt", full_prompt,
+        "--base_seed", str(seed),
+        "--save_file", str(out_path),
+        "--sample_steps", "30",
+    ]
+    env = _comfy_env()
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+
+    t0 = time.time()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)
+    dt = round(time.time() - t0, 1)
+
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + "\n" + r.stderr)
+        sys.exit(f"  ✗ wan failed (rc={r.returncode}) in {dt}s")
+
+    _log("wan_video", case=case, motion=motion_id, out=str(out_path),
+         elapsed_s=dt, seed=seed, seconds=seconds, size=size)
+    print(f"  ✓ {out_path}   {dt}s")
+    return out_path, r.stdout
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompt", help="motion description")
+    ap.add_argument("--client", required=True, help="case id")
+    ap.add_argument("--motion-id", help="output basename (default: deterministic slug)")
+    ap.add_argument("--seconds", type=int, default=5)
+    ap.add_argument("--res", choices=("480p", "720p"), default="480p")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--gpu", default="1")
+    ap.add_argument("--batch", help="one prompt per line; motion_id = line index")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    if args.batch:
+        lines = [ln.strip() for ln in Path(args.batch).read_text().splitlines() if ln.strip()]
+        for i, prompt in enumerate(lines):
+            mid = f"motion_{i+1:02d}"
+            render_one(args.client, mid, prompt,
+                       seconds=args.seconds, res=args.res,
+                       seed_base=args.seed, gpu=args.gpu,
+                       verbose=args.verbose, dry=args.dry)
+        return
+
+    if not args.prompt: ap.error("provide --prompt or --batch")
+    motion_id = args.motion_id or hashlib.sha256(args.prompt.encode()).hexdigest()[:10]
+    render_one(args.client, motion_id, args.prompt,
+               seconds=args.seconds, res=args.res,
+               seed_base=args.seed, gpu=args.gpu,
+               verbose=args.verbose, dry=args.dry)
+
+
+if __name__ == "__main__":
+    main()

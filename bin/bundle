@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""bundle — pack cascade artifacts by cid + emit self-contained viewer (S045).
+
+For a cid, collects every addressable artifact:
+  scenes/<cid>.json            cascade cell
+  scenes/<cid>.zsphere.glb     rigged geometry (optional)
+  scenes/<cid>.hull.glb        hull (optional)
+  passes/<cid>*/frame_*.png    RGBA render passes (optional)
+  videos/<cid>.mp4             LTX styled video (optional; also peeks scene labels)
+  particles/<cid>/particles.json   S044 sprite recipe (optional)
+
+Writes:
+  bundles/<cid>/bundle.json    manifest (schema: scene_bundle_v1)
+  bundles/<cid>/play.html      vanilla-JS viewer — plays the MP4 with the
+                                per-frame alpha density mask overlaid in the
+                                emit-type tint. No deps, opens in any browser.
+
+Usage:
+  bin/bundle <cid>             pack + emit player
+  bin/bundle <cid> --pack-only
+  bin/bundle <cid> --play-only
+  bin/bundle --all             sweep every scene + particles cid
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT        = Path(__file__).resolve().parents[1]
+SCENES_D    = ROOT / "scenes"
+PASSES_D    = ROOT / "passes"
+VIDEOS_D    = ROOT / "videos"
+PARTICLES_D = ROOT / "particles"
+LAYERS_D    = ROOT / "layers"
+BUNDLES_D   = ROOT / "bundles"
+LOG_P       = ROOT / "logs" / "bundle.jsonl"
+STEP_ID     = "S045"
+
+EMIT_COLOR = {
+    "fire": "#ff7733", "ember": "#ff5500", "spark": "#ffcc66", "smoke": "#888899",
+    "dust": "#d2b48c", "fur":   "#b89070", "breath":"#ccddff",
+    "jet_trail":"#66ccff", "vapor":"#aaccee",
+    "spray":"#aaeeff", "ripple":"#99ccdd",
+    "leaf":"#88cc66", "pollen":"#ffee88",
+    "cloud":"#f0f0ff", "wind":"#e0eaff",
+    "glow":"#ffeeaa", "wisp":"#ddccff",
+    "frost":"#ddeeff", "mist":"#ccddee", "drip":"#88aaee",
+    "sparkle":"#fff0aa", "ambient":"#cccccc",
+}
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def find_first(*candidates):
+    for c in candidates:
+        if c and c.exists():
+            return c
+    return None
+
+
+def find_passes_dir(cid):
+    if not PASSES_D.exists():
+        return None
+    for d in PASSES_D.iterdir():
+        if d.is_dir() and d.name.startswith(cid):
+            return d
+    return None
+
+
+def unwrap_label(v):
+    """ATLAS labels are stamped as {value, by, step_id, at}. Pull .value if present."""
+    if isinstance(v, dict) and "value" in v:
+        return v["value"]
+    return v
+
+
+def collect_artifacts(cid):
+    a = {}
+    sp = SCENES_D / f"{cid}.json"
+    a["scene"] = sp if sp.exists() else None
+    a["zsphere_glb"] = find_first(SCENES_D / f"{cid}.zsphere.glb", SCENES_D / f"{cid}.glb")
+    a["hull_glb"]    = find_first(SCENES_D / f"{cid}.hull.glb")
+    a["lowpoly_glb"] = find_first(
+        SCENES_D / f"{cid}.zsphere.lowpoly.glb",
+        SCENES_D / f"{cid}.lowpoly.glb",
+        SCENES_D / f"{cid}.trellis2.lowpoly.glb",
+        SCENES_D / f"{cid}.hull.lowpoly.glb",
+    )
+    a["passes_dir"]  = find_passes_dir(cid)
+    a["passes_frame_count"] = (
+        len(list(a["passes_dir"].glob("frame_*.png"))) if a["passes_dir"] else 0
+    )
+    pp = PARTICLES_D / cid / "particles.json"
+    a["particle_recipe"] = pp if pp.exists() else None
+    lp = LAYERS_D / cid / "manifest.json"
+    a["layer_pack"] = lp if lp.exists() else None
+
+    a["video"] = find_first(VIDEOS_D / f"{cid}.mp4")
+    if not a["video"] and a["scene"]:
+        try:
+            sc = json.loads(a["scene"].read_text())
+            for e in sc.get("entities") or []:
+                lbl = unwrap_label(e.get("labels", {}).get("ltx_video_path"))
+                if lbl:
+                    p = ROOT / lbl
+                    if p.exists():
+                        a["video"] = p
+                        break
+        except Exception:
+            pass
+    return a
+
+
+def entity_summary(e):
+    labels = e.get("labels") or {}
+    return {
+        "name":             e.get("name"),
+        "class":            e.get("class"),
+        "adjectives":       e.get("adjectives"),
+        "slot":             e.get("slot"),
+        "depth_band":       e.get("depth_band"),
+        "screen_bbox_pct":  e.get("screen_bbox_pct"),
+        "particle_emit":    unwrap_label(labels.get("particle_emit_type")),
+        "narrative_role":   unwrap_label(labels.get("narrative_role")),
+        "physics_material": unwrap_label(labels.get("physics_material")),
+    }
+
+
+def build_bundle(cid):
+    a = collect_artifacts(cid)
+    out_dir = BUNDLES_D / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    scene_doc    = json.loads(a["scene"].read_text())            if a["scene"]           else None
+    particle_doc = json.loads(a["particle_recipe"].read_text())  if a["particle_recipe"] else None
+
+    entities = [entity_summary(e) for e in ((scene_doc or {}).get("entities") or [])]
+
+    rel = lambda p: str(p.relative_to(ROOT)) if p else None
+    bundle = {
+        "_schema":      "scene_bundle_v2",
+        "_step":        STEP_ID,
+        "_produced_at": _now(),
+        "cid":          cid,
+        "artifacts": {
+            "scene":              rel(a["scene"]),
+            "zsphere_glb":        rel(a["zsphere_glb"]),
+            "hull_glb":           rel(a["hull_glb"]),
+            "lowpoly_glb":        rel(a["lowpoly_glb"]),
+            "passes_dir":         rel(a["passes_dir"]),
+            "passes_frame_count": a["passes_frame_count"],
+            "particle_recipe":    rel(a["particle_recipe"]),
+            "layer_pack":         rel(a["layer_pack"]),
+            "video":              rel(a["video"]),
+        },
+        "completeness": {
+            "scene":     bool(a["scene"]),
+            "geometry":  bool(a["zsphere_glb"] or a["hull_glb"]),
+            "lowpoly":   bool(a["lowpoly_glb"]),
+            "passes":    bool(a["passes_dir"]),
+            "layers":    bool(a["layer_pack"]),
+            "video":     bool(a["video"]),
+            "particles": bool(a["particle_recipe"]),
+        },
+        "entities":         entities,
+        "encoded_prompt":   (scene_doc or {}).get("encoded_prompt"),
+        "particle_emit":    (particle_doc or {}).get("emit"),
+        "particle_summary": (particle_doc or {}).get("summary"),
+    }
+    bundle_path = out_dir / "bundle.json"
+    tmp = bundle_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(bundle, indent=2))
+    tmp.replace(bundle_path)
+    return bundle_path, bundle, particle_doc
+
+
+# --- HTML viewer -------------------------------------------------------------
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ATLAS bundle — __CID__</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0e0e12; color:#ddd; font-family: ui-sans-serif, system-ui, sans-serif; display:flex; height:100vh; overflow:hidden; }
+  #stage { flex:1; position:relative; background:#000; display:flex; align-items:center; justify-content:center; }
+  #vid { max-width:100%; max-height:100%; display:block; }
+  #overlay { position:absolute; pointer-events:none; mix-blend-mode: screen; left:0; top:0; }
+  #empty  { color:#666; padding:24px; font-size:13px; }
+  #panel  { width:380px; padding:18px 20px; overflow-y:auto; background:#15151c; border-left:1px solid #2a2a33; font-size:13px; line-height:1.45; }
+  h1 { font-size:11px; margin:0 0 8px; color:#888; font-weight:600; letter-spacing:0.6px; text-transform:uppercase; }
+  h2 { font-size:11px; margin:18px 0 8px; color:#666; font-weight:600; letter-spacing:0.6px; text-transform:uppercase; }
+  .cid { font-family: ui-monospace, monospace; font-size:11px; color:#888; word-break:break-all; margin-bottom:8px; }
+  .prompt { color:#a0a0aa; font-size:11px; font-style:italic; margin:6px 0 0; }
+  .emit-chip { display:inline-block; padding:3px 9px; border-radius:11px; font-size:11px; margin-right:5px; color:#111; font-weight:600; }
+  .ent { padding:8px 0; border-bottom:1px solid #20202a; }
+  .ent-head { display:flex; align-items:baseline; gap:8px; }
+  .ent-name { font-weight:600; color:#eee; }
+  .ent-cls { font-size:11px; color:#888; }
+  .ent-meta { color:#888; font-size:11px; margin-top:3px; }
+  .ent-meta b { color:#bbb; font-weight:500; }
+  .check { color:#5e9; } .miss { color:#a55; }
+  #ctrl { position:absolute; bottom:12px; left:12px; right:12px; display:flex; gap:10px; align-items:center; background:rgba(0,0,0,0.55); padding:8px 14px; border-radius:6px; font-size:12px; backdrop-filter: blur(8px); }
+  #ctrl button { background:#222; color:#ddd; border:1px solid #444; padding:5px 12px; border-radius:4px; cursor:pointer; font-size:11px; }
+  #ctrl button:hover { background:#2a2a33; border-color:#666; }
+  #frameInfo { color:#888; font-size:11px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="vid" controls autoplay muted loop playsinline></video>
+  <canvas id="overlay"></canvas>
+  <div id="empty" style="display:none">no video addressed to this cid — pack the particles + load passes</div>
+  <div id="ctrl">
+    <button id="togglePart">particles ON</button>
+    <button id="toggleSec">secondary ON</button>
+    <span id="frameInfo"></span>
+  </div>
+</div>
+<div id="panel">
+  <h1>ATLAS bundle</h1>
+  <div id="cid" class="cid"></div>
+  <div id="prompt" class="prompt"></div>
+  <h2>Completeness</h2>
+  <div id="complete"></div>
+  <h2>Particle emit</h2>
+  <div id="emit"></div>
+  <h2>Entities</h2>
+  <div id="entities"></div>
+  <h2>Particle summary</h2>
+  <div id="psumm" class="ent-meta"></div>
+</div>
+
+<script>
+const BUNDLE = __PAYLOAD__;
+const vid     = document.getElementById('vid');
+const overlay = document.getElementById('overlay');
+const ctx     = overlay.getContext('2d');
+const panel = {
+  cid:      document.getElementById('cid'),
+  prompt:   document.getElementById('prompt'),
+  complete: document.getElementById('complete'),
+  emit:     document.getElementById('emit'),
+  entities: document.getElementById('entities'),
+  psumm:    document.getElementById('psumm'),
+  frameInfo:document.getElementById('frameInfo'),
+};
+
+panel.cid.textContent = BUNDLE.cid;
+panel.prompt.textContent = BUNDLE.encoded_prompt || '(no encoded prompt)';
+panel.complete.innerHTML = Object.entries(BUNDLE.completeness)
+  .map(([k,v])=>`<span class="${v?'check':'miss'}">${v?'✓':'✗'}</span> ${k}`).join('<br>');
+const emit = BUNDLE.particle_emit || {primary:'?', secondary:'?'};
+panel.emit.innerHTML =
+  `<span class="emit-chip" style="background:${BUNDLE.primary_color}">${emit.primary||'?'}</span>` +
+  `<span class="emit-chip" style="background:${BUNDLE.secondary_color}">${emit.secondary||'?'}</span>`;
+panel.entities.innerHTML = (BUNDLE.entities||[]).map(e=>`
+  <div class="ent">
+    <div class="ent-head"><span class="ent-name">${e.name||'?'}</span><span class="ent-cls">${e.class||'?'}</span></div>
+    <div class="ent-meta">slot <b>${e.slot||'-'}</b> · depth <b>${e.depth_band||'-'}</b></div>
+    <div class="ent-meta">adj <b>${(Array.isArray(e.adjectives)?e.adjectives.join(','):e.adjectives)||'-'}</b></div>
+    <div class="ent-meta">emit <b>${e.particle_emit||'-'}</b> · narr <b>${e.narrative_role||'-'}</b></div>
+  </div>`).join('') || '<div class="ent-meta">no entities</div>';
+const ps = BUNDLE.particle_summary || {};
+panel.psumm.innerHTML = ps.frame_count
+  ? `${ps.nonempty_frames}/${ps.frame_count} non-empty · mass mean <b>${ps.mass_pct_mean}%</b> peak <b>${ps.mass_pct_peak}%</b> · ${ps.frame_w}×${ps.frame_h}`
+  : '(no particle recipe)';
+
+const densityImgs = (BUNDLE.density_frames||[]).map(f => {
+  const im = new Image();
+  im.src = f.src;
+  return { ...f, img: im };
+});
+
+if (BUNDLE.video_url) {
+  vid.src = BUNDLE.video_url;
+} else {
+  vid.style.display = 'none';
+  document.getElementById('empty').style.display = 'block';
+}
+
+let particlesOn = true, secondaryOn = true;
+document.getElementById('togglePart').onclick = (e) => {
+  particlesOn = !particlesOn;
+  e.target.textContent = `particles ${particlesOn?'ON':'OFF'}`;
+  if (!particlesOn) ctx.clearRect(0,0,overlay.width,overlay.height);
+};
+document.getElementById('toggleSec').onclick = (e) => {
+  secondaryOn = !secondaryOn;
+  e.target.textContent = `secondary ${secondaryOn?'ON':'OFF'}`;
+};
+
+function frameFor(t, dur) {
+  if (!densityImgs.length) return null;
+  const idx = Math.max(0, Math.min(densityImgs.length-1, Math.floor((t/dur) * densityImgs.length)));
+  return { entry: densityImgs[idx], idx };
+}
+
+function tinted(img, color) {
+  const off = document.createElement('canvas');
+  off.width = img.naturalWidth; off.height = img.naturalHeight;
+  const c2 = off.getContext('2d');
+  c2.drawImage(img, 0, 0);
+  c2.globalCompositeOperation = 'source-in';
+  c2.fillStyle = color;
+  c2.fillRect(0,0,off.width,off.height);
+  return off;
+}
+
+function syncOverlay() {
+  const rect = vid.getBoundingClientRect();
+  const host = document.getElementById('stage').getBoundingClientRect();
+  overlay.width  = rect.width;
+  overlay.height = rect.height;
+  overlay.style.width  = rect.width + 'px';
+  overlay.style.height = rect.height + 'px';
+  overlay.style.left = (rect.left - host.left) + 'px';
+  overlay.style.top  = (rect.top  - host.top ) + 'px';
+}
+window.addEventListener('resize', syncOverlay);
+vid.addEventListener('loadedmetadata', syncOverlay);
+
+function tick() {
+  requestAnimationFrame(tick);
+  if (!particlesOn || !vid.duration) return;
+  syncOverlay();
+  const f = frameFor(vid.currentTime, vid.duration);
+  if (!f) return;
+  const { entry, idx } = f;
+  panel.frameInfo.textContent = `density ${idx+1}/${densityImgs.length} · mass ${entry.mass_pct||0}%`;
+  if (!entry.img.complete || !entry.img.naturalWidth) return;
+  ctx.clearRect(0,0,overlay.width,overlay.height);
+  const tA = tinted(entry.img, BUNDLE.primary_color);
+  ctx.globalAlpha = 0.6;
+  ctx.drawImage(tA, 0, 0, overlay.width, overlay.height);
+  if (secondaryOn) {
+    const tB = tinted(entry.img, BUNDLE.secondary_color);
+    ctx.globalAlpha = 0.28;
+    ctx.drawImage(tB, 5, 7, overlay.width, overlay.height);
+  }
+  ctx.globalAlpha = 1.0;
+}
+tick();
+</script>
+</body>
+</html>
+"""
+
+
+def emit_player(cid, bundle, particle_doc):
+    out_dir = BUNDLES_D / cid
+    a = bundle["artifacts"]
+    # paths in play.html are relative to bundles/<cid>/, i.e. "../../<atlas-relpath>"
+    rel_up = (lambda p: "../../" + p) if True else None
+    video_url = rel_up(a["video"]) if a["video"] else None
+
+    density_frames = []
+    if particle_doc:
+        for f in particle_doc.get("frames", []):
+            density_frames.append({
+                "src":           rel_up(f["density_path"]),
+                "centroid_norm": f.get("centroid_norm"),
+                "bbox_norm":     f.get("bbox_norm"),
+                "mass_pct":      f.get("mass_pct"),
+            })
+    emit = (particle_doc or {}).get("emit") or {"primary": "ambient", "secondary": "ambient"}
+    primary   = EMIT_COLOR.get(emit.get("primary",   "ambient"), "#ffaa66")
+    secondary = EMIT_COLOR.get(emit.get("secondary", "ambient"), "#aaccff")
+
+    payload = {
+        "cid":              cid,
+        "encoded_prompt":   bundle.get("encoded_prompt"),
+        "entities":         bundle.get("entities", []),
+        "completeness":     bundle.get("completeness", {}),
+        "particle_emit":    emit,
+        "particle_summary": bundle.get("particle_summary"),
+        "primary_color":    primary,
+        "secondary_color":  secondary,
+        "video_url":        video_url,
+        "density_frames":   density_frames,
+    }
+    html = HTML_TEMPLATE.replace("__CID__", cid).replace("__PAYLOAD__", json.dumps(payload, indent=2))
+    play_path = out_dir / "play.html"
+    play_path.write_text(html)
+    return play_path
+
+
+def pack_one(cid, pack_only=False, play_only=False, quiet=False):
+    bp, bundle, pdoc = build_bundle(cid)
+    if not quiet:
+        print(f"  ✓ {bp.relative_to(ROOT)}")
+    if not pack_only:
+        pp = emit_player(cid, bundle, pdoc)
+        if not quiet:
+            print(f"  ✓ {pp.relative_to(ROOT)}")
+    return bundle
+
+
+INDEX_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ATLAS asset index</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0b0b10; color:#ddd; font-family: ui-sans-serif, system-ui, sans-serif; }
+  header { padding:24px 32px 18px; border-bottom:1px solid #20202a; display:flex; justify-content:space-between; align-items:baseline; }
+  header h1 { font-size:14px; letter-spacing:0.8px; text-transform:uppercase; color:#888; margin:0; font-weight:600; }
+  header .total { color:#5e9; font-weight:600; font-size:13px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap:14px; padding:18px; }
+  .card { background:#15151c; border:1px solid #25252e; border-radius:8px; overflow:hidden; cursor:pointer; transition: border-color 0.15s, transform 0.1s; text-decoration:none; color:inherit; display:flex; flex-direction:column; }
+  .card:hover { border-color:#4af; transform: translateY(-1px); }
+  .thumb { aspect-ratio: 1/1; background:#000; position:relative; overflow:hidden; }
+  .thumb img { width:100%; height:100%; object-fit: contain; display:block; }
+  .thumb .tint { position:absolute; inset:0; mix-blend-mode: multiply; }
+  .placeholder { display:flex; align-items:center; justify-content:center; height:100%; color:#444; font-size:11px; letter-spacing:0.6px; text-transform:uppercase; background: repeating-linear-gradient(45deg, #15151c, #15151c 6px, #1a1a22 6px, #1a1a22 12px); }
+  .body { padding:10px 12px 12px; display:flex; flex-direction:column; gap:6px; }
+  .name { font-size:13px; font-weight:600; color:#eee; }
+  .cls  { font-size:11px; color:#888; }
+  .cid  { font-size:10px; color:#555; font-family: ui-monospace, monospace; word-break:break-all; }
+  .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:2px; }
+  .emit { display:inline-block; padding:2px 7px; border-radius:9px; font-size:10px; color:#111; font-weight:600; }
+  .badges { display:flex; gap:4px; margin-top:3px; }
+  .badge { font-size:9px; padding:2px 5px; border-radius:3px; font-weight:600; letter-spacing:0.4px; text-transform:uppercase; }
+  .badge.on  { background:#1a3a26; color:#5e9; border:1px solid #2a5a3a; }
+  .badge.off { background:#1a1a22; color:#444; border:1px solid #25252e; }
+  .filter { padding:0 32px 14px; display:flex; gap:8px; align-items:center; font-size:12px; color:#888; }
+  .filter input { background:#15151c; color:#ddd; border:1px solid #25252e; padding:5px 10px; border-radius:4px; font-size:12px; width:200px; }
+  .filter button { background:#15151c; color:#ddd; border:1px solid #25252e; padding:5px 10px; border-radius:4px; cursor:pointer; font-size:11px; }
+  .filter button.active { background:#1a3a26; border-color:#2a5a3a; color:#5e9; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ATLAS asset index</h1>
+  <div><span class="total" id="visible">0</span> / <span id="total">0</span> bundles</div>
+</header>
+<div class="filter">
+  <input id="search" placeholder="filter by cid, name, class, emit...">
+  <button class="active" data-f="all">all</button>
+  <button data-f="rich">rich</button>
+  <button data-f="scene">scene</button>
+  <button data-f="video">video</button>
+  <button data-f="geometry">geometry</button>
+  <button data-f="layers">layers</button>
+  <button data-f="particles">particles</button>
+</div>
+<div class="grid" id="grid"></div>
+<script>
+const CARDS = __PAYLOAD__;
+const grid    = document.getElementById('grid');
+const search  = document.getElementById('search');
+const visEl   = document.getElementById('visible');
+const totEl   = document.getElementById('total');
+totEl.textContent = CARDS.length;
+let activeFilter = 'all';
+
+function thumb(c) {
+  if (c.thumb_img) {
+    let tint = c.thumb_tint
+      ? `<div class="tint" style="background:${c.thumb_tint}"></div>` : '';
+    return `<img src="${c.thumb_img}" loading="lazy">${tint}`;
+  }
+  return `<div class="placeholder">${c.placeholder || 'no preview'}</div>`;
+}
+
+function render() {
+  const q = search.value.trim().toLowerCase();
+  let visible = 0;
+  grid.innerHTML = CARDS.map(c => {
+    const blob = `${c.cid} ${c.name||''} ${c.class||''} ${c.emit_primary||''} ${c.emit_secondary||''}`.toLowerCase();
+    const passF = activeFilter === 'all'
+      || (activeFilter === 'rich' && c.completeness.geometry && c.completeness.passes && c.completeness.layers && c.completeness.video && c.completeness.particles)
+      || (c.completeness[activeFilter]);
+    const passQ = !q || blob.includes(q);
+    if (!(passF && passQ)) return '';
+    visible++;
+    const cl = c.completeness;
+    return `<a class="card" href="${c.play_url}">
+      <div class="thumb">${thumb(c)}</div>
+      <div class="body">
+        <div class="name">${c.name || c.cid.slice(0,12)}</div>
+        <div class="cls">${c.class || '(no class)'}</div>
+        <div class="cid">${c.cid}</div>
+        <div class="chips">
+          <span class="emit" style="background:${c.primary_color}">${c.emit_primary||'?'}</span>
+          <span class="emit" style="background:${c.secondary_color}">${c.emit_secondary||'?'}</span>
+        </div>
+        <div class="badges">
+          <span class="badge ${cl.scene?'on':'off'}">scn</span>
+          <span class="badge ${cl.geometry?'on':'off'}">geo</span>
+          <span class="badge ${cl.passes?'on':'off'}">pas</span>
+          <span class="badge ${cl.layers?'on':'off'}">lyr</span>
+          <span class="badge ${cl.video?'on':'off'}">vid</span>
+          <span class="badge ${cl.particles?'on':'off'}">prt</span>
+        </div>
+      </div>
+    </a>`;
+  }).join('');
+  visEl.textContent = visible;
+}
+search.addEventListener('input', render);
+document.querySelectorAll('.filter button').forEach(b => {
+  b.onclick = () => {
+    activeFilter = b.dataset.f;
+    document.querySelectorAll('.filter button').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  };
+});
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def build_index():
+    """Walk bundles/, build a card payload per bundle, emit bundles/index.html."""
+    cards = []
+    for bd in sorted(BUNDLES_D.iterdir()):
+        if not bd.is_dir():
+            continue
+        bj = bd / "bundle.json"
+        if not bj.exists():
+            continue
+        try:
+            b = json.loads(bj.read_text())
+        except Exception:
+            continue
+        # only consider bundles produced by S045 (scene_bundle_v1+); skip legacy schemas
+        if b.get("_schema") not in ("scene_bundle_v1", "scene_bundle_v2"):
+            continue
+        cid = b["cid"]
+        ents = b.get("entities") or []
+        first = ents[0] if ents else {}
+        emit = b.get("particle_emit") or {}
+        comp = b.get("completeness") or {}
+
+        # thumbnail: first pass frame > tinted density frame > placeholder
+        thumb_img = None
+        thumb_tint = None
+        placeholder = None
+        passes_dir = b["artifacts"].get("passes_dir")
+        if passes_dir:
+            f0 = ROOT / passes_dir / "frame_0000.png"
+            if f0.exists():
+                thumb_img = "../" + str(f0.relative_to(ROOT))
+        if not thumb_img:
+            recipe = b["artifacts"].get("particle_recipe")
+            if recipe:
+                d0 = ROOT / "particles" / cid / "density_0000.png"
+                if d0.exists():
+                    thumb_img = "../" + str(d0.relative_to(ROOT))
+                    thumb_tint = EMIT_COLOR.get(emit.get("primary", "ambient"), "#888")
+        if not thumb_img:
+            placeholder = "geometry only" if comp.get("geometry") else "scene only"
+
+        cards.append({
+            "cid":             cid,
+            "name":            first.get("name"),
+            "class":           first.get("class"),
+            "emit_primary":    emit.get("primary"),
+            "emit_secondary":  emit.get("secondary"),
+            "primary_color":   EMIT_COLOR.get(emit.get("primary",   "ambient"), "#888"),
+            "secondary_color": EMIT_COLOR.get(emit.get("secondary", "ambient"), "#666"),
+            "completeness":    comp,
+            "play_url":        f"{cid}/play.html",
+            "thumb_img":       thumb_img,
+            "thumb_tint":      thumb_tint,
+            "placeholder":     placeholder,
+        })
+
+    html = INDEX_TEMPLATE.replace("__PAYLOAD__", json.dumps(cards, indent=2))
+    out = BUNDLES_D / "index.html"
+    out.write_text(html)
+    return out, len(cards)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cid", nargs="?", help="cascade cid or asset cid")
+    ap.add_argument("--all", action="store_true", help="sweep all cids found across scenes/ + particles/")
+    ap.add_argument("--index", action="store_true", help="emit bundles/index.html — grid of every bundle")
+    ap.add_argument("--pack-only", action="store_true")
+    ap.add_argument("--play-only", action="store_true")
+    args = ap.parse_args()
+
+    if args.index:
+        path, n = build_index()
+        print(f"  ✓ {path.relative_to(ROOT)}  ({n} bundles indexed)")
+        _log("index", n=n)
+        return
+
+    if args.all:
+        cids = set()
+        for sp in SCENES_D.glob("*.json"):
+            cids.add(sp.stem)
+        if PARTICLES_D.exists():
+            for d in PARTICLES_D.iterdir():
+                if d.is_dir():
+                    cids.add(d.name)
+        # also include GLB-only assets (strip variant suffixes; lowpoly merges into parent)
+        for gp in SCENES_D.glob("*.glb"):
+            if gp.name.endswith(".lowpoly.glb"):
+                continue  # lowpoly is a child slot of the parent cid, not its own cid
+            stem = gp.stem
+            for suf in (".zsphere", ".hull", ".pixal3d", ".trellis2"):
+                if stem.endswith(suf):
+                    stem = stem[: -len(suf)]; break
+            cids.add(stem)
+        cids = sorted(cids)
+        n_ok = n_fail = 0
+        for cid in cids:
+            try:
+                bundle = pack_one(cid, pack_only=args.pack_only, play_only=args.play_only, quiet=True)
+                comp = bundle["completeness"]
+                tags = " ".join(k for k, v in comp.items() if v) or "empty"
+                print(f"  ✓ {cid}  [{tags}]")
+                n_ok += 1
+            except Exception as e:
+                print(f"  ✗ {cid}  {e}")
+                n_fail += 1
+        print(f"\npacked {n_ok}/{len(cids)} → bundles/  (failed {n_fail})")
+        _log("all", n_ok=n_ok, n_fail=n_fail, total=len(cids))
+        return
+
+    if not args.cid:
+        ap.error("provide a cid, or --all")
+    bundle = pack_one(args.cid, pack_only=args.pack_only, play_only=args.play_only)
+    comp = bundle["completeness"]
+    print("  completeness:", ", ".join(f"{k}={'✓' if v else '✗'}" for k, v in comp.items()))
+    _log("pack", cid=args.cid, **comp)
+
+
+if __name__ == "__main__":
+    main()

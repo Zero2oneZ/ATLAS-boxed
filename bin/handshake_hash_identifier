@@ -1,0 +1,559 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""handshake_hash_identifier — identify hash/encoding formats of handshake artifacts
+and reconstruct box-cipher or geo-hash derivation paths.
+
+USAGE:
+  handshake_hash_identifier identify --input passes/server_design_patterns_v0.json --output passes/handshake_hash_identification_v0.json
+  handshake_hash_identifier decode-value "AL3h32x_JrMoTzjEa36xfd5nUCHXkIivZ5fN3VLDgOZ63Ww6UsUPdBv8gDrxZl8AxEHAoLloHIhU-xIohJ2VF3EgLWyYU8Gb3GY"
+
+The tool:
+  1. Reads captured cookie/header values from server_pattern_reverse output.
+  2. Classifies each value by hash/encoding format signature (length, alphabet).
+  3. Tries to decode each value to ASCII, hex, color, geohash, or known truth words.
+  4. Reconstructs candidate derivation paths: seed → hash → box/geo encoding → derivative.
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+IN_DEFAULT = ATLAS / "passes" / "server_design_patterns_v0.json"
+OUT_DEFAULT = ATLAS / "passes" / "handshake_hash_identification_v0.json"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "handshake_hash_identifier",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+# Hash format signatures inspired by the Haiti database.
+# Each entry: (name, regex, expected_hex_len_or_none, description)
+_HASH_FORMATS = [
+    ("MD5", r"^[0-9a-fA-F]{32}$", 32, "128-bit digest, 32 hex chars"),
+    ("SHA-1", r"^[0-9a-fA-F]{40}$", 40, "160-bit digest, 40 hex chars"),
+    ("SHA-256", r"^[0-9a-fA-F]{64}$", 64, "256-bit digest, 64 hex chars"),
+    ("SHA-384", r"^[0-9a-fA-F]{96}$", 96, "384-bit digest, 96 hex chars"),
+    ("SHA-512", r"^[0-9a-fA-F]{128}$", 128, "512-bit digest, 128 hex chars"),
+    ("SHA-224", r"^[0-9a-fA-F]{56}$", 56, "224-bit digest, 56 hex chars"),
+    ("NTLM", r"^[0-9a-fA-F]{32}$", 32, "Windows NTLM, 32 hex chars"),
+    ("MySQL4.1+/5", r"^[0-9a-fA-F]{40}$", 40, "MySQL password hash, 40 hex chars"),
+    ("CRC32", r"^[0-9a-fA-F]{8}$", 8, "32-bit CRC, 8 hex chars"),
+    ("Base64_256bit", r"^[A-Za-z0-9+/]{43}=?$", None, "Base64 encoding of 256-bit data"),
+    ("Base64_128bit", r"^[A-Za-z0-9+/]{22}==?$", None, "Base64 encoding of 128-bit data"),
+    ("bcrypt", r"^\$2[ayb]\$\d{2}\$[./A-Za-z0-9]{53}$", None, "bcrypt password hash"),
+    ("scrypt", r"^\$scrypt\$", None, "scrypt key derivation"),
+    ("Argon2", r"^\$argon2[id]\$", None, "Argon2 password hash"),
+    ("PBKDF2", r"^\$pbkdf2-[a-z0-9]+\$", None, "PBKDF2 key derivation"),
+    ("Django_SHA256", r"^pbkdf2_sha256\$", None, "Django PBKDF2-SHA256"),
+    ("Hex_color", r"^#[0-9a-fA-F]{6}$", 7, "6-digit hex color code"),
+]
+
+
+def _identify_hash_format(value: str) -> list[dict]:
+    """Return all hash-format signatures that match the value."""
+    matches = []
+    for name, regex, expected_len, description in _HASH_FORMATS:
+        if re.match(regex, value):
+            matches.append({
+                "name": name,
+                "regex": regex,
+                "expected_length": expected_len,
+                "description": description,
+                "confidence": "high" if expected_len and len(value) == expected_len else "medium",
+            })
+    return matches
+
+
+def _is_base64_core(s: str) -> bool:
+    """Test a single continuous base64/URL-safe-base64 string."""
+    if len(s) < 4:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", s):
+        return False
+    if any(c in s for c in ". :,"):
+        return False
+    has_padding = s.endswith("=") or s.endswith("==")
+    if has_padding:
+        return True
+    ent = _shannon_entropy(s)
+    if ent >= 3.8:
+        return True
+    special_count = sum(1 for c in s if c in "+/=_-")
+    digit_count = sum(1 for c in s if c.isdigit())
+    if special_count >= 1 and digit_count >= 1:
+        return True
+    if digit_count >= 2 and len(s) >= 6:
+        return True
+    return False
+
+
+def _is_base64(s: str) -> bool:
+    """Strict base64 detector that rejects hyphen/underscore-separated structured tokens and short nonces."""
+    if len(s) < 8:
+        return False
+    if "-" in s or "_" in s:
+        parts = re.split(r"[-_]", s)
+        return all(_is_base64_core(p) for p in parts if p)
+    # Continuous base64 must be long enough to be a hash payload, or have padding/specials
+    if not (s.endswith("=") or "+" in s or "/" in s or len(s) >= 12):
+        return False
+    return _is_base64_core(s)
+
+
+def _base64_decode(s: str) -> bytes:
+    try:
+        return base64.b64decode(s + "=" * (-len(s) % 4))
+    except Exception:
+        return b""
+
+
+def _is_hex(s: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]+", s))
+
+
+def _hex_decode_ascii(s: str) -> str:
+    try:
+        return bytes.fromhex(s).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _is_geohash(s: str) -> bool:
+    return bool(re.fullmatch(r"[0123456789bcdefghjkmnpqrstuvwxyz]+", s.lower())) and 1 <= len(s) <= 20
+
+
+def _decode_attempts(value: str) -> list[dict]:
+    """Try multiple decodings and report semantic findings."""
+    out = []
+
+    # Direct hex decode
+    if _is_hex(value):
+        ascii_text = _hex_decode_ascii(value)
+        out.append({
+            "type": "hex_to_ascii",
+            "input": value,
+            "output": ascii_text[:200],
+            "printable_ratio": _printable_ratio(ascii_text),
+        })
+
+    # Base64 decode
+    if _is_base64(value):
+        raw = _base64_decode(value)
+        hex_of_raw = raw.hex()
+        ascii_of_raw = raw.decode("utf-8", errors="ignore")
+        out.append({
+            "type": "base64_to_bytes",
+            "input": value,
+            "hex": hex_of_raw[:200],
+            "ascii": ascii_of_raw[:200],
+            "printable_ratio": _printable_ratio(ascii_of_raw),
+        })
+        # Base64 decoded as color candidate
+        if len(hex_of_raw) >= 6:
+            out.append({
+                "type": "base64_hex_color_candidate",
+                "color": "#" + hex_of_raw[:6],
+            })
+
+    # URL-safe base64 decode
+    if all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for c in value):
+        try:
+            raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+            out.append({
+                "type": "urlsafe_base64_to_bytes",
+                "hex": raw.hex()[:200],
+                "ascii": raw.decode("utf-8", errors="ignore")[:200],
+            })
+        except Exception:
+            pass
+
+    # Geohash-like
+    if _is_geohash(value):
+        out.append({
+            "type": "geohash_candidate",
+            "input": value,
+            "note": "value uses geohash alphabet; may encode spatial coordinate",
+        })
+
+    # Color candidate from first 6 hex chars of raw bytes
+    raw_bytes = value.encode("utf-8", errors="ignore")
+    if len(raw_bytes.hex()) >= 6:
+        out.append({
+            "type": "utf8_color_prefix",
+            "color": "#" + raw_bytes.hex()[:6],
+        })
+
+    return out
+
+
+def _printable_ratio(s: str) -> float:
+    if not s:
+        return 0.0
+    printable = sum(1 for c in s if 32 <= ord(c) < 127)
+    return round(printable / len(s), 4)
+
+
+def _load_truth_words() -> set[str]:
+    words: set[str] = set()
+    for name in ("color_wheel_v0",):
+        p = ATLAS / "passes" / f"{name}.json"
+        if not p.exists():
+            continue
+        data = json.loads(p.read_text(encoding="utf-8"))
+        for sign in data.get("color_wheel_zodiac", []):
+            for k in ("sign", "color_name", "element", "complement"):
+                v = sign.get(k)
+                if v:
+                    for part in v.replace("/", " ").split():
+                        words.add(part.lower())
+            for t in sign.get("triad", []):
+                words.add(t.lower())
+    return words
+
+
+def _semantic_matches(value: str, truth_words: set[str]) -> list[dict]:
+    """Find known truth-table words inside decoded representations."""
+    matches = []
+    candidates = []
+    # direct lowercase
+    candidates.append(("direct", value.lower()))
+    # hex decode
+    if _is_hex(value):
+        candidates.append(("hex_decode", _hex_decode_ascii(value).lower()))
+    # base64 decode
+    if _is_base64(value):
+        raw = _base64_decode(value)
+        candidates.append(("base64_decode", raw.decode("utf-8", errors="ignore").lower()))
+        candidates.append(("base64_hex_decode", _hex_decode_ascii(raw.hex()).lower()))
+
+    for via, text in candidates:
+        for word in truth_words:
+            if len(word) >= 3 and word in text:
+                matches.append({"via": via, "word": word, "context": text[:80]})
+    return matches
+
+
+def _strip_known_prefix(value: str) -> tuple[str, str]:
+    """Strip prefixes like 'Bearer ', '533=', etc. Returns (prefix_type, stripped_value)."""
+    # Authorization scheme
+    for scheme in ("Bearer ", "Basic ", "Digest ", "Negotiate "):
+        if value.startswith(scheme):
+            return (scheme.strip().lower(), value[len(scheme):])
+    # version=base64 prefix, e.g. NID=533=...
+    m = re.match(r"^(\d+)=", value)
+    if m:
+        return ("version_prefix", value[m.end():])
+    return ("none", value)
+
+
+def _is_high_entropy(s: str, threshold: float = 4.5) -> bool:
+    return _shannon_entropy(s) >= threshold
+
+
+def _derive_box_cipher_path(pattern: dict) -> dict:
+    """Propose a seed → hash → box/geo encoding chain that could produce this value."""
+    full_value = pattern.get("value_preview", "").rstrip("...")
+    if not full_value:
+        return {}
+
+    prefix_type, value = _strip_known_prefix(full_value)
+
+    # 1. Hash digest (standard length hex)
+    hash_formats = _identify_hash_format(value)
+    if hash_formats:
+        return {
+            "chain_type": "hash_digest",
+            "prefix_type": prefix_type,
+            "seed": f"{pattern['name']}_secret_material | timestamp | entropy",
+            "operation": hash_formats[0]["name"],
+            "output": full_value,
+            "stripped": value,
+            "identified_as": [h["name"] for h in hash_formats],
+        }
+
+    # 2. Pure hex but non-standard length = custom/truncated hash
+    if _is_hex(value) and len(value) >= 8:
+        return {
+            "chain_type": "hex_digest_custom",
+            "prefix_type": prefix_type,
+            "seed": f"{pattern['name']}_secret_material | timestamp | entropy",
+            "operation": "custom or truncated hex digest",
+            "output": full_value,
+            "stripped": value,
+            "identified_as": [f"hex_digest_len_{len(value)}"],
+        }
+
+    # 3. Geohash-like spatial encoding
+    if _is_geohash(value):
+        return {
+            "chain_type": "geo_hash",
+            "prefix_type": prefix_type,
+            "seed": "server_secret | timestamp | user_id",
+            "operation": "geohash / spatial encoding",
+            "output": full_value,
+            "stripped": value,
+            "identified_as": ["geohash_candidate"],
+        }
+
+    # 4. Partitioned base64 / box cipher: hyphen/underscore split, at least 2 parts are base64-like
+    if "-" in value or "_" in value:
+        parts = re.split(r"[-_]", value)
+        if parts and parts[-1].endswith("..."):
+            parts[-1] = parts[-1][:-3]
+        if parts and all(p and re.match(r"^[A-Za-z0-9+/=]+$", p) for p in parts):
+            # Pure numeric partitions are grid coordinates, not base64
+            if all(p.isdigit() for p in parts):
+                pass  # fall through to box_or_grid_identifier
+            else:
+                base64_parts = [p for p in parts if _is_base64_core(p) and len(p) >= 4]
+                if len(base64_parts) >= 2:
+                    decoded = []
+                    for p in base64_parts:
+                        try:
+                            decoded.append(base64.b64decode(p + "=" * (-len(p) % 4)).hex()[:16])
+                        except Exception:
+                            decoded.append("")
+                    return {
+                        "chain_type": "partitioned_base64_box_cipher",
+                        "prefix_type": prefix_type,
+                        "seed": "server_secret | session_seed | box_dimensions",
+                        "operation": "hash digest → partition into base64-encoded box cells",
+                        "parts": base64_parts,
+                        "part_count": len(base64_parts),
+                        "decoded_hex_prefixes": decoded,
+                        "output": full_value,
+                        "stripped": value,
+                        "identified_as": ["base64-box-partition"],
+                    }
+
+    # 5. Continuous base64-wrapped hash (no separators)
+    if _is_base64(value):
+        raw = _base64_decode(value)
+        raw_hex = raw.hex()
+        inner_hash = _identify_hash_format(raw_hex)
+        entropy = _shannon_entropy(value)
+        return {
+            "chain_type": "base64_wrapped_hash",
+            "prefix_type": prefix_type,
+            "seed": f"{pattern['name']}_secret_material | timestamp | entropy",
+            "operation": f"hash_then_base64 ({', '.join(h['name'] for h in inner_hash) or 'unknown-length hash'})",
+            "raw_hex": raw_hex[:64],
+            "decoded_entropy": round(entropy, 4),
+            "output": full_value,
+            "stripped": value,
+            "identified_as": [h["name"] for h in inner_hash] or ["base64-encoded opaque"],
+        }
+
+    # 6. Structured token with separators (after base64 checks)
+    if "-" in value or "_" in value:
+        parts = re.split(r"[-_]", value)
+        if parts and all(p and re.match(r"^[A-Za-z0-9]+$", p) for p in parts):
+            digit_parts = [p for p in parts if p.isdigit()]
+            word_parts = [p for p in parts if p.isalpha()]
+            if len(digit_parts) >= 2:
+                return {
+                    "chain_type": "box_or_grid_identifier",
+                    "prefix_type": prefix_type,
+                    "seed": "server_secret | session_seed | coordinate_salt",
+                    "operation": "partition hash digest into grid cells (rows/cols)",
+                    "parts": parts,
+                    "part_count": len(parts),
+                    "output": full_value,
+                    "stripped": value,
+                    "identified_as": ["numeric-grid-partition"],
+                }
+            elif len(word_parts) >= 2:
+                return {
+                    "chain_type": "word_concat_token",
+                    "prefix_type": prefix_type,
+                    "seed": "known_words | session_seed",
+                    "operation": "concatenate known words with separator",
+                    "parts": parts,
+                    "part_count": len(parts),
+                    "output": full_value,
+                    "stripped": value,
+                    "identified_as": ["word-join"],
+                }
+            else:
+                return {
+                    "chain_type": "structured_token",
+                    "prefix_type": prefix_type,
+                    "seed": "server_secret | session_seed | entropy",
+                    "operation": "partition hash or random token with separator",
+                    "parts": parts,
+                    "part_count": len(parts),
+                    "output": full_value,
+                    "stripped": value,
+                    "identified_as": ["alphanumeric-partition"],
+                }
+
+    # 7. Short alphanumeric nonce / token literal
+    if re.fullmatch(r"[A-Za-z0-9]+", value) and len(value) <= 16:
+        return {
+            "chain_type": "nonce_literal",
+            "prefix_type": prefix_type,
+            "seed": "server_challenge | client_counter",
+            "operation": "short alphanumeric nonce or token identifier",
+            "output": full_value,
+            "stripped": value,
+            "identified_as": ["short_alphanumeric"],
+        }
+
+    # 8. Plain literal (common words, no hash structure)
+    if re.match(r"^[A-Za-z/ .,-]+$", value):
+        return {
+            "chain_type": "plain_literal",
+            "prefix_type": prefix_type,
+            "seed": "n/a",
+            "operation": "literal string",
+            "output": full_value,
+            "stripped": value,
+            "identified_as": ["plain_text"],
+        }
+
+    return {
+        "chain_type": "unidentified",
+        "prefix_type": prefix_type,
+        "seed": "unknown",
+        "operation": "unknown",
+        "output": full_value,
+        "stripped": value,
+        "identified_as": [],
+    }
+
+
+def _shannon_entropy(s: str) -> float:
+    import math
+    if not s:
+        return 0.0
+    counts = {}
+    for c in s:
+        counts[c] = counts.get(c, 0) + 1
+    ent = 0.0
+    for n in counts.values():
+        p = n / len(s)
+        ent -= p * math.log2(p)
+    return ent
+
+
+def _identify_handshake_artifacts(input_path: Path) -> dict:
+    data = json.loads(input_path.read_text(encoding="utf-8"))
+    patterns = data.get("patterns", [])
+    truth_words = _load_truth_words()
+
+    identified = []
+    for p in patterns:
+        value = p.get("value_preview", "").rstrip("...")
+        if not value:
+            continue
+
+        hash_formats = _identify_hash_format(value)
+        decodes = _decode_attempts(value)
+        semantics = _semantic_matches(value, truth_words)
+        box_path = _derive_box_cipher_path(p)
+
+        identified.append({
+            "kind": p.get("kind"),
+            "name": p.get("name"),
+            "value_preview": p.get("value_preview"),
+            "value_length": p.get("value_length"),
+            "categories": p.get("categories"),
+            "hash_format_candidates": hash_formats,
+            "decode_attempts": decodes,
+            "semantic_truth_matches": semantics,
+            "box_cipher_path": box_path,
+            "is_base64": _is_base64(value),
+            "is_hex": _is_hex(value),
+            "is_geohash_candidate": _is_geohash(value),
+            "session_cid": p.get("session_cid"),
+            "cell_addr": p.get("cell_addr"),
+        })
+
+    # Aggregate statistics
+    format_counts: dict[str, int] = {}
+    chain_types: dict[str, int] = {}
+    for i in identified:
+        for fmt in i["hash_format_candidates"]:
+            format_counts[fmt["name"]] = format_counts.get(fmt["name"], 0) + 1
+        ct = i["box_cipher_path"].get("chain_type", "unidentified")
+        chain_types[ct] = chain_types.get(ct, 0) + 1
+
+    return {
+        "version": "v0",
+        "name": "handshake_hash_identification_v0",
+        "description": "Hash/encoding format identification and box-cipher/geo-hash derivation paths for handshake artifacts",
+        "updated_at": _iso(),
+        "source_pass": str(input_path),
+        "artifact_count": len(identified),
+        "format_counts": format_counts,
+        "chain_type_counts": chain_types,
+        "truth_word_count": len(truth_words),
+        "identified_artifacts": identified,
+    }
+
+
+def cmd_identify(args):
+    input_path = Path(args.input)
+    result = _identify_handshake_artifacts(input_path)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("handshake_hash_identifier.identify", {
+        "input": str(input_path),
+        "artifacts": result["artifact_count"],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "artifacts": result["artifact_count"],
+        "format_counts": result["format_counts"],
+        "chain_type_counts": result["chain_type_counts"],
+        "path": str(out),
+    }, indent=2))
+
+
+def cmd_decode_value(args):
+    value = args.value
+    truth_words = _load_truth_words()
+    print(json.dumps({
+        "value": value,
+        "hash_format_candidates": _identify_hash_format(value),
+        "decode_attempts": _decode_attempts(value),
+        "semantic_truth_matches": _semantic_matches(value, truth_words),
+        "box_cipher_path": _derive_box_cipher_path({"name": "manual", "value_preview": value, "categories": []}),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="handshake_hash_identifier — identify hash/encoding formats of handshake artifacts")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("identify", help="identify all handshake artifacts from a server design patterns pass")
+    p.add_argument("--input", default=str(IN_DEFAULT))
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_identify)
+
+    p = sub.add_parser("decode-value", help="decode/identify a single value")
+    p.add_argument("value")
+    p.set_defaults(func=cmd_decode_value)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

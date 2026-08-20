@@ -1,0 +1,427 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/atlas_agent — runtime for the LAYER-2 sub-agent ecosystem.
+
+Spec: derives from existing claudius-maximus/.orcx/agents/*/SPEC/ shape.
+
+Up to now agents are SPEC scaffolds — purpose.md + tools_enabled.json + inbox/outbox dirs.
+This bin makes them actually DISPATCHABLE:
+
+    bin/atlas_agent list                                # all agents · spec health
+    bin/atlas_agent show <agent_cid>                    # full SPEC + recent activity
+    bin/atlas_agent tools <agent_cid>                   # owned bins
+    bin/atlas_agent dispatch <agent_cid> --task '{...}' # write to inbox
+    bin/atlas_agent run <agent_cid>                     # foreground inbox-poller
+    bin/atlas_agent runall                              # poll inboxes for ALL agents (one thread each)
+    bin/atlas_agent status <task_id>                    # find task by id in inbox/outbox
+    bin/atlas_agent registry                            # rebuild .shared/agent_registry.json
+    bin/atlas_agent scope-check <agent_cid> <path>      # does path fall in agent's scope_paths?
+    bin/atlas_agent validate                            # report incomplete SPECs
+
+Task format (one JSON file per task, dropped into <agent>/inbox/):
+
+    {
+      "task_id":  "blake3[:16]",                    # auto-minted if missing
+      "tool":     "bin_name_from_owned_bins",       # e.g. "cipher_native"
+      "args":     ["sub", "args", ...],             # argv after the bin
+      "stdin":    "optional string",                # piped to bin stdin
+      "submitted_at": "ISO8601",
+      "submitter":    "<cid or human name>"
+    }
+
+Result lands at <agent>/outbox/<task_id>.json:
+
+    {task_id, status: ok|fail, exit_code, stdout, stderr, started_at, finished_at, ms}
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CMAX  = Path("/data/Projects/claudius-maximus")
+AGENTS_ROOT = CMAX / ".orcx" / "agents"
+REGISTRY = ATLAS / ".shared" / "agent_registry.json"
+POLL_INTERVAL_S = 2.0
+TASK_TIMEOUT_S = 600
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _hash16(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _agent_dir(cid: str) -> Path:
+    p = AGENTS_ROOT / cid
+    if not p.is_dir():
+        raise SystemExit(f"no such agent: {cid} (looked in {AGENTS_ROOT})")
+    return p
+
+
+def _all_agents() -> list[dict]:
+    out = []
+    if not AGENTS_ROOT.is_dir():
+        return out
+    for d in sorted(AGENTS_ROOT.iterdir()):
+        if not d.is_dir():
+            continue
+        name_p = d / "human_name.txt"
+        name = name_p.read_text().strip() if name_p.exists() else "?"
+        spec = d / "SPEC"
+        has_purpose = (spec / "purpose.md").exists()
+        has_tools = (spec / "tools_enabled.json").exists()
+        inbox = d / "inbox"
+        outbox = d / "outbox"
+        n_in = sum(1 for _ in inbox.glob("*.json")) if inbox.exists() else 0
+        n_out = sum(1 for _ in outbox.glob("*.json")) if outbox.exists() else 0
+        out.append({
+            "agent_cid":   d.name,
+            "human_name":  name,
+            "has_purpose": has_purpose,
+            "has_tools":   has_tools,
+            "spec_complete": has_purpose and has_tools,
+            "inbox_pending":  n_in,
+            "outbox_done":    n_out,
+        })
+    return out
+
+
+def _load_tools(cid: str) -> dict:
+    p = _agent_dir(cid) / "SPEC" / "tools_enabled.json"
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text())
+    except json.JSONDecodeError:
+        return {}
+
+
+def _owned_bins(tools: dict) -> set[str]:
+    """Extract bin names from the various tools_enabled.json shapes seen in the repo."""
+    owned: set[str] = set()
+    if "owned_bins" in tools and isinstance(tools["owned_bins"], list):
+        for b in tools["owned_bins"]:
+            owned.add(Path(b).name)
+    t = tools.get("tools", {})
+    # Flat dict of category → {bin_path: "desc"}  (DAEDALUS / HERMES / CALLIOPE pattern)
+    if isinstance(t, dict):
+        for category, contents in t.items():
+            if isinstance(contents, dict):
+                for k, v in contents.items():
+                    # value may be a description containing "bin/<name>" — extract
+                    if isinstance(v, str) and "bin/" in v:
+                        name = v.split("bin/", 1)[1].split()[0].rstrip(",;:)")
+                        owned.add(Path(name).name)
+                    # key may itself be the bin name
+                    if k.startswith("bin/") or k in ("yt_agent", "yt_clip", "clip"):
+                        owned.add(Path(k).name)
+                    elif "_" in k and not k.startswith(("compositing_bins", "registries_", "reusable_bins", "external_libraries", "ingest_pipelines", "generation_pipelines", "transcript_chain", "registry_endpoints")):
+                        # heuristic: keys that look like bin names
+                        if k.replace("_", "").isalnum():
+                            owned.add(k)
+            elif isinstance(contents, list):
+                for item in contents:
+                    if isinstance(item, dict) and "bin" in item:
+                        owned.add(Path(item["bin"]).name)
+    # owned_bins under tools key too
+    if "owned" in t and isinstance(t["owned"], list):
+        for item in t["owned"]:
+            if isinstance(item, dict) and "bin" in item:
+                owned.add(Path(item["bin"]).name)
+    return owned
+
+
+def cmd_list(_args) -> int:
+    rows = _all_agents()
+    print(json.dumps({
+        "agent_root": str(AGENTS_ROOT),
+        "n_agents":   len(rows),
+        "n_complete": sum(1 for r in rows if r["spec_complete"]),
+        "agents":     rows,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_show(args) -> int:
+    d = _agent_dir(args.cid)
+    tools = _load_tools(args.cid)
+    name = (d / "human_name.txt").read_text().strip() if (d / "human_name.txt").exists() else "?"
+    purpose_p = d / "SPEC" / "purpose.md"
+    purpose = purpose_p.read_text() if purpose_p.exists() else "(no purpose.md)"
+    inbox = sorted((d / "inbox").glob("*.json")) if (d / "inbox").is_dir() else []
+    outbox = sorted((d / "outbox").glob("*.json")) if (d / "outbox").is_dir() else []
+    print(json.dumps({
+        "agent_cid":    args.cid,
+        "human_name":   name,
+        "owned_bins":   sorted(_owned_bins(tools)),
+        "purpose_preview": purpose[:600],
+        "inbox_pending": [p.name for p in inbox[:10]],
+        "outbox_recent": [p.name for p in outbox[-10:]],
+        "spec":         tools,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_tools(args) -> int:
+    tools = _load_tools(args.cid)
+    print(json.dumps({
+        "agent_cid":  args.cid,
+        "owned_bins": sorted(_owned_bins(tools)),
+    }, indent=2))
+    return 0
+
+
+def _exec_task(cid: str, task: dict) -> dict:
+    """Execute one task against the agent's owned bins. Returns result dict."""
+    tools = _load_tools(cid)
+    owned = _owned_bins(tools)
+    tool = task.get("tool", "")
+    if not tool:
+        return {"status": "fail", "error": "task.tool missing"}
+    if tool not in owned:
+        return {"status": "fail",
+                "error": f"tool {tool!r} not in owned_bins of {cid}",
+                "owned": sorted(owned)}
+    bin_path = ATLAS / "bin" / tool
+    if not bin_path.exists():
+        return {"status": "fail", "error": f"bin not on disk: {bin_path}"}
+    args = task.get("args", [])
+    if not isinstance(args, list):
+        return {"status": "fail", "error": "task.args must be a list"}
+    stdin_data = task.get("stdin")
+    t0 = time.time()
+    started_at = _now()
+    try:
+        proc = subprocess.run(
+            [str(bin_path)] + [str(a) for a in args],
+            input=stdin_data,
+            capture_output=True, text=True,
+            timeout=TASK_TIMEOUT_S,
+        )
+        return {
+            "status":      "ok" if proc.returncode == 0 else "fail",
+            "exit_code":   proc.returncode,
+            "stdout":      proc.stdout,
+            "stderr":      proc.stderr[-4000:] if proc.stderr else "",
+            "started_at":  started_at,
+            "finished_at": _now(),
+            "ms":          int((time.time() - t0) * 1000),
+            "tool":        tool,
+        }
+    except subprocess.TimeoutExpired:
+        return {"status": "fail", "error": f"timeout after {TASK_TIMEOUT_S}s",
+                "started_at": started_at, "finished_at": _now()}
+    except Exception as e:  # noqa: BLE001
+        return {"status": "fail", "error": repr(e),
+                "started_at": started_at, "finished_at": _now()}
+
+
+def cmd_dispatch(args) -> int:
+    d = _agent_dir(args.cid)
+    inbox = d / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    try:
+        task = json.loads(args.task)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"--task must be valid JSON: {e}")
+    if "task_id" not in task:
+        task["task_id"] = _hash16(args.cid + json.dumps(task, sort_keys=True) + _now())
+    task.setdefault("submitted_at", _now())
+    task.setdefault("submitter", os.environ.get("USER", "?"))
+    p = inbox / f"{task['task_id']}.json"
+    p.write_text(json.dumps(task, ensure_ascii=False, indent=2))
+    print(json.dumps({"dispatched": True, "task_id": task["task_id"],
+                      "inbox_path": str(p), "agent": args.cid}, indent=2))
+    if args.wait:
+        out_p = d / "outbox" / f"{task['task_id']}.json"
+        deadline = time.time() + args.wait
+        while time.time() < deadline:
+            if out_p.exists():
+                print(out_p.read_text()); return 0
+            time.sleep(1)
+        print(json.dumps({"warning": f"no result in {args.wait}s · check {out_p}"}, indent=2))
+        return 2
+    return 0
+
+
+def _process_inbox(cid: str, once: bool = False) -> None:
+    d = _agent_dir(cid)
+    inbox = d / "inbox"
+    outbox = d / "outbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    outbox.mkdir(parents=True, exist_ok=True)
+    name = (d / "human_name.txt").read_text().strip() if (d / "human_name.txt").exists() else cid
+    print(f"[atlas_agent] running for {name} ({cid}) · polling {inbox} every {POLL_INTERVAL_S}s",
+          file=sys.stderr)
+    while True:
+        tasks = sorted(inbox.glob("*.json"))
+        for tp in tasks:
+            try:
+                task = json.loads(tp.read_text())
+            except json.JSONDecodeError:
+                tp.rename(tp.with_suffix(".malformed.json")); continue
+            tid = task.get("task_id") or tp.stem
+            print(f"[atlas_agent] {name}: executing task {tid} tool={task.get('tool','?')}",
+                  file=sys.stderr)
+            result = _exec_task(cid, task)
+            result["task_id"] = tid
+            (outbox / f"{tid}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+            tp.unlink()
+        if once:
+            return
+        time.sleep(POLL_INTERVAL_S)
+
+
+def cmd_run(args) -> int:
+    _process_inbox(args.cid, once=args.once)
+    return 0
+
+
+def cmd_runall(args) -> int:
+    rows = _all_agents()
+    threads = []
+    for r in rows:
+        if not r["spec_complete"]:
+            continue
+        t = threading.Thread(target=_process_inbox, args=(r["agent_cid"],),
+                              kwargs={"once": False}, daemon=True, name=r["human_name"])
+        t.start()
+        threads.append(t)
+    print(f"[atlas_agent] runall started · {len(threads)} agents · ctrl-c to stop",
+          file=sys.stderr)
+    try:
+        while any(t.is_alive() for t in threads):
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print("\n[atlas_agent] stopping", file=sys.stderr)
+    return 0
+
+
+def cmd_status(args) -> int:
+    found: list[dict] = []
+    for d in AGENTS_ROOT.iterdir():
+        if not d.is_dir():
+            continue
+        in_p = d / "inbox"  / f"{args.task_id}.json"
+        out_p = d / "outbox" / f"{args.task_id}.json"
+        if in_p.exists():
+            found.append({"agent": d.name, "state": "pending", "path": str(in_p)})
+        if out_p.exists():
+            try:
+                rec = json.loads(out_p.read_text())
+                found.append({"agent": d.name, "state": rec.get("status","?"),
+                              "path": str(out_p), "result": rec})
+            except json.JSONDecodeError:
+                found.append({"agent": d.name, "state": "corrupted_output", "path": str(out_p)})
+    print(json.dumps({"task_id": args.task_id, "found": found or "no match"},
+                     ensure_ascii=False, indent=2))
+    return 0 if found else 2
+
+
+def cmd_registry(_args) -> int:
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    rows = _all_agents()
+    enriched: list[dict] = []
+    for r in rows:
+        tools = _load_tools(r["agent_cid"])
+        enriched.append({
+            **r,
+            "scope":      tools.get("scope") or tools.get("scope_paths"),
+            "capability": tools.get("capability") or tools.get("cap"),
+            "tier":       tools.get("tier") or f"LAYER-{tools.get('layer','?')}",
+            "owned_bins": sorted(_owned_bins(tools)),
+            "endpoints":  tools.get("endpoints"),
+        })
+    out = {
+        "updated_at":   _now(),
+        "agents_root":  str(AGENTS_ROOT),
+        "n_agents":     len(enriched),
+        "n_complete":   sum(1 for r in enriched if r["spec_complete"]),
+        "agents":       enriched,
+    }
+    REGISTRY.write_text(json.dumps(out, ensure_ascii=False, indent=2))
+    print(json.dumps({"registry": str(REGISTRY), "n_agents": out["n_agents"],
+                      "n_complete": out["n_complete"]}, indent=2))
+    return 0
+
+
+def cmd_scope_check(args) -> int:
+    tools = _load_tools(args.cid)
+    raw = tools.get("scope_paths") or tools.get("scope") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    target = os.path.abspath(args.path)
+    matches = []
+    for scope in raw:
+        s = scope if scope.startswith("/") else os.path.abspath(scope)
+        if target.startswith(s.rstrip("/") + os.sep) or target == s.rstrip("/"):
+            matches.append(scope)
+    in_scope = bool(matches)
+    print(json.dumps({"agent": args.cid, "path": target,
+                      "in_scope": in_scope, "matched": matches,
+                      "scope": raw}, indent=2))
+    return 0 if in_scope else 1
+
+
+def cmd_validate(_args) -> int:
+    rows = _all_agents()
+    incomplete = [r for r in rows if not r["spec_complete"]]
+    print(json.dumps({
+        "total":      len(rows),
+        "complete":   len(rows) - len(incomplete),
+        "incomplete": [{"agent": r["agent_cid"], "name": r["human_name"],
+                         "missing": [
+                             *([] if r["has_purpose"] else ["purpose.md"]),
+                             *([] if r["has_tools"]   else ["tools_enabled.json"]),
+                         ]} for r in incomplete],
+    }, ensure_ascii=False, indent=2))
+    return 0 if not incomplete else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="atlas_agent", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list").set_defaults(func=cmd_list)
+
+    ps = sub.add_parser("show");  ps.add_argument("cid");  ps.set_defaults(func=cmd_show)
+    pt = sub.add_parser("tools"); pt.add_argument("cid"); pt.set_defaults(func=cmd_tools)
+
+    pd = sub.add_parser("dispatch")
+    pd.add_argument("cid")
+    pd.add_argument("--task", required=True, help="JSON task body")
+    pd.add_argument("--wait", type=int, default=0, help="wait N seconds for result")
+    pd.set_defaults(func=cmd_dispatch)
+
+    pr = sub.add_parser("run"); pr.add_argument("cid")
+    pr.add_argument("--once", action="store_true", help="drain inbox + exit")
+    pr.set_defaults(func=cmd_run)
+
+    sub.add_parser("runall").set_defaults(func=cmd_runall)
+
+    pst = sub.add_parser("status"); pst.add_argument("task_id"); pst.set_defaults(func=cmd_status)
+
+    sub.add_parser("registry").set_defaults(func=cmd_registry)
+
+    psc = sub.add_parser("scope-check"); psc.add_argument("cid"); psc.add_argument("path")
+    psc.set_defaults(func=cmd_scope_check)
+
+    sub.add_parser("validate").set_defaults(func=cmd_validate)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""fives — the "I got 5 on it" scoring engine + clan registry.
+
+A party's 5's are the classified-ad bid of what they can throw into a team
+campaign: social reach, compute footprint, nixstring skill scores, vault key
+handles, past campaigns. Scores are COMPUTED, never self-declared — compute
+comes from nvidia-smi (via bin/atlas_cloud), skills from a local-model read
+of the party's actual build history, campaigns from workflow runs. A score of
+0 with "no signal" is the honest answer, not a hidden axis.
+
+  bin/fives score [party]         # compute + persist all five axes (0-5 each)
+  bin/fives get <party>           # the party's current five
+  bin/fives clans                 # list clans + members
+  bin/fives clan new <name> [charter...]
+  bin/fives clan join <clan_id> [party]
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+ATLAS = "/data/Projects/ATLAS"
+DB = f"{ATLAS}/stores/bot_memory.sqlite"
+
+sys.path.insert(0, f"{ATLAS}/BACKEND/logic/infer_design")
+try:
+    import gateway as _gw
+except Exception:
+    _gw = None
+
+
+def _db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS fives(
+        party TEXT PRIMARY KEY, reach_json TEXT, compute_json TEXT,
+        skills_json TEXT, api_keys_ref TEXT, campaigns_json TEXT, scored_ts REAL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS clans(
+        clan_id TEXT PRIMARY KEY, name TEXT, owner_party TEXT,
+        charter TEXT, created_ts REAL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS clan_members(
+        clan_id TEXT, party TEXT, role TEXT, fives_ref TEXT,
+        PRIMARY KEY(clan_id, party))""")
+    return c
+
+
+def _compute_axis():
+    """Real silicon via the cloud oracle. 0-5: 1 per GPU + 1 per 24GB, cap 5."""
+    try:
+        r = subprocess.run([f"{ATLAS}/.venv/bin/python3", f"{ATLAS}/bin/atlas_cloud", "status"],
+                           capture_output=True, text=True, timeout=40)
+        gpus = json.loads(r.stdout).get("gpus", [])
+    except Exception:
+        gpus = []
+    total_vram = sum(g.get("vram_total_mb", 0) for g in gpus)
+    score = min(5, len(gpus) + total_vram // 24564)
+    return {"gpus": len(gpus), "vram_mb": total_vram,
+            "names": [g.get("name") for g in gpus]}, score
+
+
+def _reach_axis(c):
+    """Engagement signal from the intel tables. 0 with 'no signal' is honest."""
+    try:
+        row = c.execute("SELECT COUNT(*) AS n FROM engagement_events").fetchone()
+        n = row["n"] if row else 0
+    except Exception:
+        return {"events": 0, "note": "no intel tables yet"}, 0
+    score = 0 if n == 0 else min(5, 1 + n // 100)
+    return {"events": n, "note": "engagement events counted"}, score
+
+
+def _skills_axis(c, party):
+    """A local model reads the party's actual build history into skill tags.
+    Fallback: derive from case count. Either way the basis is real work."""
+    cases = []
+    nix_dir = f"{ATLAS}/.nix"
+    if os.path.isdir(nix_dir):
+        cases = [d for d in os.listdir(nix_dir) if os.path.isdir(os.path.join(nix_dir, d))][:40]
+    basis = {"cases": len(cases), "sample": cases[:8]}
+    if _gw is not None and cases:
+        r = _gw.generate_json(
+            "These are a builder's project workspaces in the nixstring system:\n"
+            + "\n".join(cases[:20])
+            + "\n\nInfer their skill domains. Strict JSON: "
+              '{"domains": ["domain", ...], "level": 1-5} '
+              "where level 1 = just starting, 5 = shipping across many domains.",
+            caller="fives_skills", intent="skills", timeout=30, num_predict=200)
+        if r.get("ok") and isinstance(r.get("data"), dict):
+            d = r["data"]
+            level = d.get("level")
+            try:
+                level = max(1, min(5, int(level)))
+            except Exception:
+                level = None
+            if level:
+                return {**basis, "domains": [str(x)[:40] for x in (d.get("domains") or [])][:8],
+                        "via": "model"}, level
+    score = 0 if not cases else min(5, 1 + len(cases) // 5)
+    return {**basis, "domains": [], "via": "case-count"}, score
+
+
+def _campaigns_axis(c):
+    """Past campaigns = workflow runs + swarm mints — things actually run."""
+    try:
+        runs = c.execute("SELECT COUNT(*) AS n FROM workflow_runs").fetchone()["n"]
+    except Exception:
+        runs = 0
+    score = 0 if runs == 0 else min(5, 1 + runs // 10)
+    return {"workflow_runs": runs}, score
+
+
+def score(party="party:tom"):
+    c = _db()
+    compute, compute_s = _compute_axis()
+    reach, reach_s = _reach_axis(c)
+    skills, skills_s = _skills_axis(c, party)
+    campaigns, camp_s = _campaigns_axis(c)
+    keys_ref = "vault:api_keys"  # a HANDLE, never the keys
+    now = time.time()
+    c.execute("INSERT OR REPLACE INTO fives(party, reach_json, compute_json, skills_json,"
+              " api_keys_ref, campaigns_json, scored_ts) VALUES(?,?,?,?,?,?,?)",
+              (party, json.dumps({**reach, "score": reach_s}),
+               json.dumps({**compute, "score": compute_s}),
+               json.dumps({**skills, "score": skills_s}),
+               keys_ref, json.dumps({**campaigns, "score": camp_s}), now))
+    c.commit(); c.close()
+    return {"ok": True, "party": party, "scores": {
+        "reach": reach_s, "compute": compute_s, "skills": skills_s,
+        "campaigns": camp_s},
+        "total": reach_s + compute_s + skills_s + camp_s,
+        "keys_ref": keys_ref, "scored_ts": now}
+
+
+def get(party="party:tom"):
+    c = _db()
+    r = c.execute("SELECT * FROM fives WHERE party=?", (party,)).fetchone()
+    c.close()
+    if not r:
+        return {"ok": True, "party": party, "scores": None, "note": "never scored — run bin/fives score"}
+    d = dict(r)
+    return {"ok": True, "party": party,
+            "reach": json.loads(d["reach_json"]), "compute": json.loads(d["compute_json"]),
+            "skills": json.loads(d["skills_json"]), "api_keys_ref": d["api_keys_ref"],
+            "campaigns": json.loads(d["campaigns_json"]), "scored_ts": d["scored_ts"]}
+
+
+def clan_new(name, charter, owner="party:tom"):
+    c = _db()
+    cid = "clan_" + name.lower().replace(" ", "-")[:30]
+    c.execute("INSERT OR REPLACE INTO clans(clan_id, name, owner_party, charter, created_ts)"
+              " VALUES(?,?,?,?,?)", (cid, name, owner, charter, time.time()))
+    c.execute("INSERT OR IGNORE INTO clan_members(clan_id, party, role, fives_ref) VALUES(?,?,?,?)",
+              (cid, owner, "owner", "fives:" + owner))
+    c.commit(); c.close()
+    return {"ok": True, "clan_id": cid}
+
+
+def clan_join(clan_id, party="party:tom"):
+    c = _db()
+    if not c.execute("SELECT 1 FROM clans WHERE clan_id=?", (clan_id,)).fetchone():
+        c.close()
+        return {"ok": False, "error": f"no clan {clan_id}"}
+    c.execute("INSERT OR IGNORE INTO clan_members(clan_id, party, role, fives_ref) VALUES(?,?,?,?)",
+              (clan_id, party, "member", "fives:" + party))
+    c.commit(); c.close()
+    return {"ok": True, "clan_id": clan_id, "party": party}
+
+
+def clans():
+    c = _db()
+    out = []
+    for r in c.execute("SELECT * FROM clans ORDER BY created_ts DESC"):
+        d = dict(r)
+        d["members"] = [dict(m) for m in c.execute(
+            "SELECT party, role FROM clan_members WHERE clan_id=?", (r["clan_id"],))]
+        out.append(d)
+    c.close()
+    return {"ok": True, "clans": out}
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a or a[0] == "get":
+        print(json.dumps(get(a[1] if len(a) > 1 else "party:tom"), indent=1))
+    elif a[0] == "score":
+        print(json.dumps(score(a[1] if len(a) > 1 else "party:tom"), indent=1))
+    elif a[0] == "clans":
+        print(json.dumps(clans(), indent=1))
+    elif a[0] == "clan" and len(a) >= 3 and a[1] == "new":
+        print(json.dumps(clan_new(a[2], " ".join(a[3:])), indent=1))
+    elif a[0] == "clan" and len(a) >= 3 and a[1] == "join":
+        print(json.dumps(clan_join(a[2], a[3] if len(a) > 3 else "party:tom"), indent=1))
+    else:
+        print(__doc__)

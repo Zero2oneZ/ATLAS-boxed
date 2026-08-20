@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# atlas_prompt_pipe_push — cross-build (musl) · rsync · install · enable · smoke.
+#
+# REQUIRES tailscale tunnel up (the droplet only accepts SSH inside the tunnel
+# per docs/PRODUCTION_PLAN_2026-06-22.md Track E + bin/atlas_root_check audit).
+# Override DROPLET_HOST in /data/Projects/ATLAS/.env to your tailscale peer IP:
+#   DROPLET_HOST=root@100.109.182.58       # droplet-1 (tailscale)
+#   DROPLET_DIR=/opt/atlas
+#
+# Ordering (each step idempotent · halts on first failure):
+#   0. cross-build atlas-prompt-pipe → x86_64-unknown-linux-musl (portable static)
+#   1. preflight: SSH probe + show pubkey + actionable error if auth fails
+#   2. rsync binary + addons + 7 doctrine JSONs
+#   3. install systemd units + EnvironmentFile (mode 600 · seeded only if missing)
+#   4. systemctl enable --now atlas-prompt-pipe (+ atlas-nano.target if present)
+#   5. install /etc/caddy/Caddyfile.d/pipe · caddy validate + reload
+#   6. curl https://pipe.nixstring.com/pipe/health
+#
+# Does NOT push the Python bin/prompt_pipe (superseded by the Rust binary).
+
+set -euo pipefail
+cd /data/Projects/ATLAS
+
+[ -f .env ] && { set -a; . ./.env; set +a; }
+HOST="${DROPLET_HOST:-root@159.89.181.146}"  # gently-watchdog public IP per doctl · droplet currently OFF + DO account LOCKED · power-on first
+DIR="${DROPLET_DIR:-/opt/atlas}"
+# Preflight sanity (skip when ATLAS_SKIP_DOCTL_CHECK=1):
+if [ -z "${ATLAS_SKIP_DOCTL_CHECK:-}" ] && command -v doctl >/dev/null 2>&1; then
+    status=$(doctl compute droplet list --format Name,Status --no-header 2>/dev/null | grep gently-watchdog | awk '{print $2}')
+    if [ "$status" != "active" ]; then
+        echo "⚠ doctl reports droplet status='$status' (need 'active') · abort before SSH attempts."
+        echo "  Resolve at https://cloud.digitalocean.com (account lock?) then:"
+        echo "    doctl compute droplet-action power-on 561947355"
+        echo "  OR set ATLAS_SKIP_DOCTL_CHECK=1 to override (NOT recommended)."
+        exit 2
+    fi
+fi
+TARGET="${ATLAS_BUILD_TARGET:-x86_64-unknown-linux-musl}"
+BIN="rust/atlas-runtime/target/${TARGET}/release/atlas-prompt-pipe"
+
+# ── 0 · cross-build (musl static · matches gently/infra/scripts/telos-deploy-droplet.sh) ─
+echo "[0/6] cross-build atlas-prompt-pipe → ${TARGET}"
+need_build=1
+if [ -x "$BIN" ]; then
+    src_age=$(find rust/atlas-runtime/atlas-prompt-pipe/src -name '*.rs' -newer "$BIN" 2>/dev/null | wc -l)
+    [ "$src_age" -eq 0 ] && need_build=0 && echo "  · binary up to date · skip rebuild"
+fi
+if [ "$need_build" = 1 ]; then
+    if command -v cargo-zigbuild >/dev/null 2>&1; then
+        ( cd rust/atlas-runtime && cargo zigbuild --release -p atlas-prompt-pipe --target "$TARGET" )
+    elif command -v nix >/dev/null 2>&1; then
+        echo "  · cargo-zigbuild not in PATH · using nix shell nixpkgs#cargo-zigbuild nixpkgs#zig"
+        nix shell nixpkgs#cargo-zigbuild nixpkgs#zig -c bash -c "
+            cd rust/atlas-runtime && cargo zigbuild --release -p atlas-prompt-pipe --target $TARGET
+        "
+    else
+        echo "  ✗ cargo-zigbuild missing AND no nix · falling back to plain cargo (binary may NOT run on droplet)"
+        ( cd rust/atlas-runtime && cargo build --release -p atlas-prompt-pipe --target "$TARGET" 2>/dev/null \
+            || cargo build --release -p atlas-prompt-pipe )
+        BIN="rust/atlas-runtime/target/release/atlas-prompt-pipe"
+    fi
+fi
+[ -x "$BIN" ] || { echo "✗ build failed · no binary at $BIN"; exit 2; }
+BIN_BYTES=$(stat -c%s "$BIN" 2>/dev/null || stat -f%z "$BIN")
+echo "  ✓ binary ready · $BIN  ($((BIN_BYTES / 1024)) KB)"
+
+# ── 1 · preflight SSH ────────────────────────────────────────────────────────
+echo "[1/6] SSH probe → $HOST"
+if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" 'true' 2>/dev/null; then
+    PUB=$(cat ~/.ssh/id_ed25519.pub 2>/dev/null || echo "(no ~/.ssh/id_ed25519.pub)")
+    cat <<EOF
+✗ SSH unreachable: $HOST
+
+  Three causes · checked in order:
+
+  (a) Tailscale tunnel not up locally?
+        ip a | grep tailscale0       (expect UP)
+        tailscale status             (expect droplet-1 online)
+
+  (b) Wrong DROPLET_HOST in .env?
+        current default: $HOST
+        set in /data/Projects/ATLAS/.env to override
+
+  (c) Public-key auth denied? (most likely if tunnel is up)
+        your pubkey for the droplet's ~/.ssh/authorized_keys:
+
+  $PUB
+
+  From a shell that already has droplet access:
+        ssh root@<droplet> 'echo "$PUB" >> ~/.ssh/authorized_keys'
+
+  If gently's chain-guard ForceCommand is enforcing on the droplet
+  (see /data/Projects/gently/scripts/ssh-chain-guard.sh), use:
+        ssh root@<droplet> '/usr/local/bin/ssh-chain-guard.sh grant z21 "$PUB"'
+
+  Re-run this script once auth works.
+EOF
+    exit 2
+fi
+echo "  ✓ SSH ok · $HOST"
+
+# ── 2 · rsync ────────────────────────────────────────────────────────────────
+echo "[2/6] rsync binary + assets → $HOST:$DIR/"
+ssh "$HOST" "mkdir -p $DIR/bin $DIR/addons/prompt_pipe $DIR/addons/nano_serve $DIR/passes $DIR/.prompt_retention && chmod 700 $DIR/.prompt_retention"
+rsync -avz "$BIN"                                "$HOST:$DIR/bin/atlas-prompt-pipe"
+rsync -avz addons/prompt_pipe/                   "$HOST:$DIR/addons/prompt_pipe/"
+rsync -avz addons/nano_serve/                    "$HOST:$DIR/addons/nano_serve/" --exclude='archive/' --exclude='node_modules/'
+rsync -avz bin/nano_watch bin/atlas_root_check   "$HOST:$DIR/bin/"
+rsync -avz passes/prompt_pipe_v0.json            "$HOST:$DIR/passes/"
+rsync -avz passes/compression_levels_v0.json     "$HOST:$DIR/passes/"
+rsync -avz passes/codie_symbols_v0.json          "$HOST:$DIR/passes/"
+rsync -avz passes/hebrew_abjad_v0.json           "$HOST:$DIR/passes/"
+rsync -avz passes/key_rotation_v0.json           "$HOST:$DIR/passes/"
+rsync -avz passes/hash_bridge_v0.json            "$HOST:$DIR/passes/"
+rsync -avz passes/gently_skip_manifest_v0.json   "$HOST:$DIR/passes/"
+
+# ── 3 · systemd ──────────────────────────────────────────────────────────────
+echo "[3/6] install systemd units + env file"
+ssh "$HOST" "
+    mkdir -p /etc/atlas
+    test -f /etc/atlas/prompt-pipe.env || cat > /etc/atlas/prompt-pipe.env <<'ENVEOF'
+# Fill these by hand — DO NOT commit. Source of truth for the daemon's env.
+ATLAS_KEY_SECRET_A=
+ATLAS_KEY_SECRET_B=
+ATLAS_KEY_SECRET_C=
+ATLAS_ROUTER_APIKEY=
+ROUTER_URL=http://127.0.0.1:3456
+# When nano_serve is up: MODEL_OVERRIDE=gemini-nano-local · ROUTER_URL=http://127.0.0.1:11500
+ENVEOF
+    chmod 600 /etc/atlas/prompt-pipe.env
+    install -m 644 $DIR/addons/prompt_pipe/atlas-prompt-pipe.service /etc/systemd/system/
+    if [ -f $DIR/addons/nano_serve/atlas-nano-watch.service ]; then
+        install -m 644 $DIR/addons/nano_serve/atlas-nano-watch.service /etc/systemd/system/
+        install -m 644 $DIR/addons/nano_serve/atlas-nano-serve.service /etc/systemd/system/
+        install -m 644 $DIR/addons/nano_serve/atlas-nano.target          /etc/systemd/system/
+    fi
+    systemctl daemon-reload
+"
+
+# ── 4 · systemctl enable ─────────────────────────────────────────────────────
+echo "[4/6] systemctl enable --now"
+ssh "$HOST" "
+    systemctl enable --now atlas-prompt-pipe.service
+    if systemctl list-unit-files atlas-nano.target >/dev/null 2>&1; then
+        systemctl enable --now atlas-nano.target || echo '  (atlas-nano.target failed · likely needs npm install + Chrome · see E3-E6)'
+    fi
+    systemctl --no-pager status atlas-prompt-pipe.service | head -10
+"
+
+# ── 5 · Caddy ────────────────────────────────────────────────────────────────
+echo "[5/6] install Caddy site + reload"
+rsync -avz droplet/Caddyfile.pipe "$HOST:/etc/caddy/Caddyfile.d/pipe"
+ssh "$HOST" "caddy validate --config /etc/caddy/Caddyfile 2>/dev/null || caddy validate --config /etc/caddy/Caddyfile.d/pipe --adapter caddyfile; systemctl reload caddy 2>/dev/null || true"
+
+# ── 6 · smoke ────────────────────────────────────────────────────────────────
+echo "[6/6] smoke checks"
+sleep 2
+echo "  local droplet:7779/pipe/health (over SSH):"
+ssh "$HOST" "curl -sS --max-time 5 http://127.0.0.1:7779/pipe/health 2>&1 || echo '  (daemon not yet healthy · check journalctl --user -u atlas-prompt-pipe -n 40)'"
+echo "  public TLS pipe.nixstring.com (if Caddy + DNS ready):"
+curl -sS --max-time 10 https://pipe.nixstring.com/pipe/health 2>&1 || echo "  (TLS path not yet routable · likely DNS or Caddy site config gap)"
+echo
+echo "✓ deploy completed · daemon on droplet :7779 · TLS target pipe.nixstring.com"
+echo "  next:"
+echo "    on droplet · apt install -y google-chrome-stable nodejs npm (if Nano end-to-end)"
+echo "    on droplet · cd $DIR/addons/nano_serve && npm install"
+echo "    on droplet · headless boot Chrome once · weights.bin component-update download"
+echo "    on droplet · systemctl restart atlas-nano-serve · curl :11500/health"

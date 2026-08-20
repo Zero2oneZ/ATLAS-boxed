@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""image_to_layers — depth + normal + segmentation layer pack per GLB (S046).
+
+For each GLB, runs Blender CPU and produces three additional reference PNGs at
+the same orbit position as S042's frame_0000:
+  layers/<cid>/depth_0000.png    grayscale Z-distance (camera view)
+  layers/<cid>/normal_0000.png   world-normal as RGB
+  layers/<cid>/seg_0000.png      per-mesh flat-color segmentation
+  layers/<cid>/manifest.json     layer_pack_v0 schema
+
+These layers retroactively enrich every cascade cell that already has S042
+RGBA passes — depth/normal/seg are now corpus artifacts addressable by cid.
+
+Stamps scene entities (when --scene given) with:
+  labels.layer_pack_path
+
+Usage:
+  bin/image_to_layers --glb scenes/<cid>.glb
+  bin/image_to_layers --all-glb           # sweep scenes/*.glb
+  bin/image_to_layers --glb ... --scene <cid> --stamp
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT     = Path(__file__).resolve().parents[1]
+SCENES_D = ROOT / "scenes"
+LAYERS_D = ROOT / "layers"
+LOG_P    = ROOT / "logs" / "image_to_layers.jsonl"
+BLENDER  = Path("/data/Projects/MySpace++/studio/bin/blender")
+STEP_ID  = "S046"
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def cid_from_glb(glb_path):
+    name = Path(glb_path).stem
+    # strip known asset-variant suffixes
+    for suf in (".zsphere", ".hull", ".pixal3d", ".trellis2", ".lowpoly"):
+        if name.endswith(suf):
+            name = name[: -len(suf)]
+    return name
+
+
+BLENDER_SCRIPT = r'''
+"""Runs under Blender. Reads ATLAS_LAYERS_CFG, emits depth/normal/seg PNGs."""
+import bpy, json, os, math, sys, colorsys
+from pathlib import Path
+
+CFG = json.loads(os.environ["ATLAS_LAYERS_CFG"])
+GLB     = CFG["glb"]
+OUT_DIR = Path(CFG["out_dir"])
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+RES_X   = int(CFG.get("res_x", 512))
+RES_Y   = int(CFG.get("res_y", 512))
+
+# fresh scene
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=GLB)
+scene = bpy.context.scene
+scene.render.resolution_x = RES_X
+scene.render.resolution_y = RES_Y
+scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode  = "RGBA"
+scene.render.image_settings.color_depth = "8"
+scene.render.film_transparent = True
+scene.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items] else "BLENDER_EEVEE"
+
+# gather meshes
+meshes = [o for o in scene.objects if o.type == "MESH"]
+if not meshes:
+    print("[layers] no meshes in GLB", flush=True); sys.exit(2)
+
+# compute aggregate bbox → frame the orbit camera
+import mathutils as _mu
+mins = [ 1e9]*3; maxs = [-1e9]*3
+for m in meshes:
+    bb = [m.matrix_world @ _mu.Vector(b) for b in m.bound_box]
+    for v in bb:
+        for i in range(3):
+            mins[i] = min(mins[i], v[i]); maxs[i] = max(maxs[i], v[i])
+ctr = [(mins[i]+maxs[i])/2.0 for i in range(3)]
+size = max(maxs[i]-mins[i] for i in range(3))
+cam_dist = size * 2.2
+
+# camera at orbit angle 0 (same as S042's frame_0000)
+cam_data = bpy.data.cameras.new("ATLAS_Cam")
+cam_obj  = bpy.data.objects.new("ATLAS_Cam", cam_data)
+scene.collection.objects.link(cam_obj)
+scene.camera = cam_obj
+cam_obj.location = (ctr[0]+cam_dist, ctr[1], ctr[2] + size*0.15)
+# point at center
+import mathutils
+look_dir = mathutils.Vector(ctr) - mathutils.Vector(cam_obj.location)
+cam_obj.rotation_euler = look_dir.to_track_quat("-Z", "Y").to_euler()
+
+# studio light so we have shading for normal pass
+key_data = bpy.data.lights.new("ATLAS_Key", type="SUN")
+key_data.energy = 4.0
+key_obj  = bpy.data.objects.new("ATLAS_Key", key_data)
+scene.collection.objects.link(key_obj)
+key_obj.rotation_euler = (math.radians(45), math.radians(30), 0)
+
+
+def shader_material(name, build):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    build(nt, out)
+    return m
+
+
+def build_depth(nt, out):
+    cam     = nt.nodes.new("ShaderNodeCameraData")     # view_zdepth socket
+    inv     = nt.nodes.new("ShaderNodeMath"); inv.operation = "DIVIDE"
+    inv.inputs[0].default_value = 1.0
+    ramp    = nt.nodes.new("ShaderNodeMath"); ramp.operation = "MULTIPLY"
+    ramp.inputs[1].default_value = 0.4  # scale: near=bright far=dark
+    emit    = nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(cam.outputs["View Z Depth"], ramp.inputs[0])
+    nt.links.new(ramp.outputs[0], emit.inputs["Color"])
+    nt.links.new(emit.outputs[0], out.inputs[0])
+
+
+def build_normal(nt, out):
+    geom    = nt.nodes.new("ShaderNodeNewGeometry")
+    # remap normal (-1..1) → (0..1) via vector math
+    mul     = nt.nodes.new("ShaderNodeVectorMath"); mul.operation = "MULTIPLY"
+    mul.inputs[1].default_value = (0.5, 0.5, 0.5)
+    add     = nt.nodes.new("ShaderNodeVectorMath"); add.operation = "ADD"
+    add.inputs[1].default_value = (0.5, 0.5, 0.5)
+    emit    = nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(geom.outputs["Normal"], mul.inputs[0])
+    nt.links.new(mul.outputs[0], add.inputs[0])
+    nt.links.new(add.outputs[0], emit.inputs["Color"])
+    nt.links.new(emit.outputs[0], out.inputs[0])
+
+
+def build_flat(color):
+    def b(nt, out):
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Color"].default_value = (color[0], color[1], color[2], 1.0)
+        nt.links.new(emit.outputs[0], out.inputs[0])
+    return b
+
+
+def render_to(path):
+    scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True)
+
+
+def set_world_color(rgba):
+    if not scene.world:
+        scene.world = bpy.data.worlds.new("ATLAS_World")
+    scene.world.use_nodes = True
+    nt = scene.world.node_tree
+    nt.nodes.clear()
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Color"].default_value = rgba
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    nt.links.new(bg.outputs[0], out.inputs[0])
+
+
+def apply_override(material):
+    scene.view_layers[0].material_override = material
+
+
+# remember original materials for restore (not strictly needed for our flow)
+orig_materials = {o.name: [s.material for s in o.material_slots] for o in meshes}
+
+results = {}
+
+# --- depth ---
+print("[layers] depth...", flush=True)
+set_world_color((0,0,0,1))
+mat_depth = shader_material("ATLAS_depth", build_depth)
+apply_override(mat_depth)
+depth_path = OUT_DIR / "depth_0000.png"
+render_to(depth_path)
+results["depth"] = str(depth_path)
+
+# --- normal ---
+print("[layers] normal...", flush=True)
+set_world_color((0.5,0.5,0.5,1))
+mat_norm = shader_material("ATLAS_normal", build_normal)
+apply_override(mat_norm)
+norm_path = OUT_DIR / "normal_0000.png"
+render_to(norm_path)
+results["normal"] = str(norm_path)
+
+# --- segmentation ---
+print("[layers] seg...", flush=True)
+set_world_color((0,0,0,1))
+apply_override(None)
+# distinct material per mesh, hue rotates
+for i, m in enumerate(meshes):
+    h = (i / max(1,len(meshes)))
+    r,g,b = colorsys.hsv_to_rgb(h, 0.85, 0.95)
+    seg_mat = shader_material(f"ATLAS_seg_{i}", build_flat((r,g,b)))
+    m.data.materials.clear()
+    m.data.materials.append(seg_mat)
+seg_path = OUT_DIR / "seg_0000.png"
+render_to(seg_path)
+results["seg"] = str(seg_path)
+results["mesh_count"] = len(meshes)
+
+manifest = {
+    "_schema":      "layer_pack_v0",
+    "_step":        "S046",
+    "_produced_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime()),
+    "glb":          GLB,
+    "res":          [RES_X, RES_Y],
+    "frame_index":  0,
+    "layers":       results,
+}
+(OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2))
+print(f"[layers] DONE: {len(results)-1} layers @ {RES_X}x{RES_Y}", flush=True)
+'''
+
+
+def run_one(glb_path, cid=None, res=512, scene_cid=None, stamp=False):
+    glb_path = Path(glb_path).resolve()
+    if not glb_path.exists():
+        return None, f"glb not found: {glb_path}"
+    cid = cid or cid_from_glb(glb_path)
+    out_dir = LAYERS_D / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = {"glb": str(glb_path), "out_dir": str(out_dir), "res_x": res, "res_y": res}
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(BLENDER_SCRIPT)
+        script_path = f.name
+
+    env = os.environ.copy()
+    env["ATLAS_LAYERS_CFG"] = json.dumps(cfg)
+
+    cmd = [str(BLENDER), "--background", "--python", script_path]
+    t0 = time.time()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    dt = time.time() - t0
+    os.unlink(script_path)
+
+    if r.returncode != 0:
+        return None, f"blender rc={r.returncode}\nSTDERR:\n{r.stderr[-2000:]}"
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists():
+        return None, "no manifest produced"
+
+    # optional stamp
+    if stamp and scene_cid:
+        sp = SCENES_D / f"{scene_cid}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            ents = scene.get("entities") or []
+            prov = {"by": "image_to_layers", "step_id": STEP_ID, "substep": "S046a", "at": _now()}
+            for e in ents:
+                e.setdefault("labels", {})
+                e["labels"]["layer_pack_path"] = {"value": str(manifest_path.relative_to(ROOT)), **prov}
+            tmp = Path(str(sp) + ".tmp")
+            tmp.write_text(json.dumps(scene, indent=2))
+            tmp.replace(sp)
+    return manifest_path, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--glb", help="GLB to layer")
+    ap.add_argument("--cid", help="override cid for output dir naming")
+    ap.add_argument("--scene", help="cascade cid to stamp")
+    ap.add_argument("--stamp", action="store_true", help="stamp scene with layer_pack_path")
+    ap.add_argument("--res", type=int, default=512)
+    ap.add_argument("--all-glb", action="store_true", help="sweep scenes/*.glb")
+    args = ap.parse_args()
+
+    if not BLENDER.exists():
+        print(f"  ✗ blender wrapper not found at {BLENDER}")
+        sys.exit(2)
+
+    if args.all_glb:
+        glbs = sorted(SCENES_D.glob("*.glb"))
+        n_ok = n_fail = 0
+        for g in glbs:
+            cid = cid_from_glb(g)
+            mp, err = run_one(g, cid=cid, res=args.res)
+            if err:
+                print(f"  ✗ {cid}  {err.splitlines()[0]}")
+                n_fail += 1
+            else:
+                print(f"  ✓ {cid}  {mp.relative_to(ROOT)}")
+                n_ok += 1
+        print(f"\nlayered {n_ok}/{len(glbs)} → layers/  (failed {n_fail})")
+        _log("all_glb", n_ok=n_ok, n_fail=n_fail)
+        return
+
+    if not args.glb:
+        ap.error("provide --glb or --all-glb")
+
+    t0 = time.time()
+    print(f"  glb:   {args.glb}")
+    print(f"  res:   {args.res}x{args.res}")
+    mp, err = run_one(args.glb, cid=args.cid, res=args.res,
+                      scene_cid=args.scene, stamp=args.stamp)
+    if err:
+        print(f"  ✗ {err}")
+        sys.exit(1)
+    print(f"  ✓ {mp.relative_to(ROOT)}  ({time.time()-t0:.1f}s)")
+    _log("one", glb=args.glb, manifest=str(mp), dt=round(time.time()-t0,2))
+
+
+if __name__ == "__main__":
+    main()

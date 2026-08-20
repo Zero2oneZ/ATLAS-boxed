@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""atlas_arch — the ATLAS architecture database.
+
+WHY THIS EXISTS
+ATLAS is large enough that "does this already exist?" cannot be answered by
+reading. Every session re-derived the same facts — which module is orphaned,
+which endpoint is shadowed, which table has no CREATE TABLE — and repeatedly got
+them wrong. Five separate agent scans produced those answers; this is where they
+live so the next session can query instead of re-scan.
+
+It is deliberately a CLI over sqlite, not a service: a tool Claude Code can call
+in one bash line, with JSON on stdout, no port, nothing to start.
+
+WHAT IT IS NOT
+Not doctrine (bin/atlas_doctrine_index maps CLAUDE.md/SKILLS.md).
+Not prose docs (bin/atlas_docs_serve serves DOCS/ on :7804).
+This is the machine-readable inventory of what the system IS: modules,
+endpoints, stores, bins, surfaces — with their wiring and status.
+
+STATUS VOCABULARY (fixed — do not invent values)
+  LIVE      reachable and used
+  PARTIAL   works, but a leg is missing (e.g. dispatch with no return path)
+  ORPHANED  complete and correct, zero callers
+  STUB      declared, does not do the thing
+  SHADOWED  unreachable because an earlier dispatch branch swallows it
+  MISSING   referenced but absent on disk
+
+USAGE
+  atlas_arch init
+  atlas_arch ingest <file.json> [--source NAME]
+  atlas_arch search "<text>"            fuzzy across name/path/purpose
+  atlas_arch get <path>                 one entity + its edges
+  atlas_arch list [--kind K] [--status S] [--limit N]
+  atlas_arch orphans                    everything built and unreachable
+  atlas_arch broken                     MISSING + SHADOWED + STUB
+  atlas_arch stats
+  atlas_arch link <from> <to> <rel>
+  atlas_arch note <path> "<text>"       append a finding to an entity
+
+All commands print JSON unless --table is passed.
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+DB = os.path.join(ATLAS, "stores", "bot_memory.sqlite")
+
+KINDS = ("module", "package", "endpoint", "store", "bin", "surface",
+         "component", "service", "doc")
+STATUSES = ("LIVE", "PARTIAL", "ORPHANED", "STUB", "SHADOWED", "MISSING")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS arch_entity (
+  path        TEXT PRIMARY KEY,          -- repo-relative path, or METHOD /route
+  kind        TEXT NOT NULL,
+  name        TEXT,
+  purpose     TEXT,
+  status      TEXT,
+  detail_json TEXT,                      -- kind-specific payload from the scan
+  source      TEXT,                      -- which scan produced this row
+  updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_arch_kind   ON arch_entity(kind);
+CREATE INDEX IF NOT EXISTS idx_arch_status ON arch_entity(status);
+
+-- Wiring. `rel` is the verb: imports, calls, serves, reads, writes,
+-- shadowed_by, replaced_by, spawns.
+CREATE TABLE IF NOT EXISTS arch_edge (
+  from_path  TEXT NOT NULL,
+  to_path    TEXT NOT NULL,
+  rel        TEXT NOT NULL,
+  note       TEXT,
+  PRIMARY KEY (from_path, to_path, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_arch_edge_to ON arch_edge(to_path);
+
+-- Findings that outlive a session. Append-only on purpose: a note that was
+-- true when written is evidence even after the code moves.
+CREATE TABLE IF NOT EXISTS arch_note (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  path     TEXT NOT NULL,
+  note     TEXT NOT NULL,
+  author   TEXT,
+  ts       REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_arch_note_path ON arch_note(path);
+"""
+
+
+def db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init():
+    c = db()
+    c.executescript(SCHEMA)
+    c.commit()
+    n = c.execute("SELECT COUNT(*) FROM arch_entity").fetchone()[0]
+    c.close()
+    return {"ok": True, "db": DB, "entities": n}
+
+
+# Scanner `kind` values → our fixed vocabulary. The scans describe the THING
+# ("sqlite_table", "html"); we classify by ROLE.
+_KIND_ALIAS = {
+    "sqlite_table": "store", "table": "store", "json": "store",
+    "jsonl": "store", "db": "store",
+    "html": "surface", "page": "surface",
+    "react": "component", "jsx": "component",
+    "script": "bin", "cli": "bin",
+    "route": "endpoint", "api": "endpoint",
+    # NOT "dir" — it is ambiguous and must fall through to field inference.
+    # Mapping it to "store" put FRONTEND/navigator and .nixstring_shell/basement
+    # in the data-store bucket: a directory of source is a `dir` to the frontend
+    # scan and a `dir` to the data scan, meaning two different things. The
+    # fields disambiguate it (served_by → surface, writers/rows → store);
+    # the word does not.
+}
+
+
+def _infer_kind(rec):
+    """Classify by the fields present, not by trusting a `kind` field.
+
+    Each scanner was asked for a different record shape and only some include
+    `kind`. Defaulting to "module" put endpoints, bins and surfaces all in the
+    same bucket, which made `list --kind endpoint` return nothing — the query
+    the database exists to answer.
+    """
+    k = (rec.get("kind") or "").strip().lower()
+    k = _KIND_ALIAS.get(k, k)
+    if k in KINDS:
+        return k
+    if rec.get("method"):
+        return "endpoint"
+    if rec.get("store") or rec.get("rows_or_count") is not None:
+        return "store"
+    if rec.get("surface") or rec.get("served_by"):
+        return "surface"
+    if rec.get("lang") or rec.get("verbs"):
+        return "bin"
+    if rec.get("rendered") is not None:
+        return "component"
+    return "module"
+
+
+def _norm(rec, source):
+    """Accept the several shapes the scans emit and land on one row."""
+    kind = _infer_kind(rec)
+    path = (rec.get("path") or rec.get("name") or rec.get("store")
+            or rec.get("surface") or "").strip()
+    if rec.get("method") and rec.get("path"):
+        path = f"{rec['method']} {rec['path']}"
+    elif kind == "store" and rec.get("store"):
+        # A store's identity is the TABLE, not the file. Keying on `path` made
+        # every table in bot_memory.sqlite collide onto one row and overwrite
+        # each other — 60+ tables would have landed as 1.
+        container = rec.get("path") or ""
+        path = f"{container}#{rec['store']}" if container else str(rec["store"])
+    if not path:
+        return None
+    # Repo-relative, always. The scans mix absolute and relative for the same
+    # file, which would store one component as two rows and split its edges.
+    if path.startswith(ATLAS + "/"):
+        path = path[len(ATLAS) + 1:]
+    raw_status = (rec.get("status") or "").strip().upper() or None
+    detail = {k: v for k, v in rec.items()
+              if k not in ("path", "kind", "name", "purpose", "status")}
+    # An out-of-vocabulary status is KEPT, not coerced. Silently rewriting
+    # "LEGACY" to "LIVE" would make the database assert something the scan
+    # never said — the exact failure this database exists to prevent.
+    if raw_status and raw_status not in STATUSES:
+        detail["status_raw"] = raw_status
+    return {
+        "path": path,
+        "kind": kind,
+        "name": rec.get("name") or os.path.basename(path),
+        "purpose": rec.get("purpose") or rec.get("desc") or "",
+        "status": raw_status,
+        "detail_json": json.dumps(detail, default=str),
+        "source": source,
+    }
+
+
+def ingest(path_or_dash, source="scan"):
+    raw = sys.stdin.read() if path_or_dash == "-" else open(path_or_dash).read()
+    # Tolerate a fenced ```json block, which is how the scans hand it over.
+    if "```" in raw:
+        parts = raw.split("```")
+        for p in parts:
+            p = p.strip()
+            if p.startswith("json"):
+                p = p[4:].strip()
+            if p.startswith("[") or p.startswith("{"):
+                raw = p
+                break
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data = data.get("entities") or data.get("items") or [data]
+    c = db()
+    c.executescript(SCHEMA)
+    n = skipped = 0
+    now = time.time()
+    for rec in data:
+        if not isinstance(rec, dict):
+            skipped += 1
+            continue
+        row = _norm(rec, source)
+        if not row:
+            skipped += 1
+            continue
+        c.execute("""INSERT INTO arch_entity(path,kind,name,purpose,status,detail_json,source,updated_at)
+                     VALUES(?,?,?,?,?,?,?,?)
+                     ON CONFLICT(path) DO UPDATE SET
+                       kind=excluded.kind, name=excluded.name, purpose=excluded.purpose,
+                       status=excluded.status, detail_json=excluded.detail_json,
+                       source=excluded.source, updated_at=excluded.updated_at""",
+                  (row["path"], row["kind"], row["name"], row["purpose"],
+                   row["status"], row["detail_json"], row["source"], now))
+        n += 1
+        # Wiring is inferred from the fields the scans already carry, so an
+        # edge table exists without anyone hand-authoring it.
+        for fld, rel in (("importers", "imports"), ("called_from", "calls"),
+                         ("invoked_by", "calls"), ("writers", "writes"),
+                         ("readers", "reads"), ("calls", "calls")):
+            for other in (rec.get(fld) or []):
+                other = str(other).strip()
+                if not other:
+                    continue
+                a, b = (other, row["path"]) if rel in ("imports", "calls", "writes", "reads") else (row["path"], other)
+                c.execute("INSERT OR IGNORE INTO arch_edge(from_path,to_path,rel) VALUES(?,?,?)",
+                          (a[:300], b[:300], rel))
+    c.commit()
+    total = c.execute("SELECT COUNT(*) FROM arch_entity").fetchone()[0]
+    edges = c.execute("SELECT COUNT(*) FROM arch_edge").fetchone()[0]
+    c.close()
+    return {"ok": True, "ingested": n, "skipped": skipped,
+            "total_entities": total, "total_edges": edges, "source": source}
+
+
+def search(q, limit=25):
+    c = db(); c.executescript(SCHEMA)
+    like = f"%{q}%"
+    rows = c.execute("""SELECT path,kind,name,purpose,status FROM arch_entity
+                        WHERE path LIKE ? OR name LIKE ? OR purpose LIKE ?
+                        ORDER BY CASE status WHEN 'MISSING' THEN 0 WHEN 'SHADOWED' THEN 1
+                                             WHEN 'ORPHANED' THEN 2 WHEN 'STUB' THEN 3
+                                             WHEN 'PARTIAL' THEN 4 ELSE 5 END, path
+                        LIMIT ?""", (like, like, like, limit)).fetchall()
+    c.close()
+    return {"ok": True, "query": q, "count": len(rows), "results": [dict(r) for r in rows]}
+
+
+def get(path):
+    c = db(); c.executescript(SCHEMA)
+    r = c.execute("SELECT * FROM arch_entity WHERE path=?", (path,)).fetchone()
+    if not r:
+        hit = c.execute("SELECT path FROM arch_entity WHERE path LIKE ? LIMIT 1",
+                        (f"%{path}%",)).fetchone()
+        if hit:
+            r = c.execute("SELECT * FROM arch_entity WHERE path=?", (hit["path"],)).fetchone()
+    if not r:
+        c.close()
+        return {"ok": False, "error": f"no entity matching '{path}'"}
+    d = dict(r)
+    try: d["detail"] = json.loads(d.pop("detail_json") or "{}")
+    except Exception: d["detail"] = {}
+    d["uses"] = [dict(x) for x in c.execute(
+        "SELECT to_path,rel FROM arch_edge WHERE from_path=?", (d["path"],))]
+    d["used_by"] = [dict(x) for x in c.execute(
+        "SELECT from_path,rel FROM arch_edge WHERE to_path=?", (d["path"],))]
+    d["notes"] = [dict(x) for x in c.execute(
+        "SELECT note,author,ts FROM arch_note WHERE path=? ORDER BY ts", (d["path"],))]
+    c.close()
+    return {"ok": True, "entity": d}
+
+
+def listing(kind=None, status=None, limit=200):
+    c = db(); c.executescript(SCHEMA)
+    sql = "SELECT path,kind,name,status,purpose FROM arch_entity WHERE 1=1"
+    args = []
+    if kind:   sql += " AND kind=?";   args.append(kind)
+    if status: sql += " AND status=?"; args.append(status.upper())
+    sql += " ORDER BY path LIMIT ?"; args.append(limit)
+    rows = c.execute(sql, args).fetchall()
+    c.close()
+    return {"ok": True, "count": len(rows), "results": [dict(r) for r in rows]}
+
+
+def orphans():
+    r = listing(status="ORPHANED", limit=500)
+    r["meaning"] = "built, correct, zero callers — wire it or delete it"
+    return r
+
+
+def broken():
+    c = db(); c.executescript(SCHEMA)
+    rows = c.execute("""SELECT path,kind,name,status,purpose FROM arch_entity
+                        WHERE status IN ('MISSING','SHADOWED','STUB')
+                        ORDER BY status, path LIMIT 500""").fetchall()
+    c.close()
+    return {"ok": True, "count": len(rows), "results": [dict(r) for r in rows],
+            "meaning": "MISSING=referenced but absent · SHADOWED=unreachable dispatch · STUB=declared, inert"}
+
+
+def stats():
+    c = db(); c.executescript(SCHEMA)
+    by_kind = {r["kind"]: r["n"] for r in c.execute(
+        "SELECT kind, COUNT(*) n FROM arch_entity GROUP BY kind ORDER BY n DESC")}
+    by_status = {(r["status"] or "unknown"): r["n"] for r in c.execute(
+        "SELECT status, COUNT(*) n FROM arch_entity GROUP BY status ORDER BY n DESC")}
+    by_source = {r["source"]: r["n"] for r in c.execute(
+        "SELECT source, COUNT(*) n FROM arch_entity GROUP BY source ORDER BY n DESC")}
+    edges = c.execute("SELECT COUNT(*) FROM arch_edge").fetchone()[0]
+    notes = c.execute("SELECT COUNT(*) FROM arch_note").fetchone()[0]
+    upd = c.execute("SELECT MAX(updated_at) FROM arch_entity").fetchone()[0]
+    c.close()
+    return {"ok": True, "by_kind": by_kind, "by_status": by_status,
+            "by_source": by_source, "edges": edges, "notes": notes,
+            "last_ingest": upd}
+
+
+def link(a, b, rel, note=None):
+    c = db(); c.executescript(SCHEMA)
+    c.execute("INSERT OR REPLACE INTO arch_edge(from_path,to_path,rel,note) VALUES(?,?,?,?)",
+              (a, b, rel, note))
+    c.commit(); c.close()
+    return {"ok": True, "edge": [a, rel, b]}
+
+
+def note(path, text, author="claude"):
+    c = db(); c.executescript(SCHEMA)
+    c.execute("INSERT INTO arch_note(path,note,author,ts) VALUES(?,?,?,?)",
+              (path, text, author, time.time()))
+    c.commit(); c.close()
+    return {"ok": True, "path": path, "note": text}
+
+
+def overview(out_path=None):
+    """Generate the architecture overview FROM the database.
+
+    Deliberately generated, never hand-written. A prose architecture doc starts
+    wrong on the day the code changes and nobody can tell which paragraph went
+    stale. This one is reproducible: re-run it and the drift is the diff.
+
+    Every number here is a COUNT FROM THE DB, not a claim. If the database is
+    thin the document says so rather than filling the gap with confidence.
+    """
+    c = db(); c.executescript(SCHEMA)
+    ents = [dict(r) for r in c.execute(
+        "SELECT path,kind,name,purpose,status,source,detail_json FROM arch_entity")]
+    edges = [dict(r) for r in c.execute("SELECT from_path,to_path,rel FROM arch_edge")]
+    notes = [dict(r) for r in c.execute(
+        "SELECT path,note,author,ts FROM arch_note ORDER BY ts DESC")]
+    srcs = sorted({e["source"] for e in ents if e.get("source")})
+    c.close()
+
+    by_kind = {}
+    by_status = {}
+    for e in ents:
+        by_kind.setdefault(e["kind"], []).append(e)
+        by_status.setdefault(e.get("status") or "unclassified", []).append(e)
+
+    # Most depended-upon: the things a change would ripple through.
+    indeg = {}
+    for x in edges:
+        indeg[x["to_path"]] = indeg.get(x["to_path"], 0) + 1
+    hot = sorted(indeg.items(), key=lambda kv: -kv[1])[:15]
+
+    ts = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    L = []
+    A = L.append
+    A("# ATLAS — Architecture Overview")
+    A("")
+    A(f"*Generated {ts} by `bin/atlas_arch overview` from `arch_entity` in "
+      f"`stores/bot_memory.sqlite`. Do not hand-edit — regenerate.*")
+    A("")
+    A(f"**{len(ents)} entities · {len(edges)} wiring edges · {len(notes)} findings**  ")
+    A(f"Sources: {', '.join(srcs) or 'none'}")
+    A("")
+
+    if len(ents) < 50:
+        A("> ⚠ **This database is sparse.** It reflects only what has been "
+          "ingested so far, not the whole system. Run the scans and "
+          "`bin/atlas_arch ingest` before trusting any count below.")
+        A("")
+
+    A("## Status of the system")
+    A("")
+    A("| Status | Count | Meaning |")
+    A("|---|---:|---|")
+    MEAN = {
+        "LIVE": "reachable and used",
+        "PARTIAL": "works, but a leg is missing",
+        "ORPHANED": "built and correct, **zero callers**",
+        "STUB": "declared, does not do the thing",
+        "SHADOWED": "unreachable — an earlier dispatch branch swallows it",
+        "MISSING": "referenced but absent on disk",
+    }
+    for s in sorted(by_status, key=lambda k: -len(by_status[k])):
+        A(f"| `{s}` | {len(by_status[s])} | {MEAN.get(s, '—')} |")
+    A("")
+
+    A("## Composition")
+    A("")
+    A("| Kind | Count |")
+    A("|---|---:|")
+    for k in sorted(by_kind, key=lambda k: -len(by_kind[k])):
+        A(f"| {k} | {len(by_kind[k])} |")
+    A("")
+
+    # The two sections a reader actually acts on.
+    for title, statuses, why in (
+        ("Built but unreachable", ("ORPHANED",),
+         "Complete, correct code with no caller. Each is either a missing "
+         "wire or a deletion — leaving it is the third option that costs the most."),
+        ("Broken or unreachable", ("MISSING", "SHADOWED", "STUB"),
+         "These fail silently. A SHADOWED endpoint returns a plausible error "
+         "from the wrong handler; a STUB returns success having done nothing."),
+    ):
+        rows = [e for e in ents if (e.get("status") or "") in statuses]
+        A(f"## {title} ({len(rows)})")
+        A("")
+        A(why)
+        A("")
+        if rows:
+            A("| Status | Kind | Path | Purpose |")
+            A("|---|---|---|---|")
+            for e in sorted(rows, key=lambda r: (r.get("status") or "", r["path"]))[:120]:
+                A(f"| `{e['status']}` | {e['kind']} | `{e['path'][:70]}` | "
+                  f"{(e.get('purpose') or '')[:90]} |")
+            if len(rows) > 120:
+                A("")
+                A(f"*…and {len(rows) - 120} more — `bin/atlas_arch "
+                  f"{'orphans' if 'ORPHANED' in statuses else 'broken'}` for the full list.*")
+        else:
+            A("*None recorded.*")
+        A("")
+
+    A("## Most depended-upon")
+    A("")
+    A("Ranked by inbound wiring edges — a change here ripples furthest.")
+    A("")
+    if hot:
+        A("| Inbound | Path |")
+        A("|---:|---|")
+        for p, n in hot:
+            A(f"| {n} | `{p[:80]}` |")
+    else:
+        A("*No edges recorded yet.*")
+    A("")
+
+    for kind in ("module", "endpoint", "store", "bin", "surface", "component", "service"):
+        rows = by_kind.get(kind) or []
+        if not rows:
+            continue
+        A(f"## {kind.capitalize()}s ({len(rows)})")
+        A("")
+        A("| Status | Path | Purpose |")
+        A("|---|---|---|")
+        for e in sorted(rows, key=lambda r: r["path"])[:200]:
+            A(f"| `{e.get('status') or '·'}` | `{e['path'][:72]}` | "
+              f"{(e.get('purpose') or '')[:100]} |")
+        if len(rows) > 200:
+            A("")
+            A(f"*…and {len(rows) - 200} more — `bin/atlas_arch list --kind {kind}`.*")
+        A("")
+
+    if notes:
+        A("## Findings")
+        A("")
+        A("Durable notes recorded against components — what a past session learned.")
+        A("")
+        for n in notes[:60]:
+            A(f"- **`{n['path']}`** — {n['note']}")
+        A("")
+
+    A("---")
+    A("")
+    A("Query this instead of re-deriving it:")
+    A("")
+    A("```bash")
+    A("bin/atlas_arch search \"<thing>\"      # does it already exist?")
+    A("bin/atlas_arch get <path>            # what uses it?")
+    A("bin/atlas_arch orphans               # what is built and unwired?")
+    A("bin/atlas_arch broken                # what fails silently?")
+    A("```")
+
+    doc = "\n".join(L) + "\n"
+    dest = out_path or os.path.join(ATLAS, "DOCS", "atlas", "ARCHITECTURE.md")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + f".{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(doc)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try: os.unlink(tmp)
+            except Exception: pass
+    return {"ok": True, "path": os.path.relpath(dest, ATLAS),
+            "bytes": len(doc), "entities": len(ents), "edges": len(edges),
+            "notes": len(notes), "sparse": len(ents) < 50}
+
+
+def _table(obj):
+    rows = obj.get("results") or ([obj["entity"]] if obj.get("entity") else [])
+    if not rows:
+        return json.dumps(obj, indent=2)
+    out = []
+    for r in rows:
+        out.append(f"{(r.get('status') or '·'):9} {(r.get('kind') or ''):10} "
+                   f"{r.get('path','')[:64]:64} {(r.get('purpose') or '')[:60]}")
+    return "\n".join(out)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="atlas_arch", add_help=True,
+                                description="ATLAS architecture database")
+    p.add_argument("cmd", nargs="?", default="stats")
+    p.add_argument("args", nargs="*")
+    p.add_argument("--kind"); p.add_argument("--status")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--source", default="scan")
+    p.add_argument("--table", action="store_true")
+    a = p.parse_args()
+
+    try:
+        if   a.cmd == "init":     r = init()
+        elif a.cmd == "ingest":   r = ingest(a.args[0], a.source)
+        elif a.cmd == "search":   r = search(" ".join(a.args), a.limit)
+        elif a.cmd == "get":      r = get(a.args[0])
+        elif a.cmd == "list":     r = listing(a.kind, a.status, a.limit)
+        elif a.cmd == "orphans":  r = orphans()
+        elif a.cmd == "broken":   r = broken()
+        elif a.cmd == "stats":    r = stats()
+        elif a.cmd == "link":     r = link(a.args[0], a.args[1], a.args[2])
+        elif a.cmd == "note":     r = note(a.args[0], " ".join(a.args[1:]))
+        elif a.cmd == "overview": r = overview(a.args[0] if a.args else None)
+        else:
+            r = {"ok": False, "error": f"unknown command '{a.cmd}'",
+                 "commands": ["init","ingest","search","get","list","orphans",
+                              "broken","stats","link","note","overview"]}
+    except IndexError:
+        r = {"ok": False, "error": f"'{a.cmd}' is missing an argument — see --help"}
+    except Exception as e:
+        r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    print(_table(r) if a.table else json.dumps(r, indent=2, default=str))
+    return 0 if r.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

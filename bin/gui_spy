@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""gui_spy — live GUI element census via the browser verb bridge.
+
+Walks every open browser tab, captures the rendered DOM, and extracts a structured
+census of interactive elements (buttons, links, inputs, tabs, cards, chat widgets,
+rail items, terminal surfaces).  For each element we record:
+
+  element_id       stable id or generated selector
+  surface          the browser tab / scope it lives in
+  tag              DOM tag name
+  text             visible label / accessible name
+  class            CSS classes
+  placement        parent chain + nearest sibling labels
+  functionality    onclick / event handler / form action / href
+  environment      data-theme, data-scope, active tab, pinned state
+  neighbors        up to 3 nearest interactive siblings (proximity graph)
+  api_calls        URLs mentioned in attributes or inline handlers
+
+Output:
+  .cc/gui_census_<session_cid>.json       full element graph
+  .cc/gui_census_<session_cid>.sqlite    relational graph (elements + edges)
+
+Usage:
+  gui_spy              # census all tabs
+  gui_spy --scope hub  # only the tab whose URL contains scope=hub
+  gui_spy --json       # print to stdout
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import urllib.request
+
+ROOT = Path("/data/Projects/ATLAS")
+CC = ROOT / ".cc"
+CC.mkdir(parents=True, exist_ok=True)
+VERB_BRIDGE = "http://127.0.0.1:7799"
+
+# Ordered interactive tags + attributes that make any tag interactive
+INTERACTIVE_TAGS = {
+    "a", "button", "input", "select", "textarea", "details", "summary",
+    "nav", "header", "footer", "aside", "section", "article",
+}
+INTERACTIVE_ATTRS = {"onclick", "onchange", "onsubmit", "oninput", "onkeydown",
+                     "onfocus", "onblur", "role", "tabindex", "data-action"}
+CARD_CLASSES = {"card", "row", "chip", "schip", "tab", "dock-mode", "bucket-item"}
+
+
+def verb(verb_name: str, args: dict | None = None):
+    payload = json.dumps({"verb": verb_name, "args": args or {}}).encode()
+    req = urllib.request.Request(
+        f"{VERB_BRIDGE}/verb",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"[gui_spy] verb bridge error: {e}", file=sys.stderr)
+        return None
+
+
+def try_import_bs4():
+    try:
+        from bs4 import BeautifulSoup
+        return BeautifulSoup
+    except Exception:
+        return None
+
+
+def scope_from_url(url: str) -> str:
+    q = parse_qs(urlparse(url).query)
+    return q.get("scope", ["default"])[0]
+
+
+def surface_from_url(url: str) -> str:
+    p = urlparse(url).path.strip("/") or "explorer"
+    return p.split("?")[0].split("/")[0] or "explorer"
+
+
+def visible_text(el) -> str:
+    # el is a BeautifulSoup tag — include placeholders / aria-label / title as accessible name fallback
+    txt = " ".join(el.get_text(strip=True).split())
+    if not txt:
+        for attr in ("placeholder", "aria-label", "title", "alt"):
+            v = el.get(attr)
+            if v:
+                txt = v
+                break
+    return txt[:120]
+
+
+def parent_chain(el, max_depth: int = 4) -> list[str]:
+    chain = []
+    cur = el.parent
+    while cur and cur.name and len(chain) < max_depth:
+        cid = cur.get("id", "")
+        ccls = ".".join(cur.get("class", [])[:3])
+        name = cur.name + (f"#{cid}" if cid else "") + (f".{ccls}" if ccls else "")
+        chain.append(name)
+        cur = cur.parent
+    return chain
+
+
+def nearest_interactive_siblings(el, all_interactive, count: int = 3):
+    # simple proximity by document order
+    me = all_interactive.index(el) if el in all_interactive else -1
+    if me < 0:
+        return []
+    out = []
+    for i in range(1, count + 1):
+        for idx in (me - i, me + i):
+            if 0 <= idx < len(all_interactive) and idx != me:
+                sib = all_interactive[idx]
+                sid = sib.get("id") or sib.name + "_" + str(idx)
+                out.append({"index": idx, "id": sid, "text": visible_text(sib)[:40]})
+        if len(out) >= count:
+            break
+    return out[:count]
+
+
+def functionality(el) -> dict:
+    func = {}
+    for attr in INTERACTIVE_ATTRS:
+        v = el.get(attr)
+        if v:
+            func[attr] = v if isinstance(v, str) else " ".join(v)
+    href = el.get("href")
+    if href:
+        func["href"] = href
+    formaction = el.get("formaction")
+    if formaction:
+        func["formaction"] = formaction
+    return func
+
+
+def api_calls_from_element(el) -> list[str]:
+    found = []
+    text = str(el)
+    for m in re.finditer(r'(?:fetch\s*\(\s*[\'"]|href\s*=\s*[\'"]|action\s*=\s*[\'"]|src\s*=\s*[\'"]|url\s*:\s*[\'"])(/[^\'"\)]+)', text):
+        found.append(m.group(1))
+    return list(set(found))
+
+
+def element_id(el, index: int) -> str:
+    eid = el.get("id")
+    if eid:
+        return eid
+    cls = ".".join(el.get("class", [])[:2])
+    return f"{el.name}_{index}" + (f".{cls}" if cls else "")
+
+
+def is_interactive(el) -> bool:
+    if el.name in INTERACTIVE_TAGS:
+        return True
+    if any(el.get(a) for a in INTERACTIVE_ATTRS):
+        return True
+    classes = set(el.get("class", []))
+    if classes & CARD_CLASSES:
+        return True
+    role = el.get("role")
+    if role in {"button", "link", "tab", "menuitem", "checkbox"}:
+        return True
+    return False
+
+
+def parse_dom(html: str, url: str, tab_id: str, active: bool, pinned: bool) -> list[dict]:
+    BS = try_import_bs4()
+    if not BS:
+        # fallback: regex-based crude extraction
+        return _parse_dom_regex(html, url, tab_id, active, pinned)
+
+    soup = BS(html, "html.parser")
+    all_tags = list(soup.find_all(is_interactive))
+    scope = scope_from_url(url)
+    surface = surface_from_url(url)
+    theme = soup.html.get("data-theme", "") if soup.html else ""
+
+    out = []
+    for idx, el in enumerate(all_tags):
+        eid = element_id(el, idx)
+        classes = list(el.get("class", []))
+        func = functionality(el)
+        apis = api_calls_from_element(el)
+        parent = parent_chain(el)
+        neighbors = nearest_interactive_siblings(el, all_tags)
+        out.append({
+            "element_id": eid,
+            "surface": surface,
+            "scope": scope,
+            "tab_id": tab_id,
+            "url": url,
+            "active": active,
+            "pinned": pinned,
+            "theme": theme,
+            "tag": el.name,
+            "text": visible_text(el),
+            "classes": classes,
+            "attributes": {k: v for k, v in el.attrs.items() if k in (INTERACTIVE_ATTRS | {"id", "class", "data-scope", "data-action", "title"})},
+            "placement": {
+                "parent_chain": parent,
+                "nearest_neighbors": neighbors,
+            },
+            "functionality": func,
+            "environment": {
+                "theme": theme,
+                "scope": scope,
+                "active_tab": active,
+                "pinned": pinned,
+            },
+            "api_calls": apis,
+        })
+    return out
+
+
+def _parse_dom_regex(html: str, url: str, tab_id: str, active: bool, pinned: bool) -> list[dict]:
+    """Fallback when BeautifulSoup is unavailable."""
+    scope = scope_from_url(url)
+    surface = surface_from_url(url)
+    out = []
+    for idx, m in enumerate(re.finditer(r'<([a-zA-Z][\w-]*)\b([^>]*)>', html)):
+        tag, attrs = m.group(1), m.group(2)
+        attr = dict(re.findall(r'(\w+)[\s]*=[\s]*["\']([^"\']+)["\']', attrs))
+        if tag not in INTERACTIVE_TAGS and not any(a in attr for a in INTERACTIVE_ATTRS):
+            continue
+        eid = attr.get("id") or f"{tag}_{idx}"
+        classes = attr.get("class", "").split()
+        func = {a: attr[a] for a in INTERACTIVE_ATTRS if a in attr}
+        if "href" in attr:
+            func["href"] = attr["href"]
+        apis = list(set(re.findall(r'(?:fetch\s*\(\s*[\'"]|href\s*=\s*[\'"]|src\s*=\s*[\'"]|url\s*:\s*[\'"])(/[^\'"\)]+)', attrs)))
+        out.append({
+            "element_id": eid,
+            "surface": surface,
+            "scope": scope,
+            "tab_id": tab_id,
+            "url": url,
+            "active": active,
+            "pinned": pinned,
+            "theme": "",
+            "tag": tag,
+            "text": "",
+            "classes": classes,
+            "attributes": attr,
+            "placement": {"parent_chain": [], "nearest_neighbors": []},
+            "functionality": func,
+            "environment": {"theme": "", "scope": scope, "active_tab": active, "pinned": pinned},
+            "api_calls": apis,
+        })
+    return out
+
+
+def build_graph(elements: list[dict]) -> dict:
+    edges = []
+    for el in elements:
+        for n in el["placement"]["nearest_neighbors"]:
+            edges.append({
+                "source": el["element_id"],
+                "target": n["id"],
+                "relation": "nearest_sibling",
+                "surface": el["surface"],
+            })
+        for api in el.get("api_calls", []):
+            edges.append({
+                "source": el["element_id"],
+                "target": api,
+                "relation": "calls_api",
+                "surface": el["surface"],
+            })
+    return {"elements": elements, "edges": edges}
+
+
+def save_sqlite(path: Path, graph: dict, session_cid: str):
+    if path.exists():
+        path.unlink()
+    c = sqlite3.connect(str(path))
+    c.execute("""
+        CREATE TABLE elements (
+            id INTEGER PRIMARY KEY,
+            element_id TEXT,
+            surface TEXT,
+            scope TEXT,
+            tab_id TEXT,
+            url TEXT,
+            active INTEGER,
+            pinned INTEGER,
+            theme TEXT,
+            tag TEXT,
+            text TEXT,
+            classes TEXT,
+            attributes TEXT,
+            parent_chain TEXT,
+            functionality TEXT,
+            api_calls TEXT,
+            session_cid TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE edges (
+            source TEXT,
+            target TEXT,
+            relation TEXT,
+            surface TEXT
+        )
+    """)
+    for el in graph["elements"]:
+        c.execute("""
+            INSERT INTO elements VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            el["element_id"], el["surface"], el["scope"], el["tab_id"], el["url"],
+            int(el["active"]), int(el["pinned"]), el["theme"], el["tag"], el["text"],
+            json.dumps(el["classes"]), json.dumps(el["attributes"]),
+            json.dumps(el["placement"]["parent_chain"]), json.dumps(el["functionality"]),
+            json.dumps(el["api_calls"]), session_cid,
+        ))
+    for e in graph["edges"]:
+        c.execute("INSERT INTO edges VALUES (?,?,?,?)",
+                  (e["source"], e["target"], e["relation"], e["surface"]))
+    c.commit()
+    c.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--scope", help="only capture tab whose URL contains this scope")
+    ap.add_argument("--json", action="store_true", help="emit full graph to stdout")
+    ap.add_argument("--out", help="override output JSON path")
+    ap.add_argument("--no-chrome", action="store_true", help="skip the browser chrome static scan")
+    args = ap.parse_args()
+
+    session_cid = "52585f31c7b1c66b"  # current ATLAS session
+    all_elements = []
+
+    # ── static scan of the browser chrome shell (not reachable via tab DOM) ──
+    if not args.no_chrome:
+        chrome_html = (ROOT / "EXPERIMENTAL_WEBBROSWSER" / "shell" / "renderer" / "index.html").read_text(errors="ignore")
+        chrome_els = parse_dom(chrome_html, "atlas://chrome/shell", "chrome-shell", True, True)
+        for e in chrome_els:
+            e["surface"] = "chrome"
+            e["environment"]["surface"] = "chrome"
+        all_elements.extend(chrome_els)
+        print(f"[gui_spy] chrome shell :: {len(chrome_els)} elements", file=sys.stderr)
+
+    health = verb("tabs.list")
+    if not health or not health.get("ok"):
+        print("[gui_spy] verb bridge not reachable", file=sys.stderr)
+        return 1
+
+    tabs = health.get("result", [])
+    for tab in tabs:
+        url = tab.get("url", "")
+        if args.scope and args.scope not in url:
+            continue
+        snap = verb("dom.snapshot", {"tab_id": tab.get("id"), "mode": "html"})
+        if not snap or not snap.get("ok"):
+            continue
+        html = snap["result"].get("dom", "")
+        els = parse_dom(html, url, tab.get("id"), tab.get("active", False), tab.get("pinned", False))
+        all_elements.extend(els)
+        print(f"[gui_spy] {tab.get('title')} :: {len(els)} elements", file=sys.stderr)
+
+    graph = build_graph(all_elements)
+    out_json = Path(args.out) if args.out else CC / f"gui_census_{session_cid}.json"
+    out_sqlite = CC / f"gui_census_{session_cid}.sqlite"
+
+    graph["meta"] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "session_cid": session_cid,
+        "verb_bridge": VERB_BRIDGE,
+        "tabs_captured": len(tabs),
+        "total_elements": len(all_elements),
+    }
+    out_json.write_text(json.dumps(graph, indent=2))
+    save_sqlite(out_sqlite, graph, session_cid)
+
+    if args.json:
+        print(json.dumps(graph, indent=2))
+    else:
+        print(f"[gui_spy] wrote {out_json} ({len(all_elements)} elements, {len(graph['edges'])} edges)")
+        print(f"[gui_spy] wrote {out_sqlite}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

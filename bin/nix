@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""nix — the recursive nixstring node CLI.
+
+Everything is a `nix` (path-addressed, self-similar). Each nix owns its scope dial
+and promotions; the viewer's scope decides what passes down the chain; every action
+is a scope-labelled .bb record so the site is navigable but locked to creator intent.
+
+  nix tree                         # every node (any scope)
+  nix show   <path> [--as @who]    # the SCOPED view for a viewer
+  nix history <path> [--as @who]   # the .bb chain, filtered to the viewer
+  nix create <path> <kind> [--owner @o] [--scope N]
+  nix transfer <path> <@newowner> --as @curowner   # hand off (archviz→homeowner)
+  nix demo                         # seed nixstring/lyv/realtor/listing + prove scoping
+"""
+import sys, json, argparse
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "BACKEND" / "logic" / "nixstring"))
+import nix_node as NX
+import onboard_scope as OB
+
+
+def _p(o): print(json.dumps(o, indent=2, default=str))
+
+
+def cmd_tree(a):
+    for n in NX.tree():
+        depth = n["path"].count("/")
+        print("  " * depth + f"<> {n['handle']:26} [{n['kind']}] scope={n['scope']} owner={n['owner']}  {n['path']}")
+
+
+def cmd_show(a):
+    v = NX.resolve(a.path, a.as_ or "@ground")
+    print(f"VIEW of {a.path}  as {v.get('viewer')}  (access: {v.get('access_name')})")
+    print(f"  {v.get('handle')} · {v.get('kind')} · scope={v.get('scope_name')} · owner={v.get('owner')}")
+    print(f"  face:    {v.get('face')}")
+    print(f"  payload: {v.get('payload')}   <- None unless you're allowed in")
+    print(f"  children visible ({len(v.get('children',[]))}):")
+    for c in v.get("children", []): print(f"    <> {c['handle']} [{c['kind']}] scope={c['scope']}")
+    print(f"  .bb history visible ({len(v.get('history',[]))}):")
+    for h in v.get("history", []): print(f"    · {h['tag']:52} {h['label']}")
+
+
+def cmd_history(a):
+    for h in NX.history(a.path, a.as_ or "@ground"):
+        print(f"· {h['bb']}  {h['tag']:52} {h['label']}")
+
+
+def cmd_create(a):
+    _p(NX.create_nix(a.path, a.kind, owner=a.owner, scope=a.scope))
+
+
+def cmd_transfer(a):
+    _p(NX.transfer_owner(a.path, a.newowner, a.as_))
+
+
+def cmd_demo(a):
+    R = "nixstring"
+    NX.create_nix(R, "platform", owner="@nixstring", scope=2, public_face={"tag": "the platform"})
+    NX.create_nix(f"{R}/lyv", "tenant", owner="@lyv-realty-group", scope=2, public_face={"tag": "sellers + products"})
+    rp = f"{R}/lyv/the-decotis-group"
+    NX.create_nix(rp, "seller", owner="@the-decotis-group", scope=2, public_face={"name": "The DeCotis Group", "phone": "(978) 533-8000"})
+    lp = f"{rp}/14-high-st"
+    NX.create_nix(lp, "product", owner="@the-decotis-group", scope=2,
+                  public_face={"addr": "14 High St, Topsfield", "price": "$925,000", "beds": 4},
+                  private_payload={"seller_motivation": "relocating — will take $890k", "notes": "roof needs work"})
+    # public artifacts under the listing (fresh users SEE these)
+    NX.create_nix(f"{lp}/archviz", "artifact", owner="@the-decotis-group", scope=2, public_face={"tag": "3D walkthrough"})
+    NX.create_nix(f"{lp}/blueprint", "artifact", owner="@the-decotis-group", scope=2, public_face={"tag": "floor plan"})
+    # PRIVATE problems — realtor↔enduser, scope 0, fresh users must NOT see these
+    NX.create_nix(f"{lp}/complaint-water", "artifact", owner="@the-decotis-group", scope=0,
+                  private_payload={"issue": "buyer #2 reported basement water"})
+    NX.bb_append(lp, "complaint", "@prev-buyer", 0, "basement water raised", {"buyer": "@prev-buyer"})
+    NX.bb_append(lp, "price_cut", "@the-decotis-group", 2, "price reduced to $925k", {})
+    # onboarding IS the gate: a buyer + a contractor each get a dyad child locked to them
+    OB.onboard(lp, "@you", "lyv_listing")
+    OB.onboard(lp, "@coastal-build-co", "lyv_listing")
+    # archviz can be handed to the homeowner (any nix is transferable)
+    NX.transfer_owner(f"{lp}/archviz", "@homeowner", "@the-decotis-group")
+
+    print("=" * 74)
+    print("SAME listing, THREE viewers — the chain passes by scope:\n")
+    for who in ("@ground", "@you", "@the-decotis-group"):
+        v = NX.resolve(lp, who)
+        kids = ", ".join(c["handle"] for c in v["children"]) or "—"
+        hist = ", ".join(h["label"] for h in v["history"]) or "—"
+        tag = {"@ground": "FRESH visitor", "@you": "onboarded BUYER (dyad)", "@the-decotis-group": "OWNER (realtor)"}[who]
+        print(f"[{tag}]  access={v['access_name']}")
+        print(f"   sees payload: {'YES' if v['payload'] else 'no (public face only)'}")
+        print(f"   children:  {kids}")
+        print(f"   .bb chain: {hist}")
+        print()
+    print("→ fresh visitor never sees the water complaint or the private payload;")
+    print("  the realtor sees the full depth. Same nix, scoped by who's looking.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="nix")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tree").set_defaults(fn=cmd_tree)
+    s = sub.add_parser("show"); s.add_argument("path"); s.add_argument("--as", dest="as_"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("history"); s.add_argument("path"); s.add_argument("--as", dest="as_"); s.set_defaults(fn=cmd_history)
+    s = sub.add_parser("create"); s.add_argument("path"); s.add_argument("kind"); s.add_argument("--owner", default="@you"); s.add_argument("--scope", type=int, default=2); s.set_defaults(fn=cmd_create)
+    s = sub.add_parser("transfer"); s.add_argument("path"); s.add_argument("newowner"); s.add_argument("--as", dest="as_", required=True); s.set_defaults(fn=cmd_transfer)
+    sub.add_parser("demo").set_defaults(fn=cmd_demo)
+    a = ap.parse_args(); a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

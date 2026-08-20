@@ -1,0 +1,1025 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""orchestrator_loop — the context engine backend orchestrator loop.
+
+Reads the domain graph, resolves verbs, ticks SVG brains, stores depth,
+cross-boosts downstream domains. This IS the mainloop that closes the
+severed seam between domain reasoning loops and the SVG·bb brain.
+
+The orchestrator makes LABELED DECISIONS: every output is tagged with
+domain:loop:label so the AI can always trace why a data point exists.
+
+USAGE:
+  orchestrator_loop run [--domain DOMAIN] [--loop LOOP] [--scope-file FILE] [--once] [--dry-run]
+  orchestrator_loop status                    # show staleness per domain
+  orchestrator_loop tick DOMAIN LOOP         # run a single reasoning loop
+  orchestrator_loop bootstrap                # register domain verbs from domain_graph
+
+Architecture:
+  1. Load domain_graph_v0.json for all domains + reasoning loops
+  2. Load verb registry (seed + DB overlay)
+  3. Check staleness: last domain_depth entry > STALE_HOURS → trigger rebuild
+  4. Priority: stale > scheduled > event-driven (pheromone)
+  5. Inject context via r0 scope system
+  6. Tick SVG brain via /api/svgbb/run
+  7. Store output in domain_depth table
+  8. Cross-boost: notify downstream domains via bin/notify broadcast
+
+Per ATLAS doctrine: no external packages. stdlib only. OWN INFRASTRUCTURE.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import Request, urlopen
+from urllib.error import URLError
+
+ATLAS = Path("/data/Projects/ATLAS")
+DOMAIN_GRAPH = ATLAS / "passes" / "domain_graph_v0.json"
+VERBS_SEED = ATLAS / "passes" / "orch_verbs_v0.json"
+VERBS_DB = ATLAS / "stores" / "orch_verbs.sqlite"
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+PHEROMONE_DB = ATLAS / "stores" / "pheromone.sqlite"
+R0_DIR = ATLAS / "r0"
+SCOPE_INJECT_DIR = R0_DIR / "context_inject"
+ENGINE_URL = os.environ.get("ATLAS_ENGINE_URL", "http://127.0.0.1:7900")
+STALE_HOURS = int(os.environ.get("ORCH_STALE_HOURS", "24"))
+
+# ---------------------------------------------------------------------------
+# DB helpers
+# ---------------------------------------------------------------------------
+
+def _events_conn() -> sqlite3.Connection:
+    """Connect to events DB and ensure domain_depth table exists."""
+    c = sqlite3.connect(str(EVENTS_DB), timeout=15)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS domain_depth (
+            cid TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            user_cid TEXT,
+            property_cid TEXT,
+            case_use TEXT NOT NULL,
+            data_point_cid TEXT,
+            source TEXT NOT NULL DEFAULT 'reasoning_loop',
+            label TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_domain_depth_domain ON domain_depth(domain)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_domain_depth_property ON domain_depth(property_cid)")
+    c.commit()
+    return c
+
+
+def _verbs_conn() -> sqlite3.Connection:
+    """Connect to verb registry DB."""
+    c = sqlite3.connect(str(VERBS_DB), timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _pheromone_conn() -> sqlite3.Connection:
+    """Connect to pheromone DB (needs table)."""
+    c = sqlite3.connect(str(PHEROMONE_DB), timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+# ---------------------------------------------------------------------------
+# Domain graph loader
+# ---------------------------------------------------------------------------
+
+def load_domain_graph() -> dict:
+    """Load and return the domain graph."""
+    if not DOMAIN_GRAPH.exists():
+        print(f"orchestrator_loop: domain graph not found at {DOMAIN_GRAPH}", file=sys.stderr)
+        return {"domains": {}, "edges": []}
+    with open(DOMAIN_GRAPH) as f:
+        return json.load(f)
+
+
+def load_verb_registry() -> dict:
+    """Load seed verbs + DB overlay into a merged registry."""
+    verbs = {}
+    # Seed from JSON
+    if VERBS_SEED.exists():
+        with open(VERBS_SEED) as f:
+            seed = json.load(f)
+        for name, template in seed.get("verbs", {}).items():
+            verbs[name] = {"template": template, "source": "seed"}
+    # Overlay from DB (DB wins over seed)
+    if VERBS_DB.exists():
+        conn = _verbs_conn()
+        for row in conn.execute("SELECT name, template, note FROM verbs"):
+            verbs[row["name"]] = {"template": row["template"], "note": row["note"], "source": "db"}
+        conn.close()
+    return verbs
+
+
+# ---------------------------------------------------------------------------
+# Verb resolution (mirrors bin/home _resolve_verb)
+# ---------------------------------------------------------------------------
+
+def resolve_verb(verb: str, registry: dict, depth: int = 0) -> str:
+    """Resolve a verb name to its template, recursively expanding non-builtins.
+
+    Builtins: call, drive, prompt (leaf verbs that the SVG tick executes).
+    Registered verbs: expanded from the registry, with {0}{1}... substitution.
+    Max depth 6 to prevent infinite loops.
+    """
+    if depth > 6:
+        return verb  # safety: stop expanding
+    builtins = {"call", "drive", "prompt"}
+    head = verb.split()[0] if " " in verb else verb
+    if head in builtins:
+        return verb  # leaf — already resolved
+    # Look up in registry
+    entry = registry.get(head)
+    if entry is None:
+        return verb  # unknown verb — pass through as-is
+    template = entry["template"]
+    # Substitute positional args {0}, {1}, etc.
+    parts = verb.split()[1:]  # args after verb name
+    for i, arg in enumerate(parts):
+        template = template.replace(f"{{{i}}}", arg)
+    # Recurse — the expanded template might reference another verb
+    return resolve_verb(template, registry, depth + 1)
+
+
+# ---------------------------------------------------------------------------
+# Staleness check
+# ---------------------------------------------------------------------------
+
+def get_staleness(domain: str | None = None) -> list[dict]:
+    """Check staleness per domain. Returns list of {domain, last_tick, stale}."""
+    conn = _events_conn()
+    if domain:
+        rows = conn.execute(
+            "SELECT domain, MAX(created_at) as last_tick FROM domain_depth WHERE domain=? GROUP BY domain",
+            (domain,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT domain, MAX(created_at) as last_tick FROM domain_depth GROUP BY domain"
+        ).fetchall()
+    conn.close()
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    results = []
+    for row in rows:
+        domain_name, last_tick = row
+        if last_tick:
+            # Handle both offset-aware and offset-naive timestamps
+            last_dt = datetime.datetime.fromisoformat(last_tick.replace("Z", "+00:00"))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=datetime.timezone.utc)
+            hours_ago = (now - last_dt).total_seconds() / 3600
+            stale = hours_ago > STALE_HOURS
+        else:
+            hours_ago = None
+            stale = True
+        results.append({
+            "domain": domain_name,
+            "last_tick": last_tick,
+            "hours_ago": round(hours_ago, 1) if hours_ago else None,
+            "stale": stale
+        })
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Pheromone reader — read needs from the pheromone blackboard
+# ---------------------------------------------------------------------------
+
+def read_pheromone(kind: str | None = None, limit: int = 20) -> list[dict]:
+    """Read pheromone signals from the needs table.
+
+    The pheromone blackboard (stores/pheromone.sqlite) has been EMPTY until
+    now. The orchestrator IS the reader that gives it purpose.
+    """
+    if not PHEROMONE_DB.exists():
+        return []
+    conn = _pheromone_conn()
+    if kind:
+        rows = conn.execute(
+            "SELECT need_cid, text, kind, weight, depositor, refreshed FROM needs WHERE kind=? ORDER BY weight DESC LIMIT ?",
+            (kind, limit)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT need_cid, text, kind, weight, depositor, refreshed FROM needs ORDER BY weight DESC LIMIT ?",
+            (limit,)
+        ).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Context injection
+# ---------------------------------------------------------------------------
+
+def inject_context(domain_id: str, scope_files: dict, domain_scope_map: dict | None = None) -> str:
+    """Write context for a domain's reasoning loop to r0/context_inject/.
+
+    Uses domain_scope_map to resolve domain IDs to scope file keys,
+    then scope_files to resolve keys to r0 paths.
+
+    Returns the path of the injected context file.
+    """
+    # Step 1: Resolve domain_id → scope key via domain_scope_map
+    scope_key = None
+    if domain_scope_map:
+        scope_key = domain_scope_map.get(domain_id)
+
+    # Step 2: Resolve scope key → r0 file path
+    scope_file = None
+    if scope_key and scope_files:
+        scope_file = scope_files.get(scope_key)
+
+    # Step 3: Fallback — try direct domain_id as key, then filename patterns
+    if not scope_file and scope_files:
+        scope_file = scope_files.get(domain_id)
+
+    if not scope_file:
+        # Try stripping .com/.org suffix
+        base = domain_id.split(".")[0] if "." in domain_id else domain_id
+        for r0_sub in ("control", "preplan", "focus"):
+            candidate = R0_DIR / r0_sub / f"rlp-{base}.json"
+            if candidate.exists():
+                scope_file = str(candidate)
+                break
+            # Also try with domain-like patterns
+            candidate2 = R0_DIR / r0_sub / f"rlp-{domain_id}.json"
+            if candidate2.exists():
+                scope_file = str(candidate2)
+                break
+
+    if not scope_file:
+        return ""
+
+    inject_path = SCOPE_INJECT_DIR / f"rlp-{domain_id}.json"
+    SCOPE_INJECT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Read the source scope and write the injection marker
+    source = Path(scope_file)
+    if source.exists():
+        import shutil
+        shutil.copy2(str(source), str(inject_path))
+        return str(inject_path)
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# SVG brain tick — call the engine to resolve pending verbs
+# ---------------------------------------------------------------------------
+
+def tick_svg_brain(svg_id: str, verbs_to_inject: list[str], registry: dict, dry_run: bool = False) -> dict:
+    """Inject verbs into a domain's SVG brain, then tick to resolve them.
+
+    Tries the engine HTTP API first. If the engine is not running,
+    falls back to direct sqlite operations on svg_state.sqlite
+    (inject action layers into the XML, mark as pending).
+
+    1. Inject action layers for each verb
+    2. Tick the SVG to resolve pending actions (engine only; local = inject only)
+    3. Return the tick results
+    """
+    results = {"svg_id": svg_id, "injected": [], "tick_result": None, "errors": []}
+
+    for verb in verbs_to_inject:
+        resolved = resolve_verb(verb, registry)
+        if dry_run:
+            results["injected"].append({"verb": verb, "resolved": resolved, "dry_run": True})
+            continue
+
+        # Try engine first
+        try:
+            inject_data = json.dumps({"id": svg_id, "action": resolved}).encode()
+            req = Request(
+                f"{ENGINE_URL}/api/svgbb/inject",
+                data=inject_data,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            resp = urlopen(req, timeout=30)
+            results["injected"].append({"verb": verb, "resolved": resolved, "status": resp.status, "via": "engine"})
+            continue
+        except (URLError, OSError):
+            pass  # Engine not running — fall back to local sqlite
+
+        # Fallback: direct sqlite inject
+        try:
+            import os as _o
+            svg_db_path = ATLAS / "stores" / "svg_state.sqlite"
+            conn = sqlite3.connect(str(svg_db_path), timeout=15)
+            r = conn.execute("SELECT doc FROM files WHERE id=?", (svg_id,)).fetchone()
+            if not r:
+                conn.close()
+                results["errors"].append(f"inject {verb}: no such SVG brain {svg_id}")
+                continue
+            doc = r[0]
+            aid = "ax_" + _o.urandom(3).hex()
+            esc = resolved.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;').replace('>', '&gt;')
+            layer = f'<atlas:layer type="action" id="{aid}" verb="{esc}" status="pending" z="9"></atlas:layer>'
+            doc = doc.replace("</svg>", layer + "</svg>", 1)
+            conn.execute("UPDATE files SET doc=?,updated=? WHERE id=?", (doc, datetime.datetime.now(datetime.timezone.utc).isoformat(), svg_id))
+            conn.commit()
+            conn.close()
+            results["injected"].append({"verb": verb, "resolved": resolved, "action_id": aid, "via": "local"})
+        except Exception as e:
+            results["errors"].append(f"inject {verb}: {e}")
+
+    if dry_run:
+        results["tick_result"] = {"dry_run": True, "would_tick": len(verbs_to_inject)}
+        return results
+
+    # Try engine tick
+    try:
+        tick_data = json.dumps({"id": svg_id}).encode()
+        req = Request(
+            f"{ENGINE_URL}/api/svgbb/tick",
+            data=tick_data,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        resp = urlopen(req, timeout=60)
+        results["tick_result"] = json.loads(resp.read().decode())
+    except (URLError, OSError):
+        # Engine not running — injected layers are pending, will be ticked when engine starts
+        results["tick_result"] = {"status": "pending", "note": "engine not running, verbs injected locally"}
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Store depth — persist labeled decisions
+# ---------------------------------------------------------------------------
+
+def store_depth(domain: str, case_use: str, label: str, data_point_cid: str = "",
+                source: str = "reasoning_loop", property_cid: str = "",
+                user_cid: str = "") -> str:
+    """Store a labeled decision in the domain_depth table.
+
+    Returns the CID of the stored entry.
+    """
+    import hashlib
+    cid = hashlib.blake2b(f"{domain}:{case_use}:{label}:{time.time()}".encode(),
+                          digest_size=16).hexdigest()
+
+    conn = _events_conn()
+    conn.execute(
+        """INSERT OR REPLACE INTO domain_depth
+           (cid, domain, user_cid, property_cid, case_use, data_point_cid, source, label)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (cid, domain, user_cid, property_cid, case_use, data_point_cid, source, label)
+    )
+    conn.commit()
+    conn.close()
+    return cid
+
+
+# ---------------------------------------------------------------------------
+# ARENA tick — recompute opacities, sizes, densities, spawn splits
+# ---------------------------------------------------------------------------
+
+def tick_arena(domain: str, loop: str, results: list) -> dict:
+    """Tick the ARENA visualization for this domain+loop.
+
+    Recomputes node opacities, checks size thresholds for HITL morphing,
+    spawns tiny agents for bloated tasks, ghosts low-signal nodes.
+    """
+    try:
+        from intelligence.arena_db import ArenaDB
+        arena = ArenaDB()
+        t0 = time.time()
+        nodes_affected = 0
+        edges_affected = 0
+        ghosted = 0
+        split_count = 0
+        hitl_requests = 0
+
+        # 1. Get active nodes for this domain
+        active = arena.get_active_nodes(domain=domain, min_opacity=0.05)
+        for node in active:
+            nid = node["id"]
+            # Recompute opacity
+            new_op = arena.compute_opacity(nid)
+            if new_op != node.get("opacity", 1.0):
+                arena.set_opacity(nid, new_op, reason="tick_recompute")
+                nodes_affected += 1
+
+            # Ghost if opacity < 0.2
+            if new_op < 0.2 and node.get("status") == "active":
+                arena.ghost(nid, reason="opacity_below_threshold")
+                ghosted += 1
+                nodes_affected += 1
+                continue
+
+            # Size threshold: rect -> hex (HITL checkpoint) when size > 120
+            if node.get("shape") == "rect" and (node.get("size", 0) or 0) > 120:
+                arena.morph(nid, "hex", reason="size_threshold_hitl")
+                hitl_requests += 1
+                nodes_affected += 1
+
+            # Token density: split bloated tasks
+            density = arena.token_density(nid)
+            if density > 500 and node.get("kind") == "task":
+                subs = arena.split(nid, sub_count=3, reason="token_density")
+                if subs.get("ok"):
+                    split_count += 1
+                    nodes_affected += 3
+
+        # 2. Cross-boost thick edges
+        thick = arena.get_thick_edges(domain=domain, min_volume=5.0)
+        for edge in thick:
+            edges_affected += 1
+
+        dt_ms = int((time.time() - t0) * 1000)
+
+        # 3. Log tick
+        return {
+            "ok": True,
+            "domain": domain,
+            "loop": loop,
+            "nodes_affected": nodes_affected,
+            "edges_affected": edges_affected,
+            "ghosted": ghosted,
+            "split_count": split_count,
+            "hitl_requests": hitl_requests,
+            "duration_ms": dt_ms,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e), "domain": domain, "loop": loop}
+
+
+# ---------------------------------------------------------------------------
+# Cross-boost — notify downstream domains
+# ---------------------------------------------------------------------------
+
+def cross_boost(domain: str, loop: str, label: str, payload: dict | None = None) -> bool:
+    """Fire a cross-boost notification to downstream domains via bin/notify.
+
+    Uses the domain graph edges to find downstream domains.
+    """
+    try:
+        cmd = [
+            str(ATLAS / "bin" / "notify"), "broadcast",
+            "--kind", "domain_depth",
+            "--project", "ATLAS",
+            "--payload", json.dumps({
+                "domain": domain,
+                "loop": loop,
+                "label": label,
+                **(payload or {})
+            })
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def cmd_status(args):
+    """Show staleness per domain."""
+    graph = load_domain_graph()
+    domains = graph.get("domains", {})
+    staleness = get_staleness()
+    staleness_map = {s["domain"]: s for s in staleness}
+
+    # Add domains with no depth entries yet (never run)
+    stale_domains = []
+    for domain_id, domain_info in domains.items():
+        if not domain_info.get("reasoning_loops"):
+            continue  # skip meta domains with no loops
+        s = staleness_map.get(domain_id, {"domain": domain_id, "last_tick": None, "hours_ago": None, "stale": True})
+        loops = domain_info.get("reasoning_loops", [])
+        stale_domains.append({
+            **s,
+            "kind": domain_info.get("kind", "unknown"),
+            "tier": domain_info.get("tier", 99),
+            "loop_count": len(loops) if isinstance(loops, list) else 0,
+            "loops": loops if isinstance(loops, list) else [],
+        })
+
+    stale_domains.sort(key=lambda d: (d.get("tier", 99), d.get("domain", "")))
+    print(json.dumps({"stale_domains": stale_domains, "stale_threshold_hours": STALE_HOURS}, indent=2))
+
+
+def _open_branches(limit: int = 200) -> list[dict]:
+    """Open units of work from the session ledger (stores/bot_memory.sqlite).
+
+    plan_steps IS the work queue — it already carries state, parent, scope,
+    writeset and a verified close. The orchestrator has never read it; that is
+    the whole gap this scan exists to expose.
+    """
+    p = ATLAS / "stores" / "bot_memory.sqlite"
+    if not p.exists():
+        return []
+    try:
+        c = sqlite3.connect(str(p), timeout=15)
+        c.row_factory = sqlite3.Row
+        rows = [dict(r) for r in c.execute(
+            "SELECT step_id, title, state, node_path, kind, parent_step_id, ts "
+            "FROM plan_steps WHERE state IN ('pending','in_progress','blocked') "
+            "ORDER BY ts ASC LIMIT ?", (limit,))]
+        c.close()
+        return rows
+    except Exception:
+        return []
+
+
+def cmd_scan(args):
+    """READ-ONLY. What work does the system believe it has, and who should do it?
+
+    Three demand sources already populated, none of which currently opens
+    anything:
+
+      staleness   domain_depth older than STALE_HOURS — or never ticked at all
+      needs       pheromone.needs, weighted, written by humans and agents
+      branches    plan_steps still open — the session ledger
+
+    Each candidate carries a suggested EXECUTOR TIER, because the cheapest
+    executor that can do the work must win. Otherwise a staleness poll across 14
+    domains opens 14 paid sessions:
+
+      0  deterministic — the verb already resolves to an HTTP endpoint
+      1  local model   — classify / summarise / route ($0, ollama)
+      2  session       — writes code, needs a jurisdiction and a bounded brief
+
+    This command changes NOTHING. It exists so the candidate list can be judged
+    before anything is wired to act on it.
+    """
+    graph = load_domain_graph()
+    domains = graph.get("domains", {})
+    registry = load_verb_registry()
+    stale_map = {s["domain"]: s for s in get_staleness()}
+
+    cands = []
+
+    for did, info in domains.items():
+        loops = info.get("reasoning_loops") or []
+        if not loops:
+            continue
+        s = stale_map.get(did)
+        last = s.get("last_tick") if s else None
+        for loop in loops:
+            name = loop.split(":")[0] if isinstance(loop, str) else str(loop)
+            verb = f"{did}:{name}"
+            resolved = resolve_verb(verb, registry)
+            # a verb that already resolves to a call is tier 0 — no model needed
+            tier = 0 if (resolved and "call " in str(resolved)) else 1
+            cands.append({
+                "source": "staleness",
+                "subject": verb,
+                "why": "never ticked" if not last else f"last tick {last}",
+                "weight": 3.0 if not last else 1.0,
+                "tier": tier,
+                "domain": did,
+                "loop": name,
+            })
+
+    for n in read_pheromone(limit=50):
+        text = n.get("text") or n.get("need") or str(n)
+        kind = (n.get("kind") or "").lower()
+        # actions and skills want a reasoning step; gpu/network are allocations
+        tier = 2 if kind in ("action", "skill") else 1
+        cands.append({
+            "source": "need",
+            "subject": text[:80],
+            "why": f"pheromone kind={kind or '?'}",
+            "weight": float(n.get("weight") or 1.0),
+            "tier": tier,
+            "need_id": n.get("need_id") or n.get("id"),
+        })
+
+    # Tier a branch by KIND, not by path prefix. Only spawned sessions carry a
+    # juris/ node_path, so prefix-tiering marked "1.2 executor.py" as local-model
+    # work — it writes code and needs a bounded session.
+    WRITES_CODE = {"bug", "feature", "architecture", "migration", "chore",
+                   "render", "session"}
+    for b in _open_branches():
+        kind = (b.get("kind") or "note").lower()
+        age_h = (time.time() - (b.get("ts") or time.time())) / 3600.0
+        # blocked work is waiting on something else — surface it, do not rank it up
+        weight = 0.5 if b["state"] == "blocked" else (2.0 if b["state"] == "in_progress" else 1.0)
+        cands.append({
+            "source": "branch",
+            "subject": f"[{b['step_id']}] {b['title'][:70]}",
+            "why": f"{b['state']} · {kind} · {age_h:.1f}h",
+            "weight": weight,
+            "tier": 2 if kind in WRITES_CODE else 1,
+            "step_id": b["step_id"],
+            "kind": kind,
+        })
+
+    cands.sort(key=lambda c: (-c["weight"], c["source"], c["subject"]))
+
+    by_source, by_tier = {}, {}
+    for c in cands:
+        by_source[c["source"]] = by_source.get(c["source"], 0) + 1
+        by_tier[c["tier"]] = by_tier.get(c["tier"], 0) + 1
+
+    out = {
+        "ok": True,
+        "read_only": True,
+        "candidates": len(cands),
+        "by_source": by_source,
+        "by_tier": by_tier,
+        "stale_threshold_hours": STALE_HOURS,
+        "top": cands[: int(getattr(args, "limit", 25) or 25)],
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2))
+        return
+
+    print(f"orchestrator scan · READ-ONLY · {len(cands)} candidates")
+    print(f"  by source: {by_source}")
+    print(f"  by tier  : {by_tier}   (0=deterministic 1=local-model 2=session)")
+    print()
+    for c in out["top"]:
+        print(f"  t{c['tier']} w{c['weight']:<4} {c['source']:<9} {c['subject'][:66]}")
+        print(f"      {c['why']}")
+
+
+def cmd_tick(args):
+    """Run a single reasoning loop for a specific domain."""
+    graph = load_domain_graph()
+    registry = load_verb_registry()
+    domains = graph.get("domains", {})
+
+    domain_id = args.domain
+    loop_name = args.loop
+
+    if domain_id not in domains:
+        print(f"orchestrator_loop: unknown domain '{domain_id}'. Available: {', '.join(domains.keys())}", file=sys.stderr)
+        sys.exit(1)
+
+    domain_info = domains[domain_id]
+    loops = domain_info.get("reasoning_loops", [])
+    if isinstance(loops, list):
+        loop_names = [l.split(":")[0] if ":" in l else l for l in loops]
+    else:
+        loop_names = []
+
+    if loop_name not in loop_names and loop_name != "*":
+        print(f"orchestrator_loop: unknown loop '{loop_name}' for domain '{domain_id}'. Available: {loop_names}", file=sys.stderr)
+        sys.exit(1)
+
+    # Build verb names for this domain+loop
+    if loop_name == "*":
+        # Run all loops for this domain
+        verbs = [f"{domain_id}:{l.split(':')[0]}" for l in (loops if isinstance(loops, list) else [])]
+    else:
+        verbs = [f"{domain_id}:{loop_name}"]
+
+    # Resolve verbs
+    resolved = []
+    for v in verbs:
+        r = resolve_verb(v, registry)
+        resolved.append({"verb": v, "resolved": r})
+
+    # Inject context
+    ctx = graph.get("context_injection", {})
+    scope_files = ctx.get("scope_files", {})
+    domain_scope_map = ctx.get("domain_scope_map", {})
+    inject_path = inject_context(domain_id, scope_files, domain_scope_map)
+
+    # Create or retrieve SVG brain for this domain
+    svg_id = f"domain-{domain_id}"
+
+    if args.dry_run:
+        result = {
+            "domain": domain_id,
+            "loop": loop_name,
+            "verbs": resolved,
+            "context_inject": inject_path,
+            "svg_brain": svg_id,
+            "dry_run": True
+        }
+        print(json.dumps(result, indent=2))
+        return
+
+    # Tick the SVG brain
+    tick_result = tick_svg_brain(svg_id, verbs, registry, dry_run=args.dry_run)
+
+    # Store the labeled decision
+    label = f"{domain_id}:{loop_name}:tick"
+    cid = store_depth(
+        domain=domain_id,
+        case_use=loop_name,
+        label=label,
+        source="reasoning_loop",
+    )
+
+    # Cross-boost downstream domains
+    boost_ok = cross_boost(domain_id, loop_name, label, {"cid": cid})
+
+    # ARENA tick: recompute opacities, sizes, densities
+    arena_result = tick_arena(domain_id, loop_name, [])
+
+    result = {
+        "domain": domain_id,
+        "loop": loop_name,
+        "verbs": resolved,
+        "context_inject": inject_path,
+        "svg_brain": svg_id,
+        "tick": tick_result,
+        "depth_cid": cid,
+        "cross_boost": boost_ok,
+        "arena_tick": arena_result,
+    }
+    print(json.dumps(result, indent=2))
+
+
+def cmd_bootstrap(args):
+    """Register domain verbs from domain_graph into the verb registry.
+
+    Each reasoning loop becomes a verb: {domain_id}:{loop_name}.
+    The template is derived from the loop's expected behavior.
+    """
+    graph = load_domain_graph()
+    domains = graph.get("domains", {})
+    registered = []
+
+    conn = _verbs_conn()
+    for domain_id, domain_info in domains.items():
+        loops = domain_info.get("reasoning_loops", [])
+        if not isinstance(loops, list):
+            continue
+        for loop in loops:
+            # Parse "loop-name: description" format
+            if ":" in loop:
+                loop_name, loop_desc = loop.split(":", 1)
+                loop_name = loop_name.strip()
+                loop_desc = loop_desc.strip()
+            else:
+                loop_name = loop.strip()
+                loop_desc = ""
+
+            # Skip if already registered
+            verb_name = f"{domain_id}:{loop_name}"
+            existing = conn.execute("SELECT 1 FROM verbs WHERE name=?", (verb_name,)).fetchone()
+            if existing:
+                registered.append({"verb": verb_name, "status": "already_exists"})
+                continue
+
+            # Build template: domain verbs default to "call" type
+            # The orchestrator resolves these during tick
+            template = f"call GET /api/{domain_id}/{loop_name}"
+
+            conn.execute(
+                "INSERT OR REPLACE INTO verbs (name, template, note, updated) VALUES (?, ?, ?, ?)",
+                (verb_name, template, f"{domain_info.get('kind','')} reasoning loop: {loop_desc or loop_name}", datetime.datetime.now(datetime.timezone.utc).isoformat())
+            )
+            registered.append({"verb": verb_name, "template": template, "status": "registered"})
+
+    conn.commit()
+    conn.close()
+    print(json.dumps({"registered": registered, "total": len(registered)}, indent=2))
+
+
+def cmd_bootstrap_svgs(args):
+    """Create SVG brain documents for each domain that doesn't have one yet.
+
+    Uses the same format as do_svg_new in bin/home: an SVG with op layer
+    and render layer, but branded per domain.
+    """
+    graph = load_domain_graph()
+    domains = graph.get("domains", {})
+    created = []
+
+    # Connect to SVG state DB
+    svg_db_path = ATLAS / "stores" / "svg_state.sqlite"
+    svg_conn = sqlite3.connect(str(svg_db_path), timeout=15)
+    svg_conn.execute("""CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, doc TEXT, updated TEXT)""")
+    svg_conn.commit()
+
+    for domain_id, domain_info in domains.items():
+        loops = domain_info.get("reasoning_loops", [])
+        if not isinstance(loops, list) or not loops:
+            continue  # skip meta domains with no loops
+
+        svg_id = f"domain-{domain_id}"
+
+        # Check if SVG brain already exists
+        existing = svg_conn.execute("SELECT 1 FROM files WHERE id=?", (svg_id,)).fetchone()
+        if existing:
+            created.append({"domain": domain_id, "svg_id": svg_id, "status": "already_exists"})
+            continue
+
+        # Build the domain's initial SVG brain
+        # Op layer: tick counter
+        # Render layer: domain branding
+        kind = domain_info.get("kind", "unknown")
+        role = domain_info.get("role", "")
+        loop_names = [l.split(":")[0].strip() if ":" in l else l.strip() for l in loops]
+
+        doc = (
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:atlas="https://nixstring/atlas" viewBox="0 0 400 260">'
+            '<atlas:layer type="op" z="0"><atlas:bb>let ticks 0 emit ticks ticks</atlas:bb></atlas:layer>'
+            f'<atlas:layer type="render" z="1">'
+            f'<text x="20" y="30" font-size="14" font-weight="bold">{domain_id}</text>'
+            f'<text x="20" y="50" font-size="10" fill="#888">kind={kind} · {role[:60]}</text>'
+            f'<text x="20" y="70" font-size="9" fill="#666">loops: {", ".join(loop_names[:5])}</text>'
+            f'<text x="20" y="250" font-size="8" fill="#aaa">domain brain · orchestrator-ticked · {datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")}</text>'
+            '</atlas:layer>'
+            '</svg>'
+        )
+
+        svg_conn.execute("INSERT OR REPLACE INTO files VALUES(?,?,?)",
+                         (svg_id, doc, datetime.datetime.now(datetime.timezone.utc).isoformat()))
+        created.append({"domain": domain_id, "svg_id": svg_id, "status": "created", "loops": loop_names})
+
+    svg_conn.commit()
+    svg_conn.close()
+    print(json.dumps({"created": created, "total": len(created)}, indent=2))
+
+
+def cmd_run(args):
+    """Run the orchestrator loop: check staleness, tick stale domains, cross-boost.
+
+    With --domain, only process that domain.
+    With --loop, only run that specific reasoning loop.
+    With --once, run once and exit (no looping).
+    With --dry-run, show what would happen without executing.
+    """
+    graph = load_domain_graph()
+    registry = load_verb_registry()
+    domains = graph.get("domains", {})
+    edges = graph.get("edges", [])
+
+    # Build downstream map from edges
+    downstream = {}
+    for edge in edges:
+        src = edge.get("from", "")
+        dst = edge.get("to", "")
+        if src not in downstream:
+            downstream[src] = []
+        downstream[src].append({"to": dst, "rel": edge.get("rel", "")})
+
+    # Check staleness
+    staleness = get_staleness(domain=args.domain)
+    staleness_map = {s["domain"]: s for s in staleness}
+
+    # Read pheromone signals
+    pheromone = read_pheromone()
+    pheromone_kinds = set(p["kind"] for p in pheromone) if pheromone else set()
+
+    # Determine which domains need attention
+    domains_to_tick = []
+    for domain_id, domain_info in domains.items():
+        if args.domain and domain_id != args.domain:
+            continue
+        loops = domain_info.get("reasoning_loops", [])
+        if not isinstance(loops, list) or not loops:
+            continue  # skip meta domains
+
+        s = staleness_map.get(domain_id, {"stale": True, "hours_ago": None})
+        is_stale = s.get("stale", True)
+        has_pheromone = any(p.get("depositor", "").startswith(domain_id) for p in pheromone)
+
+        if is_stale or has_pheromone or args.loop:
+            # Priority: stale > pheromone > scheduled
+            priority = "stale" if is_stale else ("pheromone" if has_pheromone else "scheduled")
+            domains_to_tick.append({
+                "domain": domain_id,
+                "loops": [l.split(":")[0] if ":" in l else l for l in loops],
+                "priority": priority,
+                "stale_hours": s.get("hours_ago"),
+            })
+
+    if not domains_to_tick:
+        print(json.dumps({"status": "idle", "message": "No stale domains to tick", "checked": len(domains)}))
+        return
+
+    # Process each domain
+    results = []
+    for domain_tick in domains_to_tick:
+        domain_id = domain_tick["domain"]
+        domain_info = domains[domain_id]
+        loops_to_run = domain_tick["loops"]
+
+        if args.loop:
+            if args.loop in loops_to_run:
+                loops_to_run = [args.loop]
+            else:
+                continue  # skip domains that don't have the requested loop
+
+        # Inject context
+        ctx = graph.get("context_injection", {})
+        scope_files = ctx.get("scope_files", {})
+        domain_scope_map = ctx.get("domain_scope_map", {})
+        inject_path = inject_context(domain_id, scope_files, domain_scope_map)
+
+        # Build verbs for each loop
+        verbs = [f"{domain_id}:{loop}" for loop in loops_to_run]
+
+        # Tick the SVG brain
+        svg_id = f"domain-{domain_id}"
+        tick_result = tick_svg_brain(svg_id, verbs, registry, dry_run=args.dry_run)
+
+        # Store each loop result as a labeled decision (skip in dry-run)
+    if not args.dry_run:
+        for loop in loops_to_run:
+            label = f"{domain_id}:{loop}:auto"
+            cid = store_depth(
+                domain=domain_id,
+                case_use=loop,
+                label=label,
+                source="orchestrator_loop",
+            )
+
+            # Cross-boost downstream
+            boost_targets = downstream.get(domain_id, [])
+            for target in boost_targets:
+                cross_boost(domain_id, loop, label, {
+                    "cid": cid,
+                    "target": target["to"],
+                    "rel": target["rel"],
+                })
+
+            results.append({
+                "domain": domain_id,
+                "loop": loop,
+                "label": label,
+                "cid": cid,
+                "priority": domain_tick["priority"],
+                "context_inject": inject_path,
+            })
+
+        # ARENA tick: recompute opacities, sizes, densities for this domain
+        if not args.dry_run:
+            arena_result = tick_arena(domain_id, loop, results)
+            if arena_result.get("ok"):
+                results[-1]["arena_tick"] = arena_result
+
+    print(json.dumps({
+        "status": "ticked",
+        "domains_processed": len(results),
+        "results": results,
+        "pheromone_signals": len(pheromone),
+    }, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="orchestrator_loop",
+        description="The context engine backend orchestrator loop — reads domain graph, resolves verbs, ticks SVG brains, stores depth, cross-boosts.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # run
+    r = sub.add_parser("run", help="Run the orchestrator loop (check staleness, tick, cross-boost)")
+    r.add_argument("--domain", "-d", help="Only process this domain")
+    r.add_argument("--loop", "-l", help="Only run this specific reasoning loop")
+    r.add_argument("--scope-file", "-s", help="Override scope file for context injection")
+    r.add_argument("--once", action="store_true", help="Run once and exit (no looping)")
+    r.add_argument("--dry-run", action="store_true", help="Show what would happen without executing")
+
+    # tick
+    t = sub.add_parser("tick", help="Run a single reasoning loop for a specific domain")
+    t.add_argument("domain", help="Domain ID (e.g., xonnel, homerender3d, lennox)")
+    t.add_argument("loop", help="Loop name (e.g., seo_blog, blueprint_ingest) or '*' for all")
+    t.add_argument("--dry-run", action="store_true")
+
+    # status
+    sub.add_parser("status", help="Show staleness per domain")
+
+    # scan — read-only candidate work list (staleness + needs + open branches)
+    sc = sub.add_parser("scan", help="READ-ONLY: what work does the system believe it has?")
+    sc.add_argument("--limit", type=int, default=25)
+    sc.add_argument("--json", action="store_true")
+
+    # bootstrap
+    sub.add_parser("bootstrap", help="Register domain verbs from domain_graph into the verb registry")
+
+    # bootstrap-svgs
+    sub.add_parser("bootstrap-svgs", help="Create SVG brain documents for each domain")
+
+    args = ap.parse_args()
+    if args.cmd == "run":
+        cmd_run(args)
+    elif args.cmd == "tick":
+        cmd_tick(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "scan":
+        cmd_scan(args)
+    elif args.cmd == "bootstrap":
+        cmd_bootstrap(args)
+    elif args.cmd == "bootstrap-svgs":
+        cmd_bootstrap_svgs(args)
+
+
+if __name__ == "__main__":
+    main()

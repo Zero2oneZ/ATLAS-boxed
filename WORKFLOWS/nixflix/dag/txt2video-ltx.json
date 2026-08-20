@@ -1,0 +1,245 @@
+{
+  "__comment": "NIxFlix txt2video-ltx — flagship text->video scene with MODEL-GENERATED SOUND. Cleaned production cut of the verified LTX2.3-Studio t2v.json (dead branches removed: LoadImage 149+5429, LoadImage2 5437+5434, LoadVideo 5444+5458+5387, audio upload 5400+5401+5442, IC-LoRA control chain 5376+5392, fp8 alt-loader 5560, preview VAE 591, Any-Switch passthroughs 217/218 (wired direct), unused sigmas 5464:4985). Mechanism: prompt -> DualCLIP (Gemma-3-12B fp4 + LTX-2.3 projection) -> LTXVConditioning; empty AV latent (video 640x360 half-res + empty audio latent, frames=duration*fps+1) -> LTXVConcatAVLatent -> pass 1: LTX-2.3 22B AV transformer (GGUF Q4_K_M + distilled dynamic LoRA 0.6, cfg=1, euler_ancestral, 8-step ManualSigmas) denoises video+audio JOINTLY -> LTXVLatentUpsampler x2 (spatial-upscaler) -> pass 2: 4-step refine at 1280x720 (sigmas 0.8025..0, img2img-style on the upscaled latent, fresh partial noise) -> separate AV -> tiled video VAE decode + audio VAE decode -> VHS_VideoCombine muxes GENERATED audio into h264 mp4. Two-pass shape is vendor-tested. SUBMIT CONTRACT: strip all top-level '__' keys before POST :7830/api/jobs/render — ComfyUI /prompt 500s on metadata keys (probed 2026-08-15). PURE t2v: NO asset uploads needed — the only patches are parameters. GUI patches: 5536 prompt, 5537 negative, 196 duration-sec (SET BOTH Xi AND Xf), 5445 fps, 5464:5539 noise_seed, 211 lora_1.strength (motion) + 211 lora_2.on (camera dolly-in), 5383 width / 5382 height. Orientation: default LANDSCAPE 1280x720 (scene flagship); portrait swap = 5383=720/5382=1280, same VRAM. MISLABEL WARNING (stat-verified 2026-08-17): node 366's 'Q4_K_M.gguf' symlinks to unsloth's BF16 blob (~39GiB, 42035412000 B) and the 'fp8_scaled' safetensors also resolves to a BF16 blob (~39GiB, 42020149760 B) — NEITHER is a real quant, so swapping between them changes nothing today. ~39GiB of transformer on a 24GB card means ComfyUI block-offloads ~25GiB+ to system RAM (125GB present) and every denoise step streams it over PCIe: expect ~20-60 min for the 6s default, NOT the 4-8 min a true Q4_K_M would give. Real speed fix = download a TRUE Q4_K_M (~13GB, unsloth/LTX-2.3-GGUF HF repo, exact filename ltx-2.3-22b-dev-Q4_K_M.gguf) into diffusion_models/ and keep node 366 as-is, or a true fp8 (~23GB) and swap 366 to UNETLoader {unet_name: <true fp8 name>, weight_dtype: default} repointing 211.model. All 39 nodes' class_types verified registered on :8188 2026-08-16; all model names verified loadable on :8188 2026-08-16; sizes re-verified on disk 2026-08-17.",
+  "__id": "txt2video-ltx",
+  "__name": "Text to Video (LTX-2.3)",
+  "__stage": "video",
+  "__kind": "comfyui_api_workflow",
+  "__version": "1.1.0",
+  "__source": "/home/tom/models/LTX2.3-Studio/workflows/t2v.json",
+  "__pass_chips": {
+    "5536": { "label": "Prompt", "fields": { "text": { "kind": "text", "default": "Cinematic aerial drone shot gliding slowly over a misty pine forest at sunrise, golden light breaking through low fog, birds drifting between treetops, smooth continuous camera motion, atmospheric depth, film grain." } } },
+    "5537": { "label": "Negative", "fields": { "text": { "kind": "text", "default": "blurry, low quality, still frame, frames, watermark, overlay, titles, has blurbox, has subtitles" } } },
+    "196": { "label": "Duration (s)", "fields": { "Xi": { "kind": "int", "default": 6, "min": 1, "max": 10, "note": "set Xi AND Xf to the same value" }, "Xf": { "kind": "int", "default": 6, "min": 1, "max": 10, "note": "set Xi AND Xf to the same value" } } },
+    "5445": { "label": "FPS", "fields": { "value": { "kind": "int", "default": 25, "note": "24 for film feel" } } },
+    "5464:5539": { "label": "Seed", "fields": { "noise_seed": { "kind": "seed", "default": -1, "note": "shared by both passes; -1 = randomize per run" } } },
+    "211": { "label": "Motion / Camera", "fields": { "lora_1.strength": { "kind": "float", "default": 0.6, "min": 0.2, "max": 1.0, "note": "distilled LoRA — dynamics vs stability" }, "lora_2.on": { "kind": "bool", "default": false, "note": "dolly-in camera LoRA — prompt must carry matching camera language" } } },
+    "5383": { "label": "Width", "fields": { "value": { "kind": "int", "default": 1280, "multiple_of": 32, "note": "pass 1 runs at 0.5x, upscale x2 restores this" } } },
+    "5382": { "label": "Height", "fields": { "value": { "kind": "int", "default": 720, "multiple_of": 32, "note": "portrait swap: 5383=720 / 5382=1280, same VRAM" } } }
+  },
+
+  "101": {
+    "inputs": { "model_name": "ltx-2.3-spatial-upscaler-x2-1.0.safetensors" },
+    "class_type": "LatentUpscaleModelLoader",
+    "_meta": { "title": "Latent Upscaler x2 (pass 2)" }
+  },
+  "146": {
+    "inputs": {
+      "clip_name1": "gemma_3_12B_it_fp4_mixed.safetensors",
+      "clip_name2": "ltx-2.3_text_projection_bf16.safetensors",
+      "type": "ltxv",
+      "device": "default"
+    },
+    "class_type": "DualCLIPLoader",
+    "_meta": { "title": "DualCLIPLoader (LTX-2.3)" }
+  },
+  "174": {
+    "inputs": { "vae_name": "LTX23_video_vae_bf16.safetensors", "device": "main_device", "weight_dtype": "bf16" },
+    "class_type": "VAELoaderKJ",
+    "_meta": { "title": "VAELoader Video" }
+  },
+  "175": {
+    "inputs": { "vae_name": "LTX23_audio_vae_bf16.safetensors", "device": "main_device", "weight_dtype": "bf16" },
+    "class_type": "VAELoaderKJ",
+    "_meta": { "title": "VAELoader Audio" }
+  },
+  "188": {
+    "inputs": {
+      "frame_rate": ["5446", 0],
+      "loop_count": 0,
+      "filename_prefix": "NIxFlix/txt2video",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 8,
+      "save_metadata": false,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": ["5464:4851", 0],
+      "audio": ["5464:4848", 0]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": { "title": "OUTPUT mp4 (model-generated audio muxed)" }
+  },
+  "196": {
+    "inputs": { "Xi": 6, "Xf": 6, "isfloatX": 0 },
+    "class_type": "mxSlider",
+    "_meta": { "title": "CHIP duration — clip length in seconds (set BOTH Xi and Xf)" }
+  },
+  "211": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": { "type": "PowerLoraLoaderHeaderWidget" },
+      "lora_1": { "on": true,  "lora": "ltx-2.3-22b-distilled-lora-dynamic_fro09_avg_rank_105_bf16.safetensors", "strength": 0.6 },
+      "lora_2": { "on": false, "lora": "ltx-2-19b-lora-camera-control-dolly-in.safetensors", "strength": 1.0 },
+      "model": ["366", 0],
+      "clip": ["146", 0]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": { "title": "CHIP motion — distilled LoRA 0.6; CHIP camera — dolly-in OFF by default" }
+  },
+  "366": {
+    "inputs": { "unet_name": "ltx-2-3-22b-dev-Q4_K_M.gguf" },
+    "class_type": "UnetLoaderGGUF",
+    "_meta": { "title": "LTX-2.3 22B AV transformer (GGUF Q4_K_M, low-VRAM default)" }
+  },
+  "700": {
+    "inputs": { "chunks": 4, "dim_threshold": 4096, "model": ["211", 0] },
+    "class_type": "LTXVChunkFeedForward",
+    "_meta": { "title": "LTXV Chunk FeedForward (VRAM guard)" }
+  },
+  "5382": {
+    "inputs": { "value": 720 },
+    "class_type": "INTConstant",
+    "_meta": { "title": "CHIP resolution — Height (landscape default)" }
+  },
+  "5383": {
+    "inputs": { "value": 1280 },
+    "class_type": "INTConstant",
+    "_meta": { "title": "CHIP resolution — Width (landscape default)" }
+  },
+  "5445": {
+    "inputs": { "value": 25 },
+    "class_type": "INTConstant",
+    "_meta": { "title": "CHIP fps" }
+  },
+  "5446": {
+    "inputs": { "a": ["5445", 0] },
+    "class_type": "CM_IntToFloat",
+    "_meta": { "title": "fps int->float" }
+  },
+  "5536": {
+    "inputs": {
+      "text": "Cinematic aerial drone shot gliding slowly over a misty pine forest at sunrise, golden light breaking through low fog, birds drifting between treetops, smooth continuous camera motion, atmospheric depth, film grain.",
+      "clip": ["146", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "CHIP prompt — positive" }
+  },
+  "5537": {
+    "inputs": {
+      "text": "blurry, low quality, still frame, frames, watermark, overlay, titles, has blurbox, has subtitles",
+      "clip": ["146", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "CHIP prompt — negative" }
+  },
+  "5464:1241": {
+    "inputs": { "frame_rate": ["5464:4989", 0], "positive": ["5536", 0], "negative": ["5537", 0] },
+    "class_type": "LTXVConditioning",
+    "_meta": { "title": "LTXV conditioning (frame-rate aware)" }
+  },
+  "5464:3059": {
+    "inputs": { "width": ["5464:5501", 0], "height": ["5464:5501", 1], "length": ["5464:5465", 0], "batch_size": 1 },
+    "class_type": "EmptyLTXVLatentVideo",
+    "_meta": { "title": "Empty video latent (half-res pass 1)" }
+  },
+  "5464:3980": {
+    "inputs": { "frames_number": ["5464:5465", 0], "frame_rate": ["5464:4983", 0], "batch_size": 1, "audio_vae": ["175", 0] },
+    "class_type": "LTXVEmptyLatentAudio",
+    "_meta": { "title": "Empty audio latent (sound is generated, not uploaded)" }
+  },
+  "5464:4528": {
+    "inputs": { "video_latent": ["5464:3059", 0], "audio_latent": ["5464:3980", 0] },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": { "title": "AV concat pass 1" }
+  },
+  "5464:4828": {
+    "inputs": { "cfg": 1, "model": ["700", 0], "positive": ["5464:1241", 0], "negative": ["5464:1241", 1] },
+    "class_type": "CFGGuider",
+    "_meta": { "title": "CFGGuider pass 1 (cfg=1 distilled)" }
+  },
+  "5464:4829": {
+    "inputs": { "noise": ["5464:5539", 0], "guider": ["5464:4828", 0], "sampler": ["5464:4831", 0], "sigmas": ["5464:4984", 0], "latent_image": ["5464:4528", 0] },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "SAMPLE pass 1 (640x360, 8-step)" }
+  },
+  "5464:4831": {
+    "inputs": { "sampler_name": "euler_ancestral" },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "KSamplerSelect" }
+  },
+  "5464:4845": {
+    "inputs": { "av_latent": ["5464:4829", 0] },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": { "title": "Separate AV pass 1" }
+  },
+  "5464:4848": {
+    "inputs": { "samples": ["5464:4973", 1], "audio_vae": ["175", 0] },
+    "class_type": "LTXVAudioVAEDecode",
+    "_meta": { "title": "Audio VAE decode (generated sound)" }
+  },
+  "5464:4851": {
+    "inputs": { "tile_size": 512, "overlap": 64, "temporal_size": 512, "temporal_overlap": 4, "samples": ["5464:4973", 0], "vae": ["174", 0] },
+    "class_type": "VAEDecodeTiled",
+    "_meta": { "title": "VAE decode tiled (video frames)" }
+  },
+  "5464:4964": {
+    "inputs": { "cfg": 1, "model": ["700", 0], "positive": ["5464:1241", 0], "negative": ["5464:1241", 1] },
+    "class_type": "CFGGuider",
+    "_meta": { "title": "CFGGuider pass 2" }
+  },
+  "5464:4969": {
+    "inputs": { "video_latent": ["5464:4975", 0], "audio_latent": ["5464:4845", 1] },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": { "title": "AV concat pass 2 (upscaled video + pass-1 audio)" }
+  },
+  "5464:4971": {
+    "inputs": { "noise": ["5464:5539", 0], "guider": ["5464:4964", 0], "sampler": ["5464:4831", 0], "sigmas": ["5464:5484", 0], "latent_image": ["5464:4969", 0] },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "SAMPLE pass 2 (1280x720 refine, 4-step)" }
+  },
+  "5464:4973": {
+    "inputs": { "av_latent": ["5464:4971", 0] },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": { "title": "Separate AV pass 2" }
+  },
+  "5464:4975": {
+    "inputs": { "samples": ["5464:4845", 0], "upscale_model": ["101", 0], "vae": ["174", 0] },
+    "class_type": "LTXVLatentUpsampler",
+    "_meta": { "title": "Latent upscale x2 (640x360 -> 1280x720)" }
+  },
+  "5464:4983": {
+    "inputs": { "a": ["5464:4989", 0] },
+    "class_type": "CM_FloatToInt",
+    "_meta": { "title": "fps float->int (audio latent)" }
+  },
+  "5464:4984": {
+    "inputs": { "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0" },
+    "class_type": "ManualSigmas",
+    "_meta": { "title": "Pass 1 sigmas (8-step, tuned for distilled LoRA — do not freestyle)" }
+  },
+  "5464:5484": {
+    "inputs": { "sigmas": "0.8025, 0.6332, 0.3425, 0.0" },
+    "class_type": "ManualSigmas",
+    "_meta": { "title": "Pass 2 sigmas (4-step refine from 0.8025)" }
+  },
+  "5464:4989": {
+    "inputs": { "value": ["5446", 0] },
+    "class_type": "PrimitiveFloat",
+    "_meta": { "title": "fps float" }
+  },
+  "5464:5465": {
+    "inputs": { "expression": "a*b+1", "a": ["196", 0], "b": ["5464:4989", 0] },
+    "class_type": "MathExpression|pysssss",
+    "_meta": { "title": "frame count = duration*fps+1" }
+  },
+  "5464:5501": {
+    "inputs": { "image": ["5464:5502", 0] },
+    "class_type": "GetImageSize",
+    "_meta": { "title": "Half-res dims" }
+  },
+  "5464:5502": {
+    "inputs": { "upscale_method": "lanczos", "scale_by": 0.5, "image": ["5464:5503", 0] },
+    "class_type": "ImageScaleBy",
+    "_meta": { "title": "Half-res scale (pass 1 = 0.5x)" }
+  },
+  "5464:5503": {
+    "inputs": { "width": ["5383", 0], "height": ["5382", 0], "batch_size": 1, "color": 0 },
+    "class_type": "EmptyImage",
+    "_meta": { "title": "Full-res canvas (dims only)" }
+  },
+  "5464:5539": {
+    "inputs": { "noise_seed": 544829514301778 },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "CHIP seed (shared by both passes; randomize per run)" }
+  }
+}

@@ -1,0 +1,189 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_curate — Stage 4: vision-LLM scored top-N curation of a spread folder.
+
+Walks spreads/<client>/<ts>/look_*/v_*.png, asks qwen3-vl (via ollama or a
+configured endpoint) to score each frame on:
+  identity_match  · how closely the face matches the reference
+  prompt_adherence · how well the frame matches the look prompt
+  aesthetic       · technical photo quality (focus, lighting, composition)
+
+Writes curated_top.json with the top N per look + an HTML highlight sheet.
+
+Usage:
+  bin/lora_curate --client <id> --spread <ts>          # by spread timestamp dir
+  bin/lora_curate --client <id> --spread <ts> --top 2  # top 2 per look
+  bin/lora_curate --client <id> --latest               # newest spreads/<client>/* dir
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Stage 4 of the pipeline (master doc at loras/CLAUDE.md).
+  - Vision-LLM backend: ollama /api/generate with model from $ATLAS_VL_MODEL
+    (default qwen3-vl:32b — same one bin/render_audit uses). format=json,
+    temperature=0 for stable scoring.
+  - The prompt asks for strict JSON: identity_match / prompt_adherence /
+    aesthetic / notes, each 0-10. Composite score weights identity 1.5×,
+    aesthetic 0.8×, prompt 1.0×. Tune those if a client cares more about
+    one axis.
+  - Reference face = the first cropped image (or --ref). Sends BOTH images
+    in one /api/generate call via the `images` array (base64).
+  - Groups by look_id, takes top --top per look. Writes curated_top.json
+    + highlight_sheet.html into the spread run dir.
+  - Same `_log` JSONL pattern; auditable.
+"""
+import argparse, base64, json, os, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOG_P = ATLAS / "logs" / "lora_curate.jsonl"
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+VL_MODEL = os.environ.get("ATLAS_VL_MODEL", "qwen3-vl:32b")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _score_frame(ref_b64, frame_b64, look_prompt):
+    """One ollama /api/generate call. Asks for strict JSON scores 0-10."""
+    prompt = (
+        "You are scoring an AI-generated modeling photo against a reference face. "
+        "Compare ONLY the two given images. Reply with strict JSON only, no prose:\n"
+        '{"identity_match": <0-10>, "prompt_adherence": <0-10>, '
+        '"aesthetic": <0-10>, "notes": "<one short sentence>"}\n\n'
+        f"Look prompt: {look_prompt}"
+    )
+    payload = {
+        "model": VL_MODEL,
+        "prompt": prompt,
+        "images": [ref_b64, frame_b64],
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        OLLAMA + "/api/generate",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as r:
+        body = json.loads(r.read().decode())
+    txt = body.get("response", "{}")
+    try:
+        return json.loads(txt)
+    except Exception:
+        return {"identity_match": 0, "prompt_adherence": 0, "aesthetic": 0,
+                "notes": f"parse-fail: {txt[:120]}"}
+
+
+def _b64(path):
+    return base64.b64encode(Path(path).read_bytes()).decode()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--client", required=True)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--spread", help="timestamp dir under spreads/<client>/")
+    g.add_argument("--latest", action="store_true")
+    ap.add_argument("--top", type=int, default=1, help="top N per look")
+    ap.add_argument("--ref", help="reference face PNG (default: dataset cropped/img_0001.png)")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    spreads_dir = ATLAS / "spreads" / args.client
+    if not spreads_dir.is_dir():
+        sys.exit(f"no spreads under {spreads_dir}")
+    if args.latest:
+        runs = sorted([p for p in spreads_dir.iterdir() if p.is_dir()])
+        if not runs: sys.exit(f"no spread runs in {spreads_dir}")
+        run = runs[-1]
+    else:
+        run = spreads_dir / args.spread
+        if not run.is_dir(): sys.exit(f"no spread run at {run}")
+
+    ds = ATLAS / "loras" / "datasets" / args.client
+    ref_path = Path(args.ref) if args.ref else None
+    if not ref_path:
+        cand = sorted((ds / "cropped").glob("*.png"))
+        if not cand: sys.exit(f"no reference under {ds}/cropped/ — pass --ref")
+        ref_path = cand[0]
+
+    manifest = json.loads((run / "spread_manifest.json").read_text())
+    frames = manifest.get("frames", [])
+    if not frames:
+        sys.exit(f"no frames in {run}/spread_manifest.json")
+
+    print(f"  client:   {args.client}")
+    print(f"  spread:   {run.name}")
+    print(f"  ref face: {ref_path.name}")
+    print(f"  model:    {VL_MODEL} via {OLLAMA}")
+    print(f"  frames:   {len(frames)}   top-per-look: {args.top}")
+    if args.dry:
+        return
+
+    ref_b64 = _b64(ref_path)
+    rows = []
+    for fr in frames:
+        fp = run / fr["file"]
+        try:
+            fb = _b64(fp)
+            sc = _score_frame(ref_b64, fb, fr["prompt"])
+        except Exception as e:
+            sc = {"identity_match": 0, "prompt_adherence": 0, "aesthetic": 0,
+                  "notes": f"err: {e}"}
+        sc["composite"] = (
+            float(sc.get("identity_match", 0)) * 1.5
+            + float(sc.get("prompt_adherence", 0))
+            + float(sc.get("aesthetic", 0)) * 0.8
+        )
+        rows.append({**fr, "scores": sc})
+        print(f"  · {fr['look_id']:24s} v{fr['variant']:02d}  "
+              f"id={sc.get('identity_match','?'):>4}  "
+              f"prompt={sc.get('prompt_adherence','?'):>4}  "
+              f"aes={sc.get('aesthetic','?'):>4}  "
+              f"= {sc['composite']:.1f}")
+
+    # group by look_id, sort, take top N
+    by_look = {}
+    for r in rows:
+        by_look.setdefault(r["look_id"], []).append(r)
+    top = []
+    for look_id, group in by_look.items():
+        group.sort(key=lambda r: r["scores"]["composite"], reverse=True)
+        top.extend(group[: args.top])
+
+    out_p = run / "curated_top.json"
+    out_p.write_text(json.dumps({
+        "client": args.client, "spread": run.name, "top_per_look": args.top,
+        "vl_model": VL_MODEL, "ref": str(ref_path),
+        "top": [{"file": r["file"], "look_id": r["look_id"], "variant": r["variant"],
+                 "scores": r["scores"]} for r in top],
+        "all": [{"file": r["file"], "look_id": r["look_id"], "variant": r["variant"],
+                 "scores": r["scores"]} for r in rows],
+    }, indent=2))
+    hl = "\n".join(
+        f'<figure><img src="{r["file"]}"><figcaption>{r["look_id"]} v{r["variant"]:02d} · '
+        f'id {r["scores"].get("identity_match","?")} · '
+        f'prm {r["scores"].get("prompt_adherence","?")} · '
+        f'aes {r["scores"].get("aesthetic","?")} · '
+        f'<b>{r["scores"]["composite"]:.1f}</b></figcaption></figure>'
+        for r in top)
+    (run / "highlight_sheet.html").write_text(
+        f"<!doctype html><meta charset=utf-8><title>{args.client} highlights</title>"
+        f"<style>body{{font:14px sans-serif;background:#111;color:#ddd;margin:0;padding:20px}}"
+        f"main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}}"
+        f"figure{{margin:0}}img{{width:100%;border-radius:8px}}figcaption{{padding:6px 2px;font-size:12px;color:#aaa}}</style>"
+        f"<h1>{args.client} · highlights · {run.name}</h1><main>{hl}</main>")
+    _log("curate_done", client=args.client, run=run.name, kept=len(top), total=len(rows))
+    print(f"\n  → {out_p}")
+    print(f"  → {run}/highlight_sheet.html")
+
+
+if __name__ == "__main__":
+    main()

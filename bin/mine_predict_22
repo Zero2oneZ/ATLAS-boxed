@@ -1,0 +1,241 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/mine_predict_22 · predict + RE-MINE the first 22 BTC blocks
+
+For each block height h in 0..21:
+
+  1. FETCH       actual block from mempool.space
+                 (version, prev_block, merkle, timestamp, bits, nonce, hash)
+
+  2. PREDICT     compute the substrate's forced prediction:
+                   sha_pred  = SHA-256( wallet ⊕ genesis ⊕ height_byte ⊕ "block_<h>" )
+                   pred_card = sha_pred[0] mod 22
+
+  3. RE-MINE     reconstruct the 80-byte block header WITHOUT the nonce
+                 brute-force nonce from 0 upward (up to --cap or actual nonce)
+                 record: ms taken · iterations · best leading-zeros found · whether
+                 we hit the actual nonce in time
+
+  4. COMPARE     actual mod 22 card vs predicted mod 22 card · match/miss
+
+Output: 22-row table · plus a JSON file with all detail.
+
+Subcommands:
+  fetch                  pre-fetch all 22 blocks → .shared/first_22_blocks.json
+  predict-only           just the substrate predictions vs actual cards (fast)
+  mine [--cap 5000000]   the heavy lift · per-block brute-force CAP attempts
+  summary                show last run's summary
+"""
+import argparse, hashlib, json, struct, sys, time
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-mine-predict-22/1.0 (research)"
+
+BLOCKS_CACHE = ATLAS / ".shared" / "first_22_blocks.json"
+SUMMARY_OUT = ATLAS / ".shared" / "mine_predict_22_summary.json"
+RANK_ORDER = ["ace","2","3","4","5","6","7","8","9","10","princess","prince","queen","knight"]
+SUITS = ["wands","cups","swords","disks"]
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    return TAROT["MINOR_ARCANA"][SUITS[p//14]][RANK_ORDER[p%14]]["name"]
+
+
+def fetch_blocks_0_to_21():
+    if BLOCKS_CACHE.exists():
+        return json.loads(BLOCKS_CACHE.read_text())
+    print(f"  fetching first 22 blocks · 3s rate-limit · ~66s total…", file=sys.stderr)
+    blocks = []
+    for h in range(22):
+        try:
+            r = requests.get(f"{MEMPOOL}/block-height/{h}", headers={"User-Agent": UA}, timeout=20)
+            r.raise_for_status()
+            bhash = r.text.strip()
+            time.sleep(2)
+            r2 = requests.get(f"{MEMPOOL}/block/{bhash}", headers={"User-Agent": UA}, timeout=20)
+            r2.raise_for_status()
+            d = r2.json()
+            print(f"    block {h:>2d}  nonce={d['nonce']:>10,d}  hash={d['id'][:16]}…", file=sys.stderr)
+            blocks.append(d)
+            time.sleep(2)
+        except Exception as e:
+            print(f"    block {h:>2d}  FAIL · {e}", file=sys.stderr)
+            blocks.append({"height": h, "error": str(e)})
+    BLOCKS_CACHE.parent.mkdir(exist_ok=True, parents=True)
+    BLOCKS_CACHE.write_text(json.dumps(blocks, indent=1))
+    return blocks
+
+
+def predict_block(height):
+    wallet_b = SATOSHI_ADDR.encode()
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    label = f"block_{height}".encode()
+    payload = wallet_b + genesis_b + bytes([height % 256]) + label
+    sha = hashlib.sha256(payload).digest()
+    return {
+        "sha256_pred": sha.hex(),
+        "first_byte_hex": f"0x{sha[0]:02X}",
+        "first_byte_dec": sha[0],
+        "first_byte_bin": f"{sha[0]:08b}",
+        "pred_mod_22": sha[0] % 22,
+        "pred_mod_22_card": card_at(sha[0] % 22),
+        "pred_mod_78": sha[0] % 78,
+        "pred_mod_78_card": card_at(sha[0] % 78),
+    }
+
+
+def block_header_bytes(block, nonce_override=None):
+    """Reconstruct the 80-byte BTC block header"""
+    version = block["version"]
+    prev = bytes.fromhex(block["previousblockhash"] if block["height"] > 0 else "00"*32)[::-1]
+    merkle = bytes.fromhex(block["merkle_root"])[::-1]
+    ts = block["timestamp"]
+    bits = block["bits"]
+    nonce = nonce_override if nonce_override is not None else block["nonce"]
+    return struct.pack("<I", version) + prev + merkle + struct.pack("<III", ts, bits, nonce)
+
+
+def double_sha256(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def hash_meets_target(hash_le, bits):
+    """Convert 'bits' compact form to target and check hash < target"""
+    exponent = bits >> 24
+    mantissa = bits & 0x007FFFFF
+    target = mantissa * (1 << (8 * (exponent - 3)))
+    # hash_le is little-endian · convert to int as big-endian (BTC standard)
+    h_int = int.from_bytes(hash_le[::-1], "big")
+    return h_int < target, target, h_int
+
+
+def remine_block(block, cap):
+    """Brute-force the nonce · capped at `cap` attempts"""
+    actual_nonce = block["nonce"]
+    t_start = time.time()
+    best_lz = 0
+    found = False
+    iters = 0
+    for n in range(min(actual_nonce + 1, cap)):
+        header = block_header_bytes(block, n)
+        h = double_sha256(header)
+        # count leading zero bytes
+        lz = 0
+        for b in h[::-1]:  # display big-endian (reverse of LE)
+            if b == 0: lz += 1
+            else: break
+        if lz > best_lz:
+            best_lz = lz
+        if n == actual_nonce:
+            found = True
+            iters = n + 1
+            break
+        iters = n + 1
+        # Early stop if we reach cap
+        if n + 1 >= cap and not found:
+            break
+    elapsed = time.time() - t_start
+    return {
+        "actual_nonce": actual_nonce,
+        "tried_nonces": iters,
+        "found_actual": found,
+        "best_leading_zero_bytes": best_lz,
+        "wall_seconds": round(elapsed, 3),
+        "iters_per_sec": round(iters / elapsed, 1) if elapsed > 0 else None,
+    }
+
+
+def cmd_fetch(args):
+    if BLOCKS_CACHE.exists() and not args.force:
+        print(f"  cache exists at {BLOCKS_CACHE} · use --force to refetch", file=sys.stderr)
+        blocks = json.loads(BLOCKS_CACHE.read_text())
+    else:
+        blocks = fetch_blocks_0_to_21()
+    valid = [b for b in blocks if "error" not in b]
+    print(f"  {len(valid)} of 22 blocks cached at {BLOCKS_CACHE}")
+    for b in blocks[:5]:
+        if "error" in b: continue
+        print(f"    h={b['height']:>2d}  nonce={b['nonce']:>10,d}  ts={b['timestamp']}  hash={b['id'][:24]}…")
+
+
+def cmd_predict_only(args):
+    blocks = fetch_blocks_0_to_21()
+    print(f"\n  PREDICTION-ONLY · substrate vs actual first 22 blocks\n")
+    print(f"  {'h':>2}  {'actual hash':<24s}  {'actual mod22 card':<20s}  {'predicted card':<20s}  {'match':<5s}  pred_hash_prefix")
+    print(f"  {'-'*2}  {'-'*24}  {'-'*20}  {'-'*20}  {'-'*5}  {'-'*16}")
+    match_count = 0
+    for b in blocks:
+        if "error" in b:
+            print(f"  {b['height']:>2d}  (error fetching)")
+            continue
+        h = b["height"]
+        actual_first_byte = int(b["id"][:2], 16)
+        actual_card = card_at(actual_first_byte % 22)
+        p = predict_block(h)
+        mark = "✓" if actual_card == p["pred_mod_22_card"] else " "
+        if mark == "✓": match_count += 1
+        print(f"  {h:>2d}  {b['id'][:24]}  {actual_card:<20s}  {p['pred_mod_22_card']:<20s}  {mark:<5s}  {p['sha256_pred'][:16]}")
+    print(f"\n  matches: {match_count} / 22  ({100*match_count/22:.1f}%)")
+    print(f"  uniform-random expectation: 1/22 = 4.55% → expected 1.0 matches in 22 trials")
+
+
+def cmd_mine(args):
+    blocks = fetch_blocks_0_to_21()
+    print(f"\n  RE-MINING first 22 blocks · cap = {args.cap:,} nonces per block\n")
+    print(f"  {'h':>2}  {'nonce (actual)':>14s}  {'tried':>10s}  {'found?':>6s}  {'best LZ':>7s}  {'wall':>8s}  {'iter/sec':>10s}")
+    print(f"  {'-'*2}  {'-'*14}  {'-'*10}  {'-'*6}  {'-'*7}  {'-'*8}  {'-'*10}")
+    total_found = 0
+    total_iters = 0
+    t_total = time.time()
+    results = []
+    for b in blocks:
+        if "error" in b: continue
+        h = b["height"]
+        r = remine_block(b, args.cap)
+        results.append({"height": h, **r})
+        if r["found_actual"]: total_found += 1
+        total_iters += r["tried_nonces"]
+        found_mark = "YES" if r["found_actual"] else "no"
+        print(f"  {h:>2d}  {r['actual_nonce']:>14,d}  {r['tried_nonces']:>10,d}  {found_mark:>6s}  {r['best_leading_zero_bytes']:>7d}  {r['wall_seconds']:>8.2f}  {(r['iters_per_sec'] or 0):>10,.0f}")
+    total_elapsed = time.time() - t_total
+    print(f"\n  ─────────────────────────────────────")
+    print(f"  TOTAL: {total_found}/22 blocks RE-MINED to actual nonce")
+    print(f"  total iterations: {total_iters:,}")
+    print(f"  total wall time: {total_elapsed:.1f}s")
+    print(f"  average iters/sec: {total_iters/total_elapsed:,.0f}")
+    SUMMARY_OUT.write_text(json.dumps({"cap": args.cap, "total_found": total_found,
+                                       "total_iters": total_iters, "total_wall_s": total_elapsed,
+                                       "results": results}, indent=1))
+    print(f"  summary → {SUMMARY_OUT}")
+
+
+def cmd_summary(args):
+    if not SUMMARY_OUT.exists():
+        sys.exit(f"  no summary yet · run 'mine' first")
+    s = json.loads(SUMMARY_OUT.read_text())
+    print(json.dumps(s, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("fetch"); p.add_argument("--force", action="store_true")
+    sub.add_parser("predict-only")
+    p = sub.add_parser("mine"); p.add_argument("--cap", type=int, default=5_000_000,
+                                                 help="per-block nonce attempt cap")
+    sub.add_parser("summary")
+    args = ap.parse_args()
+    {"fetch": cmd_fetch, "predict-only": cmd_predict_only, "mine": cmd_mine, "summary": cmd_summary}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

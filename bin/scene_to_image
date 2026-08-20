@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""scene_to_image — render the cascade's encoded_prompt through FLUX-schnell on ComfyUI.
+
+Reads scene_merged_v0.encoded_prompt, submits a 4-step FLUX-schnell workflow to
+ComfyUI at :8188, fetches the result, saves to previews/<cid>_flux.png, and lands
+the path as labels.flux_image_path on the scene.
+
+Composes cleanly with the rest of the open-graph stack:
+  prompt → scenediff → scenemerge → (encoded_prompt + behaviors + adjectives + style_overrides)
+                                  → scene_to_image → flux PNG
+                                                  → (optional) style_classifier → style_family
+
+USAGE:
+  bin/scene_to_image --scene <cid>                # one scene
+  bin/scene_to_image --session "<prompt>"         # via cascade session
+  bin/scene_to_image --all                        # walk scenes/*, skip ones with existing flux
+  bin/scene_to_image --scene <cid> --force        # re-render even if PNG exists
+  bin/scene_to_image --scene <cid> --auto-classify   # run style_classifier after
+  bin/scene_to_image --scene <cid> --width 1024 --height 1024 --steps 4 --seed 42
+
+Requires ComfyUI at $COMFY (default http://localhost:8188) with FLUX-schnell loaded.
+"""
+import argparse, datetime, hashlib, json, os, sys, time, urllib.error, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+CLIENT_ID = str(uuid.uuid4())
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── ComfyUI helpers ─────────────────────────────────────────────────────
+def upload_image(png_path):
+    """POST a local PNG to ComfyUI's input dir. Returns the server-side filename."""
+    import mimetypes
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(COMFY + "/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or Path(png_path).name
+
+# ── ComfyUI FLUX-schnell text2img workflow ──────────────────────────────
+def workflow_flux_schnell(prompt, seed=42, steps=4, width=1024, height=1024):
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": width, "height": height, "batch_size": 1}},
+        "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+        "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "9": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["1", 0]}},
+        "10": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
+            "sigmas": ["9", 0], "latent_image": ["5", 0]}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveImage", "inputs": {
+            "images": ["11", 0], "filename_prefix": "atlas_flux"}},
+    }
+
+# ── ComfyUI FLUX-schnell img2img workflow (composition-lock via blender preview) ──
+def workflow_flux_img2img(prompt, init_image_filename, seed=42, steps=8, denoise=0.7,
+                          width=1024, height=1024):
+    """Use a source PNG as the latent seed. The blender preview's spatial layout
+    survives the denoising pass while FLUX-schnell paints rich detail on top."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        # load uploaded init image + scale to target resolution
+        "5": {"class_type": "LoadImage", "inputs": {"image": init_image_filename}},
+        "6": {"class_type": "ImageScale", "inputs": {
+            "image": ["5", 0], "upscale_method": "lanczos",
+            "width": int(width), "height": int(height), "crop": "center"}},
+        "7": {"class_type": "VAEEncode", "inputs": {"pixels": ["6", 0], "vae": ["3", 0]}},
+        "8": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        # denoise < 1.0 = preserve composition, redraw style
+        "11": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": float(denoise),
+            "model": ["1", 0]}},
+        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["9", 0], "guider": ["8", 0], "sampler": ["10", 0],
+            "sigmas": ["11", 0], "latent_image": ["7", 0]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
+        "14": {"class_type": "SaveImage", "inputs": {
+            "images": ["13", 0], "filename_prefix": "atlas_flux_i2i"}},
+    }
+
+# ── ComfyUI Stable Zero123: rotate the subject to (elevation, azimuth) ────
+# Designed exactly for orthographic rotation. Takes one input image (e.g. the
+# FLUX front render), produces the same subject viewed from a new camera angle
+# with consistent style + lighting. Native ComfyUI nodes, no custom node.
+# Model: stable_zero123.ckpt (~2.7GB) at models/checkpoints/.
+def workflow_zero123(init_image_filename, elevation=0.0, azimuth=90.0,
+                     seed=42, steps=20, width=256, height=256, cfg=4.0):
+    """Single rotated view. Width/height should usually be 256x256 (training res);
+    upscaling is a separate pass. elevation/azimuth in degrees (0,0 = input view)."""
+    return {
+        "1": {"class_type": "ImageOnlyCheckpointLoader", "inputs": {
+            "ckpt_name": "stable_zero123.ckpt"}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": init_image_filename}},
+        "3": {"class_type": "StableZero123_Conditioning", "inputs": {
+            "clip_vision": ["1", 1],
+            "init_image": ["2", 0],
+            "vae": ["1", 2],
+            "width": int(width), "height": int(height), "batch_size": 1,
+            "elevation": float(elevation), "azimuth": float(azimuth)}},
+        "4": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0],
+            "positive": ["3", 0], "negative": ["3", 1],
+            "latent_image": ["3", 2],
+            "seed": int(seed), "steps": int(steps), "cfg": float(cfg),
+            "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+        "5": {"class_type": "VAEDecode", "inputs": {"samples": ["4", 0], "vae": ["1", 2]}},
+        "6": {"class_type": "SaveImage", "inputs": {
+            "images": ["5", 0], "filename_prefix": "atlas_z123"}},
+    }
+
+# ── ComfyUI FLUX-schnell + Canny ControlNet (true silhouette lock) ──────
+def workflow_flux_canny_controlnet(prompt, init_image_filename, cn_strength=0.5,
+                                    seed=42, steps=8, width=1024, height=1024,
+                                    cn_low=0.4, cn_high=0.8):
+    """Extract Canny edges from the previous view's render, feed through
+    InstantX FLUX Union ControlNet (canny mode) as silhouette conditioning.
+    Lets the new view rotate angles while keeping the subject's silhouette
+    structure locked. cn_strength 0.4-0.7 = view rotation; higher = stricter."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "6": {"class_type": "LoadImage", "inputs": {"image": init_image_filename}},
+        "7": {"class_type": "ImageScale", "inputs": {
+            "image": ["6", 0], "upscale_method": "lanczos",
+            "width": int(width), "height": int(height), "crop": "center"}},
+        "8": {"class_type": "Canny", "inputs": {
+            "image": ["7", 0], "low_threshold": float(cn_low), "high_threshold": float(cn_high)}},
+        "9": {"class_type": "ControlNetLoader", "inputs": {
+            "control_net_name": "flux1-dev-controlnet-union.safetensors"}},
+        "10": {"class_type": "SetUnionControlNetType", "inputs": {
+            "control_net": ["9", 0], "type": "canny/lineart/anime_lineart/mlsd"}},
+        "11": {"class_type": "ControlNetApplySD3", "inputs": {
+            "positive": ["4", 0], "negative": ["5", 0], "control_net": ["10", 0],
+            "vae": ["3", 0], "image": ["8", 0],
+            "strength": float(cn_strength), "start_percent": 0.0, "end_percent": 1.0}},
+        "12": {"class_type": "BasicGuider", "inputs": {
+            "model": ["1", 0], "conditioning": ["11", 0]}},
+        "13": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "14": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "15": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "16": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["1", 0]}},
+        "17": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["14", 0], "guider": ["12", 0], "sampler": ["15", 0],
+            "sigmas": ["16", 0], "latent_image": ["13", 0]}},
+        "18": {"class_type": "VAEDecode", "inputs": {"samples": ["17", 0], "vae": ["3", 0]}},
+        "19": {"class_type": "SaveImage", "inputs": {
+            "images": ["18", 0], "filename_prefix": "atlas_flux_cn"}},
+    }
+
+def submit(workflow):
+    payload = {"prompt": workflow, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+def poll_history(prompt_id, timeout=180):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h:
+            return h[prompt_id]
+        time.sleep(1.0)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.request.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+# ── per-scene render + label ────────────────────────────────────────────
+def _find_init_image(cid):
+    """For img2img, prefer the Blender proxy preview (composition source).
+    Falls back to existing flux render or any preview matching the cid."""
+    for name in (f"{cid}_preview.png", f"{cid}.png", f"{cid}_flux.png"):
+        p = PREVIEWS / name
+        if p.exists(): return p
+    return None
+
+def _load_negative_prompt(scene):
+    """Pull labels.negative_prompt_v0 (S032 audit output) off the scene.
+    Lives either on scene root or any entity. Returns string or empty."""
+    root_lbls = (scene.get("labels") or {})
+    val = (root_lbls.get("negative_prompt_v0") or {}).get("value")
+    if val: return str(val)
+    for e in (scene.get("entities") or []):
+        v = ((e.get("labels") or {}).get("negative_prompt_v0") or {}).get("value")
+        if v: return str(v)
+    return ""
+
+def render_scene(cid, seed=42, steps=4, width=1024, height=1024, force=False, dry=False,
+                 img2img=False, init_image=None, denoise=0.7,
+                 retry=False, use_negatives=True):
+    sp = ATLAS / "scenes" / f"{cid}.json"
+    if not sp.exists():
+        return None, f"scene not found: {cid}"
+    scene = json.loads(sp.read_text())
+    # retry mode: bump seed, write to <cid>_flux_retry.png, force negatives on
+    if retry:
+        seed = seed + 1
+        suffix = "_flux_retry"
+    else:
+        suffix = "_flux_i2i" if img2img else "_flux"
+    out_path = PREVIEWS / f"{cid}{suffix}.png"
+    if out_path.exists() and not force:
+        return out_path, "skip:exists"
+    enc = scene.get("encoded_prompt") or scene.get("user_prompt") or ""
+    if not enc:
+        return None, "no encoded_prompt on scene"
+    prompt = enc[:700]
+    # self-correction loop: append the audit's negative prompt as a FLUX-readable
+    # avoidance clause. FLUX-schnell has CFG=0 (no true negative branch), so we
+    # encode the avoidance as a prompt-level "without X" phrasing — well-known to
+    # produce a measurable bias even at CFG=0. For FLUX-dev runs the same string
+    # can later be moved into a separate CLIPTextEncode negative node.
+    negatives = _load_negative_prompt(scene) if use_negatives else ""
+    if negatives:
+        # cap negatives to keep total under FLUX's context budget
+        neg = negatives[:300].strip().rstrip(",").rstrip()
+        prompt = f"{prompt[:600]}, without: {neg}"
+    PREVIEWS.mkdir(exist_ok=True)
+
+    # build the right workflow
+    if img2img:
+        init = Path(init_image) if init_image else _find_init_image(cid)
+        if not init or not init.exists():
+            return None, f"img2img needs a Blender preview; none found for {cid}"
+        if dry:
+            print(f"  [dry] img2img {cid}  init={init.name}  denoise={denoise} steps={steps}")
+            return None, "dry"
+        uploaded = upload_image(init)
+        wf = workflow_flux_img2img(prompt, uploaded, seed=seed, steps=steps,
+                                   denoise=denoise, width=width, height=height)
+        model_tag = f"flux-schnell+img2img(denoise={denoise})"
+    else:
+        if dry:
+            print(f"  [dry] text2img {cid}  ({len(prompt)} chars, seed={seed}, steps={steps})")
+            return None, "dry"
+        wf = workflow_flux_schnell(prompt, seed=seed, steps=steps, width=width, height=height)
+        model_tag = "flux-schnell"
+
+    t0 = time.time()
+    r = submit(wf)
+    pid = r["prompt_id"]
+    h = poll_history(pid)
+    dt = time.time() - t0
+    img_info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            img_info = out["images"][0]; break
+    if not img_info:
+        return None, "no image in history"
+    img_bytes = fetch_image(img_info["filename"], img_info.get("subfolder", ""))
+    out_path.write_bytes(img_bytes)
+    # label every entity on the scene with the rendered image path (scene-level, broadcast)
+    now = _now()
+    if retry: label_key = "flux_retry_image_path"
+    elif img2img: label_key = "flux_i2i_image_path"
+    else: label_key = "flux_image_path"
+    for e in (scene.get("entities") or []):
+        e.setdefault("labels", {})
+        e["labels"][label_key] = {
+            "value": str(out_path), "by": "scene_to_image",
+            "seed": seed, "steps": steps, "model": model_tag,
+            "denoise": denoise if img2img else 1.0,
+            "init_image": str(init) if img2img else None,
+            "applied_negative_prompt": bool(negatives),
+            "negative_prompt_used": negatives[:200] if negatives else "",
+            "is_retry": bool(retry),
+            "elapsed_s": round(dt, 2), "at": now,
+        }
+        e[label_key] = str(out_path)
+    tmp = Path(str(sp) + ".tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(sp)
+    _log("scene_to_image_run", scene_cid=cid, png=str(out_path),
+         elapsed_s=round(dt, 2), bytes=len(img_bytes),
+         seed=seed, steps=steps, model=model_tag,
+         mode="img2img" if img2img else "text2img")
+    return out_path, None
+
+def maybe_classify(cid, png_path, quiet=False):
+    """Chain to bin/style_classifier if available — closes the visual flywheel."""
+    cls_bin = ATLAS / "bin" / "style_classifier"
+    if not cls_bin.exists(): return
+    import subprocess
+    try:
+        r = subprocess.run([str(cls_bin), "--scene", cid], capture_output=True, text=True, timeout=30)
+        if not quiet:
+            for line in (r.stdout or "").splitlines()[:3]:
+                print(f"      {line}")
+    except Exception as e:
+        if not quiet: print(f"      style_classifier err: {e}")
+
+# ── main ────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--session")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--force", action="store_true", help="re-render even if PNG exists")
+    ap.add_argument("--auto-classify", action="store_true",
+                    help="run style_classifier on the resulting PNG")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--width", type=int, default=1024)
+    ap.add_argument("--height", type=int, default=1024)
+    ap.add_argument("--img2img", action="store_true",
+                    help="use Blender proxy preview as latent seed (composition lock)")
+    ap.add_argument("--init-image", help="explicit init PNG (overrides preview auto-find)")
+    ap.add_argument("--denoise", type=float, default=0.7,
+                    help="img2img denoise; lower=preserve more composition (default 0.7)")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--retry", action="store_true",
+                    help="self-correction retry: read labels.negative_prompt_v0, "
+                         "bump seed, save to <cid>_flux_retry.png. Use after S032 "
+                         "render_audit has stamped a negative_prompt.")
+    ap.add_argument("--no-negatives", action="store_true",
+                    help="disable auto-injection of negative_prompt_v0 (default on)")
+    args = ap.parse_args()
+
+    # img2img wants more steps to refine since denoise<1.0 leaves residual structure
+    if args.img2img and args.steps == 4:
+        args.steps = 8
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        args.scene = (st.get("stage2") or {}).get("cid")
+        if not args.scene: sys.exit("session has no stage 2 scene yet")
+
+    def _one(cid, seed):
+        p, err = render_scene(cid, seed=seed, steps=args.steps,
+                              width=args.width, height=args.height,
+                              force=args.force, dry=args.dry,
+                              img2img=args.img2img, init_image=args.init_image,
+                              denoise=args.denoise,
+                              retry=args.retry,
+                              use_negatives=not args.no_negatives)
+        if err == "dry": return True
+        if err == "skip:exists":
+            if not args.quiet: print(f"  · {cid}  → skip (PNG exists; use --force to re-render)")
+            return False
+        if err:
+            print(f"  ✗ {cid}  {err}", file=sys.stderr); return False
+        if not args.quiet: print(f"  ✓ {cid}  → {p}")
+        if args.auto_classify and p: maybe_classify(cid, p, quiet=args.quiet)
+        return True
+
+    if args.scene:
+        _one(args.scene, args.seed)
+        return
+
+    if args.all:
+        cids = [s.stem for s in sorted((ATLAS / "scenes").glob("*.json"))]
+        n_ok = 0
+        for i, cid in enumerate(cids):
+            if _one(cid, args.seed + i): n_ok += 1
+        print(f"\n  done. {n_ok}/{len(cids)} scenes rendered (others skipped or failed)")
+        return
+
+    ap.error("provide --scene OR --all OR --session")
+
+if __name__ == "__main__":
+    main()

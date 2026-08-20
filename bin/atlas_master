@@ -1,0 +1,203 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_master — the master toolset's builder: make master tools, mint special accounts, spawn profile bots.
+
+The master (nixstring) uses this to BUILD MORE with what's built:
+  • build-tool     — scaffold a new tool (bin stub + addon manifest). Master-only by default (never public);
+                     --public puts it in the marketplace feed.
+  • special-account— mint a custom account for a specific person, alive with a specialized toolset.
+  • profile-bot    — spawn a bot that populates the marketplace / shares apps (deterministic generator).
+  • list           — everything the master has built.
+
+Reuses: nixadmin (accounts), atlas_perm (cloud-order permissions), addons/ (manifests), sets.sqlite/shares.
+
+  atlas_master build-tool <id> --name N --desc D [--verbs a,b] [--public] [--bin PATH]
+  atlas_master special-account <username> --tools a,b,c [--tier vip] [--parent nixstring] [--display "Name"]
+  atlas_master profile-bot <name> --mission populate-marketplace|share-apps [--count N]
+  atlas_master list
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+DB = ATLAS / "stores" / "master.sqlite"
+ADDONS = ATLAS / "addons" / "mcp_tool"
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _cid(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
+def _py(): return str(ATLAS / ".venv" / "bin" / "python")
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS tools(id TEXT PRIMARY KEY, name TEXT, public INT, bin TEXT, verbs TEXT, created TEXT);
+      CREATE TABLE IF NOT EXISTS accounts(username TEXT PRIMARY KEY, tier TEXT, parent TEXT, toolset TEXT, created TEXT);
+      CREATE TABLE IF NOT EXISTS bots(name TEXT PRIMARY KEY, mission TEXT, produced TEXT, created TEXT);
+    """); c.commit()
+    if first:
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def _perm(cap, order):
+    try: subprocess.run([_py(), str(ATLAS/"bin"/"atlas_perm"), "set", cap, str(order)], capture_output=True, timeout=15)
+    except Exception: pass
+
+def _pin(key, kind, desc, dims):
+    try:
+        import atlaslib
+        atlaslib.register_root(key, kind, desc, scope="rlp-atlas", label=desc[:60], dims=dims)
+    except Exception: pass
+
+# ── build-tool ────────────────────────────────────────────────────────────
+_BIN_STUB = '''#!{py}
+"""{id} — {desc}
+Scaffolded by atlas_master (master toolset). Fill in the verbs.
+"""
+import argparse, json, sys
+def main():
+    ap = argparse.ArgumentParser(prog="{id}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+{verb_parsers}
+    a = ap.parse_args()
+    # TODO: implement each verb
+    print(json.dumps({{"tool": "{id}", "verb": a.cmd, "status": "scaffolded — implement me"}}))
+if __name__ == "__main__":
+    main()
+'''
+
+def build_tool(tid, name, desc, verbs, public, binpath):
+    verbs = verbs or ["run"]
+    # 1. the bin (skeleton) unless an existing bin is referenced
+    if binpath:
+        binrel = binpath
+    else:
+        binrel = f"bin/{tid}"
+        bp = ATLAS / "bin" / tid
+        if not bp.exists():
+            vp = "\n".join(f'    sub.add_parser({v!r})' for v in verbs)
+            bp.write_text(_BIN_STUB.format(py=_py(), id=tid, desc=desc, verb_parsers=vp))
+            os.chmod(bp, 0o755)
+    # 2. the manifest
+    caps = [f"{tid}.{v}" for v in verbs]
+    manifest = {
+        "kind": "mcp_tool", "id": tid, "name": name, "description": desc,
+        "author": "atlas-master", "version": "v0",
+        "public": bool(public), "master_only": (not public),
+        "agent_chain": {"parent_agent": "CLAUDIUS-MAXIMUS", "self": tid},
+        "binary": binrel,
+        "permission": {"default": ("allow" if public else "gated"),
+                       "allow": ([f"{tid}.list"] if f"{tid}.list" in caps else []),
+                       "gated": [c for c in caps if not c.endswith(".list")],
+                       "reason": "master-built tool" + ("" if public else " — master-only, not in public feed")},
+        "tools": [{"name": c, "description": f"{c} (scaffold)", "binary": binrel, "subcommand": v,
+                   "inputSchema": {"type": "object", "properties": {}}} for c, v in zip(caps, verbs)],
+        "built_at": _now(),
+    }
+    ADDONS.mkdir(parents=True, exist_ok=True)
+    (ADDONS / f"{tid}.json").write_text(json.dumps(manifest, indent=2))
+    # 3. seed perms (master tools default gated; public list-verbs open)
+    for c in caps: _perm(c, 3 if (public and c.endswith(".list")) else 2)
+    c = db(); c.execute("INSERT OR REPLACE INTO tools VALUES(?,?,?,?,?,?)",
+                        (tid, name, int(public), binrel, ",".join(verbs), _now())); c.commit(); c.close()
+    _pin(f"mastertool:{tid}", "master_tool", f"master tool {name} · {'public' if public else 'master-only'}",
+         {"public": public, "verbs": verbs})
+    return {"tool": tid, "name": name, "public": public, "master_only": not public, "binary": binrel,
+            "manifest": f"addons/mcp_tool/{tid}.json", "caps": caps,
+            "note": "scaffolded — manifest live" + (" in marketplace" if public else " on the master App Dev shelf")}
+
+# ── special-account ───────────────────────────────────────────────────────
+def special_account(username, tools, tier, parent, display):
+    tools = tools or []
+    created = {"username": username, "tier": tier, "parent": parent, "toolset": tools}
+    # 1. mint the account via nixadmin (the canonical account path)
+    try:
+        import nixadmin
+        r = nixadmin.create_user(username=username, tenant=username, parent=parent, tier=tier,
+                                 display_name=display or username)
+        created["account"] = r
+    except Exception as e:
+        created["account"] = {"ok": False, "error": str(e)}
+    # 2. attach the specialized toolset — seed each tool's caps OPEN for this account, and record it
+    attached = []
+    for t in tools:
+        _perm(t, 3)                                   # OPEN — this account may use it
+        attached.append(t)
+    created["attached_tools"] = attached
+    c = db(); c.execute("INSERT OR REPLACE INTO accounts VALUES(?,?,?,?,?)",
+                        (username, tier, parent, ",".join(tools), _now())); c.commit(); c.close()
+    _pin(f"account:{username}", "special_account", f"special account {username} · {tier} · tools {','.join(tools)}",
+         {"tier": tier, "tools": tools})
+    created["alive"] = True
+    created["note"] = f"{username} minted under {parent} · {tier} · {len(tools)} specialized tools attached + live"
+    return created
+
+# ── profile-bot ───────────────────────────────────────────────────────────
+def profile_bot(name, mission, count):
+    """A profile bot: a deterministic producer that populates the marketplace or shares apps."""
+    produced = []
+    if mission == "populate-marketplace":
+        # generate N app-listing manifests (real, attachable) from a template family
+        fam = ["look-lookbook", "moodboard-studio", "reel-maker", "shop-storefront", "avatar-forge"]
+        for i in range(count):
+            slug = f"{name}-{fam[i % len(fam)]}-{i+1}"
+            man = {"kind": "app", "id": slug, "name": slug.replace("-", " ").title(),
+                   "description": f"App published by profile-bot {name}: a {fam[i%len(fam)].replace('-',' ')} built on the ATLAS set/canvas substrate.",
+                   "author": f"bot:{name}", "version": "v0", "public": True, "attachable": True,
+                   "agent_chain": {"parent_agent": name, "self": slug}, "built_at": _now(),
+                   "tools": [{"name": f"{slug}.open", "description": "open the app", "inputSchema": {"type": "object", "properties": {}}}]}
+            (ADDONS / f"{slug}.json").write_text(json.dumps(man, indent=2))
+            produced.append(slug)
+    elif mission == "share-apps":
+        # create shareable links for existing sets (reuses sets.sqlite shares table + finder-fee ledger)
+        sp = ATLAS / "stores" / "sets.sqlite"
+        try:
+            s = sqlite3.connect(sp)
+            s.execute("CREATE TABLE IF NOT EXISTS shares(share_cid TEXT PRIMARY KEY, set_cid TEXT, sharer TEXT, finder_fee_bps INTEGER, created TEXT)")
+            rows = s.execute("SELECT set_cid,name FROM sets ORDER BY created DESC LIMIT ?", (count,)).fetchall()
+            for set_cid, nm in rows:
+                sc = "shr_" + _cid(f"{set_cid}|{name}|{_now()}")
+                s.execute("INSERT OR REPLACE INTO shares VALUES(?,?,?,?,?)", (sc, set_cid, f"bot:{name}", 500, _now()))
+                produced.append({"share_cid": sc, "set": nm, "url": f"/s/share/{sc}"})
+            s.commit(); s.close()
+        except Exception as e:
+            produced.append({"error": str(e)})
+    c = db(); c.execute("INSERT OR REPLACE INTO bots VALUES(?,?,?,?)",
+                        (name, mission, json.dumps(produced), _now())); c.commit(); c.close()
+    _pin(f"profilebot:{name}", "profile_bot", f"profile bot {name} · {mission} · produced {len(produced)}",
+         {"mission": mission, "produced": len(produced)})
+    return {"bot": name, "mission": mission, "produced": produced, "count": len(produced),
+            "note": f"profile bot {name} ran {mission} → {len(produced)} artifacts"}
+
+def list_all():
+    c = db()
+    t = [dict(zip(("id","name","public","bin","verbs","created"), r)) for r in c.execute("SELECT * FROM tools")]
+    a = [dict(zip(("username","tier","parent","toolset","created"), r)) for r in c.execute("SELECT * FROM accounts")]
+    b = [dict(zip(("name","mission","produced","created"), r)) for r in c.execute("SELECT name,mission,produced,created FROM bots")]
+    c.close()
+    return {"master_tools": t, "special_accounts": a, "profile_bots": b}
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_master")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    bt = sub.add_parser("build-tool"); bt.add_argument("id"); bt.add_argument("--name", required=True)
+    bt.add_argument("--desc", default=""); bt.add_argument("--verbs", default="run"); bt.add_argument("--public", action="store_true"); bt.add_argument("--bin")
+    sa = sub.add_parser("special-account"); sa.add_argument("username"); sa.add_argument("--tools", default="")
+    sa.add_argument("--tier", default="vip"); sa.add_argument("--parent", default="nixstring"); sa.add_argument("--display")
+    pb = sub.add_parser("profile-bot"); pb.add_argument("name"); pb.add_argument("--mission", default="populate-marketplace",
+        choices=["populate-marketplace", "share-apps"]); pb.add_argument("--count", type=int, default=3)
+    sub.add_parser("list")
+    a = ap.parse_args()
+    if a.cmd == "build-tool":
+        print(json.dumps(build_tool(a.id, a.name, a.desc, [v for v in a.verbs.split(",") if v], a.public, a.bin), indent=2))
+    elif a.cmd == "special-account":
+        print(json.dumps(special_account(a.username, [t for t in a.tools.split(",") if t], a.tier, a.parent, a.display), indent=2))
+    elif a.cmd == "profile-bot":
+        print(json.dumps(profile_bot(a.name, a.mission, a.count), indent=2))
+    elif a.cmd == "list":
+        print(json.dumps(list_all(), indent=2))
+
+if __name__ == "__main__":
+    main()

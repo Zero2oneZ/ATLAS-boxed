@@ -1,0 +1,150 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""install — the setup orchestrator (the "normie" installer's engine).
+
+Detects OS + hardware, picks the MAX local model that fits the GPU, checks/installs prereqs,
+sets up creds/secrets (offline via vault), and wires the local model into claude-code / codex /
+ollama. A thin GUI installer just calls these steps. Everything is $0 + local.
+
+  install detect            OS · GPU/VRAM · RAM · CPU · prereqs · the recommended model + plan
+  install model [--pull]    pick the max-fit model + (optionally) `ollama pull` it + nomic
+  install wire              record hw config + emit claude-code/codex/ollama pointer config
+  install creds             offline vault setup (turn off wifi; scrypt+AEAD; never logged)
+  install run               detect → prereqs report → model → wire  (creds is interactive)
+"""
+from __future__ import annotations
+import argparse, json, os, platform, re, shutil, subprocess
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+
+# max single-GPU VRAM (GB) → the biggest qwen that fits, + the always-on embedder
+def pick_model(vram_gb: float) -> str:
+    if vram_gb >= 40: return "qwen2.5:32b"
+    if vram_gb >= 20: return "qwen2.5:14b"
+    if vram_gb >= 10: return "qwen2.5:7b"
+    if vram_gb >= 5:  return "qwen2.5:3b"
+    return "qwen2.5:1.5b"
+
+
+def _detect():
+    # OS
+    osrel = {}
+    p = Path("/etc/os-release")
+    if p.exists():
+        for line in p.read_text().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1); osrel[k] = v.strip('"')
+    osname = osrel.get("NAME", platform.system())
+    # GPU / VRAM
+    gpus, vram = [], 0.0
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=8).stdout.strip()
+        for line in out.splitlines():
+            name, mem = [x.strip() for x in line.split(",")]
+            mb = float(re.sub(r"[^0-9.]", "", mem) or 0)
+            gpus.append({"name": name, "vram_gb": round(mb / 1024, 1)})
+            vram = max(vram, mb / 1024)
+    except Exception:
+        pass
+    # RAM / CPU
+    ram_gb = 0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gb = round(int(line.split()[1]) / 1024 / 1024, 1); break
+    except Exception:
+        pass
+    # prereqs
+    prereqs = {t: bool(shutil.which(t)) for t in ("python3", "ollama", "git", "sqlite3", "nvidia-smi")}
+    return {"os": osname, "id": osrel.get("ID", ""), "gpus": gpus, "max_vram_gb": vram,
+            "ram_gb": ram_gb, "cpus": os.cpu_count(), "prereqs": prereqs}
+
+
+def _install_hint(osid: str, pkg: str) -> str:
+    if "nix" in osid:
+        return f"nix profile install nixpkgs#{pkg}   (or add to your flake)"
+    if osid in ("ubuntu", "debian"):
+        return f"sudo apt install {pkg}"
+    if osid in ("fedora", "rhel"):
+        return f"sudo dnf install {pkg}"
+    if platform.system() == "Darwin":
+        return f"brew install {pkg}"
+    return f"install {pkg} via your package manager"
+
+
+def cmd_detect(a):
+    d = _detect()
+    model = pick_model(d["max_vram_gb"])
+    missing = [t for t, ok in d["prereqs"].items() if not ok and t != "nvidia-smi"]
+    d["recommended_model"] = model
+    d["also"] = "nomic-embed-text (embeddings)"
+    d["missing_prereqs"] = {m: _install_hint(d["id"], "ollama" if m == "ollama" else m) for m in missing}
+    d["plan"] = [
+        f"pick model: {model} (fits {d['max_vram_gb']} GB) + nomic-embed-text",
+        "install any missing prereqs (see missing_prereqs)",
+        "ollama pull the models · start ollama serve on the free GPU",
+        "vault: offline creds/secrets (scrypt+AEAD, never logged)",
+        "wire: claude-code / codex / ollama → point at the local model + ATLAS substrate",
+    ]
+    print(json.dumps(d, indent=2))
+
+
+def cmd_model(a):
+    d = _detect()
+    model = pick_model(d["max_vram_gb"])
+    plan = {"recommended": model, "embedder": "nomic-embed-text"}
+    if not d["prereqs"]["ollama"]:
+        plan["blocked"] = "ollama not installed — " + _install_hint(d["id"], "ollama")
+        print(json.dumps(plan, indent=2)); return
+    have = subprocess.run(["ollama", "list"], capture_output=True, text=True).stdout
+    plan["already_pulled"] = [m for m in (model, "nomic-embed-text") if m.split(":")[0] in have]
+    if a.pull:
+        for m in (model, "nomic-embed-text"):
+            if m.split(":")[0] not in have:
+                subprocess.run(["ollama", "pull", m])
+        plan["pulled"] = True
+    else:
+        plan["note"] = "re-run with --pull to fetch missing models"
+    print(json.dumps(plan, indent=2))
+
+
+def cmd_wire(a):
+    d = _detect()
+    model = pick_model(d["max_vram_gb"])
+    gpu = "1" if len(d["gpus"]) > 1 else "0"
+    subprocess.run([str(ATLAS / "bin" / "vault"), "--force", "hw", "set", "--gpu", gpu,
+                    "--ollama", "http://localhost:11434", "--keepalive", "30m",
+                    "--models", f"{model},nomic-embed-text"], capture_output=True)
+    print(json.dumps({
+        "recorded": f"vault hw · gpu {gpu} · model {model}",
+        "claude_code": {"env": {"OLLAMA_HOST": "http://localhost:11434"},
+                        "note": "point routing/tiny-model calls at local ollama; keep ANTHROPIC for the frontier"},
+        "codex": {"config": "set model_provider base_url → http://localhost:11434/v1 (OpenAI-compat) for local"},
+        "ollama": {"serve": f"CUDA_VISIBLE_DEVICES={gpu} ollama serve", "keep_alive": "30m"},
+        "atlas": "bin/route_api routes cheap/local → ollama · frontier → paid only when needed",
+    }, indent=2))
+
+
+def cmd_creds(a):
+    print(json.dumps({"creds": "interactive — run offline (wifi OFF):",
+                      "steps": ["bin/vault init", "echo -n <key> | bin/vault set ANTHROPIC_API_KEY --kind api_key",
+                                "cap grant <scope> ANTHROPIC_API_KEY (as needed)"],
+                      "note": "values via stdin only · scrypt+AEAD at rest · never logged/inferred"}))
+
+
+def cmd_run(a):
+    cmd_detect(a); print("\n— next: install missing prereqs, then `install model --pull`, `install wire`, `install creds` —")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="install")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("detect"); sub.add_parser("wire"); sub.add_parser("creds"); sub.add_parser("run")
+    m = sub.add_parser("model"); m.add_argument("--pull", action="store_true")
+    a = ap.parse_args()
+    {"detect": cmd_detect, "model": cmd_model, "wire": cmd_wire, "creds": cmd_creds, "run": cmd_run}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

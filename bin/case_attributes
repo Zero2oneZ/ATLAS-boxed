@@ -1,0 +1,216 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""case_attributes — read/write/extract the per-case attributes bag.
+
+attributes.json sits next to consent.json in loras/datasets/<case>/.
+Every prompt downstream (zeroshot / spread / repose / reclothe) prepends
+a deterministic clause built from the keys listed in `injection_order`,
+so the SAME person renders identically across runs and chains.
+
+Usage:
+  bin/case_attributes get <case>                       # full JSON
+  bin/case_attributes get <case> --key hair_color
+  bin/case_attributes set <case> --key K --value V
+  bin/case_attributes set <case> --json '<json_obj>'   # merge a JSON patch
+  bin/case_attributes extract <case>                   # VL-extract from cropped/img_0001.png
+  bin/case_attributes clause <case>                    # print the injection clause
+
+  bin/case_attributes init <case>                      # bootstrap attributes.json if missing
+
+RECREATE NOTES:
+  - Schema: loras/_templates/attributes.json.template
+  - `injection_order` controls which keys get joined into the prompt prefix.
+  - `extract` calls ollama (qwen2.5vl:3b) and asks for strict JSON keyed by
+    the canonical attribute names. Empty values are kept (so operator can
+    distinguish "VL couldn't tell" from "VL didn't try").
+  - `clause` is what bin/lora_zeroshot etc. prepend to every prompt;
+    callers can also import build_clause() from this script as a library.
+"""
+import argparse, base64, json, os, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DATASETS = ATLAS / "loras" / "datasets"
+TEMPLATE = ATLAS / "loras" / "_templates" / "attributes.json.template"
+
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+VL_MODEL = os.environ.get("ATLAS_VL_SMALL", "qwen2.5vl:3b")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _path(case):
+    return DATASETS / case / "attributes.json"
+
+
+def init(case):
+    p = _path(case)
+    if p.exists():
+        return p
+    if not TEMPLATE.exists():
+        sys.exit(f"missing template: {TEMPLATE}")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(TEMPLATE.read_text())
+    return p
+
+
+def load(case):
+    p = _path(case)
+    if not p.exists():
+        # auto-init for read flows
+        init(case)
+    return json.loads(p.read_text())
+
+
+def save(case, doc):
+    p = _path(case)
+    doc["updated_at"] = _now()
+    p.write_text(json.dumps(doc, indent=2) + "\n")
+    return p
+
+
+def build_clause(doc):
+    """Build the deterministic prompt-prefix clause from injection_order."""
+    keys = doc.get("injection_order") or []
+    parts = []
+    for k in keys:
+        v = doc.get(k)
+        if isinstance(v, list):
+            v = ", ".join(str(x).strip() for x in v if str(x).strip())
+        if v and str(v).strip():
+            parts.append(str(v).strip())
+    return ", ".join(parts)
+
+
+# ── VL extraction ──────────────────────────────────────────────────────
+
+EXTRACT_PROMPT = """\
+You are extracting visual attributes for an image-corpus index. Look at
+ONE photo of a person and reply with STRICT JSON only. Use short canonical
+values (one or two words). Leave a field empty string "" if uncertain.
+
+{
+  "subject_short":    "<e.g. 'young adult woman, mid-twenties'>",
+  "hair_color":       "<e.g. 'auburn'>",
+  "hair_length":      "<e.g. 'long past shoulders'>",
+  "hair_style":       "<e.g. 'loose waves'>",
+  "eye_color":        "<e.g. 'hazel'>",
+  "skin_tone":        "<e.g. 'warm light'>",
+  "body_type":        "<e.g. 'athletic petite'>",
+  "age_band":         "<e.g. '20-25'>",
+  "distinguishing":   ["<short descriptor>", ...]
+}"""
+
+
+def vl_extract(image_path):
+    with open(image_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    req = urllib.request.Request(
+        OLLAMA + "/api/generate",
+        data=json.dumps({
+            "model": VL_MODEL,
+            "prompt": EXTRACT_PROMPT,
+            "images": [b64],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.0},
+        }).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        body = json.loads(r.read().decode())
+    txt = body.get("response", "{}")
+    try: return json.loads(txt)
+    except Exception: return {"_parse_fail": txt[:200]}
+
+
+# ── CLI ────────────────────────────────────────────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_get = sub.add_parser("get"); p_get.add_argument("case")
+    p_get.add_argument("--key", default=None)
+
+    p_set = sub.add_parser("set"); p_set.add_argument("case")
+    p_set.add_argument("--key", default=None)
+    p_set.add_argument("--value", default=None)
+    p_set.add_argument("--json", dest="json_patch", default=None,
+                       help="merge this JSON object into the doc")
+
+    p_ext = sub.add_parser("extract"); p_ext.add_argument("case")
+    p_ext.add_argument("--image", help="explicit ref image (default: cropped/img_0001.png)")
+
+    p_cla = sub.add_parser("clause"); p_cla.add_argument("case")
+
+    p_init = sub.add_parser("init"); p_init.add_argument("case")
+
+    args = ap.parse_args()
+    if not args.cmd: ap.print_help(); return
+
+    if args.cmd == "init":
+        p = init(args.case); print(p); return
+
+    if args.cmd == "get":
+        d = load(args.case)
+        if args.key:
+            print(json.dumps(d.get(args.key), indent=2))
+        else:
+            print(json.dumps(d, indent=2))
+        return
+
+    if args.cmd == "clause":
+        d = load(args.case)
+        print(build_clause(d))
+        return
+
+    if args.cmd == "set":
+        d = load(args.case)
+        if args.json_patch:
+            patch = json.loads(args.json_patch)
+            d.update(patch)
+        elif args.key:
+            v = args.value
+            # try to parse JSON-ish bool/int/list
+            try: v_parsed = json.loads(v)
+            except Exception: v_parsed = v
+            d[args.key] = v_parsed
+        else:
+            sys.exit("provide --key or --json")
+        d["source"] = "manual"
+        p = save(args.case, d)
+        print(f"  ✓ {p}")
+        return
+
+    if args.cmd == "extract":
+        ds = DATASETS / args.case
+        if not ds.is_dir(): sys.exit(f"no such case: {args.case}")
+        img = args.image
+        if not img:
+            cropped = sorted((ds / "cropped").glob("*.png"))
+            if not cropped:
+                raw = sorted((ds / "raw").glob("*.png")) + sorted((ds / "raw").glob("*.jpg"))
+                if not raw: sys.exit(f"no images under {ds}")
+                img = str(raw[0])
+            else:
+                img = str(cropped[0])
+        print(f"  extracting via {VL_MODEL} on {Path(img).name} ...")
+        doc = vl_extract(img)
+        if doc.get("_parse_fail"):
+            sys.exit(f"parse fail: {doc['_parse_fail']}")
+        cur = load(args.case)
+        # only fill empty fields; preserve operator-set values
+        for k, v in doc.items():
+            if k in cur and (cur.get(k) in (None, "", []) or k == "distinguishing"):
+                cur[k] = v
+        cur["source"] = "extracted"
+        cur["extracted_from"] = img
+        p = save(args.case, cur)
+        print(f"  ✓ {p}")
+        print(json.dumps(doc, indent=2))
+        return
+
+
+if __name__ == "__main__":
+    main()

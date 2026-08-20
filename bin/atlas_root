@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""
+atlas_root — ATLAS unified launch / stop / status / health script.
+
+Usage:
+  bin/atlas_root start [svc|all]     Start service(s)
+  bin/atlas_root stop  [svc|all]     Stop service(s)
+  bin/atlas_root restart [svc|all]   Restart service(s)
+  bin/atlas_root status              Show health table
+  bin/atlas_root setup               Write .env.atlas + services.json
+  bin/atlas_root logs <svc>          Tail service log
+  bin/atlas_root ps                  List ATLAS processes
+
+Services: proxy_matrix, subnet_calc, master_mind, arena, home, nixi
+"""
+from __future__ import annotations
+import os, sys, json, time, subprocess, argparse, signal, pathlib
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+STORES = os.path.join(ATLAS, "stores")
+PID_DIR = os.path.join(STORES, "run")
+LOG_DIR = os.path.join(STORES, "logs")
+
+for d in (PID_DIR, LOG_DIR):
+    os.makedirs(d, exist_ok=True)
+
+# ─── Color helpers ──────────────────────────────────────────────────────────
+R = "\033[0;31m"; G = "\033[0;32m"; Y = "\033[1;33m"; B = "\033[0;34m"; C = "\033[0;36m"; N = "\033[0m"
+def _ok(s):  print(f"{G}[OK]{N} {s}")
+def _info(s): print(f"{C}[INFO]{N} {s}")
+def _warn(s): print(f"{Y}[WARN]{N} {s}")
+def _err(s):  print(f"{R}[ERR]{N} {s}")
+
+# ─── Service registry ───────────────────────────────────────────────────────
+
+SERVICES = {
+    "proxy_matrix": {
+        "name": "Proxy Matrix",
+        "port": 7800,
+        "cmd": "python3 bin/proxy_matrix",
+        "dir": ATLAS,
+        "deps": [],
+        "type": "daemon",
+        "health_path": "/api/proxy/health",
+    },
+    "subnet_calc": {
+        "name": "Subnet Calculator",
+        "port": 7802,
+        "cmd": "python3 bin/subnet_calc",
+        "dir": ATLAS,
+        "deps": [],
+        "type": "daemon",
+        "health_path": "/api/health",
+    },
+    "master_mind": {
+        "name": "MASTERMIND Deep Scan",
+        "port": 7801,
+        "cmd": "python3 intelligence/master_mind_server.py",
+        "dir": ATLAS,
+        "deps": ["proxy_matrix"],
+        "type": "daemon",
+        "health_path": "/api/health",
+    },
+    "arena": {
+        "name": "ARENA Visualizer",
+        "port": 7804,
+        "cmd": "python3 bin/arena_server",
+        "dir": ATLAS,
+        "deps": ["proxy_matrix"],
+        "type": "daemon",
+        "health_path": "/api/arena/health",
+    },
+    "home": {
+        "name": "ATLAS Home Engine",
+        "port": 7900,
+        "cmd": "python3 server.py",
+        "dir": ATLAS,
+        "deps": ["proxy_matrix"],
+        "type": "daemon",
+        "health_path": "/api/health",
+    },
+    "gui": {
+        "name": "ATLAS GUI API",
+        "port": 7805,
+        "cmd": "python3 bin/atlas_gui start",
+        "dir": ATLAS,
+        "deps": ["home"],
+        "type": "daemon",
+        "health_path": "/health",
+    },
+    "nixi": {
+        "name": "Nixi Browser",
+        "port": 0,
+        "cmd": "npm start",
+        "dir": os.path.join(ATLAS, "ARENA", "shell"),
+        "deps": ["proxy_matrix", "master_mind", "arena", "home", "gui"],
+        "type": "browser",
+        "health_path": None,
+    },
+    "atlas_watchdog": {
+        "name": "ATLAS Watchdog",
+        "port": 0,
+        "cmd": "python3 bin/atlas_watchdog",
+        "dir": ATLAS,
+        "deps": [],
+        "type": "daemon",
+        "health_path": None,
+    },
+    "orchestrator": {
+        "name": "Orchestrator Loop",
+        "port": 0,
+        "cmd": "bin/orchestrator_loop bootstrap",
+        "dir": ATLAS,
+        "deps": ["proxy_matrix"],
+        "type": "once",
+        "health_path": None,
+    },
+}
+
+# Ordered startup groups
+START_ORDER = ["proxy_matrix", "subnet_calc", "master_mind", "arena", "home", "gui", "nixi"]
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+def _pidfile(svc: str) -> str:
+    return os.path.join(PID_DIR, f"{svc}.pid")
+
+def _logfile(svc: str) -> str:
+    return os.path.join(LOG_DIR, f"{svc}.log")
+
+def _is_running(svc: str) -> bool:
+    pf = _pidfile(svc)
+    if not os.path.isfile(pf):
+        return False
+    try:
+        pid = int(open(pf).read().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, OSError, ProcessLookupError):
+        return False
+
+def _health_check(svc: str) -> bool:
+    cfg = SERVICES.get(svc, {})
+    port = cfg.get("port", 0)
+    path = cfg.get("health_path")
+    if not port or not path:
+        return True
+    url = f"http://127.0.0.1:{port}{path}"
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def _find_electron_pids() -> list[int]:
+    """Find electron processes for Nixi browser."""
+    try:
+        out = subprocess.check_output(["pgrep", "-f", "electron.*EXPERIMENTAL_WEBBROSWSER"], text=True)
+        return [int(x) for x in out.strip().split("\n") if x.strip()]
+    except subprocess.CalledProcessError:
+        return []
+
+def _start_svc(svc: str):
+    cfg = SERVICES.get(svc)
+    if not cfg:
+        _err(f"Unknown service: {svc}")
+        return False
+
+    if _is_running(svc):
+        _warn(f"{svc} already running")
+        return True
+
+    # Start deps
+    for dep in cfg.get("deps", []):
+        if dep in SERVICES and not _is_running(dep):
+            _info(f"Starting dependency: {dep}")
+            _start_svc(dep)
+
+    _info(f"Starting {cfg['name']} ({svc}) ...")
+    cmd = cfg["cmd"]
+    dir_ = cfg["dir"]
+    logfile = _logfile(svc)
+
+    if cfg["type"] == "browser":
+        # Electron spawns children; we track via pgrep
+        env = os.environ.copy()
+        env["ATLAS_ROOT"] = ATLAS
+        with open(logfile, "a") as lf:
+            subprocess.Popen(cmd, shell=True, cwd=dir_, stdout=lf, stderr=subprocess.STDOUT, env=env)
+        time.sleep(2)
+        pids = _find_electron_pids()
+        if pids:
+            with open(_pidfile(svc), "w") as f:
+                f.write(str(pids[0]))
+        else:
+            with open(_pidfile(svc), "w") as f:
+                f.write("0")
+    elif cfg["type"] == "once":
+        env = os.environ.copy()
+        env["ATLAS_ROOT"] = ATLAS
+        with open(logfile, "a") as lf:
+            subprocess.run(cmd, shell=True, cwd=dir_, stdout=lf, stderr=subprocess.STDOUT, env=env)
+        with open(_pidfile(svc), "w") as f:
+            f.write(str(os.getpid()))
+    else:
+        env = os.environ.copy()
+        env["ATLAS_ROOT"] = ATLAS
+        with open(logfile, "a") as lf:
+            proc = subprocess.Popen(cmd, shell=True, cwd=dir_, stdout=lf, stderr=subprocess.STDOUT, env=env)
+        with open(_pidfile(svc), "w") as f:
+            f.write(str(proc.pid))
+        time.sleep(1)
+
+    if _is_running(svc):
+        _ok(f"{svc} started")
+        if cfg.get("port", 0):
+            time.sleep(1)
+            if _health_check(svc):
+                _ok(f"{svc} health check passed")
+            else:
+                _warn(f"{svc} running but health check failed (port {cfg['port']})")
+        return True
+    else:
+        _err(f"{svc} failed to start (see {logfile})")
+        return False
+
+def _stop_svc(svc: str):
+    cfg = SERVICES.get(svc)
+    if not cfg:
+        _err(f"Unknown service: {svc}")
+        return
+
+    if not _is_running(svc):
+        _info(f"{svc} not running")
+        try:
+            os.remove(_pidfile(svc))
+        except FileNotFoundError:
+            pass
+        return
+
+    pf = _pidfile(svc)
+    try:
+        pid = int(open(pf).read().strip())
+    except (ValueError, FileNotFoundError):
+        pid = 0
+
+    _info(f"Stopping {cfg['name']} ({svc}, pid {pid}) ...")
+
+    if cfg["type"] == "browser":
+        for p in _find_electron_pids():
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(1)
+        for p in _find_electron_pids():
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+    else:
+        try:
+            if pid:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(1)
+        try:
+            if pid:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    try:
+        os.remove(pf)
+    except FileNotFoundError:
+        pass
+    _ok(f"{svc} stopped")
+
+def _status_svc(svc: str):
+    cfg = SERVICES.get(svc)
+    if not cfg:
+        return
+    status = "stopped"
+    health = "n/a"
+    pid = "-"
+    if _is_running(svc):
+        status = "running"
+        try:
+            pid = open(_pidfile(svc)).read().strip()
+        except Exception:
+            pid = "?"
+        if cfg.get("port", 0):
+            health = "healthy" if _health_check(svc) else "unhealthy"
+        else:
+            health = "no-port"
+    print(f"  {svc:20s} {status:10s} {pid:8s} {health:10s} {cfg['name']}")
+
+# ─── Commands ───────────────────────────────────────────────────────────────
+
+def cmd_start(target: str):
+    _info(f"ATLAS start: {target}")
+    if target == "all":
+        for svc in START_ORDER:
+            if svc in SERVICES:
+                _start_svc(svc)
+    else:
+        if target not in SERVICES:
+            _err(f"Unknown service: {target}")
+            print(f"Known: {', '.join(SERVICES)}")
+            sys.exit(1)
+        _start_svc(target)
+
+def cmd_stop(target: str):
+    _info(f"ATLAS stop: {target}")
+    if target == "all":
+        for svc in reversed(START_ORDER):
+            if svc in SERVICES:
+                _stop_svc(svc)
+    else:
+        _stop_svc(target)
+
+def cmd_restart(target: str):
+    cmd_stop(target)
+    time.sleep(2)
+    cmd_start(target)
+
+def cmd_status():
+    print()
+    print("  ┌──────────────────────┬──────────┬────────┬──────────┬─────────────────────────────┐")
+    print("  │ Service              │ Status   │ PID    │ Health   │ Description                 │")
+    print("  ├──────────────────────┼──────────┼────────┼──────────┼─────────────────────────────┤")
+    for svc in START_ORDER:
+        if svc in SERVICES:
+            _status_svc(svc)
+    print("  └──────────────────────┴──────────┴────────┴──────────┴─────────────────────────────┘")
+    print()
+
+def cmd_setup():
+    _info("ATLAS environment setup")
+    env_path = os.path.join(ATLAS, ".env.atlas")
+    with open(env_path, "w") as f:
+        f.write("""# ATLAS Unified Environment — sourced by all services
+export ATLAS_ROOT=/data/Projects/ATLAS
+export ATLAS_HOME=http://127.0.0.1:7900
+export ATLAS_PROXY_MATRIX=http://127.0.0.1:7800
+export ATLAS_MASTER_MIND=http://127.0.0.1:7801
+export ATLAS_ARENA=http://127.0.0.1:7804
+export ATLAS_ROUTE_API=http://127.0.0.1:7100
+export ATLAS_SUBNET_CALC=http://127.0.0.1:7802
+export OLLAMA_BASE_URL=http://localhost:11434
+export PYTHONPATH="${ATLAS_ROOT}:${PYTHONPATH:-}"
+""")
+    _ok(f"Created {env_path}")
+
+    registry = {
+        "services": {
+            "proxy_matrix": {"port": 7800, "type": "infra",   "deps": []},
+            "subnet_calc":  {"port": 7802, "type": "infra",   "deps": []},
+            "master_mind":  {"port": 7801, "type": "brain",   "deps": ["proxy_matrix"]},
+            "arena":        {"port": 7804, "type": "brain",   "deps": ["proxy_matrix"]},
+            "home":         {"port": 7900, "type": "engine",  "deps": ["proxy_matrix"]},
+            "nixi":         {"port": 0,    "type": "browser", "deps": ["proxy_matrix","master_mind","arena","home"]},
+        },
+        "ports": {
+            "7800": "proxy_matrix",
+            "7801": "master_mind",
+            "7802": "subnet_calc",
+            "7804": "arena",
+            "7900": "home",
+        }
+    }
+    svc_path = os.path.join(STORES, "atlas_services.json")
+    with open(svc_path, "w") as f:
+        json.dump(registry, f, indent=2)
+    _ok(f"Created {svc_path}")
+
+def cmd_logs(target: str):
+    logfile = _logfile(target)
+    if not os.path.isfile(logfile):
+        _err(f"No log file for {target}")
+        return
+    try:
+        subprocess.run(["tail", "-f", logfile])
+    except KeyboardInterrupt:
+        pass
+
+def cmd_ps():
+    print("ATLAS processes:")
+    try:
+        out = subprocess.check_output(["ps", "aux"], text=True)
+        lines = [l for l in out.splitlines() if any(k in l for k in ("proxy_matrix", "master_mind_server", "arena_server", "server.py", "electron")) and "grep" not in l]
+        if lines:
+            for l in lines:
+                print(f"  {l}")
+        else:
+            print("  (none found)")
+    except Exception as e:
+        _err(f"ps failed: {e}")
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS Root Launcher")
+    sub = p.add_subparsers(dest="cmd")
+
+    start_p = sub.add_parser("start", help="Start service(s)")
+    start_p.add_argument("target", nargs="?", default="all", help="Service name or 'all'")
+
+    stop_p = sub.add_parser("stop", help="Stop service(s)")
+    stop_p.add_argument("target", nargs="?", default="all", help="Service name or 'all'")
+
+    restart_p = sub.add_parser("restart", help="Restart service(s)")
+    restart_p.add_argument("target", nargs="?", default="all", help="Service name or 'all'")
+
+    sub.add_parser("status", help="Show health table")
+    sub.add_parser("setup", help="Write .env.atlas + services.json")
+
+    logs_p = sub.add_parser("logs", help="Tail service log")
+    logs_p.add_argument("target", help="Service name")
+
+    sub.add_parser("ps", help="List ATLAS processes")
+
+    args = p.parse_args()
+
+    if args.cmd == "start":
+        cmd_start(args.target)
+    elif args.cmd == "stop":
+        cmd_stop(args.target)
+    elif args.cmd == "restart":
+        cmd_restart(args.target)
+    elif args.cmd == "status":
+        cmd_status()
+    elif args.cmd == "setup":
+        cmd_setup()
+    elif args.cmd == "logs":
+        cmd_logs(args.target)
+    elif args.cmd == "ps":
+        cmd_ps()
+    else:
+        p.print_help()
+
+if __name__ == "__main__":
+    main()

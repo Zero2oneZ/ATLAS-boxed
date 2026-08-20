@@ -1,0 +1,385 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_watchdog — tail session chat JSONL → atlas_log events.
+
+USAGE:
+  atlas_watchdog start --session CID [--pid-file P] [--claude-project-key K]
+                       [--claude-projects-dir D] [--reason]
+  atlas_watchdog stop  --pid-file P
+  atlas_watchdog status --pid-file P
+  atlas_watchdog _run  --session CID [--chat-jsonl PATH] [--claude-project-key K]
+                       [--claude-projects-dir D] [--reason]   # internal daemon mode
+
+Env:
+  ATLAS                 default /data/Projects/ATLAS
+  ATLAS_CHAT_JSONL      canonical chat ledger path (highest priority)
+  ATLAS_SESSION_CID      current session
+  CLAUDE_PROJECTS_DIR   fallback ~/.claude/projects
+  ATLAS_REASON_STREAM   if 1, run reason_compiler seed on reasoning blocks
+"""
+from __future__ import annotations
+import argparse, ast, datetime, json, os, pathlib, re, signal, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+DEFAULT_PID_FILE = ATLAS / "stores" / "atlas_model_watchdog.pid"
+DEFAULT_LOG = Path("/tmp/atlas_model_watchdog.log")
+CLAUDE_PROJECTS_DIR = Path(os.environ.get("CLAUDE_PROJECTS_DIR", str(Path.home() / ".claude" / "projects")))
+REASON_COMPILER = ATLAS / "bin" / "reason_compiler"
+ATLAS_LOG = ATLAS / "bin" / "atlas_log"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log(path: Path, text: str):
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"[{_iso()}] {text}\n")
+    except Exception:
+        pass
+
+
+def _is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _write_pid_file(pid: int, pid_file: Path):
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(pid), encoding="utf-8")
+
+
+def _read_pid_file(pid_file: Path) -> int | None:
+    if not pid_file.exists():
+        return None
+    try:
+        return int(pid_file.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def _canonical_chat_jsonl(session_cid: str) -> Path | None:
+    """Look up canonical chat path from events.sqlite sessions table."""
+    if not DB_PATH.exists():
+        return None
+    try:
+        c = sqlite3.connect(str(DB_PATH))
+        c.row_factory = sqlite3.Row
+        row = c.execute("SELECT chat_jsonl FROM sessions WHERE session_cid=?", (session_cid,)).fetchone()
+        c.close()
+        if row and row["chat_jsonl"]:
+            p = Path(row["chat_jsonl"])
+            return p if p.exists() else None
+    except Exception:
+        pass
+    return None
+
+
+def _claude_fallback_path(project_key: str) -> Path | None:
+    """Find newest jsonl in ~/.claude/projects/<key>/ if project key given."""
+    if not project_key:
+        return None
+    d = CLAUDE_PROJECTS_DIR / project_key
+    if not d.exists():
+        return None
+    files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[0] if files else None
+
+
+def _resolve_path(session_cid: str, env_path: str | None, project_key: str | None) -> Path | None:
+    if env_path:
+        p = Path(env_path)
+        if p.exists():
+            return p
+    p = _canonical_chat_jsonl(session_cid)
+    if p:
+        return p
+    p = _claude_fallback_path(project_key or "")
+    return p
+
+
+def _parse_message_blob(blob):
+    if isinstance(blob, dict):
+        return blob
+    if isinstance(blob, str):
+        try:
+            return ast.literal_eval(blob)
+        except Exception:
+            try:
+                return json.loads(blob)
+            except Exception:
+                return {}
+    return {}
+
+
+def _text_from_content(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        parts = []
+        for block in c:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return " ".join(p for p in parts if p)
+    return ""
+
+
+def _extract_thinking(content_blocks):
+    if isinstance(content_blocks, list):
+        for block in content_blocks:
+            if isinstance(block, dict) and block.get("type") == "thinking":
+                return block.get("thinking", "")
+    return ""
+
+
+def _extract_events(obj: dict) -> list[tuple[str, str, str, str]]:
+    """Return list of (kind, ts, uuid, text) from a chat JSONL object."""
+    out = []
+    t = obj.get("type", "")
+    ts = obj.get("timestamp") or obj.get("ts_iso") or _iso()
+    uuid = obj.get("uuid") or obj.get("promptId") or obj.get("message", {}).get("id", "")
+    msg = _parse_message_blob(obj.get("message", {}))
+
+    if t == "user" and msg.get("role") == "user":
+        text = _text_from_content(msg.get("content"))
+        if text:
+            out.append(("chat.user_prompt", ts, uuid, text))
+
+    if t == "assistant" and msg.get("role") == "assistant":
+        thinking = msg.get("thinking") or _extract_thinking(msg.get("content"))
+        if thinking:
+            out.append(("chat.reasoning", ts, uuid, thinking))
+        text = _text_from_content(msg.get("content"))
+        if text:
+            out.append(("chat.assistant_output", ts, uuid, text))
+
+    if t == "tool_result":
+        tr = _parse_message_blob(obj.get("tool_result", {}))
+        text = _text_from_content(tr.get("content"))
+        if text:
+            out.append(("chat.tool_result", ts, uuid, text))
+
+    att = obj.get("attachment", {})
+    if att.get("type") == "thinking":
+        out.append(("chat.reasoning", ts, uuid, att.get("content", "")))
+
+    return out
+
+
+def _emit_event(kind: str, ts: str, uuid: str, text: str, session_cid: str, source_path: Path):
+    truncated = text if len(text) <= 800 else text[:400] + "\n…\n" + text[-400:]
+    meta = json.dumps({"uuid": uuid, "timestamp": ts, "source_path": str(source_path),
+                       "truncated": len(text) > 800, "text": truncated})
+    try:
+        subprocess.run(
+            [str(ATLAS_LOG), "emit",
+             "--bin", "atlas_watchdog",
+             "--kind", kind,
+             "--path", str(source_path),
+             "--session", session_cid,
+             "--meta", meta],
+            capture_output=True, text=True, timeout=15
+        )
+    except Exception as e:
+        _log(DEFAULT_LOG, f"emit error: {e}")
+
+
+def _reason_seed(text: str, session_cid: str, source_path: Path):
+    """Call reason_compiler seed and emit chat.reasoning.seed event."""
+    if not REASON_COMPILER.exists():
+        return
+    try:
+        r = subprocess.run(
+            [str(REASON_COMPILER), "seed", text[:2000]],
+            capture_output=True, text=True, timeout=120
+        )
+        seed_cid = ""
+        try:
+            seed_cid = json.loads(r.stdout).get("seed_cid", "")
+        except Exception:
+            pass
+        meta = json.dumps({"seed_cid": seed_cid, "source_path": str(source_path), "reason_compiler_rc": r.returncode})
+        subprocess.run(
+            [str(ATLAS_LOG), "emit",
+             "--bin", "atlas_watchdog",
+             "--kind", "chat.reasoning.seed",
+             "--path", str(source_path),
+             "--session", session_cid,
+             "--cid", seed_cid,
+             "--meta", meta],
+            capture_output=True, timeout=15
+        )
+    except Exception as e:
+        _log(DEFAULT_LOG, f"reason seed error: {e}")
+
+
+def _tail_loop(path: Path, session_cid: str, reason: bool):
+    seen = 0
+    current = path
+    _log(DEFAULT_LOG, f"tail started: {current} session={session_cid} reason={reason}")
+    while True:
+        try:
+            if not current.exists():
+                time.sleep(0.5)
+                continue
+            try:
+                lines = current.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except Exception:
+                time.sleep(0.5)
+                continue
+            new = lines[seen:]
+            seen = len(lines)
+            for line in new:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for kind, ts, uuid, text in _extract_events(obj):
+                    _emit_event(kind, ts, uuid, text, session_cid, current)
+                    _log(DEFAULT_LOG, f"[{kind}] {uuid[:8]}: {text[:80].replace(chr(10), ' ')}")
+                    if reason and kind == "chat.reasoning" and text.strip():
+                        _reason_seed(text, session_cid, current)
+            time.sleep(0.5)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            _log(DEFAULT_LOG, f"tail error: {e}")
+            time.sleep(2)
+
+
+def cmd_start(args):
+    pid_file = Path(args.pid_file) if args.pid_file else DEFAULT_PID_FILE
+    existing = _read_pid_file(pid_file)
+    if existing and _is_alive(existing):
+        print(json.dumps({"ok": False, "error": "already_running", "pid": existing, "pid_file": str(pid_file)}))
+        return
+    if existing:
+        pid_file.unlink(missing_ok=True)
+    # spawn detached daemon
+    cmd = [
+        sys.executable, str(Path(__file__).resolve()), "_run",
+        "--session", args.session,
+        "--pid-file", str(pid_file),
+    ]
+    if args.chat_jsonl:
+        cmd += ["--chat-jsonl", args.chat_jsonl]
+    if args.claude_project_key:
+        cmd += ["--claude-project-key", args.claude_project_key]
+    if args.claude_projects_dir:
+        cmd += ["--claude-projects-dir", args.claude_projects_dir]
+    if args.reason:
+        cmd += ["--reason"]
+    env = os.environ.copy()
+    env["ATLAS_WATCHDOG_DAEMON"] = "1"
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, env=env)
+    _write_pid_file(proc.pid, pid_file)
+    print(json.dumps({"ok": True, "pid": proc.pid, "pid_file": str(pid_file), "session": args.session}))
+
+
+def cmd_stop(args):
+    pid_file = Path(args.pid_file) if args.pid_file else DEFAULT_PID_FILE
+    pid = _read_pid_file(pid_file)
+    if not pid:
+        print(json.dumps({"ok": False, "error": "no_pid_file", "pid_file": str(pid_file)}))
+        return
+    if not _is_alive(pid):
+        pid_file.unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "stopped": False, "was_dead": True, "pid": pid}))
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not _is_alive(pid):
+                break
+            time.sleep(0.1)
+        if _is_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        pid_file.unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "stopped": True, "pid": pid}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e), "pid": pid}))
+
+
+def cmd_status(args):
+    pid_file = Path(args.pid_file) if args.pid_file else DEFAULT_PID_FILE
+    pid = _read_pid_file(pid_file)
+    alive = _is_alive(pid) if pid else False
+    print(json.dumps({
+        "ok": True,
+        "pid_file": str(pid_file),
+        "pid": pid,
+        "alive": alive,
+        "session": os.environ.get("ATLAS_SESSION_CID", "unknown"),
+        "chat_jsonl": os.environ.get("ATLAS_CHAT_JSONL", ""),
+    }, indent=2))
+
+
+def cmd_run(args):
+    pid_file = Path(args.pid_file) if args.pid_file else DEFAULT_PID_FILE
+    session_cid = args.session or os.environ.get("ATLAS_SESSION_CID") or "unknown"
+    env_path = args.chat_jsonl or os.environ.get("ATLAS_CHAT_JSONL")
+    reason = args.reason or os.environ.get("ATLAS_REASON_STREAM") == "1"
+    # poll for path; canonical chat file may be created after session mint
+    path = _resolve_path(session_cid, env_path, args.claude_project_key)
+    deadline = time.time() + 30
+    while not path and time.time() < deadline:
+        time.sleep(1)
+        path = _resolve_path(session_cid, env_path, args.claude_project_key)
+    if not path:
+        _log(DEFAULT_LOG, f"no chat path for session {session_cid}")
+        print(json.dumps({"ok": False, "error": "no_chat_path", "session": session_cid}), file=sys.stderr)
+        sys.exit(1)
+    # write our own PID file when in daemon mode
+    if os.environ.get("ATLAS_WATCHDOG_DAEMON") == "1":
+        _write_pid_file(os.getpid(), pid_file)
+    _emit_event("chat.watchdog.start", _iso(), "", f"tail {path}", session_cid, path)
+    _tail_loop(path, session_cid, reason)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="atlas_watchdog — chat ledger watchdog")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", help="start background watchdog")
+    p_start.add_argument("--session", required=True)
+    p_start.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
+    p_start.add_argument("--chat-jsonl")
+    p_start.add_argument("--claude-project-key")
+    p_start.add_argument("--claude-projects-dir")
+    p_start.add_argument("--reason", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="stop background watchdog")
+    p_stop.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
+
+    p_status = sub.add_parser("status", help="show watchdog status")
+    p_status.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
+
+    p_run = sub.add_parser("_run", help=argparse.SUPPRESS)
+    p_run.add_argument("--session")
+    p_run.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
+    p_run.add_argument("--chat-jsonl")
+    p_run.add_argument("--claude-project-key")
+    p_run.add_argument("--claude-projects-dir")
+    p_run.add_argument("--reason", action="store_true")
+
+    args = parser.parse_args()
+    if args.cmd == "start":
+        cmd_start(args)
+    elif args.cmd == "stop":
+        cmd_stop(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "_run":
+        cmd_run(args)
+
+
+if __name__ == "__main__":
+    main()

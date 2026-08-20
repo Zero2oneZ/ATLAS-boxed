@@ -1,0 +1,265 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""r0 — the global master level · deterministic uniform mirror tree (analog-navigation).
+
+THE NORTHSTAR: the global tree is a UNIFORM, DETERMINISTIC reflection of local scopes.
+Every node (a chat or a project) has the IDENTICAL internal shape, so a human opening
+r0/ in a plain terminal or IDE ALWAYS finds the same layout — no matter how large or
+cross-project it grows. The filesystem is the map; the map never changes shape. That is
+"analog-navigation": learn the shape once, navigate anything.
+
+NON-DESTRUCTIVE: nodes are a mirror — symlinks + small cache files pointing at where the
+real data already lives (stores/, media_pool/, other projects). Nothing is moved.
+
+THE UNIFORM NODE (every chat AND project folder is exactly this — the invariant):
+  <node>/
+    CLAUDE.md        deterministic — what this node is + its scope
+    scope            one line: rl0 | rl1 | rlp-<nick>
+    dag/             the pin-DAGs (ChainOfThought) — dag.json (decisions + why)
+    context/         the 6-tuple context cache + the living digest
+    db/              symlinks → the databases this scope touches
+    media/           symlink → media / chat-embeddings for this scope
+    children/        symlinks → connected child projects (from part_of_idea pins)
+    actions.jsonl    the process-of-actions cache (prompt-of-action log)
+    x/               reserved: novel/edge-case edits go HERE so the core stays uniform
+
+USAGE:
+  r0 init                     build the overlay root + master CLAUDE.md + domains
+  r0 domains                  the 6 domains → where each already lives
+  r0 chat new <nickname>      materialize a chat node (uniform shape)
+  r0 project new <nickname>   materialize a project node (uniform shape)
+  r0 tree [<class>/<id>]      print the uniform tree (analog-navigation view)
+  r0 verify                   assert EVERY node has the identical shape (determinism guard)
+  r0 list
+"""
+from __future__ import annotations
+import argparse, hashlib, importlib.util, json, os, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+R0 = ATLAS / "r0"
+STORES = ATLAS / "stores"
+HOME_TRANSCRIPTS = Path.home() / ".claude" / "projects" / "-data-Projects-ATLAS"
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+DOMAINS = {
+    "chats":       [ATLAS / "chats", HOME_TRANSCRIPTS],
+    "research":    [ATLAS / "docs"],
+    "media":       [ATLAS / "media_pool"],
+    "automations": [ATLAS / "bin"],
+    "connectors":  [ATLAS / "addons", ATLAS / "rag_bridge.py", ATLAS / "gen_bridge.py"],
+    "databases":   [STORES],
+    "behavior":    [R0 / "behavior"],                     # CLAUDE.md/.md — separate discipline
+}
+# THE INVARIANT — every node has exactly these dirs + files. verify enforces it.
+NODE_DIRS = ["dag", "context", "db", "media", "children", "x"]
+NODE_FILES = ["CLAUDE.md", "scope", "actions.jsonl"]
+
+MASTER_PROMPT = """# r0 — GLOBAL MASTER · deterministic uniform mirror (do not hand-edit)
+
+r0 is the top ring. It owns the global tree — a UNIFORM reflection of local scopes.
+Every node (chat/project) has the IDENTICAL shape (see any node's CLAUDE.md). A human
+opens r0/ in a terminal/IDE and always finds: dag/ context/ db/ media/ children/ x/.
+Novel/edge-case edits go in x/ so the navigable core never changes shape.
+Nothing reaches disk except through a cold-code function. r1 (aia) works inside a node;
+r0 owns the global tree. aia directs tiny/local models to UNIFORM actions under r0 grant.
+"""
+
+NODE_CLAUDE = """# node: {nick}  ·  {cls}  ·  {cid}
+scope: {scope}
+This is a UNIFORM r0 node — same shape as every other node (analog-navigation).
+  dag/         the ChainOfThought pin-DAG for this scope
+  context/     6-tuple cache + living digest
+  db/          → the databases this scope touches
+  media/       → media / chat embeddings for this scope
+  children/    → connected child projects
+  actions.jsonl the prompt-of-action log · x/ novel edits
+"""
+
+
+def _b(*p: str) -> str:
+    return hashlib.blake2b("\x1f".join(p).encode(), digest_size=6).hexdigest()
+
+
+def _current_session():
+    env = os.environ.get("ATLAS_SESSION_CID", "").strip()
+    if env:
+        return env
+    try:
+        js = sorted(HOME_TRANSCRIPTS.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if js:
+            return js[0].stem[:16]
+    except OSError:
+        pass
+    return None
+
+
+def _symlink(target: Path, link: Path):
+    """Idempotent absolute symlink (the 'reflection' — real data stays put)."""
+    try:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    except OSError:
+        pass
+
+
+def _materialize_node(cls: str, nick: str, scope: str, session: str | None) -> Path:
+    """Build the UNIFORM node — same shape for chats and projects."""
+    cid = _b(cls, nick)
+    node = R0 / cls / cid
+    for d in NODE_DIRS:
+        (node / d).mkdir(parents=True, exist_ok=True)
+    (node / "CLAUDE.md").write_text(NODE_CLAUDE.format(nick=nick, cls=cls, cid=cid, scope=scope))
+    (node / "scope").write_text(scope + "\n")
+
+    # dag/ — the ChainOfThought pin-DAG (reflection of CCU decisions for this session)
+    c = ccu.db()
+    rows = c.execute("""SELECT decision_cid,ts_iso,decision,reason,file FROM decisions
+                        WHERE session_cid=? ORDER BY ts_iso LIMIT 1000""", (session or "",)).fetchall()
+    dag = [{"decision_cid": r["decision_cid"], "ts": r["ts_iso"], "action": r["decision"],
+            "why": (r["reason"] or "")[:200], "file": r["file"]} for r in rows]
+    (node / "dag" / "dag.json").write_text(json.dumps(dag, indent=2))
+
+    # context/ — living digest (cache; the two-speed CliffsNotes)
+    try:
+        dg = subprocess.run([str(ATLAS / "bin" / "ccu"), "digest", "--scope", scope],
+                            capture_output=True, text=True, timeout=15).stdout
+        (node / "context" / "digest.md").write_text(dg or "")
+    except Exception:
+        (node / "context" / "digest.md").write_text("")
+
+    # db/ media/ — reflections (symlinks, non-destructive)
+    for db in ("ccu.sqlite", "events.sqlite", "wordgraph.sqlite"):
+        if (STORES / db).exists():
+            _symlink(STORES / db, node / "db" / db)
+    if (ATLAS / "media_pool").exists():
+        _symlink(ATLAS / "media_pool", node / "media" / "media_pool")
+
+    # children/ — connected projects (from part_of_idea pins), non-destructive symlinks
+    kids = c.execute("""SELECT DISTINCT json_extract(dims_json,'$.application') pair FROM pins
+                        WHERE rel_kind='part_of_idea' AND dims_json IS NOT NULL LIMIT 12""").fetchall()
+    (node / "children" / "INDEX.json").write_text(
+        json.dumps([r["pair"] for r in kids if r["pair"]], indent=2))
+
+    # actions.jsonl — the process-of-actions (prompt-of-action log)
+    with (node / "actions.jsonl").open("w") as f:
+        for r in rows:
+            f.write(json.dumps({"ts": r["ts_iso"], "action": r["decision"], "file": r["file"]}) + "\n")
+
+    # link node → global higher-order memory (pin, scope rl0)
+    ccu.note(c, f"r0:{cls}:{cid}", cls, f"{cls} {nick}", scope=scope, label=f"{cls}:{nick}")
+    ccu.pin(c, f"r0:{cls}:{cid}", "r0:global", "part_of_idea", from_kind=cls, to_kind="r0_root",
+            scope="rl0", session=session)
+    c.commit()
+    return node
+
+
+def cmd_init(a):
+    R0.mkdir(exist_ok=True)
+    (R0 / "chats").mkdir(exist_ok=True); (R0 / "projects").mkdir(exist_ok=True)
+    manifest = {"built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "scope": "rl0",
+                "overlay": True, "node_dirs": NODE_DIRS, "node_files": NODE_FILES,
+                "domains": {d: [{"path": str(p), "exists": p.exists()} for p in ps]
+                            for d, ps in DOMAINS.items()}}
+    (R0 / "MANIFEST.json").write_text(json.dumps(manifest, indent=2))
+    (R0 / "CLAUDE.md").write_text(MASTER_PROMPT)
+    c = ccu.db(); ccu.note(c, "r0:global", "r0_root", "r0 global master · " + " ".join(DOMAINS),
+                           scope="rl0", label="r0 global master"); c.commit()
+    print(json.dumps({"r0": str(R0), "uniform_node": NODE_DIRS + NODE_FILES,
+                      "domains": list(DOMAINS), "note": "overlay — no data moved"}, indent=2))
+
+
+def cmd_domains(a):
+    for dom, paths in DOMAINS.items():
+        print(f"{dom}:")
+        for p in paths:
+            print(f"    {'✓' if p.exists() else '✗ missing'}  {p}")
+
+
+def cmd_chat_new(a):
+    n = _materialize_node("chats", a.nickname, f"rlp-{a.nickname}", _current_session())
+    print(json.dumps({"chat": a.nickname, "node": str(n), "shape": NODE_DIRS + NODE_FILES}))
+
+
+def cmd_project_new(a):
+    n = _materialize_node("projects", a.nickname, f"rlp-{a.nickname}", _current_session())
+    print(json.dumps({"project": a.nickname, "node": str(n), "shape": NODE_DIRS + NODE_FILES}))
+
+
+def _print_tree(node: Path, prefix=""):
+    items = sorted(node.iterdir(), key=lambda p: (p.is_file(), p.name))
+    for i, p in enumerate(items):
+        last = i == len(items) - 1
+        arrow = " → " + os.readlink(p) if p.is_symlink() else ("/" if p.is_dir() else "")
+        print(f"{prefix}{'└── ' if last else '├── '}{p.name}{arrow if not p.is_dir() else '/'}")
+        if p.is_dir() and not p.is_symlink():
+            _print_tree(p, prefix + ("    " if last else "│   "))
+
+
+def cmd_tree(a):
+    if a.path:
+        node = R0 / a.path
+        if not node.exists():
+            print(f"no node {a.path}"); return
+        print(f"{a.path}/"); _print_tree(node)
+    else:
+        for cls in ("chats", "projects"):
+            base = R0 / cls
+            if base.exists():
+                for d in sorted(base.iterdir()):
+                    if d.is_dir():
+                        nick = (d / "CLAUDE.md").read_text().splitlines()[0].split("·")[0].replace("# node:", "").strip()
+                        dag = d / "dag" / "dag.json"
+                        nn = len(json.loads(dag.read_text())) if dag.exists() else 0
+                        print(f"  {cls}/{d.name}  ·  {nick}  ·  {nn} CoT")
+
+
+def cmd_verify(a):
+    """The determinism guard: EVERY node must have the identical shape."""
+    drift, ok = [], 0
+    for cls in ("chats", "projects"):
+        base = R0 / cls
+        if not base.exists():
+            continue
+        for node in base.iterdir():
+            if not node.is_dir():
+                continue
+            missing = [d for d in NODE_DIRS if not (node / d).is_dir()] + \
+                      [f for f in NODE_FILES if not (node / f).exists()]
+            if missing:
+                drift.append({"node": f"{cls}/{node.name}", "missing": missing})
+            else:
+                ok += 1
+    print(json.dumps({"uniform_nodes": ok, "drift": drift,
+                      "invariant": NODE_DIRS + NODE_FILES,
+                      "verdict": "UNIFORM ✓" if not drift else "DRIFT ✗"}, indent=2))
+
+
+def cmd_list(a):
+    cmd_tree(argparse.Namespace(path=None))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="r0")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init"); sub.add_parser("domains"); sub.add_parser("verify"); sub.add_parser("list")
+    ch = sub.add_parser("chat"); chs = ch.add_subparsers(dest="sub", required=True)
+    chs.add_parser("new").add_argument("nickname")
+    pr = sub.add_parser("project"); prs = pr.add_subparsers(dest="sub", required=True)
+    prs.add_parser("new").add_argument("nickname")
+    tr = sub.add_parser("tree"); tr.add_argument("path", nargs="?")
+    a = ap.parse_args()
+    if a.cmd == "init": cmd_init(a)
+    elif a.cmd == "domains": cmd_domains(a)
+    elif a.cmd == "verify": cmd_verify(a)
+    elif a.cmd == "list": cmd_list(a)
+    elif a.cmd == "tree": cmd_tree(a)
+    elif a.cmd == "chat": cmd_chat_new(a)
+    elif a.cmd == "project": cmd_project_new(a)
+
+
+if __name__ == "__main__":
+    main()

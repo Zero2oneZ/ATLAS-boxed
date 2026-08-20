@@ -1,0 +1,277 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""runtime — the ACTION-PASS reasoning engine · the r1 build-loop sandbox.
+
+An action pass launches this runtime for one plan node. It orchestrates prompt I/O: a bounded,
+FRACTAL / RECURSIVE loop of tiny FREE-LOCAL passes (qwen2.5:3b, $0). Each pass produces an
+intermediate ARTIFACT (gathered context · analysis · a sub-finding) that ACCUMULATES into
+scope-localized memory, so later passes — and future runs — read it as history + deeper analysis
+on scope. This is how tiny models get reliable: each pass is small, scoped, and builds on priors.
+
+SANDBOX = r1 (one rlp-<project> scope): every read (ctx, prior artifacts) and write (CCU pins,
+r0/runtime/<scope>/) is scope-localized; it never reaches r0/global. Set API = this CLI +
+home /api/runtime/run. Graphical connection = artifacts are CCU nodes → history feed / dock cards.
+Fractal: a pass may recurse into a sub-runtime for a sub-question (bounded depth = deterministic exit).
+
+  runtime run <scope> <node_id> [--depth 1] [--json]
+  runtime artifacts <scope> [--node N] [--limit 20]     # the accumulated scoped reasoning (history)
+"""
+from __future__ import annotations
+import argparse, json, os, re, subprocess, sys, datetime
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+PRE = ATLAS / "r0" / "preplan"
+RT = ATLAS / "r0" / "runtime"
+sys.path.insert(0, str(BIN))
+try:
+    import atlaslib
+except Exception:
+    atlaslib = None
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _cid(*parts):
+    import hashlib
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()[:12]
+
+
+def _sh(args, timeout=40, env=None):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    try:
+        return subprocess.run([str(a) for a in args], capture_output=True, text=True,
+                              timeout=timeout, env=e).stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _local(prompt, timeout=90):
+    out = _sh([BIN / "route_api", "once", json.dumps({"text": prompt, "task_kind": "CHAT"})],
+              timeout=timeout, env={"ROUTE_LOCAL_ONLY": "1"})
+    try:
+        d = json.loads(out)
+        return (d.get("answer") or "").strip(), float(d.get("est_cost_usd") or 0.0)
+    except Exception:
+        return "", 0.0
+
+
+def _pin(key, kind, text, scope, dims):
+    if not atlaslib:
+        return
+    try:
+        atlaslib.register_root(key, kind, text, dims=dims, scope=scope, label=(text or "")[:40])
+    except Exception:
+        pass
+
+
+def _subquestions(text):
+    out = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        m = re.match(r"^(?:\d+[.)]\s*|[-*•]\s*)(.+)$", s)
+        cand = m.group(1).strip() if m else (s if s.endswith("?") else "")
+        if cand and len(cand) > 8:
+            out.append(cand[:160])
+    return out
+
+
+# ── the accumulating scoped memory (history the AIA reuses in future steps) ──────────────────────
+def _artifacts(scope, node=None, limit=40):
+    f = RT / scope / "artifacts.jsonl"
+    out = []
+    if f.exists():
+        try:
+            for ln in f.read_text().splitlines():
+                r = json.loads(ln)
+                if node and r.get("node") != node:
+                    continue
+                out.append(r)
+        except Exception:
+            pass
+    return out[-limit:]
+
+
+def _record(scope, rec):
+    d = RT / scope
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "artifacts.jsonl").open("a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def _gather(scope, task, node):
+    """History + deeper analysis on scope: prior artifacts (this node first) + ctx build handles."""
+    prior = _artifacts(scope, node=node, limit=6) or _artifacts(scope, limit=4)
+    hist = "\n".join(f"  · [{p.get('pass')}] {(p.get('text') or '')[:120]}" for p in prior)
+    ctx = _sh([BIN / "ctx", "build", task[:80], "--current-scope", scope, "--json"], timeout=40)
+    handles = ""
+    try:
+        h = json.loads(ctx).get("handles", [])
+        handles = "\n".join("  · " + str(x.get("cid")) for x in h[:4])
+    except Exception:
+        pass
+    parts = []
+    if hist:
+        parts.append("PRIOR REASONING (scope memory):\n" + hist)
+    if handles:
+        parts.append("RELATED CHAINS:\n" + handles)
+    return "\n\n".join(parts)[:2200]
+
+
+# ── the deterministic context harness · reason → ARRAY → cold execute → shards ────────────────────
+COLD_WHITELIST = {"unode", "ctx", "asset", "plan", "tool_rag"}   # readonly cold bins the array may run
+VOCAB = ('read(source: nodes|history|artifacts|context) · run(bin,argv) [bin in unode,ctx,asset,plan,tool_rag] · '
+         'select(from,key) · reason(task) · note(text)')
+
+
+def _parse_array(text):
+    """The reasoning output IS a JSON array of ops. Extract it deterministically; graceful fallback."""
+    m = re.search(r"\[.*\]", text or "", re.S)
+    if m:
+        try:
+            a = json.loads(m.group(0))
+            if isinstance(a, list):
+                return [x for x in a if isinstance(x, dict) and x.get("op")][:6]
+        except Exception:
+            pass
+    return [{"op": "note", "args": {"text": (text or "")[:160]}}]
+
+
+def _rcid(scope, task):
+    return _cid(scope, task)   # recipe_cid — transposition key: identical scope+task → cached array
+
+
+def _emit_array(scope, task, ctx):
+    """REASONING stage → a JSON array of ops. recipe_cid-CACHED: an identical scope+task never re-reasons
+    (max I/O save). Returns (array, cost, cached)."""
+    rcid = _rcid(scope, task)
+    cf = RT / scope / "arrays" / f"{rcid}.json"            # per-recipe file → NO read-modify-write race under async swarm
+    if cf.exists():
+        try:
+            return json.loads(cf.read_text()), 0.0, True   # HIT → $0, zero inference, zero prompt I/O
+        except Exception:
+            pass
+    p = (f"You are the reasoning stage of a DETERMINISTIC context harness · scope {scope}.\n"
+         f"TASK: {task}\n" + (ctx + "\n" if ctx else "")
+         + f"Decide WHAT is important in scope. Output ONLY a JSON ARRAY of 2-5 ops from this vocabulary "
+           f"(no prose, no explanation):\n{VOCAB}\n"
+           'Each op = {"op":"...","args":{...}}. Example: '
+           '[{"op":"read","args":{"source":"nodes"}},{"op":"run","args":{"bin":"unode","argv":["kinds"]}},'
+           '{"op":"note","args":{"text":"..."}}]\nThe JSON array only.')
+    ans, cost = _local(p)
+    array = _parse_array(ans)
+    cf.parent.mkdir(parents=True, exist_ok=True)
+    cf.write_text(json.dumps(array))                        # atomic per-recipe write
+    return array, cost, False
+
+
+def _cold_read(scope, src):
+    # cold code NORMALIZES sloppy model args → the tiny model's imperfect array still executes
+    s = (src or "").lower()
+    src = next((k for k in ("nodes", "artifacts", "history", "context") if k in s), "nodes")
+    if src == "nodes":
+        return _sh([BIN / "unode", "list", "--scope", scope, "--json"], timeout=25)[:700]
+    if src in ("artifacts", "history"):
+        return json.dumps(_artifacts(scope, limit=6))[:700]
+    if src == "context":
+        return _sh([BIN / "ctx", "build", scope, "--current-scope", scope, "--json"], timeout=30)[:700]
+    return "__NOSRC__"
+
+
+def cold_run(scope, array, depth):
+    """COLD deterministic executor over the op array → shards. No inference except the recurse op."""
+    shards, cost = [], 0.0
+    for it in array[:6]:
+        op = it.get("op"); a = it.get("args") or {}
+        try:
+            if op == "read":
+                sh = _cold_read(scope, a.get("source", "nodes"))
+            elif op == "run":
+                b = a.get("bin"); argv = a.get("argv") or []
+                if isinstance(argv, str):
+                    argv = [argv]
+                if b in COLD_WHITELIST:
+                    sh = _sh([BIN / b] + [str(x) for x in argv], timeout=30)[:700]
+                else:
+                    sh = f"__DENIED__ {b} not in cold whitelist"
+            elif op == "select":
+                sh = f"select(from={a.get('from')},key={a.get('key')})"
+            elif op == "reason" and depth > 0:
+                sub = run(scope, None, depth - 1, task=(a.get("task") or "")[:200])   # lego recursion (sandboxed sub-runtime)
+                cost += sub.get("cost_usd", 0.0)
+                sh = {"sub_array": sub.get("array"), "sub_shards_n": len(sub.get("shards", []))}
+            elif op == "note":
+                _pin(f"coldnote:{scope}:{_cid(a.get('text', ''))}", "cold_note", a.get("text", ""), scope, {"case_use": "cold"})
+                sh = "noted"
+            else:
+                sh = f"__SKIP__ {op}"
+        except Exception as e:
+            sh = f"__ERR__ {e}"
+        shards.append({"op": op, "shard": sh})
+    return shards, cost
+
+
+def run(scope, node_id, depth=1, task=None):
+    node = None
+    if node_id:
+        f = PRE / f"{scope}.json"
+        if f.exists():
+            try:
+                node = next((n for n in json.loads(f.read_text()).get("graph", {}).get("nodes", [])
+                             if n["id"] == node_id), None)
+            except Exception:
+                pass
+    if task is None:
+        node = node or {"id": node_id, "title": node_id or "", "reason": ""}
+        task = node.get("subagent_prompt") or (node.get("title", "") + " — " + node.get("reason", "")).strip(" —")
+        task = task[:400]
+    sid = "rt:" + _cid(scope, node_id or task, _now())
+    # recipe_cid peek — a HIT skips BOTH context-gather and inference (max I/O save)
+    rcid = _rcid(scope, task)
+    cf = RT / scope / "arrays" / f"{rcid}.json"
+    hit = None
+    if cf.exists():
+        try:
+            hit = json.loads(cf.read_text())
+        except Exception:
+            pass
+    if hit is not None:
+        array, c1, cached = hit, 0.0, True
+    else:
+        ctx = _gather(scope, task, node_id)
+        array, c1, cached = _emit_array(scope, task, ctx)   # REASON → deterministic ARRAY, then cache
+    # COLD code executes the array → shards
+    shards, c2 = cold_run(scope, array, depth)
+    cost = round(c1 + c2, 6)
+    _record(scope, {"pass": "array", "node": node_id, "text": json.dumps(array)[:500], "ts": _now()})
+    for s in shards:
+        _record(scope, {"pass": "shard", "node": node_id, "text": json.dumps(s)[:300], "ts": _now()})
+    _record(scope, {"pass": "result", "node": node_id, "session": sid, "ops": len(array),
+                    "shards": len(shards), "cost_usd": cost, "ts": _now()})
+    _pin(f"runtime:{scope}:{sid}", "runtime_result", json.dumps(array)[:110], scope,
+         {"case_use": "action_pass", "node": node_id, "ops": len(array), "shards": len(shards)})
+    return {"scope": scope, "node": node_id, "session": sid, "sandbox": "r1", "cached": cached,
+            "array": array, "shards": shards, "cost_usd": cost}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="runtime")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run"); r.add_argument("scope"); r.add_argument("node")
+    r.add_argument("--depth", type=int, default=1); r.add_argument("--json", action="store_true")
+    r.add_argument("--task")   # free-form command (a cell carries this instead of a plan node)
+    ar = sub.add_parser("artifacts"); ar.add_argument("scope"); ar.add_argument("--node")
+    ar.add_argument("--limit", type=int, default=20)
+    a = ap.parse_args()
+    if a.cmd == "run":
+        print(json.dumps(run(a.scope, a.node, a.depth, task=a.task), indent=1))
+    else:
+        print(json.dumps({"scope": a.scope, "artifacts": _artifacts(a.scope, a.node, a.limit)}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

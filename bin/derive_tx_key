@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# bin/derive_tx_key · BIP32 child key derivation · the per-address transaction-signing key
+#
+# Takes a BIP39 12-word phrase (from bin/mine_recovery_words or any source),
+# derives the BIP32 master, then walks the standard derivation path to
+# emit one or more child keys, each with:
+#   · derivation path     (e.g. m/84'/0'/0'/0/0)
+#   · private key hex     (32 bytes · what signs transactions)
+#   · public key hex      (33 bytes compressed · or 65 uncompressed)
+#   · WIF                 (wallet-import format · base58check)
+#   · address             (bech32 bc1... for BIP84 · 1... for BIP44 · 3... for BIP49)
+#
+# Uses bip_utils 2.12.1 (already in venv).
+#
+# Usage:
+#   bin/derive_tx_key -p "<12 words>"                       # BIP84 m/84'/0'/0'/0/0 default
+#   bin/derive_tx_key -p "..." --bip44                       # legacy 1xxx
+#   bin/derive_tx_key -p "..." --bip49                       # wrapped segwit 3xxx
+#   bin/derive_tx_key -p "..." --index 5                     # the 5th receive address
+#   bin/derive_tx_key -p "..." --count 3                     # first three addresses
+#   bin/derive_tx_key -p "..." --change                       # change addresses (m/.../1/N)
+#   bin/derive_tx_key -p "..." --path "m/0'/0/0"             # custom derivation path
+#   bin/derive_tx_key -p "..." --passphrase "extra"          # BIP39 25th word
+#   PHRASE="..." bin/derive_tx_key                            # phrase from env
+
+set -euo pipefail
+
+ATLAS=/data/Projects/ATLAS
+PY=$ATLAS/.venv/bin/python3
+NIX_GCC=/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib
+export LD_LIBRARY_PATH="$NIX_GCC:${LD_LIBRARY_PATH:-}"
+
+PHRASE_IN=""
+PASSPHRASE=""
+PURPOSE="84"      # BIP84 native segwit by default
+COIN="0"          # Bitcoin mainnet
+ACCOUNT="0"
+CHANGE="0"        # 0 = receive · 1 = change
+INDEX="0"
+COUNT="1"
+CUSTOM_PATH=""
+STDIN=0
+QUIET=0
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") -p "<12 words>" [options]
+
+Derive transaction-signing private key(s) from a BIP39 phrase.
+
+Phrase source:
+  -p, --phrase "..."   quoted phrase (12 words)
+  --stdin              read from stdin
+  \$PHRASE env var      fallback if -p / --stdin not given
+
+Derivation:
+  --bip84              m/84'/0'/0'/0/N  · native segwit bc1q... (DEFAULT)
+  --bip44              m/44'/0'/0'/0/N  · legacy P2PKH 1xxx
+  --bip49              m/49'/0'/0'/0/N  · wrapped segwit 3xxx
+  --bip86              m/86'/0'/0'/0/N  · taproot bc1p...
+  --change             use change chain (...'/1/N) instead of receive (...'/0/N)
+  --account N          account index (default 0)
+  --index N            address index (default 0)
+  --count N            derive N consecutive addresses starting at index
+  --path "m/..."       custom derivation path (overrides --bip* / --account / --index)
+
+Optional:
+      --passphrase X   BIP39 25th-word passphrase (default empty)
+      --quiet          emit only "<path>\\t<privkey_wif>\\t<address>" per line
+  -h, --help
+
+Examples:
+  $(basename "$0") -p "height whip monster cash fun latin when behave mask spice attract ship"
+  $(basename "$0") -p "..." --count 5                # 5 BIP84 receive addresses
+  $(basename "$0") -p "..." --bip44 --index 2        # 3rd legacy address
+  $(basename "$0") -p "..." --change --count 3       # 3 change addresses
+  PHRASE=\$(bin/mine_recovery_words -k "my project")
+  $(basename "$0") -p "\$PHRASE" --count 3
+EOF
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -p|--phrase)        PHRASE_IN="$2"; shift 2 ;;
+        --stdin)            STDIN=1; shift ;;
+        --passphrase)       PASSPHRASE="$2"; shift 2 ;;
+        --bip44)            PURPOSE="44"; shift ;;
+        --bip49)            PURPOSE="49"; shift ;;
+        --bip84)            PURPOSE="84"; shift ;;
+        --bip86)            PURPOSE="86"; shift ;;
+        --change)           CHANGE="1"; shift ;;
+        --account)          ACCOUNT="$2"; shift 2 ;;
+        --index)            INDEX="$2"; shift 2 ;;
+        --count)            COUNT="$2"; shift 2 ;;
+        --path)             CUSTOM_PATH="$2"; shift 2 ;;
+        --quiet)            QUIET=1; shift ;;
+        -h|--help)          usage ;;
+        *)                  echo "✗ unknown arg: $1" >&2; usage ;;
+    esac
+done
+
+# Resolve phrase
+if [[ -z "$PHRASE_IN" ]]; then
+    if [[ $STDIN -eq 1 ]]; then
+        PHRASE_IN="$(cat)"
+    elif [[ -n "${PHRASE:-}" ]]; then
+        PHRASE_IN="$PHRASE"
+    else
+        echo "✗ no phrase provided · use -p / --stdin / \$PHRASE env" >&2
+        usage
+    fi
+fi
+PHRASE_IN=$(echo "$PHRASE_IN" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+
+# Hand off to Python
+export _PHRASE="$PHRASE_IN"
+export _PASSPHRASE="$PASSPHRASE"
+export _PURPOSE="$PURPOSE"
+export _COIN="$COIN"
+export _ACCOUNT="$ACCOUNT"
+export _CHANGE="$CHANGE"
+export _INDEX="$INDEX"
+export _COUNT="$COUNT"
+export _CUSTOM_PATH="$CUSTOM_PATH"
+export _QUIET="$QUIET"
+
+"$PY" <<'PY_EOF'
+import os, sys
+from mnemonic import Mnemonic
+from bip_utils import (
+    Bip39SeedGenerator, Bip44, Bip49, Bip84, Bip86,
+    Bip44Coins, Bip49Coins, Bip84Coins, Bip86Coins,
+    Bip44Changes,
+)
+
+phrase    = os.environ["_PHRASE"]
+passphrase= os.environ["_PASSPHRASE"]
+purpose   = os.environ["_PURPOSE"]
+account   = int(os.environ["_ACCOUNT"])
+change    = int(os.environ["_CHANGE"])
+index     = int(os.environ["_INDEX"])
+count     = int(os.environ["_COUNT"])
+custom    = os.environ["_CUSTOM_PATH"]
+quiet     = os.environ["_QUIET"] == "1"
+
+# Validate phrase
+m = Mnemonic("english")
+if not m.check(phrase):
+    print("  ✗ BIP39 checksum FAILED", file=sys.stderr); sys.exit(1)
+
+seed_bytes = Bip39SeedGenerator(phrase).Generate(passphrase)
+
+if purpose == "44":
+    bip = Bip44.FromSeed(seed_bytes, Bip44Coins.BITCOIN); spec = "BIP44 (legacy P2PKH 1xxx)"
+elif purpose == "49":
+    bip = Bip49.FromSeed(seed_bytes, Bip49Coins.BITCOIN); spec = "BIP49 (wrapped segwit 3xxx)"
+elif purpose == "84":
+    bip = Bip84.FromSeed(seed_bytes, Bip84Coins.BITCOIN); spec = "BIP84 (native segwit bc1q...)"
+elif purpose == "86":
+    bip = Bip86.FromSeed(seed_bytes, Bip86Coins.BITCOIN); spec = "BIP86 (taproot bc1p...)"
+else:
+    print(f"  ✗ unknown purpose {purpose}", file=sys.stderr); sys.exit(1)
+
+ch = Bip44Changes.CHAIN_EXT if change == 0 else Bip44Changes.CHAIN_INT
+account_ctx = bip.Purpose().Coin().Account(account).Change(ch)
+
+if not quiet:
+    print(f"  ═══ DERIVE TRANSACTION KEYS ═══")
+    print()
+    print(f"  scheme        : {spec}")
+    print(f"  account       : {account}  · chain={'change' if change else 'receive'}  · start_index={index} · count={count}")
+    print(f"  passphrase    : {'(empty)' if not passphrase else f'(set · {len(passphrase)} chars)'}")
+    print()
+
+for i in range(index, index + count):
+    if custom:
+        # Custom path · use FromSeed direct CKD via the Bip... default keychain
+        # (bip_utils doesn't support arbitrary paths without a coin context easily, so
+        #  for custom we fall through to BIP84 + treat the path as already-anchored from m/)
+        addr_ctx = bip
+        for token in custom.replace("m/","").split("/"):
+            if not token: continue
+            hard = token.endswith("'")
+            n = int(token.rstrip("'"))
+            if hard: addr_ctx = addr_ctx.ChildKey(n | 0x80000000)
+            else:    addr_ctx = addr_ctx.ChildKey(n)
+        path_str = custom
+    else:
+        addr_ctx = account_ctx.AddressIndex(i)
+        path_str = f"m/{purpose}'/0'/{account}'/{change}/{i}"
+
+    privkey = addr_ctx.PrivateKey().Raw().ToHex()
+    pubkey  = addr_ctx.PublicKey().RawCompressed().ToHex()
+    wif     = addr_ctx.PrivateKey().ToWif()
+    addr    = addr_ctx.PublicKey().ToAddress()
+
+    if quiet:
+        print(f"{path_str}\t{wif}\t{addr}")
+    else:
+        print(f"  ─── index {i} · path {path_str} ───")
+        print(f"    privkey (hex)    : {privkey}")
+        print(f"    pubkey  (33-byte): {pubkey}")
+        print(f"    WIF              : {wif}")
+        print(f"    address          : {addr}")
+        print()
+PY_EOF

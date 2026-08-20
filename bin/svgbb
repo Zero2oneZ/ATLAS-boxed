@@ -1,0 +1,478 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""svgbb — the typed-layer SVG·.bb engine (the substrate we prompt+build apps into).
+
+An SVG·.bb document is ONE SVG whose children are TYPED LAYERS in an <atlas:program>.
+A layer's z-order IS its op-order (the cascade walks the stack top→bottom, one pass at a time):
+
+  <svg xmlns xmlns:atlas="https://nixstring/atlas" viewBox="0 0 W H">
+    <atlas:program version="1">
+      <atlas:layer type="op"     id="compute" z="0"><atlas:bb>let o 70 emit o</atlas:bb></atlas:layer>
+      <atlas:layer type="style"  id="theme"   z="1"><![CDATA[ .dot{fill:#7c5cff} ]]></atlas:layer>
+      <atlas:layer type="render" id="scene"   z="2"><circle class="dot" cx=200 cy=200 r=80
+                                                             opacity="{op.o/100}"/></atlas:layer>
+      <atlas:layer type="state"  id="after"   z="3">...over/after HTML, own-telemetry canaries...</atlas:layer>
+    </atlas:program>
+  </svg>
+
+Layer types:  op = a .bb (pbb) program → named numeric store   ·   style = CSS   ·
+              render = SVG shapes (may bind {op.NAME} / {op.NAME/DIV})   ·   state = after-state markup.
+
+The ENGINE (this bin, server-side, the cold core) runs the op layers via bench/pbb + bench/bb_exec
+and returns the merged store. BINDINGS are resolved by the client runtime (web/svgbb_runtime.js) so
+render stays where the browser-VM is. Encryption/hashlock/handshake layers (spec §3/§5) ride on the
+SAME typed-layer shape — an encrypted layer is just a layer whose body is ciphertext + wrapped-keys.
+
+  svgbb run <svg|->            run every op layer → JSON {ok, store, layers, errors}
+  svgbb compose <spec.json|->  build a typed-layer SVG from a JSON layer spec
+  svgbb demo                   emit the MVP demo SVG (2 render + 1 op layer)
+  svgbb validate <svg|->       structural check → JSON {ok, layers, problems}
+
+Doctrine: docs/SVG_BB_CAPABILITY_PROTOCOL_2026-07-22.md
+"""
+from __future__ import annotations
+import argparse, json, re, sys
+import xml.etree.ElementTree as ET
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+NS = "https://nixstring/atlas"
+SVGNS = "http://www.w3.org/2000/svg"
+ET.register_namespace("", SVGNS)
+ET.register_namespace("atlas", NS)
+
+_pbb = None
+_bb = None
+def _engine():
+    """Lazy-load the .bb toolchain (compile + execute) — the cold deterministic core."""
+    global _pbb, _bb
+    if _pbb is None:
+        _pbb = SourceFileLoader("pbb", str(ATLAS / "bench" / "pbb.py")).load_module()
+        _bb = SourceFileLoader("bb_exec", str(ATLAS / "bench" / "bb_exec.py")).load_module()
+    return _pbb, _bb
+
+
+def _read(src: str) -> str:
+    if src is None or src == "-":
+        return sys.stdin.read()
+    if src.lstrip()[:1] == "<":          # literal XML content (not a path) — used internally + by callers
+        return src
+    return Path(src).read_text()
+
+
+def _layers(root: ET.Element):
+    """Yield (elem, type, id, z) for every atlas:layer, sorted by z (the op/paint order)."""
+    out = []
+    for el in root.iter(f"{{{NS}}}layer"):
+        out.append((el, el.get("type", "render"), el.get("id", ""),
+                    int(el.get("z", "0") or 0)))
+    return sorted(out, key=lambda t: t[3])
+
+
+def run(src: str) -> dict:
+    """Execute every op layer via pbb→bb_exec; merge into one flat `op.*` store."""
+    pbb, bb = _engine()
+    try:
+        root = ET.fromstring(_read(src))
+    except ET.ParseError as e:
+        return {"ok": False, "error": f"XML parse: {e}"}
+    store, layers, errors = {}, [], []
+    for el, typ, lid, z in _layers(root):
+        rec = {"id": lid, "type": typ, "z": z}
+        if typ == "op":
+            bbtext = "".join(el.itertext()).strip()
+            rec["bb"] = bbtext
+            try:
+                out = bb.execute(pbb.compile(bbtext))
+                named = {k: (round(v, 6) if isinstance(v, float) else v)
+                         for k, v in out.items() if not k.startswith("_t")}
+                for k, v in named.items():
+                    store[k] = v            # flat op.* namespace; last op wins on a name clash
+                rec["emit"] = named
+            except Exception as e:
+                rec["error"] = str(e); errors.append({"layer": lid, "error": str(e)})
+        layers.append(rec)
+    return {"ok": not errors, "store": store, "layers": layers, "errors": errors}
+
+
+def compose(src: str) -> str:
+    """Build a typed-layer SVG from a JSON spec:
+       {viewBox, width, height, layers:[{type,id,z, bb?|css?|svg?|html?}]}"""
+    spec = json.loads(_read(src))
+    vb = spec.get("viewBox", f"0 0 {spec.get('width',400)} {spec.get('height',400)}")
+    vbp = vb.split()
+    w = spec.get("width") or (vbp[2] if len(vbp) == 4 else 400)
+    h = spec.get("height") or (vbp[3] if len(vbp) == 4 else 400)
+    svg = ET.Element(f"{{{SVGNS}}}svg", {"viewBox": vb, "width": str(w), "height": str(h)})
+    prog = ET.SubElement(svg, f"{{{NS}}}program", {"version": "1"})
+    for i, L in enumerate(spec.get("layers", [])):
+        typ = L.get("type", "render")
+        lay = ET.SubElement(prog, f"{{{NS}}}layer",
+                            {"type": typ, "id": L.get("id", f"L{i}"), "z": str(L.get("z", i))})
+        if typ == "op":
+            bb = ET.SubElement(lay, f"{{{NS}}}bb"); bb.text = L.get("bb", "")
+        elif typ == "style":
+            lay.text = L.get("css", "")
+        elif typ == "json":
+            # JSON call layer: declarative endpoint calls executed by the client runtime.
+            for attr in ("method", "endpoint", "store_prefix"):
+                if L.get(attr) is not None:
+                    lay.set(attr, str(L.get(attr)))
+            if "body" in L:
+                ET.SubElement(lay, f"{{{NS}}}body").text = json.dumps(L["body"])
+        else:  # render / state: parse the provided SVG/HTML fragment as children
+            frag = L.get("svg") or L.get("html") or ""
+            try:
+                wrap = ET.fromstring(f'<g xmlns="{SVGNS}">{frag}</g>')
+                lay.extend(list(wrap))
+                if wrap.text: lay.text = wrap.text
+            except ET.ParseError:
+                lay.text = frag
+    return ET.tostring(svg, encoding="unicode")
+
+
+def validate(src: str) -> dict:
+    try:
+        root = ET.fromstring(_read(src))
+    except ET.ParseError as e:
+        return {"ok": False, "problems": [f"XML parse: {e}"]}
+    problems, layers, seen_z = [], [], {}
+    ls = _layers(root)
+    if not ls:
+        problems.append("no <atlas:layer> elements — not an SVG·.bb document")
+    for el, typ, lid, z in ls:
+        layers.append({"id": lid, "type": typ, "z": z})
+        if typ not in ("op", "style", "render", "state", "json"):
+            problems.append(f"layer '{lid}': unknown type '{typ}'")
+        if not lid:
+            problems.append(f"layer at z={z}: missing id")
+        if z in seen_z:
+            problems.append(f"z-collision at z={z}: '{seen_z[z]}' and '{lid}'")
+        seen_z[z] = lid
+        if typ == "op":
+            bbtext = "".join(el.itertext()).strip()
+            if not bbtext:
+                problems.append(f"op layer '{lid}': empty .bb")
+            else:
+                try:
+                    pbb, bb = _engine(); bb.execute(pbb.compile(bbtext))
+                except Exception as e:
+                    problems.append(f"op layer '{lid}': .bb won't compile/run — {e}")
+    # binding sanity: every {op.X} referenced must be emitted by some op layer
+    text = _read(src) if src not in ("-",) else ET.tostring(root, encoding="unicode")
+    refs = set(re.findall(r"\{op\.([A-Za-z_]\w*)", text))
+    emitted = set(run(ET.tostring(root, encoding="unicode")).get("store", {}).keys())
+    for r in refs - emitted:
+        problems.append(f"binding {{op.{r}}} references an unemitted value")
+    return {"ok": not problems, "layers": layers, "problems": problems}
+
+
+DEMO = f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 400 400" width="400" height="400">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="init" z="0"><atlas:bb>emit v 50</atlas:bb></atlas:layer>
+    <atlas:layer type="style" id="theme" z="1"><![CDATA[
+      .bg{{fill:#0d0f14}} .ring{{fill:none;stroke:#252c38;stroke-width:9}}
+      .fil{{fill:none;stroke:#7c5cff;stroke-width:9;stroke-linecap:round}} .btn{{fill:#1b2130;stroke:#252c38}}
+      .t{{fill:#e6edf3;font-family:system-ui}}
+    ]]></atlas:layer>
+    <atlas:layer type="render" id="scene" z="2">
+      <rect class="bg" x="0" y="0" width="400" height="400"/>
+      <circle class="ring" cx="200" cy="165" r="90"/>
+      <circle class="fil" cx="200" cy="165" r="90" stroke-dasharray="565"
+              stroke-dashoffset="{{565 - op.v * 565 / 100}}" transform="rotate(-90 200 165)"/>
+      <text class="t" x="200" y="178" font-size="40" text-anchor="middle">{{op.v}}</text>
+      <rect class="btn" data-do="bump v -10" x="66" y="292" width="120" height="58" rx="14"/>
+      <text class="t" data-do="bump v -10" x="126" y="330" font-size="30" text-anchor="middle">−</text>
+      <rect class="btn" data-do="bump v 10" x="214" y="292" width="120" height="58" rx="14"/>
+      <text class="t" data-do="bump v 10" x="274" y="330" font-size="30" text-anchor="middle">+</text>
+      <text x="200" y="384" fill="#8b98a8" font-family="system-ui" font-size="13"
+            text-anchor="middle">click ± — the .bb store mutates, the ring repaints</text>
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+
+import html as _html
+def _esc(s): return _html.escape(str(s), quote=True)
+
+def _pheromone_field(n=12):
+    """Read the public marketplace = the pheromone field of offers/needs."""
+    import subprocess
+    try:
+        r = subprocess.run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"pheromone"),
+                            "field", "--n", str(n)], capture_output=True, text=True, timeout=15)
+        return (json.loads(r.stdout or "{}") or {}).get("field", [])
+    except Exception:
+        return []
+
+def market() -> str:
+    """Compose the public marketplace into a FULLY self-contained SVG·.bb app — rows + an in-SVG
+    form (foreignObject inputs + a `submit` control that posts and reloads). No HTML wrapper: the
+    SVG IS the frontend surface. (First real surface migrated onto the substrate.)"""
+    field = _pheromone_field(10)
+    rows, y = "", 62
+    HUE = {"gpu": 190, "compute": 190, "network": 330, "skill": 50, "crew": 296, "need": 210, "action": 55}
+    for f in field[:10]:
+        text = _esc(str(f.get("text", ""))[:44]); kind = f.get("kind", "need"); w = round(float(f.get("weight", 1) or 1), 1)
+        hue = HUE.get(kind, 260)
+        rows += (f'<g transform="translate(24 {y})">'
+                 f'<rect width="352" height="44" rx="10" fill="#161b22" stroke="#252c38"/>'
+                 f'<circle cx="22" cy="22" r="7" fill="oklch(70% .15 {hue})"/>'
+                 f'<text x="40" y="19" fill="#e6edf3" font-family="system-ui" font-size="13">{text}</text>'
+                 f'<text x="40" y="35" fill="#8b98a8" font-family="system-ui" font-size="10">{kind} · weight {w}</text>'
+                 f'<text x="332" y="27" fill="oklch(72% .15 {hue})" font-family="system-ui" font-size="11" text-anchor="end">↗ match</text>'
+                 f'</g>')
+        y += 50
+    empty = ('' if field else '<text x="200" y="150" fill="#8b98a8" font-family="system-ui" '
+             'font-size="13" text-anchor="middle">marketplace empty — post the first offer or need</text>')
+    fy = max(200, y + 8)                                  # form top
+    h = fy + 168
+    inp = ('background:#0d0f14;border:1px solid #252c38;border-radius:8px;color:#e6edf3;'
+           'padding:8px;font:13px system-ui')
+    form = (
+        f'<rect x="12" y="{fy}" width="376" height="158" rx="12" fill="#12161d" stroke="#252c38"/>'
+        f'<text x="24" y="{fy + 20}" fill="#8b98a8" font-family="system-ui" font-size="11" '
+        f'letter-spacing=".06em">POST AN OFFER / NEED</text>'
+        f'<foreignObject x="24" y="{fy + 28}" width="352" height="80">'
+        f'<div xmlns="http://www.w3.org/1999/xhtml">'
+        f'<input data-field="text" placeholder="3090 Ti · 20h GPU pool for LoRA training" '
+        f'style="width:100%;box-sizing:border-box;{inp}"/>'
+        f'<div style="display:flex;gap:6px;margin-top:6px">'
+        f'<select data-field="kind" style="flex:1;{inp}">'
+        f'<option value="gpu">compute / GPU</option><option value="network">network / virality</option>'
+        f'<option value="skill">skill / agentic</option><option value="need">need</option></select>'
+        f'<input data-field="weight" type="number" value="2" style="width:58px;{inp}"/>'
+        f'</div></div></foreignObject>'
+        f'<rect data-do="submit /api/market/post" x="24" y="{fy + 116}" width="352" height="34" rx="9" fill="#7c5cff"/>'
+        f'<text data-do="submit /api/market/post" x="200" y="{fy + 138}" fill="#fff" '
+        f'font-family="system-ui" font-size="13" font-weight="700" text-anchor="middle">↑ Post to marketplace</text>'
+    )
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 400 {h}" width="400" height="{h}">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="stat" z="0"><atlas:bb>emit count {len(field)}</atlas:bb></atlas:layer>
+    <atlas:layer type="render" id="market" z="1">
+      <rect x="0" y="0" width="400" height="{h}" fill="#0d0f14"/>
+      <text x="24" y="38" fill="#e6edf3" font-family="system-ui" font-size="18" font-weight="700">Marketplace · {{op.count}} live</text>
+      {rows}{empty}
+      {form}
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+def prompt(text: str) -> str:
+    """Prompt → a typed-layer SVG·.bb app. Rule-based composer (deterministic, cache-able);
+    the op layer computes the layout from the prompt so the picture IS .bb-driven. (Model
+    enrichment on novel prompts is the next layer — routed through the novelty gate.)"""
+    import re as _re
+    title = (text or "").strip()[:40] or "app"
+    nums = _re.findall(r"\d+", text or "")
+    val = max(0, min(100, int(nums[0]) if nums else (len(text or "") % 100)))
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 320 200" width="320" height="200">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="gauge" z="0"><atlas:bb>let v {val} emit dash v * 251 / 100 emit pct v</atlas:bb></atlas:layer>
+    <atlas:layer type="style" id="s" z="1"><![CDATA[ .c{{fill:#0d0f14}} .t{{fill:#e6edf3;font-family:system-ui}} ]]></atlas:layer>
+    <atlas:layer type="render" id="r" z="2">
+      <rect class="c" x="0" y="0" width="320" height="200"/>
+      <circle cx="80" cy="100" r="40" fill="none" stroke="#252c38" stroke-width="10"/>
+      <circle cx="80" cy="100" r="40" fill="none" stroke="#7c5cff" stroke-width="10" stroke-linecap="round"
+              stroke-dasharray="251" stroke-dashoffset="{{251 - op.dash}}" transform="rotate(-90 80 100)"/>
+      <text class="t" x="80" y="106" font-size="20" text-anchor="middle">{{op.pct}}</text>
+      <text class="t" x="150" y="95" font-size="15">{_esc(title)}</text>
+      <text x="150" y="118" fill="#8b98a8" font-family="system-ui" font-size="11">prompted app · .bb-driven gauge</text>
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+def drivepanel() -> str:
+    """An SVG·.bb automation panel — each button is a `drive` control that scripts the REAL browser."""
+    ENG = "http://127.0.0.1:7900"
+    def btn(y, label, do):
+        return (f'<rect data-do="{_esc(do)}" x="24" y="{y}" width="352" height="44" rx="10" fill="#161b22" stroke="#252c38"/>'
+                f'<text data-do="{_esc(do)}" x="44" y="{y + 27}" fill="#e6edf3" font-family="system-ui" font-size="14">{label}</text>')
+    b = (btn(72, "🛒  Open the marketplace", f"drive nav {ENG}/market")
+         + btn(124, "◆  Open the explorer", f"drive nav {ENG}/explorer?scope=rlp-atlas")
+         + btn(176, "⬇  Scroll the page down", "drive eval window.scrollBy(0,500)")
+         + btn(228, "↩  Back", "drive eval history.back()"))
+    h = 296
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 400 {h}" width="400" height="{h}">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="s" z="0"><atlas:bb>emit ready 1</atlas:bb></atlas:layer>
+    <atlas:layer type="render" id="p" z="1">
+      <rect x="0" y="0" width="400" height="{h}" fill="#0d0f14"/>
+      <text x="24" y="34" fill="#e6edf3" font-family="system-ui" font-size="18" font-weight="700">Browser automation</text>
+      <text x="24" y="54" fill="#8b98a8" font-family="system-ui" font-size="11">each button is an SVG·.bb control that drives the REAL browser (CDP)</text>
+      {b}
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+def flow(src) -> str:
+    """Render an automation FLOW as an SVG·.bb step panel — PRE-RUN (verify the plan) or REPLAY
+    (what happened), each step with a status ring + result. Tom's 'playback / pre-run' window."""
+    data = json.loads(_read(src))
+    steps = data.get("steps", []); title = _esc(data.get("title", "Automation")); mode = data.get("mode", "preview")
+    STAT = {"ok": ("#2ea043", "✓"), "fail": ("#ff2d95", "✗"), "pending": ("#8b98a8", "○"), "run": ("#7c5cff", "▶")}
+    rows, y = "", 82
+    for i, s in enumerate(steps[:16], 1):
+        col, ic = STAT.get(s.get("status", "pending"), STAT["pending"])
+        op = _esc((str(s.get("op", "")) + " " + str(s.get("arg", ""))).strip()[:44])
+        res = _esc(str(s.get("result", ""))[:46]) if s.get("result") else ""
+        rows += (f'<g transform="translate(20 {y})">'
+                 f'<rect width="360" height="46" rx="9" fill="#161b22" stroke="#252c38"/>'
+                 f'<circle cx="24" cy="23" r="11" fill="none" stroke="{col}" stroke-width="2"/>'
+                 f'<text x="24" y="28" fill="{col}" font-family="system-ui" font-size="12" text-anchor="middle">{ic}</text>'
+                 f'<text x="46" y="20" fill="#e6edf3" font-family="system-ui" font-size="12">{i}. {op}</text>'
+                 f'<text x="46" y="36" fill="#8b98a8" font-family="system-ui" font-size="10">{res}</text>'
+                 f'</g>')
+        y += 52
+    h = max(170, y + 16)
+    badge = "PRE-RUN · verify the plan before it runs" if mode == "preview" else "REPLAY · what actually happened"
+    bcol = "#7c5cff" if mode == "preview" else "#2ea043"
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 400 {h}" width="400" height="{h}">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="s" z="0"><atlas:bb>emit n {len(steps)}</atlas:bb></atlas:layer>
+    <atlas:layer type="render" id="f" z="1">
+      <rect x="0" y="0" width="400" height="{h}" fill="#0d0f14"/>
+      <text x="20" y="34" fill="#e6edf3" font-family="system-ui" font-size="17" font-weight="700">{title} · {{op.n}} steps</text>
+      <text x="20" y="56" fill="{bcol}" font-family="system-ui" font-size="11" font-weight="600">{badge}</text>
+      {rows}
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+def api_dashboard(public_token: str = "") -> str:
+    """Compose the SVG·.bb API dashboard: one doc that declares JSON calls to many endpoints.
+
+    The runtime executes each <atlas:layer type="json"> in document order and binds the
+    response into the op.* store, then the render layer paints live cards.
+    """
+    public_token = _esc(public_token or "PUBLIC_TOKEN")
+    endpoints = [
+        {"id": "j_home", "z": 1, "method": "POST", "path": "/api/key/from-nothing", "prefix": "home", "body": {}},
+        {"id": "j_proxy", "z": 2, "method": "GET", "path": "/api/proxy/matrix", "prefix": "proxy", "body": {}},
+        {"id": "j_schema", "z": 3, "method": "POST", "path": "/api/schema/recover", "prefix": "schema", "body": {"token": public_token}},
+        {"id": "j_gpu", "z": 4, "method": "GET", "path": "/api/gpu/status", "prefix": "gpu", "body": {}},
+        {"id": "j_bb", "z": 5, "method": "GET", "path": "/api/atlas_bb/state", "prefix": "bb", "body": {}},
+    ]
+    json_layers = "\n".join(
+        f'    <atlas:layer type="json" id="{e["id"]}" z="{e["z"]}" method="{e["method"]}" endpoint="{e["path"]}" store_prefix="{e["prefix"]}">'
+        f'\n      <atlas:body>{json.dumps(e["body"])}</atlas:body>\n    </atlas:layer>'
+        for e in endpoints
+    )
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 520 320" width="520" height="320">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="init" z="0"><atlas:bb>
+      emit count 0
+      emit ok_count 0
+      emit label_0 "home"
+      emit label_1 "proxy"
+      emit label_2 "schema"
+      emit label_3 "gpu"
+      emit label_4 "atlas_bb"
+    </atlas:bb></atlas:layer>
+{json_layers}
+    <atlas:layer type="render" id="dash" z="10">
+      <rect x="0" y="0" width="520" height="320" rx="12" fill="#0d0f14" stroke="#252c38"/>
+      <text x="20" y="28" fill="#e6edf3" font-size="16" font-weight="700">API dashboard · compiled JSON calls</text>
+      <g transform="translate(20,46)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38"/>
+        <text x="12" y="20" fill="#7c5cff" font-size="12" font-weight="700">{{op.label_0}}</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">key ok: {{op.home_ok}} · entropy {{op.home_entropy_bits}}</text>
+      </g>
+      <g transform="translate(270,46)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38"/>
+        <text x="12" y="20" fill="#7c5cff" font-size="12" font-weight="700">{{op.label_1}}</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">backends {{op.proxy_total_paths}} · up {{op.proxy_up_count}}</text>
+      </g>
+      <g transform="translate(20,112)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38"/>
+        <text x="12" y="20" fill="#7c5cff" font-size="12" font-weight="700">{{op.label_2}}</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">{{op.schema_role ? "role " + op.schema_role + " · " + op.schema_tables : "waiting"}}</text>
+      </g>
+      <g transform="translate(270,112)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38"/>
+        <text x="12" y="20" fill="#7c5cff" font-size="12" font-weight="700">{{op.label_3}}</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">{{op.gpu_gpus ? op.gpu_gpus.length : 0}} gpus · free {{op.gpu_cool_free_gb}}</text>
+      </g>
+      <g transform="translate(20,178)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38"/>
+        <text x="12" y="20" fill="#7c5cff" font-size="12" font-weight="700">{{op.label_4}}</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">bb size {{op.bb_bb_size}} · exists {{op.bb_bb_exists}}</text>
+      </g>
+      <g transform="translate(270,178)">
+        <rect width="230" height="52" rx="8" fill="#161b22" stroke="#252c38" data-do="rerun" style="cursor:pointer"/>
+        <text x="12" y="20" fill="#e8b64c" font-size="12" font-weight="700">↻ rerun all calls</text>
+        <text x="12" y="38" fill="#8b98a8" font-size="11">click to refresh every JSON layer</text>
+      </g>
+      <text x="260" y="300" text-anchor="middle" fill="#5f7688" font-size="11">each card = one JSON endpoint call compiled into the SVG store</text>
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+
+def choices(src) -> str:
+    """Render a scout's choice-array as an SVG·.bb DECISION PANEL — each choice a drivable control.
+    (Tom's 'present clean choices' + 'decision trees' — clicking a choice drives into it.)"""
+    data = json.loads(_read(src))
+    ch = data.get("choices", []); title = _esc(data.get("title", "Choices"))
+    rows, y = "", 62
+    for c in ch[:20]:
+        t = _esc(str(c.get("text", ""))[:54]); href = c.get("href")
+        do = f'drive nav {href}' if href and str(href).startswith("http") else ''
+        attr = f' data-do="{_esc(do)}"' if do else ''
+        tip = _esc(str(c.get("seed", ""))[-26:])
+        rows += (f'<g transform="translate(20 {y})">'
+                 f'<rect{attr} width="360" height="42" rx="9" fill="#161b22" stroke="#252c38"/>'
+                 f'<text{attr} x="16" y="20" fill="#e6edf3" font-family="system-ui" font-size="13">{t}</text>'
+                 f'<text x="16" y="34" fill="#8b98a8" font-family="system-ui" font-size="9">{tip}</text>'
+                 f'</g>')
+        y += 48
+    empty = ('' if ch else '<text x="200" y="110" fill="#8b98a8" font-family="system-ui" '
+             'font-size="13" text-anchor="middle">no choices yet — send a scout</text>')
+    h = max(150, y + 14)
+    return f'''<svg xmlns="{SVGNS}" xmlns:atlas="{NS}" viewBox="0 0 400 {h}" width="400" height="{h}">
+  <atlas:program version="1">
+    <atlas:layer type="op" id="s" z="0"><atlas:bb>emit n {len(ch)}</atlas:bb></atlas:layer>
+    <atlas:layer type="render" id="d" z="1">
+      <rect x="0" y="0" width="400" height="{h}" fill="#0d0f14"/>
+      <text x="20" y="36" fill="#e6edf3" font-family="system-ui" font-size="17" font-weight="700">{title} · {{op.n}}</text>
+      {rows}{empty}
+    </atlas:layer>
+  </atlas:program>
+</svg>'''
+
+def main():
+    ap = argparse.ArgumentParser(prog="svgbb", description="typed-layer SVG·.bb engine")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("run", "compose", "validate", "choices", "flow"):
+        p = sub.add_parser(c); p.add_argument("src", nargs="?", default="-")
+    sub.add_parser("demo")
+    sub.add_parser("market")
+    sub.add_parser("drivepanel")
+    sub.add_parser("api_dashboard")
+    pp = sub.add_parser("prompt"); pp.add_argument("text", nargs="?", default="-")
+    a = ap.parse_args()
+    if a.cmd == "demo":
+        sys.stdout.write(DEMO)
+    elif a.cmd == "market":
+        sys.stdout.write(market())
+    elif a.cmd == "drivepanel":
+        sys.stdout.write(drivepanel())
+    elif a.cmd == "api_dashboard":
+        sys.stdout.write(api_dashboard())
+    elif a.cmd == "prompt":
+        sys.stdout.write(prompt(_read(a.text) if a.text == "-" else a.text))
+    elif a.cmd == "choices":
+        sys.stdout.write(choices(a.src))
+    elif a.cmd == "flow":
+        sys.stdout.write(flow(a.src))
+    elif a.cmd == "compose":
+        sys.stdout.write(compose(a.src))
+    elif a.cmd == "run":
+        print(json.dumps(run(a.src)))
+    elif a.cmd == "validate":
+        print(json.dumps(validate(a.src)))
+
+
+if __name__ == "__main__":
+    main()

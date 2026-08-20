@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""rig — harvest a HF Space's API into a typed NODE in your DAG (chainable, same io_hash model as
+ComfyUI nodes). Optionally clone it to run on YOUR GPU — same API. Spaces become nodes → forge chains
+them → big workflows. The API contract stays whether it runs remote (.hf.space) or local (your 3090).
+  rig api <owner/space>     extract its API → register as DAG node(s)
+  rig local <owner/space>   clone it to run on your GPU (prints the steps)
+  rig dag                   the rigged spaces as nodes (what you can chain)
+"""
+import hashlib, json, os, sys, urllib.request
+ATLAS="/data/Projects/ATLAS"; OUT=f"{ATLAS}/atoms"; STORE=f"{OUT}/spaces_nodes.json"; RIGGED=f"{ATLAS}/rigged"
+def sub(i): return i.lower().replace("/","-").replace(".","-").replace("_","-")
+def b3(s,n=12): return hashlib.sha256(s.encode()).hexdigest()[:n]
+GMAP={"filepath":"IMAGE","str":"STRING","bool":"BOOLEAN","float":"FLOAT","int":"INT","Dict":"IMAGE","List":"IMAGE"}
+def norm(t):
+    t=str(t)
+    for k,v in GMAP.items():
+        if t.startswith(k): return v
+    return "ANY"
+def load():
+    try: return json.load(open(STORE))
+    except Exception: return {"nodes":[]}
+def save(d): os.makedirs(OUT,exist_ok=True); json.dump(d,open(STORE,"w"),indent=1)
+
+def cmd_api(a):
+    if not a: print("usage: rig api <owner/space>"); return
+    sid=a[0]
+    try:
+        with urllib.request.urlopen(f"https://{sub(sid)}.hf.space/info",timeout=25) as r: info=json.load(r)
+    except Exception as e:
+        print(f"can't reach {sid} — it may be ASLEEP. open https://huggingface.co/spaces/{sid} once to wake it, then retry.\n  ({e})"); return
+    d=load(); n=0
+    for ep,spec in info.get("named_endpoints",{}).items():
+        ins=[norm(p.get("python_type",{}).get("type") or p.get("type")) for p in spec.get("parameters",[])]
+        outs=[norm(r.get("python_type",{}).get("type") or r.get("type")) for r in spec.get("returns",[])]
+        sig=f"({','.join(ins)}) -> ({','.join(outs)})"
+        node={"name":f"{sid}{ep}","space":sid,"endpoint":ep,"in":ins,"out":outs,"io_sig":sig,
+              "io_hash":b3(sig),"url":f"https://{sub(sid)}.hf.space","source":"hf-space"}
+        d["nodes"]=[x for x in d["nodes"] if x["name"]!=node["name"]]+[node]; n+=1
+        print(f"  + node  {sid}{ep}   {sig}")
+    save(d); print(f"rigged {n} endpoint(s) → DAG node(s) in atoms/spaces_nodes.json. chain with `forge` / `scope`.")
+
+def cmd_local(a):
+    if not a: print("usage: rig local <owner/space>"); return
+    sid=a[0]; dest=f"{RIGGED}/{sub(sid)}"
+    print(f"clone + run on YOUR GPU (same API the node already knows):")
+    print(f"  git clone https://huggingface.co/spaces/{sid} {dest}")
+    print(f"  cd {dest} && pip install -r requirements.txt")
+    print(f"  CUDA_VISIBLE_DEVICES=1 python app.py        # gradio API now on your 3090, http://localhost:7860")
+    print(f"  → then point the node's url at http://localhost:7860 — chain unchanged. local GPU, kept API.")
+
+def cmd_dag(a):
+    d=load()
+    print(f"{len(d['nodes'])} HF-Space nodes in your DAG (chainable, io-typed):\n")
+    for x in d["nodes"]: print(f"  {x['name']:42} {x['io_sig']}")
+    prod=[x['name'] for x in d['nodes'] if 'IMAGE' in x['out']]
+    cons=[x['name'] for x in d['nodes'] if 'IMAGE' in x['in']]
+    print(f"\n  produce IMAGE → {len(prod)} · consume IMAGE → {len(cons)}")
+    print(f"  any IMAGE-producer can feed any IMAGE-consumer = a chain. e.g. flux(→IMAGE) → IDM-VTON(IMAGE→).")
+
+CMDS={"api":cmd_api,"local":cmd_local,"dag":cmd_dag}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "dag"
+    (CMDS.get(c) or cmd_dag)(sys.argv[2:])

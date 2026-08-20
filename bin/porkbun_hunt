@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""porkbun_hunt — verbose deep-dive domain availability search via the Porkbun API.
+
+Agent chain: CLAUDIOUS-MAXMIMUS › branding_and_seo › porkbun_hunt (engine).
+Workflow manifest: addons/workflow/branding-seo-hunt.json — wires this engine
+to Twilio · droplet-Caddy · Livepeer · Stripe · Sui · BTCPay as managed_service
+steps in the surrounding agent.
+
+Takes one or more base names, generates a permutation matrix (TLD swaps · word
+mods · domain hacks), hammers Porkbun's checkDomain endpoint for each variant,
+joins the result with the public pricing table, runs a brand-noise web check
+against each available SLD (DuckDuckGo Instant Answer + Wikipedia opensearch —
+catches the trollz.fun→DreamWorks-Trolls autocorrect trap), and prints a
+sectioned report ranked by interest. Reuses the same encrypted-secrets-store
+creds the ATLAS server already uses (PORKBUN_API_KEY + PORKBUN_SECRET_KEY in
+accounts_v2.json).
+
+Usage:
+  porkbun_hunt NAME [NAME ...] [options]
+
+Examples:
+  porkbun_hunt nixzlab
+  porkbun_hunt atlas --tld-set extended --mods get,go,try
+  porkbun_hunt lennox --tlds com,io,ai,agency,insurance --delay 0.8
+  porkbun_hunt myspace --no-mods --json > hunt.json
+  porkbun_hunt zlab --tld-set all --limit 80
+
+Options:
+  --tlds csv           explicit TLD list (overrides --tld-set)
+  --tld-set NAME       core|extended|all  (default: extended)
+  --mods csv           explicit mod list   (default: a curated set)
+  --no-mods            skip word-modifier variants
+  --no-hacks           skip domain-hack variants (a.tla.s style)
+  --delay SEC          per-request delay (default: 10.5; Porkbun caps free
+                       checkDomain at 1 per 10 sec — tool auto-retries on
+                       RATE_LIMIT_EXCEEDED so lower delays still work, slowly)
+  --limit N            cap candidate count after sort (default: 200)
+  --json               emit machine-readable JSON instead of human report
+  --raw                also dump full Porkbun JSON for each call (very loud)
+  --no-noise-check     skip the brand-collision web search (faster)
+  --noise-delay SEC    delay between DDG+Wiki probes (default: 0.6)
+"""
+from __future__ import annotations
+import json, os, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ROOT))
+
+# secrets_store needs `cryptography`. If we're running under system python that
+# lacks it, re-exec under the ATLAS venv (which the server already uses).
+_VENV_PY = ROOT / ".venv" / "bin" / "python3"
+if _VENV_PY.exists() and sys.executable != str(_VENV_PY):
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
+
+API_BASE = "https://api.porkbun.com/api/json/v3"
+
+# ── tld sets ───────────────────────────────────────────────────────────────
+TLD_SETS = {
+    "core": [
+        "com", "net", "org", "io", "co", "ai", "dev", "app",
+    ],
+    "extended": [
+        "com", "net", "org", "io", "co", "ai", "dev", "app",
+        "xyz", "me", "so", "gg", "fun", "tech", "design", "studio",
+        "agency", "digital", "build", "run", "new", "labs", "page",
+        "site", "online", "world", "cloud", "host", "link",
+    ],
+    "all": [
+        "com", "net", "org", "io", "co", "ai", "dev", "app",
+        "xyz", "me", "so", "gg", "fun", "tech", "design", "studio",
+        "agency", "digital", "build", "run", "new", "labs", "page",
+        "site", "online", "world", "cloud", "host", "link",
+        "us", "uk", "ca", "eu", "tv", "fm", "us.com",
+        "ninja", "rocks", "pizza", "lol", "wtf", "club", "shop",
+        "store", "live", "media", "press", "blog", "ink",
+        "computer", "systems", "network", "software", "industries",
+        "company", "solutions", "services", "consulting", "ventures",
+        "insurance", "finance", "money", "exchange",
+    ],
+}
+
+DEFAULT_MODS = [
+    "get", "go", "try", "use", "join", "the", "my",       # prefixes
+    "hq", "app", "ai", "labs", "co", "now", "lab", "io",  # suffixes (sans-dot)
+    "s",                                                   # pluralize
+]
+
+# words to keep tier short — these eat through your quota fast in --tld-set all
+INTEREST_BOOST = {"com": 100, "io": 70, "ai": 65, "co": 55, "dev": 50,
+                  "app": 45, "net": 40, "org": 38, "design": 35, "studio": 32}
+
+# ── creds (reuse the encrypted store) ──────────────────────────────────────
+def load_creds():
+    try:
+        from secrets_store import secret_get as sg
+        api_key = (sg("PORKBUN_API_KEY") or "").strip() or None
+        sec_key = (sg("PORKBUN_SECRET_KEY") or "").strip() or None
+    except Exception as e:
+        print(f"porkbun_hunt: secrets_store load failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        sys.exit(2)
+    if not api_key or not sec_key:
+        print("porkbun_hunt: PORKBUN_API_KEY / PORKBUN_SECRET_KEY not in store",
+              file=sys.stderr)
+        sys.exit(2)
+    return api_key, sec_key
+
+# ── porkbun http ───────────────────────────────────────────────────────────
+def porkbun_post(endpoint, body, creds, timeout=20):
+    api_key, sec_key = creds
+    payload = dict(body or {})
+    payload["apikey"] = api_key
+    payload["secretapikey"] = sec_key
+    url = f"{API_BASE}/{endpoint.lstrip('/')}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try: return resp.status, json.loads(raw), None
+            except Exception: return resp.status, raw, None
+    except urllib.error.HTTPError as he:
+        try: btxt = he.read().decode("utf-8", "replace")
+        except Exception: btxt = ""
+        # porkbun returns structured JSON even on 4xx — parse if possible so
+        # callers can read code/message/ttlRemaining instead of a raw string
+        try: parsed = json.loads(btxt)
+        except Exception: parsed = btxt
+        return he.code, parsed, f"HTTP {he.code}"
+    except Exception as e:
+        return 0, None, f"{type(e).__name__}: {e}"
+
+def fetch_pricing(creds):
+    # pricing/get is unauthenticated but we send creds anyway — it's harmless
+    status, body, err = porkbun_post("pricing/get", {}, creds, timeout=20)
+    if err or status != 200 or not isinstance(body, dict):
+        return {}, f"pricing fetch failed: {err or status}"
+    return (body.get("pricing") or {}), None
+
+def check_domain(domain, creds, *, _retried=False):
+    status, body, err = porkbun_post(f"domain/checkDomain/{domain}", {}, creds)
+    # Porkbun emits a structured ERROR envelope even on 200 sometimes — and on
+    # 4xx with err set. Both surface code/message/ttlRemaining.
+    if isinstance(body, dict) and body.get("status") == "ERROR":
+        code = body.get("code") or ""
+        ttl = body.get("ttlRemaining")
+        if code == "RATE_LIMIT_EXCEEDED" and isinstance(ttl, (int, float)) and not _retried:
+            wait = float(ttl) + 0.5
+            sys.stderr.write(f"  ↻ rate-limited, waiting {wait:.1f}s for {domain}\n")
+            sys.stderr.flush()
+            time.sleep(wait)
+            return check_domain(domain, creds, _retried=True)
+        return {"domain": domain, "ok": False,
+                "error": f"{code}: {body.get('message') or ''}".strip(": "),
+                "raw": body}
+    if err: return {"domain": domain, "ok": False, "error": err, "raw": body}
+    if not isinstance(body, dict):
+        return {"domain": domain, "ok": False, "error": f"non-json: {body!r}"}
+    if body.get("status") != "SUCCESS":
+        return {"domain": domain, "ok": False,
+                "error": body.get("message") or "porkbun status != SUCCESS",
+                "raw": body}
+    rsp = body.get("response") or {}
+    return {
+        "domain": domain,
+        "ok": True,
+        "available": (rsp.get("avail") == "yes"),
+        "price": rsp.get("price"),
+        "first_year_promo": rsp.get("firstYearPromo") == "yes",
+        "regular_price": (rsp.get("regular") or {}).get("price"),
+        "premium": rsp.get("premium") == "yes",
+        "additional": rsp.get("additional") or {},
+        "raw": body,
+    }
+
+# ── candidate generation ───────────────────────────────────────────────────
+def gen_variants(name, tlds, mods, want_hacks):
+    """Return [(label, sld, tld)] tuples. label = mod-flavor for the report."""
+    name = name.lower().strip()
+    out = []
+    seen = set()
+
+    def add(label, sld, tld):
+        key = (sld.lower(), tld.lower())
+        if key in seen: return
+        if not sld or any(c in sld for c in " ./\\"): return
+        seen.add(key)
+        out.append((label, sld, tld))
+
+    # 1) raw name × every TLD
+    for tld in tlds:
+        add("raw", name, tld)
+
+    # 2) word mods
+    PREFIXES = {"get", "go", "try", "use", "join", "the", "my"}
+    SUFFIXES = {"hq", "app", "ai", "labs", "co", "now", "lab", "io", "s"}
+    for tld in tlds:
+        for m in mods:
+            ml = m.lower()
+            if ml in PREFIXES:
+                add(f"prefix:{ml}", f"{ml}{name}", tld)
+            if ml in SUFFIXES:
+                add(f"suffix:{ml}", f"{name}{ml}", tld)
+            if ml not in PREFIXES and ml not in SUFFIXES:
+                # treat unknown as suffix by default
+                add(f"suffix:{ml}", f"{name}{ml}", tld)
+
+    # 3) domain hacks: if name ENDS with a tld's letters, split it
+    if want_hacks:
+        for tld in tlds:
+            t = tld.lower().replace(".", "")
+            if len(t) >= 2 and len(name) > len(t) and name.endswith(t):
+                stem = name[: -len(t)]
+                if stem and not stem.endswith("."):
+                    add(f"hack:{tld}", stem, tld)
+
+    # 4) hyphenless / hyphen-normalize already implicit; add hyphen-split if
+    # the name has an obvious camel boundary
+    for i, ch in enumerate(name):
+        if 0 < i < len(name) - 1 and ch.isdigit() != name[i-1].isdigit():
+            stem = name[:i] + "-" + name[i:]
+            for tld in tlds:
+                add(f"hyphen", stem, tld)
+            break
+
+    return out
+
+# ── pricing helpers ────────────────────────────────────────────────────────
+def tld_price(pricing_table, tld):
+    info = pricing_table.get(tld) or pricing_table.get(tld.lower()) or {}
+    def f(k):
+        v = info.get(k)
+        try: return float(v)
+        except Exception: return None
+    return {
+        "registration": f("registration"),
+        "renewal":      f("renewal"),
+        "transfer":     f("transfer"),
+    }
+
+# ── brand-noise check (DDG IA + Wikipedia opensearch) ──────────────────────
+# Why: a registrar saying "available" doesn't mean the name is BRAND-SAFE.
+# trollz.fun is available, but searching "trollz" autocorrects to DreamWorks
+# Trolls — every visitor loses to the franchise. We detect that BEFORE buying
+# by asking two free APIs: DDG IA (returns infoboxes for notable entities) and
+# Wikipedia opensearch (returns article titles matching the query).
+
+import urllib.parse as _urlparse
+
+NOISE_HEADERS = {
+    "User-Agent": "atlas-porkbun-hunt/1.0 (https://nixzlab.com)",
+    "Accept": "application/json",
+}
+
+def ddg_instant_answer(query, timeout=10):
+    url = "https://api.duckduckgo.com/?" + _urlparse.urlencode({
+        "q": query, "format": "json", "no_html": "1", "skip_disambig": "0",
+    })
+    try:
+        req = urllib.request.Request(url, headers=NOISE_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+def wikipedia_opensearch(query, limit=5, timeout=10):
+    url = "https://en.wikipedia.org/w/api.php?" + _urlparse.urlencode({
+        "action": "opensearch", "search": query, "limit": str(limit),
+        "format": "json", "namespace": "0",
+    })
+    try:
+        req = urllib.request.Request(url, headers=NOISE_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+            # opensearch returns [query, [titles], [descs], [urls]]
+            titles = data[1] if isinstance(data, list) and len(data) >= 2 else []
+            descs  = data[2] if isinstance(data, list) and len(data) >= 3 else []
+            urls   = data[3] if isinstance(data, list) and len(data) >= 4 else []
+            out = []
+            for i, t in enumerate(titles or []):
+                out.append({
+                    "title": t,
+                    "desc":  (descs[i]  if i < len(descs)  else "")[:160],
+                    "url":   (urls[i]   if i < len(urls)   else ""),
+                })
+            return out
+    except Exception:
+        return []
+
+def _norm(s):
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+def _edit_distance_le(a, b, k):
+    # cheap LD ≤ k check; returns True if within k edits
+    la, lb = len(a), len(b)
+    if abs(la - lb) > k: return False
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * lb
+        lo = max(1, i - k); hi = min(lb, i + k)
+        for j in range(1, lb + 1):
+            if j < lo or j > hi:
+                cur[j] = k + 1; continue
+            cost = 0 if ca == b[j-1] else 1
+            cur[j] = min(prev[j] + 1, cur[j-1] + 1, prev[j-1] + cost)
+        if min(cur) > k: return False
+        prev = cur
+    return prev[lb] <= k
+
+def noise_check(sld):
+    """Return {risk, signals[], ddg{}, wiki[]} for a candidate SLD."""
+    ddg = ddg_instant_answer(sld)
+    wiki = wikipedia_opensearch(sld)
+    signals = []
+    risk = "none"
+    sld_n = _norm(sld)
+
+    # DDG infobox (Abstract present) = notable entity for THIS spelling.
+    # Type letters: A=article, D=disambiguation, C=category, N=name, E=exclusive.
+    abstract = (ddg.get("AbstractText") or "").strip()
+    heading = (ddg.get("Heading") or "").strip()
+    ddg_type = ddg.get("Type") or ""
+    if abstract or heading:
+        signals.append(f"ddg:{heading or '?'}:{ddg_type or 'D'}")
+        if ddg_type in ("A", "C", "E"):
+            risk = "high"
+        elif risk == "none":
+            risk = "medium"
+    # DDG sometimes silently autocorrects ("trollz" → page about "Trolls"):
+    # if heading normalizes to something OTHER than our SLD, that IS the trap.
+    if heading and _norm(heading) and _norm(heading) != sld_n:
+        if _edit_distance_le(_norm(heading), sld_n, 2):
+            signals.append(f"autocorrect→{heading}")
+            risk = "high"
+
+    # Wikipedia: exact normalized match = there's an existing notable thing
+    # with this name. Near-match (LD ≤ 2) = the autocorrect/conflation risk.
+    for w in wiki:
+        t = _norm(w["title"])
+        if t == sld_n:
+            signals.append(f"wiki:exact:{w['title']}")
+            risk = "high"
+        elif _edit_distance_le(t, sld_n, 2):
+            signals.append(f"wiki:near:{w['title']}")
+            if risk == "none": risk = "medium"
+        elif sld_n in t or t in sld_n:
+            signals.append(f"wiki:substring:{w['title']}")
+            if risk == "none": risk = "low"
+
+    return {
+        "risk": risk,
+        "signals": signals,
+        "ddg": {
+            "heading": heading or None,
+            "type": ddg_type or None,
+            "abstract": abstract[:240] or None,
+            "url": ddg.get("AbstractURL") or None,
+        },
+        "wiki": wiki[:5],
+    }
+
+# Risk → score penalty. HIGH effectively disqualifies; MEDIUM heavily penalized.
+NOISE_PENALTY = {"high": -100, "medium": -30, "low": -8, "none": 0}
+
+# ── interest scoring (for the final ranked section) ────────────────────────
+def score(result, tld):
+    if not result.get("ok") or not result.get("available"): return -1
+    s = 0
+    s += INTEREST_BOOST.get(tld, 10)
+    # shorter SLD = better
+    sld = result["domain"].split(".", 1)[0]
+    s += max(0, 20 - len(sld))
+    # cheap = better
+    try:
+        s -= float(result.get("price") or 0)
+    except Exception:
+        pass
+    if result.get("premium"): s -= 50
+    if result.get("first_year_promo"): s += 5
+    # brand-noise penalty (huge if a notable entity already owns the spelling)
+    s += NOISE_PENALTY.get((result.get("_noise") or {}).get("risk", "none"), 0)
+    return s
+
+# ── output ─────────────────────────────────────────────────────────────────
+RESET = "\033[0m"; DIM = "\033[2m"; BOLD = "\033[1m"
+GREEN = "\033[32m"; RED = "\033[31m"; YEL = "\033[33m"; CYAN = "\033[36m"
+MAG = "\033[35m"
+
+def use_color():
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+def c(txt, code):
+    return f"{code}{txt}{RESET}" if use_color() else txt
+
+def banner(title, char="═"):
+    bar = char * max(8, 72 - len(title))
+    print(c(f"\n{char}{char} {title} {bar}", BOLD + CYAN))
+
+def fmt_price(v):
+    if v is None: return c("—", DIM)
+    try: return f"${float(v):>7.2f}"
+    except Exception: return str(v)
+
+def print_human(args, base_names, tlds, mods, pricing_table, results):
+    banner("PORKBUN DEEP-DIVE DOMAIN HUNT")
+    print(f"  base names      : {', '.join(c(n, BOLD) for n in base_names)}")
+    print(f"  tld set         : {args['tld_set']}  ({len(tlds)} tlds)")
+    print(f"  tlds            : {', '.join(tlds)}")
+    print(f"  mods            : {'(none)' if not mods else ', '.join(mods)}")
+    print(f"  hacks           : {'on' if args['hacks'] else 'off'}")
+    print(f"  candidates      : {len(results)}")
+    print(f"  request delay   : {args['delay']}s")
+
+    # ── pricing snapshot ─────────────────────────────────────────────
+    banner("TLD PRICING SNAPSHOT")
+    print(f"  {'tld':<14} {'register':>10} {'renew':>10} {'transfer':>10}")
+    print(f"  {'-'*14} {'-'*10} {'-'*10} {'-'*10}")
+    for tld in tlds:
+        p = tld_price(pricing_table, tld)
+        print(f"  {tld:<14} {fmt_price(p['registration']):>10} "
+              f"{fmt_price(p['renewal']):>10} {fmt_price(p['transfer']):>10}")
+
+    # ── per-candidate detail ────────────────────────────────────────
+    banner("CANDIDATE PROBE LOG")
+    by_label = {}
+    for r in results:
+        by_label.setdefault(r["_label"], []).append(r)
+    for label in sorted(by_label):
+        print(c(f"\n  ▸ {label}  ({len(by_label[label])} probes)", MAG))
+        for r in by_label[label]:
+            avail = (r.get("available") is True)
+            mark = c("AVAIL", GREEN + BOLD) if avail \
+                   else (c("TAKEN", RED) if r.get("ok") else c("ERR  ", YEL))
+            price = fmt_price(r.get("price"))
+            extras = []
+            if r.get("premium"): extras.append(c("PREMIUM", MAG))
+            if r.get("first_year_promo"): extras.append(c("1yr-promo", YEL))
+            if r.get("regular_price") and r.get("price") and \
+               float(r["regular_price"]) != float(r["price"]):
+                extras.append(c(f"reg={fmt_price(r['regular_price']).strip()}", DIM))
+            if not r.get("ok") and r.get("error"):
+                extras.append(c(r["error"][:60], DIM))
+            line = f"    {mark}  {r['domain']:<32} {price}"
+            if extras: line += "   " + " ".join(extras)
+            print(line)
+
+    # ── noise / brand-collision ─────────────────────────────────────
+    have_noise = any(r.get("_noise") for r in results)
+    if have_noise:
+        banner("NOISE / BRAND-COLLISION CHECK  (DDG IA · Wikipedia opensearch)")
+        # group by SLD so we don't repeat per-TLD
+        by_sld = {}
+        for r in results:
+            if not r.get("available") or not r.get("_noise"): continue
+            sld = r["domain"].split(".", 1)[0]
+            by_sld.setdefault(sld, r)
+        if not by_sld:
+            print(c("  no available candidates to check", DIM))
+        else:
+            for sld, r in by_sld.items():
+                n = r["_noise"]; risk = n.get("risk", "none")
+                tag = {"high":   c("✖ HIGH ", RED + BOLD),
+                       "medium": c("⚠ MED  ", YEL + BOLD),
+                       "low":    c("· LOW  ", DIM),
+                       "none":   c("✓ CLEAR", GREEN)}[risk]
+                print(f"\n  {tag}  {sld}")
+                if n["ddg"].get("heading"):
+                    print(f"      ddg : {n['ddg']['heading']}"
+                          + (f" [{n['ddg']['type']}]" if n['ddg'].get('type') else ""))
+                if n["ddg"].get("abstract"):
+                    print(c(f"            {n['ddg']['abstract'][:160]}", DIM))
+                for w in n.get("wiki") or []:
+                    norm_t = "".join(ch for ch in w["title"].lower() if ch.isalnum())
+                    norm_s = "".join(ch for ch in sld.lower()        if ch.isalnum())
+                    flag = "(exact)" if norm_t == norm_s else \
+                           ("(near)"  if abs(len(norm_t)-len(norm_s)) <= 2 else "")
+                    print(f"      wiki: {w['title']} {flag}")
+                    if w.get("desc"):
+                        print(c(f"            {w['desc'][:120]}", DIM))
+
+    # ── ranked shortlist ────────────────────────────────────────────
+    banner("RANKED SHORTLIST  (available · cheap · short · big-TLD · low-noise)")
+    ranked = [r for r in results if r.get("available")]
+    ranked.sort(key=lambda r: -r["_score"])
+    if not ranked:
+        print(c("  no available domains in this sweep — widen --tld-set or --mods", YEL))
+    else:
+        for i, r in enumerate(ranked[:args["limit"]], 1):
+            tld = r["domain"].split(".", 1)[1]
+            p = tld_price(pricing_table, tld)
+            risk = (r.get("_noise") or {}).get("risk", "none")
+            risk_tag = {"high":   c("✖HI", RED),
+                        "medium": c("⚠MD", YEL),
+                        "low":    c("·LO", DIM),
+                        "none":   c("✓  ", GREEN)}[risk]
+            print(f"  {i:>3}. {risk_tag} {c(r['domain'], BOLD + GREEN):<40} "
+                  f"now {fmt_price(r.get('price'))}  "
+                  f"renew {fmt_price(p['renewal'])}  "
+                  f"score {r['_score']:>6.1f}")
+
+    # ── tally ───────────────────────────────────────────────────────
+    banner("SUMMARY")
+    n_ok = sum(1 for r in results if r.get("ok"))
+    n_avail = sum(1 for r in results if r.get("available"))
+    n_prem = sum(1 for r in results if r.get("premium"))
+    n_err = len(results) - n_ok
+    print(f"  probes        : {len(results)}")
+    print(f"  available     : {c(n_avail, GREEN + BOLD)}")
+    print(f"  premium-only  : {c(n_prem, MAG)}")
+    print(f"  errors        : {c(n_err, YEL if n_err else DIM)}")
+
+# ── arg parse ──────────────────────────────────────────────────────────────
+def parse_args(argv):
+    args = {
+        "tlds": None, "tld_set": "extended",
+        "mods": None, "no_mods": False, "no_hacks": False,
+        "delay": 10.5, "limit": 200, "json": False, "raw": False,
+        "noise_check": True, "noise_delay": 0.6,
+        "names": [],
+    }
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            print(__doc__); sys.exit(0)
+        elif a == "--tlds":           args["tlds"] = next(it)
+        elif a == "--tld-set":        args["tld_set"] = next(it)
+        elif a == "--mods":           args["mods"] = next(it)
+        elif a == "--no-mods":        args["no_mods"] = True
+        elif a == "--no-hacks":       args["no_hacks"] = True
+        elif a == "--delay":          args["delay"] = float(next(it))
+        elif a == "--limit":          args["limit"] = int(next(it))
+        elif a == "--json":           args["json"] = True
+        elif a == "--raw":            args["raw"] = True
+        elif a == "--no-noise-check": args["noise_check"] = False
+        elif a == "--noise-delay":    args["noise_delay"] = float(next(it))
+        elif a.startswith("-"):
+            print(f"porkbun_hunt: unknown flag {a}", file=sys.stderr); sys.exit(2)
+        else:
+            args["names"].append(a)
+    if not args["names"]:
+        print(__doc__); sys.exit(2)
+    args["hacks"] = not args["no_hacks"]
+    return args
+
+# ── main ───────────────────────────────────────────────────────────────────
+def main(argv):
+    args = parse_args(argv)
+    creds = load_creds()
+
+    if args["tlds"]:
+        tlds = [t.strip().lower().lstrip(".") for t in args["tlds"].split(",") if t.strip()]
+    else:
+        tlds = TLD_SETS.get(args["tld_set"])
+        if tlds is None:
+            print(f"porkbun_hunt: unknown --tld-set {args['tld_set']}", file=sys.stderr)
+            sys.exit(2)
+
+    if args["no_mods"]:
+        mods = []
+    elif args["mods"]:
+        mods = [m.strip().lower() for m in args["mods"].split(",") if m.strip()]
+    else:
+        mods = list(DEFAULT_MODS)
+
+    # build candidate set
+    candidates = []
+    for name in args["names"]:
+        candidates += gen_variants(name, tlds, mods, args["hacks"])
+
+    if not args["json"]:
+        sys.stderr.write(f"porkbun_hunt: probing {len(candidates)} candidates "
+                         f"(~{len(candidates) * args['delay']:.0f}s)\n")
+        sys.stderr.flush()
+
+    # pricing first (one call)
+    pricing_table, err = fetch_pricing(creds)
+    if err:
+        sys.stderr.write(f"porkbun_hunt: warn: {err}\n")
+
+    results = []
+    noise_cache = {}   # sld -> noise dict (one web hit per unique SLD)
+    for i, (label, sld, tld) in enumerate(candidates, 1):
+        domain = f"{sld}.{tld}"
+        r = check_domain(domain, creds)
+        r["_label"] = label
+        # brand-noise check (only on available; cached per SLD)
+        if args["noise_check"] and r.get("available"):
+            if sld not in noise_cache:
+                noise_cache[sld] = noise_check(sld)
+                time.sleep(args["noise_delay"])
+            r["_noise"] = noise_cache[sld]
+        # score AFTER noise so the penalty applies
+        r["_score"] = score(r, tld)
+        if not args["raw"] and "raw" in r:
+            r.pop("raw", None)
+        results.append(r)
+        if not args["json"]:
+            tag = "✓" if r.get("available") else ("·" if r.get("ok") else "!")
+            risk = (r.get("_noise") or {}).get("risk")
+            risk_glyph = {"high":"✖","medium":"⚠","low":"·","none":"✓"}.get(risk, "")
+            sys.stderr.write(f"  [{i}/{len(candidates)}] {tag} {domain}"
+                             f"{(' noise:'+risk_glyph) if risk else ''}\n")
+            sys.stderr.flush()
+        if i < len(candidates):
+            time.sleep(args["delay"])
+
+    if args["json"]:
+        print(json.dumps({
+            "names": args["names"],
+            "tlds": tlds,
+            "mods": mods,
+            "pricing": pricing_table,
+            "results": results,
+        }, indent=2))
+        return
+
+    print_human(args, args["names"], tlds, mods, pricing_table, results)
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.stderr.write("\nporkbun_hunt: interrupted\n"); sys.exit(130)

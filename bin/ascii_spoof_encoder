@@ -1,0 +1,315 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""ascii_spoof_encoder — deterministically spoof ASCII text with Unicode homoglyphs.
+
+Maps common ASCII characters to visually confusable Unicode code points that
+look identical in many fonts but hash differently. Because the mapping table
+is a fixed standard, any machine can compute the same spoofed appearance.
+
+USAGE:
+  ascii_spoof_encoder encode "hello world" --mode cyrillic
+  ascii_spoof_encoder decode "һеllо wоrld"
+  ascii_spoof_encoder compare "hello world" "һеllо wоrld"
+  ascii_spoof_encoder standard --output passes/ascii_spoof_encoding_v0.json
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, subprocess, sys, unicodedata
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+OUT_DEFAULT = ATLAS / "passes" / "ascii_spoof_encoding_v0.json"
+
+# Deterministic, universally-computable homoglyph / confusable mapping.
+# Each ASCII char maps to one or more Unicode look-alikes.
+# Modes: cyrillic, greek, mathematical, fullwidth, dotted, mirrored
+_SPOOF_TABLE = {
+    # Latin letters
+    "a": {"cyrillic": "а", "greek": "α", "math": "𝖺", "fullwidth": "ａ", "dotted": "ạ", "mirrored": "ɒ"},
+    "b": {"cyrillic": "Ь", "greek": "β", "math": "𝖻", "fullwidth": "ｂ", "dotted": "ḅ", "mirrored": "d"},
+    "c": {"cyrillic": "с", "greek": "ϲ", "math": "𝖼", "fullwidth": "ｃ", "dotted": "ċ", "mirrored": "ɔ"},
+    "d": {"cyrillic": "ԁ", "greek": "δ", "math": "𝖽", "fullwidth": "ｄ", "dotted": "ḍ", "mirrored": "b"},
+    "e": {"cyrillic": "е", "greek": "ε", "math": "𝖾", "fullwidth": "ｅ", "dotted": "ẹ", "mirrored": "ɘ"},
+    "f": {"cyrillic": "f", "greek": "ϝ", "math": "𝖿", "fullwidth": "ｆ", "dotted": "ḟ", "mirrored": "ʇ"},
+    "g": {"cyrillic": "ɡ", "greek": "ɡ", "math": "𝗀", "fullwidth": "ｇ", "dotted": "ġ", "mirrored": "ǥ"},
+    "h": {"cyrillic": "һ", "greek": "η", "math": "𝗁", "fullwidth": "ｈ", "dotted": "ḥ", "mirrored": "ɥ"},
+    "i": {"cyrillic": "і", "greek": "ι", "math": "𝗂", "fullwidth": "ｉ", "dotted": "ị", "mirrored": "ı"},
+    "j": {"cyrillic": "ј", "greek": "ϳ", "math": "𝗃", "fullwidth": "ｊ", "dotted": "ј", "mirrored": "ɾ"},
+    "k": {"cyrillic": "к", "greek": "κ", "math": "𝗄", "fullwidth": "ｋ", "dotted": "ḳ", "mirrored": "ʞ"},
+    "l": {"cyrillic": "ӏ", "greek": "ℓ", "math": "𝗅", "fullwidth": "ｌ", "dotted": "ḷ", "mirrored": "l"},
+    "m": {"cyrillic": "м", "greek": "μ", "math": "𝗆", "fullwidth": "ｍ", "dotted": "ṃ", "mirrored": "ɯ"},
+    "n": {"cyrillic": "п", "greek": "ν", "math": "𝗇", "fullwidth": "ｎ", "dotted": "ṅ", "mirrored": "u"},
+    "o": {"cyrillic": "о", "greek": "ο", "math": "𝗈", "fullwidth": "ｏ", "dotted": "ọ", "mirrored": "о"},
+    "p": {"cyrillic": "р", "greek": "ρ", "math": "𝗉", "fullwidth": "ｐ", "dotted": "ṗ", "mirrored": "q"},
+    "q": {"cyrillic": "ԛ", "greek": "q", "math": "𝗊", "fullwidth": "ｑ", "dotted": "q", "mirrored": "p"},
+    "r": {"cyrillic": "г", "greek": "г", "math": "𝗋", "fullwidth": "ｒ", "dotted": "ṛ", "mirrored": "ɿ"},
+    "s": {"cyrillic": "ѕ", "greek": "ѕ", "math": "𝗌", "fullwidth": "ｓ", "dotted": "ṣ", "mirrored": "ꙅ"},
+    "t": {"cyrillic": "т", "greek": "τ", "math": "𝗍", "fullwidth": "ｔ", "dotted": "ṭ", "mirrored": "ʇ"},
+    "u": {"cyrillic": "ս", "greek": "υ", "math": "𝗎", "fullwidth": "ｕ", "dotted": "ụ", "mirrored": "n"},
+    "v": {"cyrillic": "v", "greek": "ν", "math": "𝗏", "fullwidth": "ｖ", "dotted": "ṿ", "mirrored": "v"},
+    "w": {"cyrillic": "w", "greek": "ω", "math": "𝗐", "fullwidth": "ｗ", "dotted": "ẉ", "mirrored": "w"},
+    "x": {"cyrillic": "х", "greek": "χ", "math": "𝗑", "fullwidth": "ｘ", "dotted": "ẋ", "mirrored": "x"},
+    "y": {"cyrillic": "у", "greek": "γ", "math": "𝗒", "fullwidth": "ｙ", "dotted": "ỵ", "mirrored": "y"},
+    "z": {"cyrillic": "z", "greek": "z", "math": "𝗓", "fullwidth": "ｚ", "dotted": "ẓ", "mirrored": "z"},
+
+    # Digits
+    "0": {"cyrillic": "𝟎", "greek": "𝟎", "math": "𝟢", "fullwidth": "０", "dotted": "0", "mirrored": "0"},
+    "1": {"cyrillic": "𝟏", "greek": "𝟏", "math": "𝟣", "fullwidth": "１", "dotted": "1", "mirrored": "⇿"},
+    "2": {"cyrillic": "𝟐", "greek": "𝟐", "math": "𝟤", "fullwidth": "２", "dotted": "2", "mirrored": "2"},
+    "3": {"cyrillic": "𝟑", "greek": "𝟑", "math": "𝟥", "fullwidth": "３", "dotted": "3", "mirrored": "3"},
+    "4": {"cyrillic": "𝟒", "greek": "𝟒", "math": "𝟦", "fullwidth": "４", "dotted": "4", "mirrored": "4"},
+    "5": {"cyrillic": "𝟓", "greek": "𝟓", "math": "𝟧", "fullwidth": "５", "dotted": "5", "mirrored": "5"},
+    "6": {"cyrillic": "𝟔", "greek": "𝟔", "math": "𝟨", "fullwidth": "６", "dotted": "6", "mirrored": "6"},
+    "7": {"cyrillic": "𝟕", "greek": "𝟕", "math": "𝟩", "fullwidth": "７", "dotted": "7", "mirrored": "7"},
+    "8": {"cyrillic": "𝟖", "greek": "𝟖", "math": "𝟪", "fullwidth": "８", "dotted": "8", "mirrored": "8"},
+    "9": {"cyrillic": "𝟗", "greek": "𝟗", "math": "𝟫", "fullwidth": "９", "dotted": "9", "mirrored": "9"},
+
+    # Punctuation / space
+    " ": {"cyrillic": " ", "greek": " ", "math": " ", "fullwidth": " ", "dotted": " ", "mirrored": " "},
+    ".": {"cyrillic": "․", "greek": "․", "math": "․", "fullwidth": "．", "dotted": "․", "mirrored": "․"},
+    ",": {"cyrillic": "‚", "greek": "‚", "math": "‚", "fullwidth": "，", "dotted": "‚", "mirrored": "‚"},
+    "-": {"cyrillic": "‐", "greek": "‐", "math": "−", "fullwidth": "－", "dotted": "‐", "mirrored": "‐"},
+    "_": {"cyrillic": "＿", "greek": "＿", "math": "＿", "fullwidth": "＿", "dotted": "＿", "mirrored": "＿"},
+    "=": {"cyrillic": "＝", "greek": "＝", "math": "＝", "fullwidth": "＝", "dotted": "＝", "mirrored": "＝"},
+    "/": {"cyrillic": "／", "greek": "／", "math": "／", "fullwidth": "／", "dotted": "／", "mirrored": "＼"},
+}
+
+# Unicode confusables data subset: canonical name → base char.
+# This is a fixed reference table; any machine can compute it.
+_KNOWN_CONFUSABLES = {
+    "CYRILLIC SMALL LETTER A": "a",
+    "CYRILLIC SMALL LETTER BE": "b",
+    "CYRILLIC SMALL LETTER DE": "d",
+    "CYRILLIC SMALL LETTER IE": "e",
+    "CYRILLIC SMALL LETTER O": "o",
+    "CYRILLIC SMALL LETTER PE": "p",
+    "CYRILLIC SMALL LETTER EN": "n",
+    "CYRILLIC SMALL LETTER HA": "x",
+    "CYRILLIC SMALL LETTER EM": "m",
+    "CYRILLIC SMALL LETTER TSE": "u",
+    "CYRILLIC SMALL LETTER KA": "k",
+    "GREEK SMALL LETTER ALPHA": "a",
+    "GREEK SMALL LETTER BETA": "b",
+    "GREEK SMALL LETTER GAMMA": "y",
+    "GREEK SMALL LETTER DELTA": "d",
+    "GREEK SMALL LETTER EPSILON": "e",
+    "GREEK SMALL LETTER IOTA": "i",
+    "GREEK SMALL LETTER OMICRON": "o",
+    "GREEK SMALL LETTER RHO": "p",
+    "GREEK SMALL LETTER NU": "v",
+    "MATHEMATICAL SANS-SMALL": "",  # fallback handled per char
+}
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "ascii_spoof_encoder",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _normalize_ascii(c: str) -> str:
+    """Return lowercase ASCII for mapping; uppercase letters map to same table."""
+    if "A" <= c <= "Z":
+        return c.lower()
+    return c
+
+
+def _encode_spoof(text: str, mode: str = "cyrillic") -> dict:
+    mode = mode.lower()
+    out_chars = []
+    substitutions = []
+    for i, c in enumerate(text):
+        key = _normalize_ascii(c)
+        entry = _SPOOF_TABLE.get(key, {})
+        replacement = entry.get(mode)
+        if replacement and replacement != c:
+            out_chars.append(replacement)
+            substitutions.append({
+                "position": i,
+                "original": c,
+                "replacement": replacement,
+                "replacement_codepoint": f"U+{ord(replacement):04X}",
+                "replacement_name": unicodedata.name(replacement, "UNKNOWN"),
+            })
+        else:
+            out_chars.append(c)
+    spoofed = "".join(out_chars)
+    return {
+        "original": text,
+        "mode": mode,
+        "spoofed": spoofed,
+        "original_bytes": text.encode("utf-8").hex(),
+        "spoofed_bytes": spoofed.encode("utf-8").hex(),
+        "original_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "spoofed_sha256": hashlib.sha256(spoofed.encode("utf-8")).hexdigest(),
+        "substitutions": substitutions,
+        "substitution_count": len(substitutions),
+    }
+
+
+def _decode_spoof(spoofed: str) -> dict:
+    """Best-effort ASCII normalization using Unicode confusables lookup."""
+    out_chars = []
+    matched = []
+    for i, c in enumerate(spoofed):
+        name = unicodedata.name(c, "")
+        base = None
+        for conf_name, ascii_base in _KNOWN_CONFUSABLES.items():
+            if conf_name in name:
+                base = ascii_base or c
+                break
+        if base is None:
+            # Try table reverse lookup
+            for ascii_base, entries in _SPOOF_TABLE.items():
+                if c in entries.values():
+                    base = ascii_base
+                    break
+        if base and base != c:
+            out_chars.append(base)
+            matched.append({"position": i, "spoofed": c, "recovered": base})
+        else:
+            out_chars.append(c)
+    recovered = "".join(out_chars)
+    return {
+        "spoofed": spoofed,
+        "recovered": recovered,
+        "recovered_sha256": hashlib.sha256(recovered.encode("utf-8")).hexdigest(),
+        "matches": matched,
+    }
+
+
+def _compare(text_a: str, text_b: str) -> dict:
+    return {
+        "a": text_a,
+        "b": text_b,
+        "a_bytes": text_a.encode("utf-8").hex(),
+        "b_bytes": text_b.encode("utf-8").hex(),
+        "visually_similar": _visual_similarity(text_a, text_b),
+        "same_bytes": text_a.encode("utf-8") == text_b.encode("utf-8"),
+        "same_sha256": hashlib.sha256(text_a.encode("utf-8")).hexdigest()
+                        == hashlib.sha256(text_b.encode("utf-8")).hexdigest(),
+    }
+
+
+def _visual_similarity(a: str, b: str) -> float:
+    """Crude visual similarity: normalize both to ASCII and compare."""
+    ra = _decode_spoof(a)["recovered"]
+    rb = _decode_spoof(b)["recovered"]
+    if len(ra) == 0 and len(rb) == 0:
+        return 1.0
+    max_len = max(len(ra), len(rb))
+    matches = sum(1 for ca, cb in zip(ra, rb) if ca == cb)
+    return round(matches / max_len, 4)
+
+
+def _build_standard() -> dict:
+    examples = [
+        "hello world",
+        "session_token_42",
+        "Authorization Bearer",
+        "user_id",
+        "abc123XYZ",
+    ]
+    modes = ["cyrillic", "greek", "math", "fullwidth", "dotted", "mirrored"]
+    entries = []
+    for text in examples:
+        for mode in modes:
+            enc = _encode_spoof(text, mode)
+            entries.append(enc)
+
+    table_summary = {}
+    for ascii_base, entries_map in _SPOOF_TABLE.items():
+        table_summary[ascii_base] = {k: f"U+{ord(v):04X}" for k, v in entries_map.items() if v}
+
+    return {
+        "version": "v0",
+        "name": "ascii_spoof_encoding_v0",
+        "description": "Deterministic Unicode homoglyph spoofing of ASCII text with universally-computable confusable mappings",
+        "updated_at": _iso(),
+        "modes": modes,
+        "mapping_table": table_summary,
+        "known_confusables": _KNOWN_CONFUSABLES,
+        "example_count": len(entries),
+        "examples": entries,
+        "verification": {
+            "note": "Spoofed text looks visually identical in many fonts but has a different SHA256 hash. Both machines can reproduce the same spoof because the table is fixed.",
+            "test_vectors": [
+                _compare("hello world", _encode_spoof("hello world", "cyrillic")["spoofed"]),
+                _compare("session_token_42", _encode_spoof("session_token_42", "greek")["spoofed"]),
+            ],
+        },
+    }
+
+
+def cmd_encode(args):
+    result = _encode_spoof(args.text, args.mode)
+    print(json.dumps(result, indent=2))
+
+
+def cmd_decode(args):
+    result = _decode_spoof(args.text)
+    print(json.dumps(result, indent=2))
+
+
+def cmd_compare(args):
+    result = _compare(args.a, args.b)
+    print(json.dumps(result, indent=2))
+
+
+def cmd_standard(args):
+    result = _build_standard()
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("ascii_spoof_encoder.standard", {
+        "examples": result["example_count"],
+        "modes": result["modes"],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "examples": result["example_count"],
+        "modes": result["modes"],
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="ascii_spoof_encoder — deterministic Unicode homoglyph spoofing")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("encode", help="spoof ASCII text")
+    p.add_argument("text")
+    p.add_argument("--mode", choices=["cyrillic", "greek", "math", "fullwidth", "dotted", "mirrored"], default="cyrillic")
+    p.set_defaults(func=cmd_encode)
+
+    p = sub.add_parser("decode", help="best-effort recover ASCII from spoofed text")
+    p.add_argument("text")
+    p.set_defaults(func=cmd_decode)
+
+    p = sub.add_parser("compare", help="compare two strings for visual similarity vs byte/SHA256 equality")
+    p.add_argument("a")
+    p.add_argument("b")
+    p.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser("standard", help="emit full standard pass")
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_standard)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

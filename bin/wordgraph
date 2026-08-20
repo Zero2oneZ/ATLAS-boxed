@@ -1,0 +1,402 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""wordgraph — Python wordgraph API · semantic recall over every label.
+
+Tom locked NON-NEGOTIABLE 2026-06-21: "python wordgraph api · NOT NEGOTIABLE"
+
+Backed by SQLite FTS5 today (zero ML deps · works now). Upgrade path to
+vector embeddings via Ollama nomic-embed-text-v1.5 in Phase 2 (gpud already
+pins it · per atlas-gpu-governor memory).
+
+Stores: stores/wordgraph.sqlite (separate from events.sqlite · grows independently)
+Schema: passes/wordgraph_api_v0.json
+
+USAGE:
+  wordgraph label <word> --cid <cid> --kind <K> [--source S --confidence F --asset CID]
+  wordgraph search <q> [--limit N --kind K]                 # FTS5 BM25-ranked
+  wordgraph expand <word> [--depth N]                       # BFS over edges
+  wordgraph path <a> <b>                                    # shortest path (Dijkstra)
+  wordgraph neighbors <word> [--k N --kind K]               # top-N adjacent
+  wordgraph asset <cid>                                     # labels for one CID
+  wordgraph cluster <kind> [--limit N]                      # all labels of one kind
+  wordgraph edge <a> <b> --kind <K> [--weight F]            # add/update edge
+  wordgraph stats                                           # totals · per_kind · per_source
+  wordgraph ingest-events                                   # pull from events.sqlite meta_json
+  wordgraph ingest-media-pool                               # pull from media_pool/index.db labels (13,283 rows)
+  wordgraph ingest-passes                                   # pull from passes/{face_regions,hair_regions,chemistry,theme_seeds,horoscope}_v0.json
+  wordgraph serve [--port 9094]                             # HTTP /api/wordgraph/*
+"""
+from __future__ import annotations
+import argparse, datetime, json, os, re, sqlite3, sys, time
+from collections import defaultdict, deque
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "wordgraph.sqlite"
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+MEDIA_DB = ATLAS / "media_pool" / "index.db"
+PASSES = ATLAS / "passes"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §3 (wordgraph_atlas).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["wordgraph_atlas"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _norm(word: str) -> str:
+    return re.sub(r"[^\w-]+", "_", word.lower()).strip("_")[:64]
+
+
+def label(*, word: str, cid: str | None = None, asset_cid: str | None = None,
+          event_id: int | None = None, source: str | None = None,
+          kind: str | None = None, confidence: float | None = None,
+          meta: dict | None = None) -> int:
+    w = _norm(word)
+    if not w: return 0
+    ts = _iso()
+    c = _conn()
+    c.execute("INSERT INTO words (word, count, first_seen, last_seen) VALUES (?, 1, ?, ?) ON CONFLICT(word) DO UPDATE SET count=count+1, last_seen=excluded.last_seen",
+              (w, ts, ts))
+    cur = c.execute("INSERT INTO labels (word, cid, asset_cid, event_id, source, kind, confidence, ts_iso, meta_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (w, cid, asset_cid, event_id, source, kind, confidence, ts,
+                     json.dumps(meta) if meta else None))
+    rid = cur.lastrowid
+    c.commit(); c.close()
+    return rid
+
+
+def edge(a: str, b: str, kind: str = "co_occurs", weight: float = 1.0) -> None:
+    a_n, b_n = _norm(a), _norm(b)
+    if not a_n or not b_n or a_n == b_n: return
+    if a_n > b_n: a_n, b_n = b_n, a_n
+    c = _conn()
+    c.execute("INSERT INTO edges (a, b, kind, weight, count) VALUES (?,?,?,?,1) ON CONFLICT(a,b,kind) DO UPDATE SET weight=excluded.weight, count=count+1",
+              (a_n, b_n, kind, weight))
+    c.commit(); c.close()
+
+
+def search(q: str, limit: int = 20, kind: str | None = None) -> list[dict]:
+    c = _conn()
+    sql = "SELECT l.* FROM labels_fts JOIN labels l ON l.id=labels_fts.rowid WHERE labels_fts MATCH ?"
+    args: list = [q]
+    if kind:
+        sql += " AND l.kind = ?"; args.append(kind)
+    sql += " ORDER BY rank LIMIT ?"; args.append(limit)
+    rows = c.execute(sql, args).fetchall()
+    c.close()
+    return [dict(r) for r in rows]
+
+
+def expand(word: str, depth: int = 2) -> list[dict]:
+    w = _norm(word)
+    c = _conn()
+    seen = {w}
+    queue = deque([(w, 0)])
+    out = []
+    while queue:
+        cur, d = queue.popleft()
+        if d >= depth: continue
+        for row in c.execute("SELECT a, b, kind, weight FROM edges WHERE a=? OR b=? ORDER BY weight DESC", (cur, cur)).fetchall():
+            other = row["b"] if row["a"] == cur else row["a"]
+            if other in seen: continue
+            seen.add(other)
+            out.append({"word": other, "via_kind": row["kind"], "weight": row["weight"], "depth": d + 1})
+            queue.append((other, d + 1))
+    c.close()
+    return out
+
+
+def shortest_path(a: str, b: str) -> list[str] | None:
+    a, b = _norm(a), _norm(b)
+    if a == b: return [a]
+    c = _conn()
+    adj = defaultdict(list)
+    for row in c.execute("SELECT a, b, weight FROM edges").fetchall():
+        adj[row["a"]].append((row["b"], row["weight"]))
+        adj[row["b"]].append((row["a"], row["weight"]))
+    c.close()
+    import heapq
+    dist = {a: 0.0}
+    prev: dict[str, str] = {}
+    pq = [(0.0, a)]
+    while pq:
+        cd, cn = heapq.heappop(pq)
+        if cn == b:
+            path = [b]
+            while path[-1] != a:
+                if path[-1] not in prev: return None
+                path.append(prev[path[-1]])
+            return list(reversed(path))
+        if cd > dist.get(cn, float("inf")): continue
+        for nb, w in adj.get(cn, []):
+            nd = cd + (1.0 / max(w, 0.01))
+            if nd < dist.get(nb, float("inf")):
+                dist[nb] = nd
+                prev[nb] = cn
+                heapq.heappush(pq, (nd, nb))
+    return None
+
+
+def neighbors(word: str, k: int = 10, kind: str | None = None) -> list[dict]:
+    w = _norm(word)
+    c = _conn()
+    sql = "SELECT a, b, kind, weight, count FROM edges WHERE a=? OR b=?"
+    args = [w, w]
+    if kind:
+        sql += " AND kind=?"; args.append(kind)
+    sql += " ORDER BY weight DESC, count DESC LIMIT ?"; args.append(k)
+    rows = c.execute(sql, args).fetchall()
+    c.close()
+    return [{"other": r["b"] if r["a"] == w else r["a"], "kind": r["kind"], "weight": r["weight"], "count": r["count"]} for r in rows]
+
+
+def asset_labels(asset_cid: str) -> list[dict]:
+    c = _conn()
+    rows = c.execute("SELECT * FROM labels WHERE asset_cid=? ORDER BY ts_iso DESC", (asset_cid,)).fetchall()
+    c.close()
+    return [dict(r) for r in rows]
+
+
+def cmd_label(args):
+    rid = label(word=args.word, cid=args.cid, asset_cid=args.asset, event_id=args.event,
+                source=args.source, kind=args.kind, confidence=args.confidence,
+                meta=json.loads(args.meta) if args.meta else None)
+    print(json.dumps({"id": rid, "word": _norm(args.word)}))
+
+
+def cmd_search(args):
+    print(json.dumps({"q": args.q, "results": search(args.q, args.limit, args.kind)}, indent=2, default=str))
+
+
+def cmd_expand(args):
+    print(json.dumps({"seed": args.word, "expanded": expand(args.word, args.depth)}, indent=2, default=str))
+
+
+def cmd_path(args):
+    p = shortest_path(args.a, args.b)
+    print(json.dumps({"from": args.a, "to": args.b, "path": p, "found": bool(p)}, indent=2))
+
+
+def cmd_neighbors(args):
+    print(json.dumps({"word": args.word, "neighbors": neighbors(args.word, args.k, args.kind)}, indent=2, default=str))
+
+
+def cmd_asset(args):
+    print(json.dumps({"asset_cid": args.cid, "labels": asset_labels(args.cid)}, indent=2, default=str))
+
+
+def cmd_cluster(args):
+    c = _conn()
+    rows = c.execute("SELECT word, COUNT(*) AS n FROM labels WHERE kind=? GROUP BY word ORDER BY 2 DESC LIMIT ?",
+                     (args.kind, args.limit)).fetchall()
+    c.close()
+    print(json.dumps({"kind": args.kind, "count": len(rows), "words": [dict(r) for r in rows]}, indent=2))
+
+
+def cmd_edge(args):
+    edge(args.a, args.b, args.kind or "co_occurs", args.weight or 1.0)
+    print(json.dumps({"ok": True, "a": _norm(args.a), "b": _norm(args.b), "kind": args.kind or "co_occurs"}))
+
+
+def cmd_stats(_):
+    c = _conn()
+    out = {
+        "total_words":  c.execute("SELECT COUNT(*) FROM words").fetchone()[0],
+        "total_labels": c.execute("SELECT COUNT(*) FROM labels").fetchone()[0],
+        "total_edges":  c.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
+        "per_kind":     dict(c.execute("SELECT COALESCE(kind,'_none'), COUNT(*) FROM labels GROUP BY kind ORDER BY 2 DESC LIMIT 20").fetchall()),
+        "per_source":   dict(c.execute("SELECT COALESCE(source,'_none'), COUNT(*) FROM labels GROUP BY source ORDER BY 2 DESC LIMIT 20").fetchall()),
+        "edge_kinds":   dict(c.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY 2 DESC").fetchall()),
+        "top_words":    dict(c.execute("SELECT word, count FROM words ORDER BY count DESC LIMIT 20").fetchall()),
+    }
+    c.close()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_ingest_events(_):
+    n = 0
+    if not EVENTS_DB.exists(): print(json.dumps({"error": "events.sqlite missing"})); return
+    src = sqlite3.connect(str(EVENTS_DB))
+    src.row_factory = sqlite3.Row
+    for r in src.execute("SELECT id, bin, kind, path, cid, meta_json FROM events WHERE meta_json IS NOT NULL").fetchall():
+        try: meta = json.loads(r["meta_json"])
+        except Exception: continue
+        for key in ("label", "tags", "labels", "trigger_word", "keywords"):
+            v = meta.get(key) if isinstance(meta, dict) else None
+            if isinstance(v, str):
+                label(word=v, cid=r["cid"], event_id=r["id"], source="event_meta", kind=r["bin"]); n += 1
+            elif isinstance(v, list):
+                for w in v[:30]:
+                    if isinstance(w, str):
+                        label(word=w, cid=r["cid"], event_id=r["id"], source="event_meta", kind=r["bin"]); n += 1
+        if r["bin"]:
+            label(word=r["bin"], cid=r["cid"], event_id=r["id"], source="event_bin", kind="bin_name"); n += 1
+        if r["kind"]:
+            label(word=r["kind"], cid=r["cid"], event_id=r["id"], source="event_kind", kind="event_kind"); n += 1
+    src.close()
+    print(json.dumps({"ingested": n, "from": "events.sqlite"}))
+
+
+def cmd_ingest_media_pool(_):
+    if not MEDIA_DB.exists(): print(json.dumps({"error": "media_pool/index.db missing"})); return
+    src = sqlite3.connect(str(MEDIA_DB))
+    src.row_factory = sqlite3.Row
+    n = 0
+    for r in src.execute("SELECT hash, key, value, source, confidence FROM labels").fetchall():
+        v = (r["value"] or "").strip()
+        if not v or len(v) > 200: continue
+        for w in re.split(r"[,;|\s]+", v):
+            w = w.strip()
+            if not w: continue
+            label(word=w, asset_cid=r["hash"], source=r["source"] or "media_pool",
+                  kind=r["key"], confidence=r["confidence"]); n += 1
+            if n >= 50000: break
+        if n >= 50000: break
+    src.close()
+    print(json.dumps({"ingested": n, "from": "media_pool/index.db labels"}))
+
+
+def cmd_ingest_passes(_):
+    n = 0
+    for fname, kind in [("face_regions_v0.json", "face_region"),
+                        ("hair_regions_v0.json", "hair_region"),
+                        ("chemistry_v0.json", "chemistry"),
+                        ("theme_seeds_v0.json", "theme"),
+                        ("horoscope_v0.json", "horoscope"),
+                        ("workflow_kinds_v0.json", "workflow_kind"),
+                        ("fibonacci_proportions_v0.json", "proportion")]:
+        p = PASSES / fname
+        if not p.exists(): continue
+        try: data = json.loads(p.read_text())
+        except Exception: continue
+        def walk(o):
+            nonlocal n
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if isinstance(k, str) and not k.startswith("_") and len(k) <= 64:
+                        label(word=k, source=fname, kind=kind); n += 1
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o: walk(v)
+            elif isinstance(o, str) and 2 < len(o) <= 64 and not o.startswith("/"):
+                label(word=o, source=fname, kind=kind); n += 1
+        walk(data)
+    print(json.dumps({"ingested": n, "from": "passes/*_v0.json"}))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs, unquote
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload, indent=2, default=str).encode()
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers(); self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                if not parts:
+                    return self._json(200, {"service": "wordgraph",
+                        "endpoints": ["/api/wordgraph/search?q=", "/api/wordgraph/expand/<w>?depth=",
+                                      "/api/wordgraph/path/<a>/<b>", "/api/wordgraph/neighbors/<w>?k=",
+                                      "/api/wordgraph/asset/<cid>", "/api/wordgraph/cluster/<kind>",
+                                      "/api/wordgraph/stats"]})
+                if parts[:2] == ["api", "wordgraph"] and len(parts) >= 3:
+                    sub = parts[2]
+                    if sub == "search":
+                        return self._json(200, {"results": search(qs.get("q", ""), int(qs.get("limit", 20)), qs.get("kind"))})
+                    if sub == "stats":
+                        c = _conn()
+                        out = {
+                            "total_words":  c.execute("SELECT COUNT(*) FROM words").fetchone()[0],
+                            "total_labels": c.execute("SELECT COUNT(*) FROM labels").fetchone()[0],
+                            "total_edges":  c.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
+                        }
+                        c.close(); return self._json(200, out)
+                    if len(parts) >= 4:
+                        v = unquote(parts[3])
+                        if sub == "expand":    return self._json(200, expand(v, int(qs.get("depth", 2))))
+                        if sub == "neighbors": return self._json(200, neighbors(v, int(qs.get("k", 10)), qs.get("kind")))
+                        if sub == "asset":     return self._json(200, asset_labels(v))
+                        if sub == "cluster":
+                            c = _conn()
+                            rows = c.execute("SELECT word, COUNT(*) AS n FROM labels WHERE kind=? GROUP BY word ORDER BY 2 DESC LIMIT ?",
+                                             (v, int(qs.get("limit", 50)))).fetchall()
+                            c.close()
+                            return self._json(200, [dict(r) for r in rows])
+                        if sub == "path" and len(parts) >= 5:
+                            b = unquote(parts[4])
+                            return self._json(200, {"from": v, "to": b, "path": shortest_path(v, b)})
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    print(f"🕸️  wordgraph · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), H) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("label"); p.add_argument("word"); p.add_argument("--cid")
+    p.add_argument("--asset"); p.add_argument("--event", type=int); p.add_argument("--source")
+    p.add_argument("--kind"); p.add_argument("--confidence", type=float); p.add_argument("--meta")
+    p.set_defaults(func=cmd_label)
+
+    p = sub.add_parser("search"); p.add_argument("q"); p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--kind"); p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("expand"); p.add_argument("word"); p.add_argument("--depth", type=int, default=2)
+    p.set_defaults(func=cmd_expand)
+
+    p = sub.add_parser("path"); p.add_argument("a"); p.add_argument("b"); p.set_defaults(func=cmd_path)
+
+    p = sub.add_parser("neighbors"); p.add_argument("word"); p.add_argument("--k", type=int, default=10)
+    p.add_argument("--kind"); p.set_defaults(func=cmd_neighbors)
+
+    p = sub.add_parser("asset"); p.add_argument("cid"); p.set_defaults(func=cmd_asset)
+
+    p = sub.add_parser("cluster"); p.add_argument("kind"); p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_cluster)
+
+    p = sub.add_parser("edge"); p.add_argument("a"); p.add_argument("b")
+    p.add_argument("--kind"); p.add_argument("--weight", type=float); p.set_defaults(func=cmd_edge)
+
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    sub.add_parser("ingest-events").set_defaults(func=cmd_ingest_events)
+    sub.add_parser("ingest-media-pool").set_defaults(func=cmd_ingest_media_pool)
+    sub.add_parser("ingest-passes").set_defaults(func=cmd_ingest_passes)
+
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=9094); p.set_defaults(func=cmd_serve)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

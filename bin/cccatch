@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""cccatch — catch Claude-Code CLI chats, REDACT secrets, cache incrementally, digest → dataset/cc-chats.jsonl.
+Every Claude Code session writes a transcript at ~/.claude/projects/<encoded-cwd>/<session>.jsonl.
+This reads each ONCE (byte-offset cached in cache/cc/heads.json), pulls the real user+assistant turns,
+SCRUBS any credentials, and appends them to one clean digest. Pushing to HF is a separate, explicit step.
+
+SAFETY: every captured turn is run through redact() first — HF/OpenAI/Anthropic/GitHub/AWS/Slack tokens,
+bearer/api-key/password assignments, and PEM private-key blocks are replaced before they ever hit disk.
+The digest is never auto-pushed; `hfsync push` (to your PRIVATE dataset) is a deliberate command you run.
+  cccatch            scan all CC projects, append new (redacted) turns to the digest
+  cccatch stats      how many turns captured
+  cccatch selftest   prove redaction on synthetic secrets (writes nothing)
+"""
+import glob, json, os, re, sys
+HOME=os.path.expanduser("~"); PROJ=f"{HOME}/.claude/projects"
+ATLAS="/data/Projects/ATLAS"; CACHE=f"{ATLAS}/cache/cc"; OUT=f"{ATLAS}/dataset/cc-chats.jsonl"; HEADS=f"{CACHE}/heads.json"
+
+REDACTORS=[
+    (re.compile(r"hf_[A-Za-z0-9]{20,}"), "hf_***REDACTED***"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}"), "sk-ant-***REDACTED***"),
+    (re.compile(r"sk-[A-Za-z0-9_\-]{20,}"), "sk-***REDACTED***"),
+    (re.compile(r"gh[posru]_[A-Za-z0-9]{20,}"), "gh*_***REDACTED***"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "github_pat_***REDACTED***"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AKIA***REDACTED***"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"), "xox*-***REDACTED***"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "***PRIVATE_KEY_REDACTED***"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*"), "***PRIVATE_KEY_REDACTED***"),  # orphan BEGIN (END past turn boundary)
+    (re.compile(r"(?i)(api[_-]?key|secret|password|passwd|bearer|token)([\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9_\-\.]{12,})"),
+     lambda m: m.group(1)+m.group(2)+"***REDACTED***"),
+]
+def redact(s):
+    for pat,rep in REDACTORS: s=pat.sub(rep,s)
+    return s
+
+def load_heads():
+    try: return json.load(open(HEADS))
+    except Exception: return {}
+def text_of(msg):                                   # CC message content is a str OR a list of typed blocks
+    c=msg.get("content")
+    if isinstance(c,str): return c
+    if isinstance(c,list):
+        out=[]
+        for b in c:
+            if not isinstance(b,dict): continue
+            t=b.get("type")
+            if t=="text": out.append(b.get("text",""))
+            elif t=="tool_use": out.append(f"[tool:{b.get('name','')}]")
+            elif t=="tool_result": out.append("[tool_result]")
+        return " ".join(x for x in out if x)
+    return ""
+def catch():
+    os.makedirs(CACHE,exist_ok=True); os.makedirs(f"{ATLAS}/dataset",exist_ok=True)
+    heads=load_heads(); new=0; files=sorted(glob.glob(f"{PROJ}/*/*.jsonl"))
+    with open(OUT,"a") as o:
+        for f in files:
+            key=os.path.relpath(f,PROJ); off=heads.get(key,0)
+            try: sz=os.path.getsize(f)
+            except OSError: continue
+            if sz<=off: continue                    # nothing new since last catch
+            with open(f,encoding="utf-8",errors="replace") as fh:
+                fh.seek(off)
+                for line in fh:
+                    line=line.strip()
+                    if not line: continue
+                    try: d=json.loads(line)
+                    except Exception: continue
+                    if d.get("type") not in ("user","assistant"): continue
+                    txt=redact(text_of(d.get("message") or {}).strip())     # SCRUB before persist
+                    if not txt: continue
+                    o.write(json.dumps({"project":key.split("/")[0],"session":os.path.basename(f)[:-6],
+                        "role":d.get("type"),"ts":d.get("timestamp",""),"cwd":d.get("cwd",""),
+                        "text":txt[:8000]},ensure_ascii=False)+"\n"); new+=1
+            heads[key]=sz
+    json.dump(heads,open(HEADS,"w"))
+    return new,len(files)
+
+if __name__=="__main__":
+    arg=sys.argv[1] if len(sys.argv)>1 else ""
+    if arg=="stats":
+        n=sum(1 for _ in open(OUT)) if os.path.exists(OUT) else 0
+        print(f"cc-chats digest: {n} turns → {OUT}"); sys.exit()
+    if arg=="selftest":
+        # fixtures built at runtime so NO token-shaped literal lives in this source file
+        samples=["my key is hf_"+"X"*34+" ok",
+                 "export OPENAI_API_KEY=sk-"+"x"*30,
+                 'token: "ghp_'+"0"*36+'"',
+                 "password = "+"p"*20]
+        bad=0
+        for s in samples:
+            r=redact(s); leaked=re.search(r"hf_[A-Za-z0-9]{20}|sk-[A-Za-z0-9]{18}|ghp_[A-Za-z0-9]{20}",r)
+            print(("LEAK! " if leaked else "ok    ")+repr(r)); bad+=bool(leaked)
+        print("FAIL" if bad else "✓ redaction holds — no secrets survive"); sys.exit(1 if bad else 0)
+    new,nf=catch()
+    print(f"✓ caught {new} new (redacted) turns from {nf} transcripts → dataset/cc-chats.jsonl  (push: hfsync push)")

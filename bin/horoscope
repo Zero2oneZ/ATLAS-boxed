@@ -1,0 +1,221 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""horoscope — birthdate → zodiac + Chinese year + life path + trait priors.
+
+LLMs are pre-trained on astrology corpora. Zodiac words carry semantic weight
+FOR FREE — no fine-tuning needed. Use as DEFAULT seed for character.behavior +
+ontology_vector + mood_defaults per atlas-character-ontology-fonts-bg-artboard.
+
+Cultural vocabulary, not metaphysical claim. Used as training-prior shorthand.
+
+Subcommands:
+  sign <YYYY-MM-DD>             western sun sign + element + ontology_anchor + trait_priors
+  chinese <YYYY-MM-DD>          year animal + element + trait_priors
+  life_path <YYYY-MM-DD>        numerology life path number + name + traits
+  chart <YYYY-MM-DD>            ALL of the above + composite ontology_vector + composite trait_priors
+  serve [--port 9084]           HTTP /sign/<date> /chinese/<date> /chart/<date>
+
+Output format suitable for character_v0.trait_priors field seeding.
+"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+from datetime import date
+
+H_PATH = Path("/data/Projects/ATLAS/passes/horoscope_v0.json")
+
+_H = None
+def hdb():
+    global _H
+    if _H is None:
+        _H = json.loads(H_PATH.read_text())
+    return _H
+
+
+def parse_date(s: str) -> date:
+    return date.fromisoformat(s)
+
+
+def western_sign(d: date):
+    """Map (month, day) to sign with wrap at year-end."""
+    md = f"{d.month:02d}-{d.day:02d}"
+    h = hdb()["western_sun_signs"]
+    for name, sign in h.items():
+        s, e = sign["date_start"], sign["date_end"]
+        if s <= e:  # in same year (most signs)
+            if s <= md <= e:
+                return name, sign
+        else:       # wraps year (capricorn Dec 22 - Jan 19)
+            if md >= s or md <= e:
+                return name, sign
+    return None, None
+
+
+def chinese_year_animal(year: int):
+    """Approximate — uses calendar year, not lunar new year. v1.1 will use lunar."""
+    h = hdb()["chinese_zodiac_year"]
+    z = h["_year_zero"]
+    cycle_a = h["_animal_cycle"]
+    cycle_e = h["_element_cycle"]
+    diff = year - z["year"]
+    a_idx = (z["animal_index"] + diff) % len(cycle_a)
+    # Chinese element cycles every 2 years (yin/yang) over 5 elements = 10 years
+    e_idx = (z["element_index"] + (diff // 2)) % len(cycle_e)
+    animal = cycle_a[a_idx]
+    return animal, cycle_e[e_idx], h[animal]
+
+
+def life_path_number(d: date):
+    digits = [int(c) for c in f"{d.year:04d}{d.month:02d}{d.day:02d}"]
+    total = sum(digits)
+    # Reduce to single digit, but keep master numbers 11/22/33
+    while total > 9 and total not in (11, 22, 33):
+        total = sum(int(c) for c in str(total))
+    h = hdb()["life_path_numbers"]
+    return total, h.get(str(total))
+
+
+def merge_priors(*dicts):
+    """Combine trait_priors dicts — average where keys overlap."""
+    out = {}
+    counts = {}
+    for d in dicts:
+        for k, v in (d or {}).items():
+            out[k] = out.get(k, 0) + v
+            counts[k] = counts.get(k, 0) + 1
+    return {k: round(v / counts[k], 3) for k, v in out.items()}
+
+
+def merge_ontology(*dicts):
+    return merge_priors(*dicts)
+
+
+def cmd_sign(args):
+    d = parse_date(args.date)
+    name, sign = western_sign(d)
+    print(json.dumps({"date": args.date, "western_sun": name,
+                       "element": sign["element"], "modality": sign["modality"],
+                       "ruling_planet": sign["ruling_planet"], "symbol": sign["symbol"],
+                       "ontology_anchor": sign["ontology_anchor"],
+                       "trait_priors": sign["trait_priors"]}, indent=2))
+
+
+def cmd_chinese(args):
+    d = parse_date(args.date)
+    animal, elem, rec = chinese_year_animal(d.year)
+    print(json.dumps({"date": args.date, "year": d.year,
+                       "chinese_animal": animal, "chinese_element": elem,
+                       "compatible": rec.get("compatible", []),
+                       "ontology_anchor": rec.get("ontology_anchor", {}),
+                       "trait_priors": rec["trait_priors"]}, indent=2))
+
+
+def cmd_life_path(args):
+    d = parse_date(args.date)
+    n, rec = life_path_number(d)
+    print(json.dumps({"date": args.date, "life_path": n,
+                       "name": rec["name"], "trait_priors": rec["trait_priors"]}, indent=2))
+
+
+def cmd_chart(args):
+    d = parse_date(args.date)
+    sname, sign = western_sign(d)
+    animal, c_elem, c_rec = chinese_year_animal(d.year)
+    lp_n, lp_rec = life_path_number(d)
+    composite_traits = merge_priors(sign["trait_priors"], c_rec["trait_priors"],
+                                     lp_rec["trait_priors"])
+    composite_ontology = merge_ontology(sign["ontology_anchor"],
+                                         c_rec.get("ontology_anchor", {}))
+    out = {
+        "date": args.date,
+        "western": {"sun": sname, "element": sign["element"],
+                    "modality": sign["modality"], "symbol": sign["symbol"]},
+        "chinese": {"animal": animal, "element": c_elem,
+                    "compatible": c_rec.get("compatible", [])},
+        "numerology": {"life_path": lp_n, "name": lp_rec["name"]},
+        "composite_ontology_anchor": composite_ontology,
+        "composite_trait_priors": composite_traits,
+        "_use_as": "character_v0.trait_priors seed (overridable by tap-quiz)"
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver, time
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/sign/<YYYY-MM-DD>",
+                            "/chinese/<YYYY-MM-DD>", "/life_path/<YYYY-MM-DD>",
+                            "/chart/<YYYY-MM-DD>"]})
+                if len(parts) == 2:
+                    d = parse_date(parts[1])
+                    if parts[0] == "sign":
+                        n, s = western_sign(d)
+                        return self._json(200, {"date": parts[1], "western_sun": n,
+                                "element": s["element"], "ontology_anchor": s["ontology_anchor"],
+                                "trait_priors": s["trait_priors"]})
+                    if parts[0] == "chinese":
+                        a, e, r = chinese_year_animal(d.year)
+                        return self._json(200, {"date": parts[1], "year": d.year,
+                                "animal": a, "element": e,
+                                "ontology_anchor": r.get("ontology_anchor", {}),
+                                "trait_priors": r["trait_priors"]})
+                    if parts[0] == "life_path":
+                        n, r = life_path_number(d)
+                        return self._json(200, {"date": parts[1], "life_path": n,
+                                "name": r["name"], "trait_priors": r["trait_priors"]})
+                    if parts[0] == "chart":
+                        sn, s = western_sign(d)
+                        an, ce, cr = chinese_year_animal(d.year)
+                        ln, lr = life_path_number(d)
+                        return self._json(200, {
+                            "date": parts[1],
+                            "western": {"sun": sn, "element": s["element"]},
+                            "chinese": {"animal": an, "element": ce},
+                            "numerology": {"life_path": ln, "name": lr["name"]},
+                            "composite_ontology_anchor": merge_ontology(s["ontology_anchor"], cr.get("ontology_anchor", {})),
+                            "composite_trait_priors": merge_priors(s["trait_priors"], cr["trait_priors"], lr["trait_priors"])
+                        })
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    hdb()  # warm
+    print(f"🔮 horoscope serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("sign"); p.add_argument("date"); p.set_defaults(func=cmd_sign)
+    p = sub.add_parser("chinese"); p.add_argument("date"); p.set_defaults(func=cmd_chinese)
+    p = sub.add_parser("life_path"); p.add_argument("date"); p.set_defaults(func=cmd_life_path)
+    p = sub.add_parser("chart"); p.add_argument("date"); p.set_defaults(func=cmd_chart)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9084); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,256 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_repose — render a person in a new pose with identity locked.
+
+Combines PuLID-FLUX (identity from --ref) with FLUX Union ControlNet in
+pose mode (skeleton from --pose). Optional --prompt for scene/wardrobe.
+
+Usage:
+  bin/i2i_repose --ref <person.png> --pose <skeleton.png>
+  bin/i2i_repose --ref <person.png> --pose <skeleton.png> --prompt "..."
+  bin/i2i_repose --ref <person.png> --pose <skeleton.png> --cn-strength 0.65
+  bin/i2i_repose --ref <person.png> --auto-pose <input.png>     # extract pose first
+
+RECREATE NOTES:
+  - Graph: LoadImage(ref) → PuLID(InsightFace+EVA-CLIP+ApplyPuLIDFlux) on
+    flux-schnell UNET + FLUX Union ControlNet(pose mode, strength 0.6-0.8)
+    + ControlNetApplySD3 + BasicGuider → KSampler → VAEDecode → SaveImage.
+  - SetUnionControlNetType type string for pose = "openpose"
+    (InstantX FLUX.1-dev-Controlnet-Union mode 4).
+  - CN strength 0.5-0.7 = soft pose-follow with creative liberty.
+    0.8+ = strict skeleton match; 0.3 = hint only.
+  - Identity preservation strength = ApplyPuLIDFlux.weight (default 0.85).
+"""
+import argparse, hashlib, json, os, sys, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+OUT_D = ATLAS / "i2i" / "repose"
+LOG_P = ATLAS / "logs" / "i2i_repose.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _hash(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def upload_image(png_path):
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(COMFY + "/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or Path(png_path).name
+
+
+def workflow(ref_filename, pose_filename, prompt, *, seed=42, steps=8,
+             width=896, height=1152, pulid_weight=0.85, cn_strength=0.65,
+             base="flux-schnell", guidance=3.5, fusion="mean", sampler="euler"):
+    """base = 'flux-schnell' (fast) OR 'flux-dev' (high quality, 28 steps)."""
+    is_dev = base == "flux-dev"
+    unet_name = ("flux-dev/flux1-dev.safetensors" if is_dev
+                 else "flux-schnell/flux1-schnell.safetensors")
+    wf = {
+        # FLUX core
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        # PuLID identity
+        "10": {"class_type": "PulidFluxModelLoader", "inputs": {
+            "pulid_file": "pulid_flux_v0.9.1.safetensors"}},
+        "11": {"class_type": "PulidFluxInsightFaceLoader", "inputs": {"provider": "CUDA"}},
+        "12": {"class_type": "PulidFluxEvaClipLoader", "inputs": {}},
+        "13": {"class_type": "LoadImage", "inputs": {"image": ref_filename}},
+        "14": {"class_type": "ApplyPulidFlux", "inputs": {
+            "model": ["1", 0], "pulid_flux": ["10", 0],
+            "eva_clip": ["12", 0], "face_analysis": ["11", 0],
+            "image": ["13", 0], "weight": float(pulid_weight),
+            "start_at": 0.0, "end_at": 1.0,
+            "fusion": fusion, "fusion_weight_max": 1.0, "fusion_weight_min": 0.0,
+            "train_step": 1000, "use_gray": True}},
+        # ControlNet (pose)
+        "20": {"class_type": "LoadImage", "inputs": {"image": pose_filename}},
+        "21": {"class_type": "ControlNetLoader", "inputs": {
+            "control_net_name": "flux1-dev-controlnet-union.safetensors"}},
+        "22": {"class_type": "SetUnionControlNetType", "inputs": {
+            "control_net": ["21", 0], "type": "openpose"}},
+        "23": {"class_type": "ControlNetApplySD3", "inputs": {
+            "positive": ["4", 0], "negative": ["5", 0], "control_net": ["22", 0],
+            "vae": ["3", 0], "image": ["20", 0],
+            "strength": float(cn_strength), "start_percent": 0.0, "end_percent": 1.0}},
+    }
+    if is_dev:
+        wf["24"] = {"class_type": "FluxGuidance",
+                    "inputs": {"conditioning": ["23", 0], "guidance": float(guidance)}}
+        guider_cond = ["24", 0]
+    else:
+        guider_cond = ["23", 0]
+    wf.update({
+        # sampling
+        "30": {"class_type": "BasicGuider", "inputs": {
+            "model": ["14", 0], "conditioning": guider_cond}},
+        "31": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "32": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "33": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}},
+        "34": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["14", 0]}},
+        "35": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["32", 0], "guider": ["30", 0], "sampler": ["33", 0],
+            "sigmas": ["34", 0], "latent_image": ["31", 0]}},
+        "36": {"class_type": "VAEDecode", "inputs": {"samples": ["35", 0], "vae": ["3", 0]}},
+        "37": {"class_type": "SaveImage", "inputs": {
+            "images": ["36", 0], "filename_prefix": "atlas_i2i_repose"}},
+    })
+    return wf
+
+
+def submit(wf):
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps({"prompt": wf, "client_id": CLIENT_ID}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=300):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h:
+            return h[prompt_id]
+        time.sleep(1.5)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ref", required=True, help="reference face/person image")
+    grp = ap.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--pose", help="pose skeleton PNG (output of bin/i2i_pose)")
+    grp.add_argument("--auto-pose", help="run bin/i2i_pose on this image first")
+    ap.add_argument("--prompt", default="full body photograph, sharp focus, photorealistic, studio lighting",
+                    help="scene + wardrobe prompt")
+    ap.add_argument("--out", help="explicit output PNG")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--cn-strength", type=float, default=0.65)
+    ap.add_argument("--base", choices=("flux-schnell", "flux-dev"),
+                    default="flux-schnell",
+                    help="flux-dev = much higher quality, ~3× slower (28 steps)")
+    ap.add_argument("--guidance", type=float, default=3.5,
+                    help="FluxGuidance value (flux-dev only); 3.0-4.5 typical")
+    ap.add_argument("--fusion", default="mean",
+                    choices=("mean","norm_id","concat","max",
+                             "max_token","auto_weight","train_weight"),
+                    help="PuLID identity-blend mode")
+    ap.add_argument("--sampler", default="euler")
+    ap.add_argument("--client", default=None,
+                    help="case id — auto-loads attributes.json + deterministic seed")
+    ap.add_argument("--no-attributes", action="store_true",
+                    help="skip auto-injection even when --client is given")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    if args.base == "flux-dev" and args.steps == 8:
+        args.steps = 28
+
+    if not Path(args.ref).exists(): sys.exit(f"no such ref: {args.ref}")
+
+    if args.auto_pose:
+        from subprocess import run
+        r = run([str(ATLAS / "bin" / "i2i_pose"), args.auto_pose],
+                capture_output=True, text=True, timeout=300)
+        print(r.stdout)
+        if r.returncode != 0:
+            sys.exit(r.stderr or "pose extraction failed")
+        pose_p = ATLAS / "i2i" / "pose" / f"{hashlib.sha256(Path(args.auto_pose).read_bytes()).hexdigest()[:12]}.png"
+    else:
+        pose_p = Path(args.pose)
+    if not pose_p.exists(): sys.exit(f"no pose: {pose_p}")
+
+    # ── per-case attribute injection + deterministic seed ────────────
+    attr_clause = ""
+    if args.client and not args.no_attributes:
+        try:
+            import importlib.util as _iu, importlib.machinery as _im
+            _loader = _im.SourceFileLoader(
+                "case_attributes", str(ATLAS / "bin" / "case_attributes"))
+            _spec = _iu.spec_from_loader("case_attributes", _loader)
+            _ca = _iu.module_from_spec(_spec); _loader.exec_module(_ca)
+            _adoc = _ca.load(args.client)
+            attr_clause = _ca.build_clause(_adoc) or ""
+        except Exception as e:
+            print(f"  ⚠ attributes load failed: {e}", file=sys.stderr)
+    if args.client:
+        _key = f"{args.client}|repose|{pose_p.name}|{args.prompt[:64]}".encode()
+        det_offset = int(hashlib.sha256(_key).hexdigest()[:8], 16)
+        args.seed = (args.seed ^ det_offset) & 0x7FFFFFFF
+    if attr_clause:
+        args.prompt = f"{attr_clause}. {args.prompt}"
+    if args.verbose:
+        print(f"  case: {args.client or '(none)'}")
+        if attr_clause: print(f"  attr clause: {attr_clause}")
+        print(f"  seed: {args.seed}")
+        print(f"  prompt: {args.prompt}")
+
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    out_path = Path(args.out) if args.out else (
+        OUT_D / f"{_hash(args.ref)}_{_hash(pose_p)}_{args.seed}.png")
+
+    uploaded_ref = upload_image(args.ref)
+    uploaded_pose = upload_image(pose_p)
+    wf = workflow(uploaded_ref, uploaded_pose, args.prompt,
+                  seed=args.seed, steps=args.steps,
+                  width=args.width, height=args.height,
+                  pulid_weight=args.pulid_weight, cn_strength=args.cn_strength,
+                  base=args.base, guidance=args.guidance,
+                  fusion=args.fusion, sampler=args.sampler)
+    t0 = time.time()
+    r = submit(wf); pid = r["prompt_id"]
+    h = poll_history(pid)
+    dt = time.time() - t0
+    info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            info = out["images"][0]; break
+    if not info: sys.exit("no image in history")
+    img = fetch_image(info["filename"], info.get("subfolder", ""))
+    out_path.write_bytes(img)
+    print(f"  ✓ {out_path}   {dt:.1f}s")
+    _log("repose", ref=str(args.ref), pose=str(pose_p), out=str(out_path),
+         elapsed_s=round(dt, 2), seed=args.seed,
+         pulid_weight=args.pulid_weight, cn_strength=args.cn_strength)
+
+
+if __name__ == "__main__":
+    main()

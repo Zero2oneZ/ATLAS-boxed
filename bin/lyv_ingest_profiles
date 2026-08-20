@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""lyv_ingest_profiles — ingest Lyv people into the DB and give each a FREE SLUG.
+
+Every profile becomes a chainable, shareable node in the nixstring system:
+  - free slug            (the-decotis-group)
+  - fediverse handle     @the-decotis-group@nixstring.com   (the endpoint)
+  - shareable profile url https://nixstring.com/@<slug>
+
+Sources merged (deduped by slug):
+  1. rows already in stores/lyv.sqlite:lyv_agent_pages
+  2. the known Lyv roster below (agents found in the saved real site + DB)
+  3. optional --roster <file.json>  (list of {name,email,phone,title,photo,bio,...})
+     — drop the full ~50 export here when you have it and re-run; it's idempotent.
+
+Usage:
+  bin/lyv_ingest_profiles [--roster roster.json] [--db stores/lyv.sqlite] [--dry-run]
+"""
+from __future__ import annotations
+import argparse, json, re, sqlite3, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path(__file__).resolve().parent.parent
+DEFAULT_DB = ATLAS / "stores" / "lyv.sqlite"
+DOMAIN = "nixstring.com"
+
+# Known Lyv people (agents with profiles) recovered from the DB + saved real site.
+# name is enough to seed; slug/handle are derived. Enrich later via --roster.
+KNOWN = [
+    "The DeCotis Group", "Candice Pagliarulo Hodgson", "Alexa McCormick",
+    "Michelle Costello", "Angela Cromosini", "Kally Oliveira",
+    "Anne Lopez", "Christine Ronca", "Claire Brendel", "Clay Brendel",
+    "Matthew Arnold", "Mila Klepikova", "Pattiann Bampos", "Shelane Etchison",
+]
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return re.sub(r"-{2,}", "-", s)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def ensure_columns(cur):
+    cur.execute("PRAGMA table_info(lyv_agent_pages)")
+    cols = {r[1] for r in cur.fetchall()}
+    for col in ("handle", "shareable_url", "source", "free_slug"):
+        if col not in cols:
+            cur.execute(f"ALTER TABLE lyv_agent_pages ADD COLUMN {col} TEXT")
+
+
+def load_existing(cur) -> dict:
+    cur.execute("SELECT slug, agent_name, email, phone FROM lyv_agent_pages")
+    return {r[0]: {"agent_name": r[1], "email": r[2], "phone": r[3]} for r in cur.fetchall()}
+
+
+def normalize(rec) -> dict:
+    if isinstance(rec, str):
+        rec = {"name": rec}
+    name = (rec.get("name") or rec.get("agent_name") or "").strip()
+    if not name:
+        return None
+    slug = rec.get("slug") or slugify(name)
+    return {
+        "slug": slug,
+        "agent_name": name,
+        "title": rec.get("title", ""),
+        "team_name": rec.get("team_name", "Lyv Realty"),
+        "bio": rec.get("bio", ""),
+        "photo_url": rec.get("photo") or rec.get("photo_url", ""),
+        "phone": rec.get("phone", ""),
+        "email": rec.get("email", ""),
+        "website": rec.get("website", ""),
+        "facebook": rec.get("facebook", ""),
+        "instagram": rec.get("instagram", ""),
+        "linkedin": rec.get("linkedin", ""),
+        "handle": f"@{slug}@{DOMAIN}",
+        "shareable_url": f"https://{DOMAIN}/@{slug}",
+        "free_slug": slug,
+        "source": rec.get("source", "seed"),
+    }
+
+
+UPSERT = """
+INSERT INTO lyv_agent_pages
+  (slug, agent_name, title, team_name, bio, photo_url, phone, email, website,
+   facebook, instagram, linkedin, handle, shareable_url, free_slug, source,
+   created_at, updated_at)
+VALUES
+  (:slug,:agent_name,:title,:team_name,:bio,:photo_url,:phone,:email,:website,
+   :facebook,:instagram,:linkedin,:handle,:shareable_url,:free_slug,:source,
+   :created_at,:updated_at)
+ON CONFLICT(slug) DO UPDATE SET
+  agent_name=excluded.agent_name,
+  handle=excluded.handle,
+  shareable_url=excluded.shareable_url,
+  free_slug=excluded.free_slug,
+  title=COALESCE(NULLIF(excluded.title,''), lyv_agent_pages.title),
+  bio=COALESCE(NULLIF(excluded.bio,''), lyv_agent_pages.bio),
+  photo_url=COALESCE(NULLIF(excluded.photo_url,''), lyv_agent_pages.photo_url),
+  phone=COALESCE(NULLIF(excluded.phone,''), lyv_agent_pages.phone),
+  email=COALESCE(NULLIF(excluded.email,''), lyv_agent_pages.email),
+  source=excluded.source,
+  updated_at=excluded.updated_at
+"""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--roster", help="JSON file: list of profile objects or name strings")
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    con = sqlite3.connect(a.db)
+    cur = con.cursor()
+    ensure_columns(cur)
+
+    existing = load_existing(cur)
+
+    # merge sources -> dedupe by slug
+    records: dict[str, dict] = {}
+    for name in existing:  # keep existing slugs (already real Brivity slugs)
+        rec = normalize({"name": existing[name]["agent_name"] or name, "slug": name,
+                         "email": existing[name]["email"], "phone": existing[name]["phone"],
+                         "source": "existing"})
+        if rec:
+            records[rec["slug"]] = rec
+    for name in KNOWN:
+        rec = normalize(name)
+        records.setdefault(rec["slug"], rec)
+    if a.roster:
+        for raw in json.loads(Path(a.roster).read_text()):
+            rec = normalize(raw)
+            if rec:
+                rec["source"] = rec["source"] if rec["source"] != "seed" else "roster"
+                records[rec["slug"]] = {**records.get(rec["slug"], {}), **rec}
+
+    ts = now()
+    new, updated = 0, 0
+    for slug, rec in sorted(records.items()):
+        rec["created_at"] = ts
+        rec["updated_at"] = ts
+        if slug in existing:
+            updated += 1
+        else:
+            new += 1
+        if not a.dry_run:
+            cur.execute(UPSERT, rec)
+    if not a.dry_run:
+        con.commit()
+
+    print(f"{'[dry-run] ' if a.dry_run else ''}ingested {len(records)} profiles "
+          f"({new} new, {updated} updated) into {a.db}\n")
+    print(f"{'SLUG':30} {'HANDLE':40} NAME")
+    print("-" * 96)
+    for slug, rec in sorted(records.items()):
+        print(f"{slug:30} {rec['handle']:40} {rec['agent_name']}")
+    con.close()
+    print(f"\nEach profile: free slug + endpoint {rec['handle'][:1]}<slug>@{DOMAIN} "
+          f"+ shareable https://{DOMAIN}/@<slug>")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

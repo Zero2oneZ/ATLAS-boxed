@@ -1,0 +1,299 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_ollama — tiny Ollama router brain for ATLAS.
+
+Installs and chats with a local `atlas_router` model that routes every user
+prompt through the SVG brain before any code change.
+
+USAGE:
+  atlas_ollama install                    # create atlas_router model from Modelfile
+  atlas_ollama route "<prompt>"             # structured router decision JSON
+  atlas_ollama embed "<text>"               # embedding vector via /api/embeddings
+  atlas_ollama label "<text1>|..."         # semantic label via /api/generate
+  atlas_ollama recall <label>              # find memory_layers by label hash
+  atlas_ollama status                     # show Ollama reachability + model list
+  atlas_ollama chat "<prompt>"              # free-form chat (debug)
+
+Env:
+  OLLAMA_HOST          default http://127.0.0.1:11434
+  ATLAS_ROUTER_MODEL   default atlas_router
+  ATLAS_SESSION_CID    current session
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, sqlite3, sys, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+HIS_DB = ATLAS / "stores" / "claude_history.sqlite"
+MEM_DB = ATLAS / "stores" / "memory_layers.sqlite"
+MODELFILE = ATLAS / "modelfiles" / "atlas_router.modelfile"
+
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+ROUTER_MODEL = os.environ.get("ATLAS_ROUTER_MODEL", "atlas_router")
+
+
+def _session_cid() -> str:
+    return os.environ.get("ATLAS_SESSION_CID") or os.environ.get("CC_SESSION_ID") or "unknown"
+
+
+def _conn(path: Path):
+    if not path.exists(): return None
+    c = sqlite3.connect(str(path)); c.row_factory = sqlite3.Row; return c
+
+
+def _post(endpoint: str, payload: dict, timeout: int = 60) -> dict:
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(f"{OLLAMA_HOST}{endpoint}", data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"HTTP {e.code}: {e.read().decode()[:200]}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _get(endpoint: str, timeout: int = 10) -> dict:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{OLLAMA_HOST}{endpoint}"), timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def cmd_install():
+    if not MODELFILE.exists():
+        print(json.dumps({"ok": False, "error": f"Modelfile not found: {MODELFILE}"})); return
+    base = "qwen2.5:3b"
+    # ensure base model exists; /api/pull is idempotent and returns progress lines unless stream:false
+    print(f"[atlas_ollama] ensuring base {base} exists...")
+    r = _post("/api/pull", {"name": base, "stream": False}, timeout=600)
+    if r.get("status") != "success":
+        print(json.dumps({"ok": False, "error": f"pull failed: {r}"})); return
+    print(f"[atlas_ollama] creating {ROUTER_MODEL} from {MODELFILE}...")
+    # Ollama /api/create accepts either a full Modelfile or a JSON body with from/system.
+    # Use the JSON form because it is more robust across Ollama versions.
+    system_text = "You are ATLAS_ROUTER, a local deterministic routing brain."
+    if MODELFILE.exists():
+        # extract the SYSTEM block if present
+        mf = MODELFILE.read_text()
+        m = re.search(r'SYSTEM\s+"""(.*?)"""', mf, re.DOTALL)
+        if m:
+            system_text = m.group(1).strip()
+    req = urllib.request.Request(f"{OLLAMA_HOST}/api/create",
+                                 data=json.dumps({"name": ROUTER_MODEL, "from": base,
+                                                  "system": system_text, "stream": False}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            out = json.loads(resp.read().decode())
+            print(json.dumps({"ok": True, "model": ROUTER_MODEL, "ollama": out}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+
+
+def _active_plan(session_cid: str) -> dict:
+    c = _conn(HIS_DB)
+    if not c: return {"active_step": 1, "status": "unknown", "plan_cid": ""}
+    row = c.execute("SELECT * FROM plan_activations WHERE session_cid=?", (session_cid,)).fetchone()
+    c.close()
+    return dict(row) if row else {"active_step": 1, "status": "unknown", "plan_cid": ""}
+
+
+def _recent_memory_labels(session_cid: str, limit: int = 3) -> list[str]:
+    c = _conn(MEM_DB)
+    if not c: return []
+    rows = c.execute("SELECT label FROM memory_layers WHERE session_cid=? ORDER BY turn_end DESC LIMIT ?",
+                     (session_cid, limit)).fetchall()
+    c.close(); return [r["label"] for r in rows]
+
+
+_ROUTER_SCHEMA = {
+    "type": "object",
+    "required": ["step", "actions", "label", "why"],
+    "properties": {
+        "step": {"type": "integer", "minimum": 1, "maximum": 9},
+        "actions": {"type": "array", "items": {"type": "string", "enum": ["bb", "lock", "unlock", "cache", "recall"]}},
+        "label": {"type": "string"},
+        "why": {"type": "string"}
+    }
+}
+
+
+def _build_router_context(prompt: str) -> list[dict]:
+    scid = _session_cid()
+    plan = _active_plan(scid)
+    labels = _recent_memory_labels(scid)
+    system = {
+        "role": "system",
+        "content": f"""You are ATLAS_ROUTER. Classify the user prompt into EXACTLY one plan step and emit a tiny JSON object.
+
+Plan steps:
+1 = schema/SQL work
+2 = SVG plan document
+3 = .bb kernel
+4 = watcher/ollama router
+5 = claude_md hook
+6 = home API routes
+7 = CLAUDE.svg patch
+8 = smoke test
+9 = commit
+
+Active session: {scid}
+Active plan CID: {plan.get('plan_cid','')}
+Active step: {plan.get('active_step',1)}
+Step status: {plan.get('status','pending')}
+Recent memory labels: {', '.join(labels) if labels else 'none'}
+
+Respond ONLY with JSON in this exact shape:
+{{"step": 4, "actions": ["lock", "cache"], "label": "router lock layer", "why": "user asked to add a lock layer"}}
+
+Rules:
+- step must be 1-9.
+- actions is a subset of ["bb","lock","unlock","cache","recall"].
+- label is 4-8 words describing the prompt topic.
+- why is 1 sentence."""
+    }
+    return [system, {"role": "user", "content": f"Prompt: {prompt}\n\nEmit JSON now."}]
+
+
+def _extract_json(text: str) -> dict | None:
+    # find first JSON object
+    m = re.search(r'\{.*\}', text, re.DOTALL)
+    if not m: return None
+    try:
+        return json.loads(m.group())
+    except Exception:
+        return None
+
+
+def cmd_route(prompt: str):
+    messages = _build_router_context(prompt)
+    payload = {
+        "model": ROUTER_MODEL,
+        "messages": messages,
+        "stream": False,
+        "format": _ROUTER_SCHEMA,
+        "options": {"temperature": 0.1, "num_predict": 512}
+    }
+    r = _post("/api/chat", payload, timeout=120)
+    msg = (r.get("message") or {}).get("content", "")
+    parsed = _extract_json(msg) if msg else None
+    if not parsed:
+        # fallback rule-based router
+        parsed = _fallback_route(prompt)
+    parsed["_raw"] = msg[:500]
+    parsed["model"] = ROUTER_MODEL
+    parsed["session_cid"] = _session_cid()
+    print(json.dumps(parsed, indent=2))
+    return parsed
+
+
+def _fallback_route(prompt: str) -> dict:
+    scid = _session_cid()
+    plan = _active_plan(scid)
+    step = plan.get("active_step", 1)
+    p = prompt.lower()
+    if any(k in p for k in ("plan", "step", "what next")):
+        step = 1
+    elif any(k in p for k in ("schema", "sql", "table")):
+        step = 1
+    elif any(k in p for k in ("svg", "render", "panel")):
+        step = 7
+    elif any(k in p for k in ("route", "ollama", "lock", "unlock")):
+        step = 4
+    label = " ".join(prompt.split()[:6]) or "unlabeled"
+    return {
+        "step": step,
+        "actions": ["cache"],
+        "label": label,
+        "why": "rule-based fallback; matched keywords in prompt",
+        "_fallback": True
+    }
+
+
+def _blake3_b16(text: str) -> str:
+    data = text.encode("utf-8")
+    try:
+        import blake3 as b
+        return b.blake3(data).hexdigest()[:32]
+    except Exception:
+        return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def cmd_embed(text: str):
+    r = _post("/api/embeddings", {"model": "nomic-embed-text:latest", "prompt": text}, timeout=60)
+    emb = r.get("embedding")
+    if emb:
+        print(json.dumps({"ok": True, "model": "nomic-embed-text", "dimensions": len(emb), "embedding": emb[:8] + ["..."]}))
+    else:
+        print(json.dumps({"ok": False, "error": r.get("error", "no embedding"), "response": r}))
+
+
+def cmd_label(text: str):
+    parts = text.split("|")
+    joined = " | ".join(p[:500] for p in parts)
+    r = _post("/api/generate", {
+        "model": ROUTER_MODEL,
+        "prompt": f"Summarize this in exactly 4-8 words as a memory label:\n{joined[:1500]}\n\nRespond with the label only.",
+        "stream": False,
+        "options": {"temperature": 0.2, "num_predict": 64}
+    }, timeout=60)
+    out = (r.get("response") or "").strip().strip('"').strip()
+    if not out: out = "unlabeled-turns"
+    print(json.dumps({"ok": True, "label": out, "label_hash": _blake3_b16(out)}))
+
+
+def cmd_recall(label: str):
+    c = _conn(MEM_DB)
+    if not c: print(json.dumps({"ok": False, "error": "no memory db"})); return
+    lh = _blake3_b16(label)
+    rows = c.execute("""SELECT layer_cid, label, rag_address, turn_start, turn_end
+                        FROM memory_layers WHERE label_hash=? ORDER BY turn_end DESC""", (lh,)).fetchall()
+    c.close()
+    print(json.dumps({"ok": True, "label": label, "label_hash": lh,
+                      "layers": [dict(r) for r in rows]}, indent=2))
+
+
+def cmd_status():
+    r = _get("/api/tags")
+    models = [m["name"] for m in r.get("models", [])]
+    router_present = ROUTER_MODEL in models
+    print(json.dumps({"ok": True, "ollama_host": OLLAMA_HOST, "router_present": router_present,
+                      "router_model": ROUTER_MODEL, "models": models}, indent=2))
+
+
+def cmd_chat(prompt: str):
+    r = _post("/api/chat", {"model": ROUTER_MODEL, "messages": [{"role": "user", "content": prompt}],
+                             "stream": False}, timeout=120)
+    print(json.dumps(r, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="atlas_ollama — local router brain")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("install", help="create atlas_router model")
+    sub.add_parser("status", help="show Ollama status")
+    p_route = sub.add_parser("route", help="route a prompt through atlas_router")
+    p_route.add_argument("prompt", nargs="+")
+    p_embed = sub.add_parser("embed", help="embed text")
+    p_embed.add_argument("text", nargs="+")
+    p_label = sub.add_parser("label", help="semantic label for texts")
+    p_label.add_argument("text", nargs="+")
+    p_recall = sub.add_parser("recall", help="recall memory layers by label")
+    p_recall.add_argument("label")
+    p_chat = sub.add_parser("chat", help="free-form chat")
+    p_chat.add_argument("prompt", nargs="+")
+    args = parser.parse_args()
+
+    if args.cmd == "install": cmd_install()
+    elif args.cmd == "status": cmd_status()
+    elif args.cmd == "route": cmd_route(" ".join(args.prompt))
+    elif args.cmd == "embed": cmd_embed(" ".join(args.text))
+    elif args.cmd == "label": cmd_label(" ".join(args.text))
+    elif args.cmd == "recall": cmd_recall(args.label)
+    elif args.cmd == "chat": cmd_chat(" ".join(args.prompt))
+    else: parser.print_help()
+
+if __name__ == "__main__":
+    main()

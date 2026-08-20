@@ -1,0 +1,621 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prompt_pipe — droplet-side prompt IO pipeline · BLAKE3 receipt chain · anti-MITM.
+
+[DEPRECATED 2026-06-21] Superseded by the Rust binary `atlas-prompt-pipe`
+(rust/atlas-runtime/atlas-prompt-pipe/) which wraps the production substrate
+(telos-key-rotation + gently-codie + gently-bus). Kept as 7-day fallback
+during cutover · then deletion. Doctrine: docs/POWER_BUILD_PROMPT_PIPE_2026-06-21.md.
+
+
+v0.2 stages (10):
+  1.  ingress            recompute server_cid · compare to client header → anti_mitm
+  2.  safe_compress      MID stopword pass (or NONE for CODE/PLAN)
+  3.  codie_pass         MID or MAX per kind (keyword filter)
+  3a. codie_symbols      replace 15 semantic clusters with ①-⑮ glyphs
+  3b. hebrew_abjad       drop internal vowels (Hebrew abjad style)
+  4.  receipt_bind       BLAKE3 receipt_cid · append-only · prev_receipt link
+  4a. seal_system        compose system-prompt with decoder vocab + rotating key
+  5.  route_call         router :3456 · system + user · X-Atlas-Receipt header
+  6.  response_receipt   call_hash = blake3(receipt|response|model)
+  7.  egress             return {response, receipt, compression}
+
+Anti-MITM (provable by any third party with the receipt + retention vault):
+  - server_cid == client_cid (transport)
+  - recompress(original, recipe) == codie_cid (compression)
+  - hebrew+symbols replay matches hebrew_cid + symbols_cid (further compression)
+  - sealed_system_cid recomputes (system prompt forgery)
+  - blake3(receipt|response|model) == call_hash (silent model swap)
+  - key_epoch+key_cid present → derive(epoch) matches expected key (replay protect)
+
+USAGE:
+  prompt_pipe call <KIND> "<prompt>" [--dry] [--no-symbols] [--no-hebrew] [--no-seal]
+  prompt_pipe serve [--host 127.0.0.1] [--port 7779]
+  prompt_pipe verify <receipt_cid>
+  prompt_pipe chain [--limit N]
+  prompt_pipe stats
+
+Doctrines:
+  passes/prompt_pipe_v0.json         pipeline spec
+  passes/compression_levels_v0.json  NONE/MIN/MID/MAX
+  passes/codie_symbols_v0.json       15-symbol vocab
+  passes/hebrew_abjad_v0.json        vowel-drop rules
+  passes/key_rotation_v0.json        BTC + 3-way XOR
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, http.server, json, os, re, sqlite3, sys, time
+import urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "events.sqlite"
+ENV_FILE = ATLAS / ".env.router"
+ENCRYPTED_STORE = ATLAS / ".prompt_retention"
+ENCRYPTED_STORE.mkdir(exist_ok=True, mode=0o700)
+
+# Phase F1: canonical schema loader · prompt_receipts DDL + v0.2 ALTERs
+# now live in db/schema/000_master.sql §2.10 + _atlas_db_init._MIGRATIONS["events"].
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+DOCTRINE       = json.loads((ATLAS / "passes" / "prompt_pipe_v0.json").read_text())
+COMP_DOCTRINE  = json.loads((ATLAS / "passes" / "compression_levels_v0.json").read_text())
+SYMBOL_DOCTRINE= json.loads((ATLAS / "passes" / "codie_symbols_v0.json").read_text())
+ABJAD_DOCTRINE = json.loads((ATLAS / "passes" / "hebrew_abjad_v0.json").read_text())
+
+# ─────────────────────────────────── hashing ──
+
+try:
+    import blake3
+    def b3(b: bytes) -> str: return blake3.blake3(b).hexdigest()[:32]
+except ImportError:
+    def b3(b: bytes) -> str: return hashlib.blake2b(b, digest_size=16).hexdigest()
+
+def cid(s: str | bytes) -> str:
+    return b3(s.encode() if isinstance(s, str) else s)
+
+def canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+def iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ─────────────────────────────────── compression primitives ──
+
+_PUNCT = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+STOPWORDS = set(COMP_DOCTRINE["stopwords_en_50"])
+VOWELS = set(ABJAD_DOCTRINE["vowels"])
+STOPWORDS_SHA = b3(",".join(sorted(STOPWORDS)).encode())
+
+
+def _compress(text: str, level: str) -> str:
+    out = text
+    for op in COMP_DOCTRINE["levels"][level]["ops"]:
+        if op == "lowercase": out = out.lower()
+        elif op == "collapse_whitespace": out = re.sub(r"\s+", " ", out).strip()
+        elif op == "strip_word_punctuation":
+            out = " ".join(_PUNCT.sub("", w) for w in out.split() if _PUNCT.sub("", w))
+        elif op == "remove_stopwords":
+            out = " ".join(w for w in out.split() if w not in STOPWORDS)
+        elif op == "dedup_consecutive":
+            res, prev = [], None
+            for w in out.split():
+                if w != prev: res.append(w); prev = w
+            out = " ".join(res)
+        elif op.startswith("keyword_filter:"):
+            params = dict(p.split("=") for p in op.split(":",1)[1].split(","))
+            min_chars, top_k = int(params.get("min_chars",4)), int(params.get("top_k",24))
+            seen, res = set(), []
+            for w in out.split():
+                if len(w) < min_chars: continue
+                if w in seen: continue
+                seen.add(w); res.append(w)
+                if len(res) >= top_k: break
+            out = " ".join(res)
+    return out
+
+
+def recipe_cid_for(level: str) -> str:
+    return cid(f"compression_levels_v0|{level}|{STOPWORDS_SHA}")
+
+
+# ─────────────────────────────────── codie_symbols ──
+
+# Build a word→glyph map (longest match wins on ambiguity)
+_SYM_MAP: list[tuple[str, str]] = []
+for s in SYMBOL_DOCTRINE["symbols"]:
+    for w in s["cluster"]:
+        _SYM_MAP.append((w.lower(), s["glyph"]))
+_SYM_MAP.sort(key=lambda kv: -len(kv[0]))  # longest first
+
+def codie_symbolize(text: str) -> str:
+    """Whole-word case-insensitive substitution. Run BEFORE abjad."""
+    if not text: return text
+    out = text
+    for word, glyph in _SYM_MAP:
+        out = re.sub(rf"\b{re.escape(word)}\b", glyph, out, flags=re.IGNORECASE)
+    return out
+
+def symbols_recipe_cid() -> str:
+    vocab = "|".join(f"{s['glyph']}={','.join(s['cluster'])}" for s in SYMBOL_DOCTRINE["symbols"])
+    return cid(f"codie_symbols_v0|{vocab}")
+
+
+# ─────────────────────────────────── hebrew_abjad ──
+
+def hebrew_abjad(text: str) -> str:
+    """Drop internal vowels per word, keep word-initial vowel. Pass-through any
+       token that contains no ASCII lowercase letters (URLs, hashes, glyphs)."""
+    if not text: return text
+    out_words = []
+    for w in text.split():
+        if not any("a" <= ch.lower() <= "z" for ch in w):
+            out_words.append(w); continue   # preserve URLs/hashes/glyphs
+        lw = w.lower()
+        if not lw: continue
+        res = [lw[0]]
+        for ch in lw[1:]:
+            if ch in VOWELS: continue
+            res.append(ch)
+        out_words.append("".join(res))
+    return " ".join(out_words)
+
+def abjad_recipe_cid() -> str:
+    return cid("hebrew_abjad_v0|abjad|" + ",".join(sorted(VOWELS)))
+
+
+# ─────────────────────────────────── env + key (BTC+XOR) ──
+
+def load_env() -> dict[str,str]:
+    env: dict[str,str] = dict(os.environ)
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line: continue
+            k,_,v = line.partition("=")
+            env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+
+def _xor_secrets(env: dict[str,str]) -> bytes | None:
+    sA = env.get("ATLAS_KEY_SECRET_A","")
+    sB = env.get("ATLAS_KEY_SECRET_B","")
+    sC = env.get("ATLAS_KEY_SECRET_C","")
+    if not (sA and sB and sC): return None
+    try:
+        bA, bB, bC = bytes.fromhex(sA), bytes.fromhex(sB), bytes.fromhex(sC)
+    except ValueError:
+        return None
+    L = max(len(bA), len(bB), len(bC))
+    bA = bA + b"\x00"*(L-len(bA)); bB = bB + b"\x00"*(L-len(bB)); bC = bC + b"\x00"*(L-len(bC))
+    return bytes(a^b^c for a,b,c in zip(bA, bB, bC))
+
+
+def get_btc_height(env: dict[str,str]) -> int | None:
+    cache = ATLAS / "stores" / "btc_height.json"
+    now = int(time.time())
+    if cache.exists():
+        try:
+            c = json.loads(cache.read_text())
+            if now - c["ts"] < 60: return int(c["height"])
+        except Exception: pass
+    for url in ["https://mempool.space/api/blocks/tip/height",
+                "https://blockchain.info/q/getblockcount"]:
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                h = int(r.read().decode().strip())
+                cache.parent.mkdir(exist_ok=True)
+                cache.write_text(json.dumps({"height": h, "ts": now, "src": url}))
+                return h
+        except Exception:
+            continue
+    return None
+
+
+def current_key(env: dict[str,str]) -> tuple[int|None, str|None, str|None]:
+    """Returns (epoch, key, key_cid). Any None → key system disabled (fail-open
+       for v0.2 introduction; flip to fail-closed via env ATLAS_KEY_REQUIRED=1)."""
+    xs = _xor_secrets(env)
+    if xs is None: return None, None, None
+    h = get_btc_height(env)
+    if h is None: return None, None, None
+    seed = str(h).encode() + xs
+    key = b3(seed)
+    return h, key, cid(key.encode())
+
+
+# ─────────────────────────────────── kind classifiers ──
+
+MAX_KINDS  = {"LABEL","NAMING","SCAN_TREE","TRANSLATE","CODIE","CRITIQUE"}
+SKIP_KINDS = {"CODE","PLAN"}
+
+def pick_codie_level(kind: str) -> str:
+    if kind in SKIP_KINDS: return "NONE"
+    if kind in MAX_KINDS:  return "MAX"
+    return "MID"
+
+
+# ─────────────────────────────────── system-prompt seal ──
+
+def compose_system_prompt(kind: str, key: str | None, key_cid: str | None,
+                          epoch: int | None) -> str:
+    parts = [
+        "You are receiving COMPRESSED input from the ATLAS prompt-pipe.",
+        "Decoders below. Read the input as if it were normal English.",
+        "Respond in normal English. Do not echo the compression.",
+        "",
+        f"task_kind: {kind}",
+    ]
+    if kind not in SKIP_KINDS:
+        parts.append("")
+        parts.append("DECODER · hebrew_abjad:")
+        parts.append("  " + ABJAD_DOCTRINE["decoder_hint_for_system_prompt"])
+        parts.append("")
+        parts.append("DECODER · codie_symbols (whole-word substitutions):")
+        parts.append("  " + SYMBOL_DOCTRINE["decoder_for_system_prompt"])
+    if key is not None and key_cid is not None and epoch is not None:
+        parts.append("")
+        parts.append(f"SESSION_SEAL  epoch={epoch}  key_cid={key_cid}")
+        # Embed key in masked form — frontier model proves it observed the seal
+        # without leaking the key in any third-party log.
+        parts.append(f"key_prefix={key[:4]}…{key[-4:]}  (rotating per BTC block · 3-way XOR derived)")
+    return "\n".join(parts)
+
+
+# ─────────────────────────────────── router HTTP ──
+
+def router_call(system_prompt: str, user_prompt: str, kind: str,
+                receipt_cid: str | None = None,
+                max_tokens: int = 256, timeout: int = 120) -> tuple[str,int,str]:
+    env = load_env()
+    host = env.get("ATLAS_ROUTER_HOST","127.0.0.1")
+    port = env.get("ATLAS_ROUTER_PORT","3456")
+    messages = []
+    if system_prompt: messages.append({"role":"system","content":system_prompt})
+    messages.append({"role":"user","content":user_prompt})
+    body = {"model":"router","messages":messages,
+            "metadata":{"task_kind":kind},
+            "max_tokens":max_tokens,"stream":False}
+    headers = {"Content-Type":"application/json","X-Atlas-Task":kind,
+               "Authorization": f"Bearer {env.get('ATLAS_ROUTER_APIKEY','')}"}
+    if receipt_cid: headers["X-Atlas-Receipt"] = receipt_cid
+    req = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions",
+                                  data=json.dumps(body).encode(), headers=headers)
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = json.loads(r.read())
+    dt = int((time.time()-t0)*1000)
+    try:
+        msg = resp["choices"][0]["message"]["content"]
+        model_id = resp.get("model","unknown")
+    except Exception:
+        msg, model_id = json.dumps(resp)[:1000], "unknown"
+    return msg, dt, model_id
+
+
+# ─────────────────────────────────── DB ──
+
+def conn() -> sqlite3.Connection:
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB), timeout=15)
+    # Phase F1 (2026-06-24): DDL + indexes + v0.2 ALTERs centralized in
+    # db/schema/000_master.sql §2.10 · applied here via canonical loader.
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+def last_receipt(c) -> str | None:
+    row = c.execute("SELECT receipt_cid FROM prompt_receipts ORDER BY ts_iso DESC LIMIT 1").fetchone()
+    return row[0] if row else None
+
+
+# ─────────────────────────────────── retention vault ──
+
+def retain(original_cid: str, prompt: str):
+    p = ENCRYPTED_STORE / f"{original_cid}.txt"
+    if not p.exists():
+        p.write_text(prompt); os.chmod(p, 0o600)
+
+def retrieve(original_cid: str) -> str | None:
+    p = ENCRYPTED_STORE / f"{original_cid}.txt"
+    return p.read_text() if p.exists() else None
+
+
+# ─────────────────────────────────── the pipeline ──
+
+def pipeline(prompt: str, kind: str, max_tokens: int = 256,
+             client_original_cid: str | None = None,
+             client_id: str | None = None,
+             session_cid: str | None = None,
+             dry: bool = False,
+             enable_symbols: bool = True,
+             enable_hebrew: bool = True,
+             enable_seal: bool = True) -> dict:
+    # STAGE 1 · ingress
+    server_original_cid = cid(prompt)
+    if client_original_cid:
+        if client_original_cid != server_original_cid:
+            return {"error":"anti_mitm_failed",
+                    "client_cid": client_original_cid, "server_cid": server_original_cid}
+        anti_mitm = "ok"
+    else:
+        anti_mitm = "client_did_not_assert"
+    retain(server_original_cid, prompt)
+
+    # STAGE 2 · safe_compress
+    safe_level = "NONE" if kind in SKIP_KINDS else "MID"
+    compressed = _compress(prompt, safe_level)
+    compressed_cid = cid(compressed)
+
+    # STAGE 3 · codie_pass
+    codie_level = pick_codie_level(kind)
+    codie_out = _compress(prompt, codie_level)
+    codie_cid = cid(codie_out)
+    recipe = recipe_cid_for(codie_level)
+
+    # STAGE 3a · codie_symbols (skip for CODE/PLAN)
+    if enable_symbols and kind not in SKIP_KINDS:
+        symbolized = codie_symbolize(codie_out)
+        symbols_cid = cid(symbolized)
+        symbols_recipe = symbols_recipe_cid()
+    else:
+        symbolized = codie_out
+        symbols_cid = codie_cid
+        symbols_recipe = "skip"
+
+    # STAGE 3b · hebrew_abjad (skip for CODE/PLAN)
+    if enable_hebrew and kind not in SKIP_KINDS:
+        abjadded = hebrew_abjad(symbolized)
+        hebrew_cid = cid(abjadded)
+        abjad_recipe = abjad_recipe_cid()
+    else:
+        abjadded = symbolized
+        hebrew_cid = symbols_cid
+        abjad_recipe = "skip"
+
+    final_user_prompt = abjadded
+
+    # STAGE 4a · seal_system + key
+    env = load_env()
+    key_epoch, key, key_cid = current_key(env) if enable_seal else (None, None, None)
+    system_prompt = compose_system_prompt(kind, key, key_cid, key_epoch) if enable_seal else ""
+    sealed_system_cid = cid(system_prompt) if system_prompt else None
+
+    # STAGE 4 · receipt_bind
+    receipt_pre = {
+        "ts_iso": iso(), "kind": kind,
+        "original_cid": server_original_cid,
+        "compressed_cid": compressed_cid,
+        "codie_cid": codie_cid,
+        "symbols_cid": symbols_cid,
+        "hebrew_cid": hebrew_cid,
+        "recipe_cid": recipe,
+        "key_epoch": key_epoch,
+        "key_cid": key_cid,
+        "sealed_system_cid": sealed_system_cid,
+        "anti_mitm": anti_mitm,
+    }
+    r_cid = cid(canonical_json(receipt_pre))
+
+    c = conn()
+    prev = last_receipt(c)
+    c.execute(
+        "INSERT INTO prompt_receipts "
+        "(receipt_cid, prev_receipt, ts_iso, kind, original_cid, compressed_cid, "
+        " codie_cid, recipe_cid, anti_mitm, session_cid, client_id, meta_json, "
+        " symbols_cid, hebrew_cid, key_epoch, key_cid, sealed_system_cid) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (r_cid, prev, receipt_pre["ts_iso"], kind, server_original_cid,
+         compressed_cid, codie_cid, recipe, anti_mitm, session_cid, client_id,
+         json.dumps({"codie_level": codie_level, "safe_level": safe_level,
+                     "in_chars": len(prompt), "after_codie": len(codie_out),
+                     "after_symbols": len(symbolized), "after_hebrew": len(abjadded),
+                     "ratio_final": round(len(abjadded)/max(1,len(prompt)),3),
+                     "symbols_recipe": symbols_recipe, "abjad_recipe": abjad_recipe}),
+         symbols_cid, hebrew_cid, key_epoch, key_cid, sealed_system_cid),
+    )
+    c.commit()
+
+    # STAGE 5 · route_call
+    if dry:
+        out, lat, model_id = "(dry-run)", 0, "dry"
+    else:
+        try:
+            out, lat, model_id = router_call(system_prompt, final_user_prompt, kind,
+                                              receipt_cid=r_cid, max_tokens=max_tokens)
+        except urllib.error.URLError as e:
+            c.close()
+            return {"error": f"router unreachable: {e}",
+                    "receipt": receipt_pre, "receipt_cid": r_cid}
+
+    # STAGE 6 · response_receipt
+    resp_cid = cid(out) if out else ""
+    call_h = cid(f"{r_cid}|{resp_cid}|{model_id}") if resp_cid else ""
+    c.execute(
+        "UPDATE prompt_receipts SET response_cid=?, call_hash=?, latency_ms=?, model_id=? "
+        "WHERE receipt_cid=?",
+        (resp_cid, call_h, lat, model_id, r_cid),
+    )
+    c.commit(); c.close()
+
+    # STAGE 7 · egress
+    return {
+        "response": out,
+        "receipt": {**receipt_pre, "response_cid": resp_cid, "call_hash": call_h,
+                     "model_id": model_id, "latency_ms": lat,
+                     "receipt_cid": r_cid, "prev_receipt": prev},
+        "compression": {
+            "in_chars": len(prompt),
+            "compressed_chars": len(compressed),
+            "codie_chars": len(codie_out),
+            "symbols_chars": len(symbolized),
+            "hebrew_chars": len(abjadded),
+            "ratio_final": round(len(abjadded)/max(1,len(prompt)),3),
+            "safe_level": safe_level, "codie_level": codie_level,
+            "symbols": enable_symbols and kind not in SKIP_KINDS,
+            "hebrew":  enable_hebrew  and kind not in SKIP_KINDS,
+        },
+        "seal": {"epoch": key_epoch, "key_cid": key_cid,
+                 "system_prompt_chars": len(system_prompt) if system_prompt else 0},
+    }
+
+
+# ─────────────────────────────────── verify ──
+
+def verify(receipt_cid: str) -> dict:
+    c = conn()
+    row = c.execute("SELECT * FROM prompt_receipts WHERE receipt_cid=?", (receipt_cid,)).fetchone()
+    c.close()
+    if not row: return {"verified": False, "reason": "receipt_cid not found"}
+    original = retrieve(row["original_cid"])
+    if original is None:
+        return {"verified": False, "reason": "original not in retention vault",
+                "receipt_cid": receipt_cid}
+    meta = json.loads(row["meta_json"] or "{}")
+    codie_level = meta.get("codie_level","MID")
+    re_codie    = _compress(original, codie_level)
+    re_codie_cid = cid(re_codie)
+    re_symbols  = codie_symbolize(re_codie) if (row["symbols_cid"] and row["symbols_cid"] != re_codie_cid) else re_codie
+    # If symbols_cid==codie_cid the stage was skipped (CODE/PLAN) — preserve identity
+    if row["symbols_cid"] == row["codie_cid"]:
+        re_symbols = re_codie
+    re_symbols_cid = cid(re_symbols)
+    re_hebrew   = hebrew_abjad(re_symbols) if row["hebrew_cid"] != row["symbols_cid"] else re_symbols
+    re_hebrew_cid = cid(re_hebrew)
+
+    checks = {
+        "original_cid_matches":   cid(original) == row["original_cid"],
+        "compressed_cid_matches": cid(_compress(original, "NONE" if row["kind"] in SKIP_KINDS else "MID")) == row["compressed_cid"],
+        "codie_cid_matches":      re_codie_cid == row["codie_cid"],
+        "symbols_cid_matches":    re_symbols_cid == row["symbols_cid"],
+        "hebrew_cid_matches":     re_hebrew_cid == row["hebrew_cid"],
+        "recipe_cid_matches":     recipe_cid_for(codie_level) == row["recipe_cid"],
+    }
+    if row["sealed_system_cid"]:
+        # Recompute system prompt with same key inputs
+        env = load_env()
+        # Use the original epoch · derive the same key the seal used
+        if row["key_epoch"]:
+            xs = _xor_secrets(env)
+            if xs is not None:
+                rkey = b3(str(row["key_epoch"]).encode() + xs)
+                rkey_cid = cid(rkey.encode())
+                checks["key_cid_matches"] = rkey_cid == row["key_cid"]
+                rsys = compose_system_prompt(row["kind"], rkey, rkey_cid, row["key_epoch"])
+                checks["sealed_system_cid_matches"] = cid(rsys) == row["sealed_system_cid"]
+            else:
+                checks["key_replay"] = "secrets_unavailable"
+        else:
+            checks["key_replay"] = "no_epoch_recorded"
+    if row["response_cid"]:
+        recomputed_call = cid(f"{row['receipt_cid']}|{row['response_cid']}|{row['model_id']}")
+        checks["call_hash_matches"] = recomputed_call == row["call_hash"]
+    verified = all(v is True for v in checks.values())
+    return {"verified": verified, "receipt_cid": receipt_cid,
+            "checks": checks, "anti_mitm": row["anti_mitm"]}
+
+
+# ─────────────────────────────────── HTTP ──
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+
+    def do_POST(self):
+        if self.path != "/pipe/chat":
+            self.send_response(404); self.end_headers(); return
+        n = int(self.headers.get("Content-Length","0"))
+        body = json.loads(self.rfile.read(n).decode())
+        out = pipeline(body["prompt"], body.get("kind","TASK"),
+                        max_tokens=body.get("max_tokens",256),
+                        client_original_cid=self.headers.get("X-Atlas-Original-CID"),
+                        client_id=self.headers.get("X-Atlas-Client-ID"),
+                        session_cid=self.headers.get("X-Atlas-Session-CID"),
+                        dry=body.get("dry", False),
+                        enable_symbols=body.get("enable_symbols", True),
+                        enable_hebrew=body.get("enable_hebrew", True),
+                        enable_seal=body.get("enable_seal", True))
+        self.send_response(200)
+        self.send_header("Content-Type","application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(out).encode())
+
+    def do_GET(self):
+        if self.path.startswith("/pipe/verify/"):
+            rcid = self.path.split("/")[-1]
+            out = verify(rcid)
+            self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers()
+            self.wfile.write(json.dumps(out).encode()); return
+        if self.path == "/pipe/health":
+            self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "ts": iso()}).encode()); return
+        self.send_response(404); self.end_headers()
+
+
+# ─────────────────────────────────── commands ──
+
+def cmd_call(args):
+    out = pipeline(args.prompt, args.kind.upper(), max_tokens=args.max_tokens,
+                    dry=args.dry,
+                    enable_symbols=not args.no_symbols,
+                    enable_hebrew=not args.no_hebrew,
+                    enable_seal=not args.no_seal)
+    print(json.dumps(out, indent=2))
+
+def cmd_serve(args):
+    print(f"prompt_pipe serving on http://{args.host}:{args.port}/pipe/{{chat,verify/<cid>,health}}")
+    print(f"db: {DB}  retention: {ENCRYPTED_STORE} (mode 700)")
+    http.server.ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+
+def cmd_verify(args):
+    print(json.dumps(verify(args.receipt_cid), indent=2))
+
+def cmd_chain(args):
+    c = conn()
+    rows = c.execute(
+        "SELECT receipt_cid, prev_receipt, ts_iso, kind, model_id, latency_ms, "
+        "  anti_mitm, key_epoch FROM prompt_receipts "
+        "ORDER BY ts_iso DESC LIMIT ?", (args.limit,)).fetchall()
+    c.close()
+    for r in rows:
+        print(f"{r['ts_iso']}  {r['receipt_cid'][:16]}  prev={(r['prev_receipt'] or '-')[:8]}  "
+              f"kind={r['kind']:<10} model={r['model_id'] or '-':<12} "
+              f"lat={r['latency_ms'] or 0}ms  epoch={r['key_epoch'] or '-'}  mitm={r['anti_mitm']}")
+
+def cmd_stats(_):
+    c = conn()
+    out = {
+        "total": c.execute("SELECT COUNT(*) FROM prompt_receipts").fetchone()[0],
+        "per_kind": dict(c.execute("SELECT kind, COUNT(*) FROM prompt_receipts GROUP BY kind ORDER BY 2 DESC").fetchall()),
+        "per_model": dict(c.execute("SELECT COALESCE(model_id,'-'), COUNT(*) FROM prompt_receipts GROUP BY model_id ORDER BY 2 DESC").fetchall()),
+        "anti_mitm": dict(c.execute("SELECT anti_mitm, COUNT(*) FROM prompt_receipts GROUP BY anti_mitm").fetchall()),
+        "with_key_seal": c.execute("SELECT COUNT(*) FROM prompt_receipts WHERE key_cid IS NOT NULL").fetchone()[0],
+        "with_symbols": c.execute("SELECT COUNT(*) FROM prompt_receipts WHERE symbols_cid IS NOT NULL AND symbols_cid != codie_cid").fetchone()[0],
+        "with_hebrew":  c.execute("SELECT COUNT(*) FROM prompt_receipts WHERE hebrew_cid IS NOT NULL AND hebrew_cid != COALESCE(symbols_cid,codie_cid)").fetchone()[0],
+        "avg_latency_ms": (c.execute("SELECT AVG(latency_ms) FROM prompt_receipts WHERE latency_ms>0").fetchone()[0] or 0),
+        "retention_vault_files": len(list(ENCRYPTED_STORE.glob("*.txt"))),
+    }
+    c.close()
+    print(json.dumps(out, indent=2, default=float))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("call"); p.add_argument("kind"); p.add_argument("prompt")
+    p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--dry", action="store_true")
+    p.add_argument("--no-symbols", action="store_true")
+    p.add_argument("--no-hebrew", action="store_true")
+    p.add_argument("--no-seal", action="store_true")
+    p.set_defaults(func=cmd_call)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=7779); p.set_defaults(func=cmd_serve)
+    p = sub.add_parser("verify"); p.add_argument("receipt_cid"); p.set_defaults(func=cmd_verify)
+    p = sub.add_parser("chain"); p.add_argument("--limit", type=int, default=20); p.set_defaults(func=cmd_chain)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    args = ap.parse_args(); args.func(args)
+
+
+if __name__ == "__main__":
+    main()

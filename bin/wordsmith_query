@@ -1,0 +1,156 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_query · CALLIOPE's query surface over the word substrate
+
+Usage:
+  bin/wordsmith_query exact <word>                   word lookup across all sources
+  bin/wordsmith_query prefix <stem> [--limit N]      autocomplete · game-solver hints
+  bin/wordsmith_query anagram <letters> [--length N] all words from these letters
+  bin/wordsmith_query regex '<pattern>' [--limit N]  pattern fill (crossword)
+  bin/wordsmith_query semantic '<query>' [--limit N] [--scope tools|words]
+                                                     nomic-embed cosine top-k
+  bin/wordsmith_query phonetic <word>                rhyme via CMU dict suffix match
+"""
+import argparse, json, sqlite3, struct, sys
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / ".shared" / "rag" / "word_substrate" / "calliope.sqlite"
+OLLAMA_EMBED_URL = "http://localhost:11434/api/embeddings"
+NOMIC_MODEL = "nomic-embed-text"
+
+# Phase F1: defensive schema loader (reader · calliope_ingest section)
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _blob_to_vec(blob: bytes) -> list[float]:
+    n = len(blob) // 4
+    return list(struct.unpack(f"{n}f", blob))
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(x * x for x in b) ** 0.5
+    return dot / (na * nb + 1e-12)
+
+
+def embed(text: str) -> list[float]:
+    r = requests.post(OLLAMA_EMBED_URL, json={"model": NOMIC_MODEL, "prompt": text}, timeout=30)
+    r.raise_for_status()
+    return r.json()["embedding"]
+
+
+def conn() -> sqlite3.Connection:
+    c = sqlite3.connect(DB_PATH)
+    _apply_schema(c, sections=["calliope_ingest"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def cmd_exact(args):
+    c = conn()
+    rows = c.execute("SELECT word, source, license, extra_json FROM words WHERE word_lower = ?", (args.word.lower(),)).fetchall()
+    out = [dict(r) for r in rows]
+    print(json.dumps(out, indent=2))
+
+
+def cmd_prefix(args):
+    c = conn()
+    rows = c.execute("SELECT DISTINCT word FROM words WHERE word_lower LIKE ? ORDER BY word LIMIT ?",
+                     (args.stem.lower() + "%", args.limit)).fetchall()
+    print(json.dumps([r["word"] for r in rows], indent=2))
+
+
+def cmd_anagram(args):
+    c = conn()
+    sorted_letters = "".join(sorted(args.letters.lower()))
+    rows = c.execute("SELECT DISTINCT word, word_lower FROM words").fetchall()
+    matches = []
+    for r in rows:
+        wl = r["word_lower"]
+        if args.length and len(wl) != args.length:
+            continue
+        if len(wl) > len(sorted_letters):
+            continue
+        if "".join(sorted(wl)) == "".join(sorted([ch for ch in sorted_letters if ch in wl or True][:len(wl)])):
+            pool = list(sorted_letters)
+            ok = True
+            for ch in wl:
+                if ch in pool:
+                    pool.remove(ch)
+                else:
+                    ok = False
+                    break
+            if ok:
+                matches.append(r["word"])
+    matches = sorted(set(matches), key=lambda w: (-len(w), w))
+    print(json.dumps(matches[:200], indent=2))
+
+
+def cmd_regex(args):
+    c = conn()
+    c.create_function("REGEXP", 2, lambda p, s: 1 if __import__("re").match(p + "$", s) else 0)
+    rows = c.execute("SELECT DISTINCT word FROM words WHERE word_lower REGEXP ? LIMIT ?",
+                     (args.pattern.lower(), args.limit)).fetchall()
+    print(json.dumps([r["word"] for r in rows], indent=2))
+
+
+def cmd_semantic(args):
+    qvec = embed(args.query)
+    c = conn()
+    if args.scope == "tools":
+        rows = c.execute("SELECT tool_slug, title, category, subcategory, source_url, embedding_768d FROM tool_catalog WHERE embedding_768d IS NOT NULL").fetchall()
+        scored = []
+        for r in rows:
+            vec = _blob_to_vec(r["embedding_768d"])
+            scored.append((_cosine(qvec, vec), dict(r)))
+    else:
+        rows = c.execute("SELECT d.row_id, w.word, d.pos, d.definition_text, d.source, d.embedding_768d FROM definitions d JOIN words w ON d.word_id = w.row_id WHERE d.embedding_768d IS NOT NULL").fetchall()
+        scored = []
+        for r in rows:
+            vec = _blob_to_vec(r["embedding_768d"])
+            scored.append((_cosine(qvec, vec), {"word": r["word"], "pos": r["pos"], "definition": r["definition_text"], "source": r["source"]}))
+    scored.sort(key=lambda x: -x[0])
+    top = scored[: args.limit]
+    out = []
+    for score, row in top:
+        row.pop("embedding_768d", None)
+        row["score"] = round(score, 4)
+        out.append(row)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_phonetic(args):
+    c = conn()
+    row = c.execute("SELECT extra_json FROM words WHERE word_lower = ? AND source = 'cmu_pronouncing_dict' LIMIT 1", (args.word.lower(),)).fetchone()
+    if not row:
+        print(json.dumps({"error": f"no CMU phonetic entry for {args.word!r}"}, indent=2))
+        return
+    phonemes = json.loads(row["extra_json"])["phonemes"]
+    last2 = " ".join(phonemes.split()[-2:])
+    matches = c.execute(
+        "SELECT DISTINCT word FROM words WHERE source = 'cmu_pronouncing_dict' AND extra_json LIKE ? LIMIT 50",
+        (f'%{last2}"%',),
+    ).fetchall()
+    print(json.dumps({"query_word": args.word, "phonemes": phonemes, "rhyme_suffix": last2, "rhymes": [r["word"] for r in matches if r["word"].lower() != args.word.lower()]}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("exact"); p.add_argument("word")
+    p = sub.add_parser("prefix"); p.add_argument("stem"); p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("anagram"); p.add_argument("letters"); p.add_argument("--length", type=int, default=None)
+    p = sub.add_parser("regex"); p.add_argument("pattern"); p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("semantic"); p.add_argument("query"); p.add_argument("--limit", type=int, default=10); p.add_argument("--scope", choices=["tools", "words"], default="tools")
+    p = sub.add_parser("phonetic"); p.add_argument("word")
+    args = ap.parse_args()
+    {"exact": cmd_exact, "prefix": cmd_prefix, "anagram": cmd_anagram, "regex": cmd_regex, "semantic": cmd_semantic, "phonetic": cmd_phonetic}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

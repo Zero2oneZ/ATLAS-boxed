@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""
+mixmatch — query the cross-project mix-match node catalog + toolboxes.
+
+  mixmatch nodes [--source TROLLZ|MYSPACE|GENTLY|COMFY]   list typed nodes
+  mixmatch node <node_id>                                 show one node
+  mixmatch toolboxes                                      list toolboxes
+  mixmatch toolbox <id>                                   show a toolbox DAG
+  mixmatch produces <TYPE>                                nodes that OUTPUT <TYPE>
+  mixmatch consumes <TYPE>                                nodes that INPUT <TYPE>
+  mixmatch match <node_id>                                nodes wireable AFTER it
+  mixmatch products                                       sellable microapps (TYPE/TIER)
+  mixmatch bundles                                         storefront bundles + mount substrate
+  mixmatch types                                          the IO vocabulary
+  mixmatch stats                                          catalog summary
+
+Data: passes/mixmatch_{type_bridge,nodes,toolboxes}_v0.json  (built by bin/mixmatch_build)
+"""
+import json, os, sys
+P = "/data/Projects/ATLAS/passes"
+def load(n): return json.load(open(os.path.join(P, f"mixmatch_{n}_v0.json")))
+BRIDGE = load("type_bridge"); NODES = load("nodes"); TBX = load("toolboxes"); PROD = load("products")
+NL = NODES["nodes"]; ND = {n["node_id"]: n for n in NL}
+COERCE = BRIDGE["coercions"]
+def sat(o,i): return o==i or (o in COERCE and i in COERCE[o])
+
+def _n1(n): return f"{n['node_id']:32} [{n['source']:7}] {n['purpose']}"
+def cmd_nodes(a):
+    src = None
+    if "--source" in a: src = a[a.index("--source")+1].upper()
+    for n in NL:
+        if src and n["source"]!=src: continue
+        print(_n1(n))
+def cmd_node(a):
+    n = ND.get(a[0])
+    if not n: sys.exit(f"no node {a[0]}")
+    print(f"{n['node_id']}  ({n['source']}) — {n['display_name']}")
+    print(f"  {n['purpose']}\n  path: {n['path']}  kind: {n['kind']}  category: {n['category']}")
+    print("  IN : "+", ".join(f"{i['name']}:{i['type']}" for i in n["inputs"]) or "  IN : —")
+    print("  OUT: "+", ".join(f"{o['name']}:{o['type']}" for o in n["outputs"]) or "  OUT: —")
+def cmd_toolboxes(a):
+    for t in TBX["toolboxes"]:
+        print(f"{t['emoji']} {t['id']:22} {t['name']:26} [{t['comfy_need']}]  ({t['coverage']})")
+def cmd_toolbox(a):
+    t = next((x for x in TBX["toolboxes"] if x["id"]==a[0]), None)
+    if not t: sys.exit(f"no toolbox {a[0]}")
+    print(f"{t['emoji']} {t['name']}  — {t['comfy_need']}\n{t['note']}\n")
+    print("CHAIN: " + " → ".join(s.split(":")[1] for s in t["chain"]))
+    print("\nWIRES (typed dataflow):")
+    for w in t["wires"]:
+        print(f"  {w['from_node']}.{w['from_out']}  ={w['type']}=>  {w['to_node']}.{w['to_in']}")
+    print("\nSEEDS (user/wallet/context supplies):")
+    for s in t["seeds"]:
+        print(f"  {s['node']} ← {s['input']} ({s['type']})")
+def cmd_produces(a):
+    T=a[0].upper()
+    for n in NL:
+        if any(o["type"]==T for o in n["outputs"]): print(_n1(n))
+def cmd_consumes(a):
+    T=a[0].upper()
+    for n in NL:
+        if any(i["type"]==T for i in n["inputs"]): print(_n1(n))
+def cmd_match(a):
+    n=ND.get(a[0]);
+    if not n: sys.exit(f"no node {a[0]}")
+    outs=[o["type"] for o in n["outputs"]]
+    print(f"nodes that can wire AFTER {a[0]} (outputs {outs}):")
+    for m in NL:
+        if m["node_id"]==a[0]: continue
+        hit=[(o,i["name"],i["type"]) for o in outs for i in m["inputs"] if sat(o,i["type"])]
+        if hit:
+            print(f"  {m['node_id']:32} via "+", ".join(f"{o}->{nm}:{it}" for o,nm,it in hit[:3]))
+def cmd_types(a):
+    print("CORE (ComfyUI anchor):")
+    for k,v in BRIDGE["core_types"].items(): print(f"  {k:14} {v}")
+    print("APP (extension):")
+    for k,v in BRIDGE["app_types"].items(): print(f"  {k:14} {v}")
+def cmd_products(a):
+    for n in NL:
+        c = n.get("commerce")
+        if not c: continue
+        dg = f"  {c.get('device','?')}/{c.get('gpu','?')}" if 'gpu' in c else ""
+        print(f"{c['tier']:4} {c['type']:9}{dg:8} {n['node_id']:22} {n['purpose']}")
+        print(f"       ↳ backing: {c['backing']}  mount: {c['mount']}"
+              + (f"  cost: {c['cost_note']}" if c.get('cost_note') else ""))
+def cmd_bundles(a):
+    m = PROD["mount_substrate"]
+    print("MOUNT: buy → flips a FEATURE_* flag on "+m["slug_surface"]+" (no post-sale config)")
+    print("  flags: "+", ".join(m["feature_flags"]))
+    print("  checkout: "+", ".join(m["checkout"]))
+    print("  flow engine: "+m["flow_engine"])
+    print("\nBUNDLES:")
+    for b in PROD["bundles"]:
+        print(f"  {b['tier']:4} {b['name']:14} — {b['pitch']}")
+        print(f"       {', '.join(x.split(':')[-1] for x in b['items'])}")
+    print("\nSELL-PRIORITY: "+" > ".join(x.split(':')[-1] for x in PROD["sell_priority"]))
+def cmd_stats(a):
+    print(f"nodes: {NODES['count']}  {NODES['by_source']}")
+    print(f"toolboxes: {TBX['count']}  wires: {TBX['total_wires']}  seeds: {TBX['total_seeds']}")
+    print(f"type-compatible directed node pairs: {TBX['type_compat_edges']}")
+    print(f"IO types: {len(BRIDGE['core_types'])} core + {len(BRIDGE['app_types'])} app")
+
+CMDS = dict(nodes=cmd_nodes, node=cmd_node, toolboxes=cmd_toolboxes, toolbox=cmd_toolbox,
+            produces=cmd_produces, consumes=cmd_consumes, match=cmd_match, types=cmd_types,
+            products=cmd_products, bundles=cmd_bundles, stats=cmd_stats)
+if __name__=="__main__":
+    if len(sys.argv)<2 or sys.argv[1] not in CMDS:
+        print(__doc__); sys.exit(0)
+    CMDS[sys.argv[1]](sys.argv[2:])

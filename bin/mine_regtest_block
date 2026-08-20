@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# bin/mine_regtest_block · mine N blocks on the local regtest chain
+#
+# Each block on regtest is found INSTANTLY (no real PoW) and pays the 50 BTC
+# coinbase reward to the address you specify. Use this to fund your derived
+# substrate addresses for testing the full keychain.
+#
+# Usage:
+#   bin/mine_regtest_block --to <address>                    # mine 1 block to address
+#   bin/mine_regtest_block --to <address> --count 10         # mine 10 blocks
+#   bin/mine_regtest_block --to <address> --confirm           # mine 101 (matures coinbase)
+#   bin/mine_regtest_block --new                              # mine to a fresh wallet address
+#
+# Note: coinbase outputs need 100 confirmations before they're spendable, so
+# the first mining session typically uses --count 101 to make rewards immediately usable.
+
+set -euo pipefail
+
+ATLAS=/data/Projects/ATLAS
+DAEMON=$ATLAS/bin/regtest_daemon
+
+ADDR=""
+COUNT=1
+CONFIRM=0
+NEW=0
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") --to <address> [--count N] [--confirm]
+       $(basename "$0") --new [--count N]
+
+Options:
+  --to ADDR        mine block reward to this address
+  --new            create a fresh address in wallet 'default' and mine to it
+  --count N        number of blocks to mine (default 1)
+  --confirm        force --count 101 (matures the first coinbase)
+  -h, --help
+
+Examples:
+  $(basename "$0") --to bc1q5wxu57jqx8d9w2c6j6e6wtrgmqzu4wrjgz68qs
+  $(basename "$0") --to bcrt1q... --confirm     # mine 101 blocks to make reward spendable
+  $(basename "$0") --new --count 50
+EOF
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --to)        ADDR="$2"; shift 2 ;;
+        --count)     COUNT="$2"; shift 2 ;;
+        --confirm)   CONFIRM=1; shift ;;
+        --new)       NEW=1; shift ;;
+        -h|--help)   usage ;;
+        *)           echo "✗ unknown: $1" >&2; usage ;;
+    esac
+done
+
+# Ensure daemon up
+if ! "$DAEMON" status 2>/dev/null | grep -q RUNNING; then
+    "$DAEMON" start >/dev/null
+fi
+
+if [[ $NEW -eq 1 ]]; then
+    ADDR=$("$DAEMON" cli -rpcwallet=default getnewaddress "" bech32)
+    echo "  ✓ generated fresh address: $ADDR"
+fi
+[[ -z "$ADDR" ]] && { echo "✗ --to <address> required" >&2; usage; }
+
+[[ $CONFIRM -eq 1 ]] && COUNT=101
+
+# Mine
+echo "  ─── mining $COUNT block(s) to $ADDR ───"
+HASHES=$("$DAEMON" cli generatetoaddress "$COUNT" "$ADDR")
+N=$(printf '%s' "$HASHES" | grep -c '"')
+N=$((N/2))
+echo "  ✓ mined $N blocks"
+
+# Status
+HEIGHT=$("$DAEMON" cli getblockcount)
+echo "  current height: $HEIGHT"
+echo "  block reward at this height: 50 BTC per block (still in genesis-era subsidy)"
+
+# Show balance at the target address (best-effort · only works if it's a wallet address)
+SCANTXOUT_AVAILABLE=1
+RESP=$("$DAEMON" cli scantxoutset start "[\"addr($ADDR)\"]" 2>&1 || true)
+if echo "$RESP" | grep -q '"total_amount"'; then
+    BAL=$(echo "$RESP" | grep '"total_amount"' | head -1 | awk -F': ' '{print $2}' | tr -d ',')
+    echo "  ─── balance via scantxoutset ($ADDR) ───"
+    echo "  total_amount: $BAL BTC"
+else
+    echo "  (scantxoutset not run · address may not be in any wallet yet · funds still credited on-chain)"
+fi

@@ -1,0 +1,181 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/algo_radix · canonical base-N conversion generator
+Emits OP trace per passes/algorithm_op_language_v0.json.
+
+Usage:
+  bin/algo_radix <value> --from <r> --to <r>        prints result + trace
+  bin/algo_radix <value> --from <r> --to <r> --quiet  result only on stdout
+  bin/algo_radix <value> --from <r> --to <r> --json   single JSON row
+
+Radix range: 2..62 · digit glyphs = '0-9A-Za-z' (Base N Converter convention · uppercase preferred for radix ≤ 36).
+"""
+import argparse, json, sys
+from datetime import datetime, timezone
+
+DIGIT_GLYPHS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+GLYPH_TO_INT = {g: i for i, g in enumerate(DIGIT_GLYPHS)}
+ALGO_ID = "radix_int_to_int"
+
+
+def parse_value_in_radix(text: str, radix: int) -> int:
+    text = text.strip()
+    if radix <= 36:
+        text = text.upper()
+    n = 0
+    for ch in text:
+        if ch not in GLYPH_TO_INT or GLYPH_TO_INT[ch] >= radix:
+            raise ValueError(f"glyph {ch!r} not valid in radix {radix}")
+        n = n * radix + GLYPH_TO_INT[ch]
+    return n
+
+
+def emit_trace(value_text: str, from_radix: int, to_radix: int) -> tuple[str, list[dict]]:
+    if not (2 <= from_radix <= 62 and 2 <= to_radix <= 62):
+        raise ValueError("radix must be in [2..62]")
+
+    trace = []
+    n = 0
+    trace.append({
+        "step_index": len(trace),
+        "op": "OP_INIT",
+        "args": {"algo_id": ALGO_ID, "input": value_text, "params": {"from_radix": from_radix, "to_radix": to_radix}},
+    })
+    text_norm = value_text.strip().upper() if from_radix <= 36 else value_text.strip()
+    trace.append({
+        "step_index": len(trace),
+        "op": "OP_NORMALIZE",
+        "args": {"from": value_text, "to": text_norm, "mode": "uppercase_if_radix_leq_36"},
+        "writes": {"normalized": text_norm},
+    })
+
+    if from_radix == 10:
+        n = int(text_norm)
+        trace.append({
+            "step_index": len(trace),
+            "op": "OP_LOOKUP",
+            "args": {"key": text_norm, "table": "decimal_literal_to_int"},
+            "writes": {"value": n},
+        })
+    else:
+        trace.append({
+            "step_index": len(trace),
+            "op": "OP_TOKENIZE",
+            "args": {"text": text_norm, "mode": "char"},
+            "writes": {"tokens": list(text_norm)},
+        })
+        n = 0
+        for ch in text_norm:
+            d = GLYPH_TO_INT[ch]
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_LOOKUP",
+                "args": {"key": ch, "table": "digit_glyph_base62"},
+                "writes": {"value": d},
+            })
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_MUL",
+                "args": {"a": n, "b": from_radix},
+                "writes": {"result": n * from_radix},
+            })
+            n = n * from_radix
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_ADD",
+                "args": {"a": n, "b": d},
+                "writes": {"result": n + d},
+            })
+            n = n + d
+
+    if n == 0:
+        trace.append({
+            "step_index": len(trace),
+            "op": "OP_PREPEND",
+            "args": {"element": "0"},
+            "writes": {"accumulator": "0"},
+        })
+        result = "0"
+    else:
+        accumulator = ""
+        q = n
+        while q > 0:
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_DIVMOD",
+                "args": {"dividend": q, "divisor": to_radix},
+                "writes": {"quotient": q // to_radix, "remainder": q % to_radix},
+            })
+            r = q % to_radix
+            q = q // to_radix
+            glyph = DIGIT_GLYPHS[r]
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_LOOKUP",
+                "args": {"key": r, "table": "digit_glyph_base62"},
+                "writes": {"value": glyph},
+            })
+            accumulator = glyph + accumulator
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_PREPEND",
+                "args": {"element": glyph},
+                "writes": {"accumulator": accumulator},
+            })
+            trace.append({
+                "step_index": len(trace),
+                "op": "OP_COMPARE",
+                "args": {"a": q, "b": 0, "op": "=="},
+                "writes": {"bool": q == 0},
+            })
+        result = accumulator
+
+    trace.append({
+        "step_index": len(trace),
+        "op": "OP_TERMINATE",
+        "args": {"result": result},
+    })
+    return result, trace
+
+
+def main():
+    ap = argparse.ArgumentParser(description="base-N conversion generator with OP trace")
+    ap.add_argument("value", help="value in source radix (digits + letters per base-62 glyph table)")
+    ap.add_argument("--from", dest="from_radix", type=int, required=True, help="source radix (2..62)")
+    ap.add_argument("--to", dest="to_radix", type=int, required=True, help="target radix (2..62)")
+    ap.add_argument("--quiet", action="store_true", help="print only the result")
+    ap.add_argument("--json", action="store_true", help="print a single ML training row in JSON")
+    args = ap.parse_args()
+
+    result, trace = emit_trace(args.value, args.from_radix, args.to_radix)
+
+    if args.quiet:
+        print(result)
+        return
+
+    if args.json:
+        row = {
+            "algo_id": ALGO_ID,
+            "params": {"from_radix": args.from_radix, "to_radix": args.to_radix},
+            "input": args.value,
+            "output": result,
+            "trace": trace,
+            "trace_length": len(trace),
+            "model_input_text": f"<algo>radix_int_to_int</algo><from>{args.from_radix}</from><to>{args.to_radix}</to><val>{args.value}</val>",
+            "model_output_text": result,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generator_bin": "bin/algo_radix",
+        }
+        print(json.dumps(row, indent=2))
+        return
+
+    print(f"  result: {result}")
+    print(f"  trace ({len(trace)} steps):")
+    for s in trace:
+        print(f"    [{s['step_index']:2d}] {s['op']:14s}  args={json.dumps(s['args'])}", end="")
+        if "writes" in s:
+            print(f"  → {json.dumps(s['writes'])}", end="")
+        print()
+
+
+if __name__ == "__main__":
+    main()

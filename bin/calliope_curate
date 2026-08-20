@@ -1,0 +1,396 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/calliope_curate — M1.4 curation pipeline · feeds the router LoRA.
+
+Spec: docs/ML_PLAN.md §3 M1.4 · docs/CIPHER_SUPERMODEL.md §1.
+
+Walks dataset/cipher_ai/<slug>/oracle.jsonl rows and produces:
+
+  dataset/cipher_ai/curated/<slug>.jsonl     · clean rows (dedupe + filter + redact)
+  dataset/cipher_ai/curated/train.jsonl      · 95% train split (router LoRA input)
+  dataset/cipher_ai/curated/val.jsonl        · 5%  val   split (sealed before training)
+  dataset/cipher_ai/curated/INDEX.json       · counts + dropped reasons + split sizes
+
+Curation steps (per ML_PLAN.md M1.4):
+
+  1. dedupe by row_cid (sha256[:16] of slug+params+plaintext)
+  2. quality filter:
+       - ciphertext length sane (>0, <8KB)
+       - plaintext non-empty
+       - both UTF-8 valid
+       - no embedded NULs
+  3. PII redact stub (slot for cccatch::REDACTORS; off-by-default for synthetic)
+  4. canonicalize row schema for ML consumption:
+       {input: ciphertext, label_slug: <slug>, label_path: "<slug>",
+        params: {...}, len_class, difficulty, src_row_cid}
+  5. stratified split: per-slug 95/5 with deterministic seed
+       (eval split sealed BEFORE training to prevent oracle leak · R2)
+
+CLI:
+
+    bin/calliope_curate                          # full pipeline (re-runs idempotent)
+    bin/calliope_curate --slug rot13             # just one slug
+    bin/calliope_curate --stats                  # show INDEX without re-running
+    bin/calliope_curate --split-only             # rebuild train/val from existing curated/*.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import random
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DATASET = ATLAS / "dataset" / "cipher_ai"
+CURATED = DATASET / "curated"
+INDEX_PATH = CURATED / "INDEX.json"
+
+# Family-head corpora (per docs/CIPHER_FAMILY_HEADS.md)
+FAMILIES_DIR = DATASET / "families"
+FAMILY_MEMBERS = {
+    "base":  ["base32", "base58", "base64"],
+    "hash":  ["md5", "sha256", "blake3", "hex"],
+    "shift": ["rot13", "rot47", "caesar", "atbash"],
+    "vig":   ["vigenere", "autokey", "beaufort", "gronsfeld"],
+}
+
+MAX_CIPHERTEXT_LEN = 8 * 1024
+SPLIT_SEED = 0xA77A5  # ATLAS in hex-ish
+VAL_FRAC = 0.05
+
+# Alias collapse · these slug pairs are the same function under different names.
+# Routing them to a single canonical label avoids the gold-split that caps
+# accuracy. Counted toward the canonical's pool.
+SLUG_ALIASES = {
+    "hex-to-ascii":    "hex",
+    "binary-to-ascii": "binary",
+    "morse-code":      "morse",
+}
+
+# Slugs to drop from router training entirely (not classifiable from output).
+# crc32 fits in 8 chars · indistinguishable from generic hex without context.
+SLUG_BLACKLIST = {"luhn", "crc32"}
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _ensure() -> None:
+    CURATED.mkdir(parents=True, exist_ok=True)
+
+
+def _quality_drop_reason(row: dict) -> str | None:
+    ct = row.get("ciphertext")
+    pt = row.get("plaintext")
+    if not ct or not isinstance(ct, str):
+        return "empty_ciphertext"
+    if not pt or not isinstance(pt, str):
+        return "empty_plaintext"
+    if "\x00" in ct or "\x00" in pt:
+        return "embedded_nul"
+    if len(ct.encode("utf-8")) > MAX_CIPHERTEXT_LEN:
+        return "ciphertext_too_large"
+    if not row.get("slug"):
+        return "missing_slug"
+    return None
+
+
+def _redact(text: str) -> tuple[str, list[str]]:
+    """PII redact stub. Synthetic corpus = no real PII expected;
+    keep as a wire so we can plug cccatch::REDACTORS in for capture-sourced rows."""
+    return text, []
+
+
+def _curate_one_slug(slug: str, src: Path, idx_counts: dict) -> int:
+    if slug in SLUG_BLACKLIST:
+        idx_counts[slug] = {"kept": 0, "drops": {"blacklisted": 1}, "redactions": 0}
+        return 0
+    canonical = SLUG_ALIASES.get(slug, slug)
+    seen_cids: set[str] = set()
+    kept: list[dict] = []
+    drops: dict[str, int] = {}
+    redactions = 0
+    for line in src.open():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            drops["bad_json"] = drops.get("bad_json", 0) + 1
+            continue
+        cid = row.get("row_cid")
+        if cid in seen_cids:
+            drops["dedupe"] = drops.get("dedupe", 0) + 1
+            continue
+        reason = _quality_drop_reason(row)
+        if reason:
+            drops[reason] = drops.get(reason, 0) + 1
+            continue
+        # redact
+        ct, hits1 = _redact(row["ciphertext"])
+        pt, hits2 = _redact(row["plaintext"])
+        if hits1 or hits2:
+            redactions += 1
+        # canonicalize · alias-collapse
+        clean = {
+            "input":       ct,
+            "label_slug":  canonical,
+            "label_path":  canonical,
+            "params":      row.get("params", {}),
+            "plaintext":   pt,
+            "len_class":   row.get("len_class"),
+            "difficulty":  row.get("difficulty"),
+            "src_row_cid": cid,
+            "src_slug":    slug,
+        }
+        kept.append(clean)
+        if cid:
+            seen_cids.add(cid)
+    # File named by canonical so aliases append to the same pool
+    out_path = CURATED / f"{canonical}.jsonl"
+    # If canonical pool already exists from a previous slug-pass, append; else write
+    write_mode = "a" if (out_path.exists() and canonical != slug) else "w"
+    with out_path.open(write_mode) as f:
+        for row in kept:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    idx_counts[slug] = {
+        "kept":       len(kept),
+        "drops":      drops,
+        "redactions": redactions,
+    }
+    return len(kept)
+
+
+def _build_split(rng: random.Random) -> tuple[Path, Path, dict]:
+    """Stratified 95/5 per-slug train/val split. Eval set sealed pre-training."""
+    train_path = CURATED / "train.jsonl"
+    val_path   = CURATED / "val.jsonl"
+    train_cts: dict[str, int] = {}
+    val_cts: dict[str, int] = {}
+    with train_path.open("w") as ftr, val_path.open("w") as fva:
+        for jsonl in sorted(CURATED.glob("*.jsonl")):
+            slug = jsonl.stem
+            if slug in ("train", "val"):
+                continue
+            rows = []
+            for line in jsonl.open():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            rng.shuffle(rows)
+            n_val = max(1, int(len(rows) * VAL_FRAC)) if rows else 0
+            for r in rows[:n_val]:
+                fva.write(json.dumps(r, ensure_ascii=False) + "\n")
+            for r in rows[n_val:]:
+                ftr.write(json.dumps(r, ensure_ascii=False) + "\n")
+            train_cts[slug] = max(0, len(rows) - n_val)
+            val_cts[slug]   = n_val
+    return train_path, val_path, {"train": train_cts, "val": val_cts}
+
+
+def _write_index(per_slug: dict, splits: dict) -> dict:
+    idx = {
+        "updated_at":     _now_iso(),
+        "schema":         "calliope_curate_v0",
+        "max_ct_len":     MAX_CIPHERTEXT_LEN,
+        "val_fraction":   VAL_FRAC,
+        "split_seed":     SPLIT_SEED,
+        "per_slug":       per_slug,
+        "splits":         splits,
+        "total_kept":     sum(v["kept"] for v in per_slug.values()),
+        "total_train":    sum(splits["train"].values()),
+        "total_val":      sum(splits["val"].values()),
+    }
+    INDEX_PATH.write_text(json.dumps(idx, ensure_ascii=False, indent=2))
+    return idx
+
+
+def _curate_family(family: str) -> dict:
+    """Curate the family-scoped combined oracle into per-slug curated files +
+    stratified 95/5 train/val splits at families/<family>/curated/."""
+    if family not in FAMILY_MEMBERS:
+        raise SystemExit(f"unknown family: {family}")
+    fam_root = FAMILIES_DIR / family
+    src = fam_root / "oracle.jsonl"
+    if not src.exists():
+        raise SystemExit(f"no source: {src}")
+    curated = fam_root / "curated"
+    curated.mkdir(parents=True, exist_ok=True)
+
+    members = set(FAMILY_MEMBERS[family])
+    seen: set[str] = set()
+    per_slug_rows: dict[str, list[dict]] = {m: [] for m in members}
+    drops: dict[str, int] = {}
+    redactions = 0
+    bad_family = 0
+
+    for line in src.open():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            drops["bad_json"] = drops.get("bad_json", 0) + 1
+            continue
+        slug = row.get("slug")
+        if slug not in members:
+            bad_family += 1
+            continue
+        cid = row.get("row_cid")
+        if cid in seen:
+            drops["dedupe"] = drops.get("dedupe", 0) + 1
+            continue
+        reason = _quality_drop_reason(row)
+        if reason:
+            drops[reason] = drops.get(reason, 0) + 1
+            continue
+        ct, h1 = _redact(row["ciphertext"])
+        pt, h2 = _redact(row["plaintext"])
+        if h1 or h2:
+            redactions += 1
+        clean = {
+            "input":       ct,
+            "label_slug":  slug,
+            "label_path":  slug,
+            "family":      family,
+            "params":      row.get("params", {}),
+            "plaintext":   pt,
+            "len_class":   row.get("len_class"),
+            "difficulty":  row.get("difficulty"),
+            "src_row_cid": cid,
+            "src_slug":    slug,
+        }
+        per_slug_rows[slug].append(clean)
+        if cid:
+            seen.add(cid)
+
+    # Write per-slug clean files
+    for slug, rows in per_slug_rows.items():
+        out = curated / f"{slug}.jsonl"
+        with out.open("w") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    # Stratified 95/5 split per slug
+    rng = random.Random(SPLIT_SEED ^ hash(family) & 0xFFFFFFFF)
+    train_path = curated / "train.jsonl"
+    val_path = curated / "val.jsonl"
+    train_cts: dict[str, int] = {}
+    val_cts: dict[str, int] = {}
+    with train_path.open("w") as ftr, val_path.open("w") as fva:
+        for slug in sorted(members):
+            rows = list(per_slug_rows[slug])
+            rng.shuffle(rows)
+            n_val = max(1, int(len(rows) * VAL_FRAC)) if rows else 0
+            for r in rows[:n_val]:
+                fva.write(json.dumps(r, ensure_ascii=False) + "\n")
+            for r in rows[n_val:]:
+                ftr.write(json.dumps(r, ensure_ascii=False) + "\n")
+            train_cts[slug] = max(0, len(rows) - n_val)
+            val_cts[slug] = n_val
+
+    idx = {
+        "family":       family,
+        "members":      sorted(members),
+        "updated_at":   _now_iso(),
+        "schema":       "calliope_curate_family_v0",
+        "src":          str(src),
+        "max_ct_len":   MAX_CIPHERTEXT_LEN,
+        "val_fraction": VAL_FRAC,
+        "split_seed":   SPLIT_SEED,
+        "per_slug":     {s: {"kept": len(per_slug_rows[s])} for s in sorted(members)},
+        "drops":        drops,
+        "bad_family":   bad_family,
+        "redactions":   redactions,
+        "splits": {
+            "train_path": str(train_path),
+            "val_path":   str(val_path),
+            "train":      train_cts,
+            "val":        val_cts,
+            "train_total": sum(train_cts.values()),
+            "val_total":   sum(val_cts.values()),
+        },
+        "total_kept":   sum(len(v) for v in per_slug_rows.values()),
+    }
+    (curated / "INDEX.json").write_text(json.dumps(idx, ensure_ascii=False, indent=2))
+    return idx
+
+
+def cmd_curate_family(args: argparse.Namespace) -> int:
+    idx = _curate_family(args.family)
+    print(json.dumps(idx, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_curate(args: argparse.Namespace) -> int:
+    _ensure()
+    if not DATASET.exists():
+        print("no dataset/cipher_ai · run bin/cipher_oracle mint --all first", file=sys.stderr)
+        return 2
+    per_slug: dict[str, dict] = {}
+    targets = [args.slug] if args.slug else sorted(
+        d.name for d in DATASET.iterdir()
+        if d.is_dir() and d.name != "curated" and (d / "oracle.jsonl").exists()
+    )
+    for slug in targets:
+        src = DATASET / slug / "oracle.jsonl"
+        if not src.exists():
+            continue
+        _curate_one_slug(slug, src, per_slug)
+        print(f"  curated {slug:18s}  kept={per_slug[slug]['kept']:4d}  "
+              f"drops={sum(per_slug[slug]['drops'].values()):3d}",
+              file=sys.stderr)
+    rng = random.Random(SPLIT_SEED)
+    _, _, splits = _build_split(rng)
+    idx = _write_index(per_slug, splits)
+    print(json.dumps(idx, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_stats(_args: argparse.Namespace) -> int:
+    if INDEX_PATH.exists():
+        print(INDEX_PATH.read_text())
+        return 0
+    print(json.dumps({"error": "no INDEX · run without --stats first"}, indent=2))
+    return 2
+
+
+def cmd_split_only(_args: argparse.Namespace) -> int:
+    _ensure()
+    rng = random.Random(SPLIT_SEED)
+    _, _, splits = _build_split(rng)
+    # preserve existing per_slug
+    idx = {}
+    if INDEX_PATH.exists():
+        try:
+            idx = json.loads(INDEX_PATH.read_text())
+        except json.JSONDecodeError:
+            pass
+    per_slug = idx.get("per_slug", {})
+    idx = _write_index(per_slug, splits)
+    print(json.dumps({"rebuilt_splits": splits["train"], "val": splits["val"]},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="calliope_curate", description=__doc__)
+    ap.add_argument("--slug", help="curate one slug only")
+    ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--split-only", action="store_true")
+    ap.add_argument("--family", choices=sorted(FAMILY_MEMBERS.keys()),
+                    help="curate a family corpus from dataset/cipher_ai/families/<family>/oracle.jsonl"
+                         " into families/<family>/curated/{train,val}.jsonl")
+    args = ap.parse_args(argv)
+    if args.stats:
+        return cmd_stats(args)
+    if args.split_only:
+        return cmd_split_only(args)
+    if args.family:
+        return cmd_curate_family(args)
+    return cmd_curate(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

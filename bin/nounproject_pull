@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+# ============================================================================
+# AGENT CARD
+# ----------------------------------------------------------------------------
+# name:        nounproject_pull
+# role:        BRIDGE · MySpace++ noun_project connector → ATLAS canonical assets
+# tier:        L1 wrapper
+# wave:        2 / agent-08
+# substrate:   wraps /data/Projects/MySpace++/core/lib/third_party/noun_project.py
+#              registers every harvested icon via bin/atlas_asset register
+#              writes per-asset label JSON at assets/labels/<asset_cid>.json
+# storage:     assets/registry/INDEX.json + assets/labels/<cid>.json + provenance.jsonl
+# ----------------------------------------------------------------------------
+# usage:
+#   bin/nounproject_pull search   --query laptop --limit 10
+#   bin/nounproject_pull harvest  --query laptop --limit 10
+#   bin/nounproject_pull icon     --id 12345
+#   bin/nounproject_pull collection --id 678 --limit 50
+#   bin/nounproject_pull backfill                              # scan corpus + re-register all
+#   bin/nounproject_pull status                                # api slot + corpus stats
+# ============================================================================
+"""nounproject_pull — thin ATLAS-side wrapper around MySpace++ NounProjectConnector.
+
+For every icon successfully harvested, this wrapper:
+  1. Calls bin/atlas_asset register --provenance external_nounproject
+     --category ui_element --model external_nounproject  on the SVG path.
+  2. Parses the asset_cid from the register output JSON.
+  3. Writes assets/labels/<asset_cid>.json with the full NounProject sidecar:
+       kind=nounproject · source_url · icon_id · term · tags · creator
+       license=CC-BY · attribution_string
+  4. Symlinks the SVG into assets/external/nounproject/<asset_cid>.svg for
+     local convenience (so ATLAS bins don't need to reach across to MySpace++).
+
+Backfill mode walks MySpace++/studio/assets/_corpus/icons/ and registers every
+existing icon + sidecar that does NOT yet have an ATLAS labels/<cid>.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# ----------------------------------------------------------------------
+# Paths
+# ----------------------------------------------------------------------
+ATLAS_ROOT = Path("/data/Projects/ATLAS")
+MYSPACE_ROOT = Path("/data/Projects/MySpace++")
+CONNECTOR_DIR = MYSPACE_ROOT / "core" / "lib" / "third_party"
+ICON_CORPUS_DIR = MYSPACE_ROOT / "studio" / "assets" / "_corpus" / "icons"
+
+ASSETS_ROOT = ATLAS_ROOT / "assets"
+LABELS_DIR = ASSETS_ROOT / "labels"
+EXTERNAL_DIR = ASSETS_ROOT / "external" / "nounproject"
+ATLAS_ASSET_BIN = ATLAS_ROOT / "bin" / "atlas_asset"
+
+# ----------------------------------------------------------------------
+# Connector import (lazy — keep import errors local)
+# ----------------------------------------------------------------------
+
+def _load_connector():
+    """Import NounProjectConnector from MySpace++/core/lib/third_party."""
+    if str(CONNECTOR_DIR) not in sys.path:
+        sys.path.insert(0, str(CONNECTOR_DIR))
+    # The connector's relative imports need its parent on path too.
+    base_lib = MYSPACE_ROOT / "core" / "lib"
+    if str(base_lib) not in sys.path:
+        sys.path.insert(0, str(base_lib))
+    studio = MYSPACE_ROOT / "studio"
+    if str(studio) not in sys.path:
+        sys.path.insert(0, str(studio))
+    from noun_project import NounProjectConnector  # type: ignore  # noqa: E402
+    return NounProjectConnector
+
+
+# ----------------------------------------------------------------------
+# Attribution string format (CC-BY canonical)
+# ----------------------------------------------------------------------
+#   "<term> by <creator_name> from the Noun Project (CC BY 3.0) — <source_url>"
+# If creator name missing → "Unknown creator". If term missing → "Untitled icon".
+# Per CC-BY 3.0: Title + Author + Source + License + Modifications.
+# ----------------------------------------------------------------------
+
+def build_attribution(term: str, creator_name: str, source_url: str,
+                       icon_id: str, license_str: str = "CC BY 3.0") -> str:
+    t = (term or "Untitled icon").strip()
+    c = (creator_name or "Unknown creator").strip()
+    src = (source_url or f"https://thenounproject.com/icon/{icon_id}/").strip()
+    return f'"{t}" by {c} from the Noun Project ({license_str}) — {src}'
+
+
+# ----------------------------------------------------------------------
+# atlas_asset register shellout
+# ----------------------------------------------------------------------
+
+def register_with_atlas(svg_path: Path, subject: str = "",
+                          notes: str = "") -> Optional[Dict[str, Any]]:
+    """Shell out to bin/atlas_asset register. Returns the JSON row or None."""
+    if not svg_path.exists():
+        return None
+    cmd = [
+        str(ATLAS_ASSET_BIN), "register",
+        "--category", "ui_element",
+        "--provenance", "nounproject",
+        "--model", "external_nounproject",
+    ]
+    if subject:
+        cmd += ["--subject", subject]
+    if notes:
+        cmd += ["--notes", notes[:512]]
+    cmd.append(str(svg_path))
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                              check=False)
+    except Exception as e:
+        sys.stderr.write(f"warn: register shellout failed: {e}\n")
+        return None
+    if out.returncode != 0:
+        sys.stderr.write(f"warn: atlas_asset register rc={out.returncode}: "
+                          f"{out.stderr[:400]}\n")
+        return None
+    try:
+        # atlas_asset prints a single JSON object after register
+        # tolerate trailing newlines / surrounding noise
+        txt = out.stdout.strip()
+        # find first { … last }
+        i = txt.find("{")
+        j = txt.rfind("}")
+        if i < 0 or j < 0:
+            return None
+        return json.loads(txt[i:j + 1])
+    except Exception as e:
+        sys.stderr.write(f"warn: register JSON parse failed: {e}\n")
+        return None
+
+
+# ----------------------------------------------------------------------
+# Label-file writer
+# ----------------------------------------------------------------------
+
+def write_label(asset_cid: str, sidecar: Dict[str, Any], svg_path: Path) -> Path:
+    """Write assets/labels/<short_cid>.json with NounProject specifics."""
+    LABELS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # atlas_asset stores asset_cid as "sha256:HEX"; label files use the HEX
+    # (no prefix, first 16 chars) per existing convention seen in labels/.
+    short_cid = asset_cid
+    if ":" in short_cid:
+        short_cid = short_cid.split(":", 1)[1]
+    short_cid = short_cid[:16]
+
+    creator = sidecar.get("creator") or {}
+    creator_name = creator.get("name", "") if isinstance(creator, dict) else str(creator)
+    creator_username = creator.get("username", "") if isinstance(creator, dict) else ""
+    creator_permalink = creator.get("permalink", "") if isinstance(creator, dict) else ""
+
+    icon_id = str(sidecar.get("noun_id", ""))
+    term = sidecar.get("noun_term", "") or ""
+    source_url = (sidecar.get("svg_url_origin", "")
+                  or (f"https://thenounproject.com/icon/{icon_id}/" if icon_id else ""))
+    license_raw = sidecar.get("license", "") or ""
+    license_canon = "CC BY 3.0"
+    license_str = license_raw if "BY" in license_raw.upper() else license_canon
+
+    attribution = build_attribution(term, creator_name, source_url, icon_id, license_str)
+
+    label = {
+        "asset_cid": short_cid,
+        "kind": "nounproject",
+        "source_url": source_url,
+        "icon_id": icon_id,
+        "term": term,
+        "tags": sidecar.get("tags", []) or [],
+        "use_cases": sidecar.get("use_cases", []) or [],
+        "creator": {
+            "name": creator_name,
+            "username": creator_username,
+            "permalink": creator_permalink,
+        },
+        "license": license_str,
+        "license_raw": license_raw,
+        "attribution_string": attribution,
+        "labels": sorted({"nounproject", "icon", "svg", "ui_element",
+                          "cc_by", *(sidecar.get("tags", []) or [])}),
+        "geometry_crystal": sidecar.get("crystal", ""),
+        "crystal_short": sidecar.get("crystal_short", ""),
+        "svg_path_origin": str(svg_path),
+        "labeled_by": "nounproject_pull",
+        "labeled_at": time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime()),
+    }
+    out_path = LABELS_DIR / f"{short_cid}.json"
+    out_path.write_text(json.dumps(label, indent=2, sort_keys=True),
+                         encoding="utf-8")
+
+    # convenience symlink under assets/external/nounproject/
+    EXTERNAL_DIR.mkdir(parents=True, exist_ok=True)
+    link = EXTERNAL_DIR / f"{short_cid}.svg"
+    try:
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        os.symlink(svg_path, link)
+    except Exception as e:
+        sys.stderr.write(f"warn: symlink {link} -> {svg_path} failed: {e}\n")
+
+    return out_path
+
+
+# ----------------------------------------------------------------------
+# Pair-walker (icon + sidecar)
+# ----------------------------------------------------------------------
+
+def iter_corpus_pairs() -> List[Tuple[Path, Path]]:
+    """Yield (svg_path, sidecar_json_path) for every icon on disk with a sidecar."""
+    if not ICON_CORPUS_DIR.exists():
+        return []
+    out: List[Tuple[Path, Path]] = []
+    for svg in sorted(ICON_CORPUS_DIR.glob("*.svg")):
+        sidecar = ICON_CORPUS_DIR / f"{svg.stem}.json"
+        if sidecar.exists():
+            out.append((svg, sidecar))
+    # tolerate non-svg ("*.bin") binaries the connector falls back to
+    for binf in sorted(ICON_CORPUS_DIR.glob("*.bin")):
+        sidecar = ICON_CORPUS_DIR / f"{binf.stem}.json"
+        if sidecar.exists():
+            out.append((binf, sidecar))
+    return out
+
+
+def register_one_pair(svg_path: Path, sidecar_path: Path) -> Optional[Dict[str, Any]]:
+    """Register a single icon + sidecar pair. Returns the label dict written
+    or None on failure. Skips if a labels/<cid>.json already exists for this
+    icon (by geometry crystal_short match)."""
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        sys.stderr.write(f"warn: sidecar parse failed {sidecar_path}: {e}\n")
+        return None
+
+    term = sidecar.get("noun_term") or "icon"
+    subject = f"nounproject/{term}"
+    notes = f'noun_id={sidecar.get("noun_id","")} term={term}'
+
+    row = register_with_atlas(svg_path, subject=subject, notes=notes)
+    if not row:
+        return None
+
+    asset_cid = row.get("asset_cid", "")
+    if not asset_cid:
+        return None
+
+    label_path = write_label(asset_cid, sidecar, svg_path)
+    return {
+        "svg_path": str(svg_path),
+        "asset_cid": asset_cid,
+        "label_path": str(label_path),
+        "term": term,
+        "icon_id": sidecar.get("noun_id", ""),
+    }
+
+
+# ----------------------------------------------------------------------
+# CLI commands
+# ----------------------------------------------------------------------
+
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        Connector = _load_connector()
+        c = Connector()
+        connected = c.connect()
+        has_key = bool(c._consumer_key)
+        has_secret = bool(c._consumer_secret)
+    except Exception as e:
+        connected, has_key, has_secret = False, False, False
+        sys.stderr.write(f"warn: connector load failed: {e}\n")
+
+    corpus_count = len(list(ICON_CORPUS_DIR.glob("*.svg"))) if ICON_CORPUS_DIR.exists() else 0
+    sidecar_count = len(list(ICON_CORPUS_DIR.glob("*.json"))) if ICON_CORPUS_DIR.exists() else 0
+    label_count = 0
+    if LABELS_DIR.exists():
+        for lp in LABELS_DIR.glob("*.json"):
+            try:
+                if json.loads(lp.read_text()).get("kind") == "nounproject":
+                    label_count += 1
+            except Exception:
+                pass
+
+    print(json.dumps({
+        "api_slot": {
+            "configured": bool(has_key and has_secret),
+            "has_key": has_key,
+            "has_secret": has_secret,
+            "connected": connected,
+        },
+        "corpus": {
+            "icons_dir": str(ICON_CORPUS_DIR),
+            "svg_count": corpus_count,
+            "sidecar_count": sidecar_count,
+        },
+        "atlas": {
+            "labels_dir": str(LABELS_DIR),
+            "nounproject_labels": label_count,
+            "external_dir": str(EXTERNAL_DIR),
+        },
+    }, indent=2))
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    Connector = _load_connector()
+    c = Connector()
+    r = c.send("search", json.dumps({"query": args.query, "limit": args.limit}))
+    print(json.dumps({
+        "success": r.success, "error": r.error,
+        "preview": r.message_preview, "meta": r.metadata,
+    }, indent=2, default=str))
+    return 0 if r.success else 1
+
+
+def cmd_icon(args: argparse.Namespace) -> int:
+    Connector = _load_connector()
+    c = Connector()
+    r = c.send("get_icon", json.dumps({"noun_id": args.id}))
+    print(json.dumps({
+        "success": r.success, "error": r.error,
+        "meta": r.metadata,
+    }, indent=2, default=str))
+    return 0 if r.success else 1
+
+
+def cmd_collection(args: argparse.Namespace) -> int:
+    Connector = _load_connector()
+    c = Connector()
+    r = c.send("list_terms_for_collection",
+                json.dumps({"collection_id": args.id, "limit": args.limit}))
+    print(json.dumps({
+        "success": r.success, "error": r.error,
+        "meta": r.metadata,
+    }, indent=2, default=str))
+    return 0 if r.success else 1
+
+
+def cmd_harvest(args: argparse.Namespace) -> int:
+    Connector = _load_connector()
+    c = Connector()
+    r = c.send("harvest_query",
+                json.dumps({"query": args.query, "limit": args.limit}))
+    if not r.success:
+        print(json.dumps({
+            "success": False, "error": r.error, "meta": r.metadata,
+        }, indent=2, default=str))
+        return 1
+
+    # The harvest result lives in r.metadata; the connector populates icons_meta
+    # but stores saved_svg per-row. Walk the saved icons and register.
+    icons_meta = r.metadata.get("icons_meta") or []
+    registered: List[Dict[str, Any]] = []
+    for meta in icons_meta:
+        if not meta.get("ok"):
+            continue
+        svg_path = Path(meta.get("saved_svg") or "")
+        sidecar_path = ICON_CORPUS_DIR / f"{meta.get('crystal_short','')}.json"
+        if not (svg_path.exists() and sidecar_path.exists()):
+            continue
+        rec = register_one_pair(svg_path, sidecar_path)
+        if rec:
+            registered.append(rec)
+
+    print(json.dumps({
+        "success": True,
+        "query": args.query,
+        "icons_returned": r.metadata.get("icons_returned", 0),
+        "registered": len(registered),
+        "items": registered,
+    }, indent=2, default=str))
+    return 0
+
+
+def cmd_backfill(args: argparse.Namespace) -> int:
+    pairs = iter_corpus_pairs()
+    if not pairs:
+        print(json.dumps({
+            "backfilled": 0, "skipped": 0,
+            "note": f"no icon pairs found at {ICON_CORPUS_DIR}",
+        }, indent=2))
+        return 0
+
+    backfilled: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for svg_path, sidecar_path in pairs:
+        rec = register_one_pair(svg_path, sidecar_path)
+        if rec:
+            backfilled.append(rec)
+        else:
+            skipped.append({"svg": str(svg_path)})
+
+    print(json.dumps({
+        "backfilled": len(backfilled),
+        "skipped": len(skipped),
+        "items": backfilled[:50] if args.verbose else [],
+    }, indent=2, default=str))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="nounproject_pull",
+        description="ATLAS bridge to MySpace++ NounProject connector — "
+                     "harvest + auto-register as canonical assets.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="API slot + corpus stats")
+
+    p_search = sub.add_parser("search", help="search icons (no download)")
+    p_search.add_argument("--query", required=True)
+    p_search.add_argument("--limit", type=int, default=10)
+
+    p_harv = sub.add_parser("harvest", help="search + download + auto-register")
+    p_harv.add_argument("--query", required=True)
+    p_harv.add_argument("--limit", type=int, default=10)
+
+    p_icon = sub.add_parser("icon", help="get single icon by noun_id")
+    p_icon.add_argument("--id", required=True)
+
+    p_coll = sub.add_parser("collection", help="list icons in a collection")
+    p_coll.add_argument("--id", required=True)
+    p_coll.add_argument("--limit", type=int, default=50)
+
+    p_back = sub.add_parser("backfill",
+                              help="re-register every icon on disk that lacks an ATLAS label")
+    p_back.add_argument("--verbose", action="store_true")
+
+    args = ap.parse_args()
+
+    dispatch = {
+        "status": cmd_status,
+        "search": cmd_search,
+        "harvest": cmd_harvest,
+        "icon": cmd_icon,
+        "collection": cmd_collection,
+        "backfill": cmd_backfill,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

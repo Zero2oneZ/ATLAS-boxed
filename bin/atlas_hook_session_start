@@ -1,0 +1,103 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_hook_session_start — Claude Code SessionStart hook.
+
+Wires ATLAS's deterministic session + the credential vault into every session:
+  1. AUTH BY DEFAULT — reads credentials.json's slot index, pulls the real values from the
+     vault (secrets_store · accounts_v2.json AES-256-GCM · key .atlas_master.key), and writes
+     them to $CLAUDE_ENV_FILE (Claude Code's SessionStart env-persist channel). Every session
+     is authed automatically — no manual key setting.
+  2. Mints the deterministic session_cid (bin/atlas_session new).
+  3. Injects the session context via SessionStart `additionalContext` (NO secret values — only
+     slot names + counts; the secrets stay in the vault and only enter the session env).
+
+Kill switch: export ATLAS_NO_AUTOAUTH=1 to skip the vault load.
+Contract: reads JSON on stdin, prints one SessionStart JSON object on stdout.
+"""
+from __future__ import annotations
+import sys, os, json, subprocess
+
+ATLAS = "/data/Projects/ATLAS"
+sys.path.insert(0, ATLAS)
+
+# core auth always loaded (the LLM/inference keys) + credentials.json populated slots
+CORE = ["ANTHROPIC_API_KEY", "INFERENCE_API_KEY", "INFERENCE_BASE_URL"]
+
+def _stdin():
+    try: return json.loads(sys.stdin.read() or "{}")
+    except Exception: return {}
+
+def _auth_slots():
+    """CORE + every populated, non-underscore slot named in credentials.json (deduped)."""
+    slots = list(CORE)
+    try:
+        d = json.load(open(f"{ATLAS}/credentials.json"))
+        for adef in (d.get("agents") or {}).values():
+            for slot, sd in (adef.get("slots") or {}).items():
+                if sd.get("status") == "populated" and not slot.startswith("_") and slot not in slots:
+                    slots.append(slot)
+    except Exception:
+        pass
+    return slots
+
+def _load_auth():
+    """Pull auth secrets from the vault → $CLAUDE_ENV_FILE. Returns (loaded, empty, persisted)."""
+    loaded, empty = [], []
+    env_file = os.environ.get("CLAUDE_ENV_FILE")
+    if os.environ.get("ATLAS_NO_AUTOAUTH") == "1":
+        return loaded, empty, False
+    try:
+        import secrets_store as ss
+    except Exception:
+        return loaded, empty, False
+    lines = []
+    for slot in _auth_slots():
+        try:
+            v = ss.secret_get(slot)
+        except Exception:
+            v = None
+        if v:
+            loaded.append(slot)
+            # only real newlines break the KEY=value env format; guard just in case
+            lines.append(f"{slot}={str(v).replace(chr(10), ' ')}")
+        else:
+            empty.append(slot)
+    persisted = False
+    if env_file and lines:
+        try:
+            with open(env_file, "a") as f:
+                f.write("\n".join(lines) + "\n")
+            persisted = True
+        except Exception:
+            persisted = False
+    return loaded, empty, persisted
+
+def _session_cid():
+    try:
+        r = subprocess.run([f"{ATLAS}/bin/atlas_session", "new"],
+                           capture_output=True, text=True, timeout=15, cwd=ATLAS)
+        out = (r.stdout or "").strip()
+        # grab a 16-hex token if present, else the last whitespace token
+        import re
+        m = re.search(r"\b[0-9a-f]{16}\b", out)
+        return m.group(0) if m else (out.split()[-1] if out else "")
+    except Exception:
+        return ""
+
+def main():
+    _stdin()  # consume the SessionStart payload (session_id/cwd/…) — not needed yet
+    loaded, empty, persisted = _load_auth()
+    sid = _session_cid()
+    core_ok = [k for k in CORE if k in loaded]
+    ctx = (
+        f"[ATLAS session ready] session_cid={sid or '(minted)'}. "
+        f"AUTH BY DEFAULT: {len(loaded)} vault secret(s) loaded into the session env"
+        + (f" (persisted to $CLAUDE_ENV_FILE)" if persisted else " (env-file unavailable — this turn only)")
+        + f" · LLM auth: {', '.join(core_ok) if core_ok else 'NONE (check the vault)'}"
+        + (f" · {len(empty)} slot(s) empty" if empty else "")
+        + ". Secrets stay in the vault (accounts_v2.json · AES-256-GCM · key .atlas_master.key); "
+          "credentials.json is the plaintext slot INDEX only — never the values."
+    )
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+
+if __name__ == "__main__":
+    main()

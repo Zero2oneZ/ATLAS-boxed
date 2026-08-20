@@ -1,0 +1,213 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_install — install ControlNet + DWPose to unblock bin/i2i_* stages.
+
+Idempotent. Logs to logs/i2i_install.log. Run in background or foreground.
+
+What it installs:
+  1. /home/tom/models/LTX2.3-Studio/comfyui/custom_nodes/comfyui_controlnet_aux
+     — Fannovel16's preprocessor pack (DWPose, OpenPose, Canny, depth, etc.)
+  2. /home/tom/models/LTX2.3-Studio/comfyui/models/controlnet/flux1-dev-controlnet-union.safetensors
+     — InstantX FLUX Union ControlNet (~6.6 GB; modes: canny / pose / depth / blur / gray / lq)
+  3. atlas-comfy venv pip deps for controlnet_aux
+
+Usage:
+  bin/i2i_install
+  bin/i2i_install --dry
+  bin/i2i_install --check
+  bin/i2i_install --only aux | controlnet
+
+RECREATE NOTES (for a future AI rebuilding this):
+  - atlas-comfy:   /home/tom/models/LTX2.3-Studio/comfyui
+  - atlas-comfy venv with LD_LIBRARY_PATH set is required for the pip
+    install (numpy/onnxruntime C-extensions). The script sources the env
+    from systemctl show atlas-comfy.
+  - ControlNet Union supports modes by integer in ApplyControlNetSD3 / by
+    string ("canny/lineart/anime_lineart/mlsd" / "openpose" / "depth" /
+    "blur" / "gray" / "low_quality") in SetUnionControlNetType.
+  - DWPose first-run auto-downloads ~400 MB of yolox + dwpose weights into
+    custom_nodes/comfyui_controlnet_aux/ckpts/. That delay is benign.
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = Path("/home/tom/models/LTX2.3-Studio/comfyui")
+LOG_P = ATLAS / "logs" / "i2i_install.log"
+
+AUX_URL = "https://github.com/Fannovel16/comfyui_controlnet_aux"
+AUX_DIR = COMFY / "custom_nodes" / "comfyui_controlnet_aux"
+
+CN_DIR = COMFY / "models" / "controlnet"
+CN_FILE = "flux1-dev-controlnet-union.safetensors"
+CN_REPO = "InstantX/FLUX.1-dev-Controlnet-Union"
+CN_REPO_FILE = "diffusion_pytorch_model.safetensors"
+
+ATLAS_COMFY_PY = Path("/home/tom/models/LTX2.3-Studio/.venv/bin/python")
+
+
+def _ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(msg, *, also_stderr=False):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    line = f"[{_ts()}] {msg}"
+    print(line, flush=True)
+    open(LOG_P, "a").write(line + "\n")
+    if also_stderr:
+        print(line, file=sys.stderr, flush=True)
+
+
+def _comfy_env():
+    """Return env with atlas-comfy's LD_LIBRARY_PATH inherited."""
+    env = os.environ.copy()
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", "atlas-comfy", "-p", "Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=", 1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+    except Exception:
+        pass
+    return env
+
+
+ANTELOPE_DIR = COMFY / "models" / "insightface" / "models" / "antelopev2"
+ANTELOPE_FILES = ["1k3d68.onnx", "2d106det.onnx", "genderage.onnx",
+                  "glintr100.onnx", "scrfd_10g_bnkps.onnx"]
+
+
+def _state():
+    cn_file = CN_DIR / CN_FILE
+    antelope_ok = all((ANTELOPE_DIR / f).exists() and (ANTELOPE_DIR / f).stat().st_size > 1_000_000
+                      for f in ANTELOPE_FILES)
+    return {
+        "aux_node": AUX_DIR.exists(),
+        "aux_deps_installed": (AUX_DIR / "requirements.txt").exists()
+                              and AUX_DIR.exists(),
+        "cn_weights": cn_file.exists() and cn_file.stat().st_size > 1_000_000_000,
+        "antelopev2": antelope_ok,
+    }
+
+
+def install_aux():
+    _log("── stage 1: comfyui_controlnet_aux (DWPose, Canny, OpenPose, depth, ...)")
+    if not AUX_DIR.exists():
+        rc = subprocess.call(["git", "clone", "--depth", "1", AUX_URL, str(AUX_DIR)])
+        if rc != 0:
+            _log(f"  ✗ git clone failed (rc={rc})", also_stderr=True); return False
+    else:
+        _log(f"  · already at {AUX_DIR}")
+    # pip install into atlas-comfy venv
+    if not ATLAS_COMFY_PY.exists():
+        _log(f"  ✗ atlas-comfy venv not found at {ATLAS_COMFY_PY}", also_stderr=True)
+        return False
+    req = AUX_DIR / "requirements.txt"
+    if req.exists():
+        _log(f"pip install -r {req}  (into atlas-comfy venv; can take 2-5 min)")
+        rc = subprocess.call(
+            [str(ATLAS_COMFY_PY), "-m", "pip", "install", "-q", "-r", str(req)],
+            env=_comfy_env())
+        if rc != 0:
+            _log(f"  ✗ pip install rc={rc}", also_stderr=True); return False
+    return True
+
+
+def install_antelope():
+    """Pre-cache InsightFace antelopev2 ONNX bundle (PuLID prerequisite).
+
+    PuLID's load_insightface() crashes with `assert 'detection' in self.models`
+    if the antelopev2 dir is missing or partial. We download from the
+    DIAMONIK7777/antelopev2 re-host to guarantee completeness.
+    """
+    _log("── stage 3: InsightFace antelopev2 (PuLID face detection)")
+    if all((ANTELOPE_DIR / f).exists() for f in ANTELOPE_FILES):
+        _log(f"  · all 5 antelopev2 files already present at {ANTELOPE_DIR}")
+        return True
+    ANTELOPE_DIR.mkdir(parents=True, exist_ok=True)
+    from huggingface_hub import hf_hub_download
+    for fn in ANTELOPE_FILES:
+        try:
+            p = hf_hub_download(repo_id="DIAMONIK7777/antelopev2", filename=fn,
+                                local_dir=str(ANTELOPE_DIR))
+            _log(f"  ✓ {fn}  {Path(p).stat().st_size/1e6:.1f} MB")
+        except Exception as e:
+            _log(f"  ✗ {fn}  {e}", also_stderr=True); return False
+    return True
+
+
+def install_controlnet():
+    _log("── stage 2: FLUX Union ControlNet weights")
+    cn_file = CN_DIR / CN_FILE
+    if cn_file.exists() and cn_file.stat().st_size > 1_000_000_000:
+        _log(f"  · {CN_FILE} already present ({cn_file.stat().st_size/1e9:.2f} GB)")
+        return True
+    CN_DIR.mkdir(parents=True, exist_ok=True)
+    _log(f"hf download {CN_REPO}::{CN_REPO_FILE}  →  {CN_DIR}")
+    from huggingface_hub import hf_hub_download
+    try:
+        path = hf_hub_download(repo_id=CN_REPO, filename=CN_REPO_FILE,
+                               local_dir=str(CN_DIR),
+                               local_dir_use_symlinks=False)
+    except Exception as e:
+        _log(f"  ✗ hf download failed: {e}", also_stderr=True); return False
+    src = Path(path)
+    # rename to the canonical name our workflows expect
+    if src.name != CN_FILE:
+        try:
+            src.rename(cn_file)
+        except Exception:
+            cn_file.symlink_to(src)
+    _log(f"  ✓ {cn_file.name}  {cn_file.stat().st_size/1e9:.2f} GB")
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--only", choices=("aux", "controlnet", "antelope"))
+    args = ap.parse_args()
+
+    st = _state()
+    print("── install state ──")
+    for k, v in st.items():
+        print(f"  {'✓' if v else '·'}  {k}")
+    if args.check:
+        return
+
+    plan = []
+    if (args.only is None or args.only == "aux") and not st["aux_node"]:
+        plan.append("aux")
+    if (args.only is None or args.only == "controlnet") and not st["cn_weights"]:
+        plan.append("controlnet")
+    if (args.only is None or args.only == "antelope") and not st["antelopev2"]:
+        plan.append("antelope")
+    if not plan:
+        print("\nall installs already complete.")
+        return
+    print(f"\nplan: {plan}  log: {LOG_P}")
+    if args.dry:
+        return
+
+    _log(f"begin install plan={plan}")
+    ok = True
+    if "aux" in plan:        ok = install_aux() and ok
+    if "controlnet" in plan: ok = install_controlnet() and ok
+    if "antelope" in plan:   ok = install_antelope() and ok
+
+    _log("── final state ──")
+    for k, v in _state().items():
+        _log(f"  {'✓' if v else '·'}  {k}")
+
+    if ok:
+        _log("install complete; restarting atlas-comfy to register new nodes")
+        subprocess.call(["systemctl", "--user", "restart", "atlas-comfy"])
+        _log("done.")
+    else:
+        _log("install finished with failures", also_stderr=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

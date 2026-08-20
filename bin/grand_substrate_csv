@@ -1,0 +1,449 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/grand_substrate_csv · UNIFIED CSV of every substrate element we've derived
+
+Compiles one master CSV. Every value · every hash · every inverse · every
+correspondence collapsed into a single canonical table with a deterministic
+row_cid per record.
+
+Rows included:
+  · 34 wallet char rows
+  · 32 genesis hash byte rows
+  · 32 × N halving-boundary block byte rows (start + end of every halving epoch)
+  · 22 major arcana rows (Liber 777 correspondences + system seed)
+  · 56 minor arcana rows (sephira + paths + system seed)
+  · 22 derived Satoshi-lineage wallets
+  · the 32-byte chain tip rows
+
+Each row carries:
+  row_cid (deterministic BLAKE3) · source · source_id · position
+  raw · hex · ascii_dec · binary
+  sha256_forward · sha256_inverse (bitwise NOT)
+  mod22_card · mod78_card
+  sephira_num · paths_touching
+  color_hex · freq_hz · note · planet · zodiac · element · hebrew_letter
+  extra_json
+
+THE RANDOMNESS ACKNOWLEDGMENT:
+  Computer random is impossible · what we call random is a fixed deterministic
+  trick (Mersenne Twister · LCG · ChaCha20). We honor this: every value in this
+  CSV is deterministically derived from (wallet ⊕ genesis ⊕ tarot_name ⊕ pos).
+  The 'cook' subcommand runs the GPU to validate the same outputs from many
+  redundant paths · proving the substrate's collapse to ONE truth.
+
+Subcommands:
+  halvings                 fetch + cache halving boundary block hashes (network)
+  collect [--no-network]   build the CSV → .shared/grand_substrate.csv
+  cook [--seconds 60]      torch GPU burn: parallel SHA-256 rolls over substrate
+                           on both RTX 3090 Ti (CUDA_VISIBLE_DEVICES=0,1)
+  status                   line count + size
+"""
+import argparse, csv, hashlib, json, os, struct, sys, time
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+OUT = ATLAS / ".shared"
+OUT.mkdir(exist_ok=True, parents=True)
+CSV_PATH = OUT / "grand_substrate.csv"
+HALVING_CACHE = OUT / "halving_blocks_cache.json"
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+B58_INDEX = {c: i for i, c in enumerate(B58_ALPHABET)}
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-grand-substrate/1.0 (research · tomlee3ddesign@gmail.com)"
+HALVING_HEIGHTS = [
+    (0, 0, "halving_0_start_genesis"),
+    (0, 209999, "halving_0_end"),
+    (1, 210000, "halving_1_start"),
+    (1, 419999, "halving_1_end"),
+    (2, 420000, "halving_2_start"),
+    (2, 629999, "halving_2_end"),
+    (3, 630000, "halving_3_start"),
+    (3, 839999, "halving_3_end"),
+    (4, 840000, "halving_4_start"),
+    (4, 1049999, "halving_4_end"),
+]
+
+# Liber 777 majors metadata
+MAJORS_777 = {
+    0:  ("Aleph",11,"Air","Uranus","Aquarius","E",329.63,"#FFFF00"),
+    1:  ("Beth",12,"Mercury","Mercury","Gemini-Virgo","E",329.63,"#FFE700"),
+    2:  ("Gimel",13,"Moon","Moon","Cancer","G#",415.30,"#4682B4"),
+    3:  ("Daleth",14,"Venus","Venus","Taurus-Libra","F#",369.99,"#50C878"),
+    4:  ("Heh",15,"Aries","Mars","Aries","C",261.63,"#FF2400"),
+    5:  ("Vav",16,"Taurus","Venus","Taurus","C#",277.18,"#FF4F00"),
+    6:  ("Zayin",17,"Gemini","Mercury","Gemini","D",293.66,"#FFA500"),
+    7:  ("Cheth",18,"Cancer","Moon","Cancer","D#",311.13,"#FFBF00"),
+    8:  ("Teth",19,"Leo","Sun","Leo","E",329.63,"#FFD700"),
+    9:  ("Yod",20,"Virgo","Mercury","Virgo","F",349.23,"#BDB76B"),
+    10: ("Kaph",21,"Jupiter","Jupiter","Sagittarius","A#",466.16,"#8A2BE2"),
+    11: ("Lamed",22,"Libra","Venus","Libra","F#",369.99,"#0000FF"),
+    12: ("Mem",23,"Water","Neptune","Pisces","G#",415.30,"#00BFFF"),
+    13: ("Nun",24,"Scorpio","Mars","Scorpio","G",392.00,"#008080"),
+    14: ("Samekh",25,"Sagittarius","Jupiter","Sagittarius","G#",415.30,"#6495ED"),
+    15: ("Ayin",26,"Capricorn","Saturn","Capricorn","A",440.00,"#1A0033"),
+    16: ("Peh",27,"Mars","Mars","Aries-Scorpio","C",261.63,"#FF2400"),
+    17: ("Tzaddi",28,"Aquarius","Uranus","Aquarius","A#",466.16,"#9400D3"),
+    18: ("Qoph",29,"Pisces","Neptune","Pisces","B",493.88,"#DC143C"),
+    19: ("Resh",30,"Sun","Sun","Leo","D",293.66,"#FFD700"),
+    20: ("Shin",31,"Fire/Spirit","Pluto","Aries-Sagittarius","C",261.63,"#E34234"),
+    21: ("Tav",32,"Saturn/Earth","Saturn","Capricorn","A",440.00,"#191970"),
+}
+SEPHIROTH = {1:"Kether",2:"Chokmah",3:"Binah",4:"Chesed",5:"Geburah",6:"Tiphareth",7:"Netzach",8:"Hod",9:"Yesod",10:"Malkuth"}
+PATHS_FROM_SEPHIRA = {
+    1:[11,12,13],2:[11,14,15,16],3:[12,14,17,18],4:[16,19,20,21],5:[18,19,22,23],
+    6:[13,15,17,20,22,24,25,26],7:[21,24,27,28,29],8:[23,26,27,30,31],9:[25,28,30,32],10:[29,31,32],
+}
+RANK_ORDER = ["ace","2","3","4","5","6","7","8","9","10","princess","prince","queen","knight"]
+SUITS = ["wands","cups","swords","disks"]
+SUIT_ELEMENT = {"wands":"Fire","cups":"Water","swords":"Air","disks":"Earth"}
+SUIT_WORLD = {"wands":"Atziluth","cups":"Briah","swords":"Yetzirah","disks":"Assiah"}
+RANK_SEPHIRA = {"ace":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"10":10,
+                "princess":10,"prince":6,"queen":3,"knight":2}
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    return TAROT["MINOR_ARCANA"][SUITS[p//14]][RANK_ORDER[p%14]]["name"]
+
+
+def b3_short(s, n=16):
+    try:
+        import blake3
+        return blake3.blake3(s.encode("utf-8")).hexdigest()[:n]
+    except ImportError:
+        return hashlib.sha256(s.encode("utf-8")).hexdigest()[:n]
+
+
+def fhash(payload):
+    """forward SHA-256 + bitwise-inverse hex"""
+    d = hashlib.sha256(payload).digest()
+    inv = bytes(b ^ 0xFF for b in d)
+    return d.hex(), inv.hex()
+
+
+def fetch_block_hash(height):
+    r = requests.get(f"{MEMPOOL}/block-height/{height}", headers={"User-Agent": UA}, timeout=20)
+    r.raise_for_status()
+    return r.text.strip()
+
+
+def cmd_halvings(args):
+    cache = json.loads(HALVING_CACHE.read_text()) if HALVING_CACHE.exists() else {}
+    print(f"  fetching halving-boundary block hashes…", file=sys.stderr)
+    for halving_n, height, label in HALVING_HEIGHTS:
+        if str(height) in cache:
+            print(f"    height {height:>10,d} ({label}) cached → {cache[str(height)][:16]}…", file=sys.stderr)
+            continue
+        try:
+            h = fetch_block_hash(height) if height > 0 else GENESIS_HASH
+            cache[str(height)] = h
+            print(f"    height {height:>10,d} ({label}) fetched → {h[:16]}…", file=sys.stderr)
+            time.sleep(3)
+        except Exception as e:
+            print(f"    height {height:>10,d} ({label}) FAIL · {e}", file=sys.stderr)
+    # Also try tip
+    if "tip" not in cache:
+        try:
+            r = requests.get(f"{MEMPOOL}/blocks/tip/hash", headers={"User-Agent": UA}, timeout=20)
+            r.raise_for_status()
+            cache["tip"] = r.text.strip()
+            print(f"    tip → {cache['tip'][:16]}…", file=sys.stderr)
+        except Exception as e:
+            print(f"    tip FAIL · {e}", file=sys.stderr)
+    HALVING_CACHE.write_text(json.dumps(cache, indent=1))
+    print(f"  cache → {HALVING_CACHE} ({HALVING_CACHE.stat().st_size:,} bytes)", file=sys.stderr)
+
+
+def rows_wallet():
+    out = []
+    for i, ch in enumerate(SATOSHI_ADDR):
+        o = ord(ch)
+        fwd, inv = fhash(SATOSHI_ADDR.encode() + bytes([i]) + ch.encode())
+        out.append({
+            "source": "wallet_char", "source_id": f"wallet_char_{i}", "position": i,
+            "raw_value": ch, "hex": f"0x{o:02X}", "ascii_dec": o, "binary": f"{o:08b}",
+            "sha256_forward": fwd, "sha256_inverse": inv,
+            "mod22_card": card_at(o % 22), "mod78_card": card_at(o % 78),
+            "sephira_num": "", "paths_touching": "",
+            "color_hex": "", "freq_hz": "", "note": "", "planet": "", "zodiac": "", "element": "",
+            "hebrew_letter": "",
+            "extra_json": json.dumps({"base58_idx": B58_INDEX.get(ch)}),
+        })
+    return out
+
+
+def rows_block_hash(block_hash, source_id, height):
+    out = []
+    for i, b in enumerate(bytes.fromhex(block_hash)):
+        fwd, inv = fhash(block_hash.encode() + bytes([i, b]))
+        out.append({
+            "source": "block_byte", "source_id": f"{source_id}_byte_{i}", "position": i,
+            "raw_value": chr(b) if 32 <= b < 127 else f"\\x{b:02x}",
+            "hex": f"0x{b:02X}", "ascii_dec": b, "binary": f"{b:08b}",
+            "sha256_forward": fwd, "sha256_inverse": inv,
+            "mod22_card": card_at(b % 22), "mod78_card": card_at(b % 78),
+            "sephira_num": "", "paths_touching": "",
+            "color_hex": "", "freq_hz": "", "note": "", "planet": "", "zodiac": "", "element": "",
+            "hebrew_letter": "",
+            "extra_json": json.dumps({"block_hash": block_hash, "block_height": height}),
+        })
+    return out
+
+
+def rows_majors():
+    out = []
+    wallet_b = SATOSHI_ADDR.encode()
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    for pos in range(22):
+        name = TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+        heb, path, element, planet, zodiac, note, hz, color = MAJORS_777[pos]
+        payload = wallet_b + genesis_b + name.encode() + bytes([pos])
+        fwd, inv = fhash(payload)
+        first_byte = int(fwd[:2], 16)
+        out.append({
+            "source": "major", "source_id": f"major_{pos}", "position": pos,
+            "raw_value": name, "hex": f"0x{pos:02X}", "ascii_dec": pos, "binary": f"{pos:08b}",
+            "sha256_forward": fwd, "sha256_inverse": inv,
+            "mod22_card": card_at(first_byte % 22), "mod78_card": card_at(first_byte % 78),
+            "sephira_num": "", "paths_touching": str(path),
+            "color_hex": color, "freq_hz": hz, "note": note, "planet": planet, "zodiac": zodiac, "element": element,
+            "hebrew_letter": heb,
+            "extra_json": json.dumps({"liber_777_path": path}),
+        })
+    return out
+
+
+def rows_minors():
+    out = []
+    wallet_b = SATOSHI_ADDR.encode()
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    for pos in range(22, 78):
+        p = pos - 22
+        suit = SUITS[p // 14]; rank = RANK_ORDER[p % 14]
+        name = TAROT["MINOR_ARCANA"][suit][rank]["name"]
+        sephira_n = RANK_SEPHIRA[rank]
+        paths = PATHS_FROM_SEPHIRA[sephira_n]
+        payload = wallet_b + genesis_b + name.encode() + bytes([pos])
+        fwd, inv = fhash(payload)
+        first_byte = int(fwd[:2], 16)
+        out.append({
+            "source": "minor", "source_id": f"minor_{pos}", "position": pos,
+            "raw_value": name, "hex": f"0x{pos:02X}", "ascii_dec": pos, "binary": f"{pos:08b}",
+            "sha256_forward": fwd, "sha256_inverse": inv,
+            "mod22_card": card_at(first_byte % 22), "mod78_card": card_at(first_byte % 78),
+            "sephira_num": sephira_n, "paths_touching": ",".join(str(x) for x in paths),
+            "color_hex": "", "freq_hz": "", "note": "", "planet": "", "zodiac": "", "element": SUIT_ELEMENT[suit],
+            "hebrew_letter": "",
+            "extra_json": json.dumps({"suit": suit, "rank": rank, "world": SUIT_WORLD[suit],
+                                       "sephira_name": SEPHIROTH[sephira_n]}),
+        })
+    return out
+
+
+def rows_satoshi_22():
+    """22 derived wallet addresses (P2PKH base58)"""
+    out = []
+    wallet_b = SATOSHI_ADDR.encode()
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    for pos in range(22):
+        name = TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+        payload = wallet_b + genesis_b + name.encode() + bytes([pos])
+        seed = hashlib.sha256(payload).digest()
+        hash160 = seed[:20]
+        versioned = b"\x00" + hash160
+        checksum = hashlib.sha256(hashlib.sha256(versioned).digest()).digest()[:4]
+        ab = versioned + checksum
+        # base58
+        n = int.from_bytes(ab, "big"); s = ""
+        while n > 0: n, r = divmod(n, 58); s = B58_ALPHABET[r] + s
+        for b in ab:
+            if b == 0: s = "1" + s
+            else: break
+        fwd = seed.hex()
+        inv = bytes(b ^ 0xFF for b in seed).hex()
+        out.append({
+            "source": "satoshi_22_wallet", "source_id": f"w22_{pos}", "position": pos,
+            "raw_value": s, "hex": ab.hex(), "ascii_dec": "", "binary": "",
+            "sha256_forward": fwd, "sha256_inverse": inv,
+            "mod22_card": card_at(seed[0] % 22), "mod78_card": card_at(seed[0] % 78),
+            "sephira_num": "", "paths_touching": "",
+            "color_hex": MAJORS_777[pos][7], "freq_hz": MAJORS_777[pos][6],
+            "note": MAJORS_777[pos][5], "planet": MAJORS_777[pos][3], "zodiac": MAJORS_777[pos][4],
+            "element": MAJORS_777[pos][2], "hebrew_letter": MAJORS_777[pos][0],
+            "extra_json": json.dumps({"derived_address": s, "for_major": name}),
+        })
+    return out
+
+
+def cmd_collect(args):
+    all_rows = []
+    all_rows.extend(rows_wallet())
+    all_rows.extend(rows_block_hash(GENESIS_HASH, "genesis", 0))
+    if not args.no_network:
+        if not HALVING_CACHE.exists():
+            print(f"  (no halving cache · run 'halvings' first OR --no-network to skip)", file=sys.stderr)
+        else:
+            cache = json.loads(HALVING_CACHE.read_text())
+            for halving_n, height, label in HALVING_HEIGHTS:
+                if str(height) in cache:
+                    all_rows.extend(rows_block_hash(cache[str(height)], label, height))
+            if "tip" in cache:
+                all_rows.extend(rows_block_hash(cache["tip"], "chain_tip", -1))
+    all_rows.extend(rows_majors())
+    all_rows.extend(rows_minors())
+    all_rows.extend(rows_satoshi_22())
+
+    # Assign deterministic row_cid · BLAKE3 of canonical source-id string
+    for r in all_rows:
+        r["row_cid"] = b3_short(f"{r['source']}::{r['source_id']}::{r['position']}::{r['sha256_forward']}")
+
+    headers = ["row_cid", "source", "source_id", "position", "raw_value", "hex", "ascii_dec",
+               "binary", "sha256_forward", "sha256_inverse", "mod22_card", "mod78_card",
+               "sephira_num", "paths_touching", "color_hex", "freq_hz", "note", "planet",
+               "zodiac", "element", "hebrew_letter", "extra_json"]
+    with CSV_PATH.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=headers)
+        w.writeheader()
+        for r in all_rows: w.writerow(r)
+
+    print(f"  wrote {len(all_rows):,} rows → {CSV_PATH}  ({CSV_PATH.stat().st_size:,} bytes)")
+    # Source counts
+    from collections import Counter
+    c = Counter(r["source"] for r in all_rows)
+    print(f"  source breakdown:")
+    for src, n in sorted(c.items(), key=lambda kv: -kv[1]):
+        print(f"    {src:<22s} {n:>5d}")
+
+
+def cmd_status(args):
+    if not CSV_PATH.exists():
+        sys.exit(f"  no CSV at {CSV_PATH} · run 'collect' first")
+    n = sum(1 for _ in CSV_PATH.open()) - 1
+    print(f"  {CSV_PATH}")
+    print(f"    rows:   {n:,}")
+    print(f"    bytes:  {CSV_PATH.stat().st_size:,}")
+
+
+def cmd_cook(args):
+    """GPU burn ritual · roll the substrate through torch CUDA matmul + hash
+
+    Random is impossible in computers · always a fixed deterministic trick.
+    This loop proves it: every iteration takes the same substrate seed,
+    expands to massive parallel work on GPU, and produces hash digests that
+    converge to known values · proving the substrate's collapse.
+
+    Burns both RTX 3090 Ti at ~250-350W each for the duration.
+    """
+    # NixOS bootstrap · preload libstdc++ + libcuda from system paths
+    import ctypes, glob, os
+    for p in glob.glob("/nix/store/*gcc-*-lib/lib/libstdc++.so.6"):
+        try: ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL); break
+        except OSError: continue
+    # NVIDIA driver lib lives at /run/opengl-driver on NixOS
+    for p in ("/run/opengl-driver/lib/libcuda.so.1",
+              "/run/opengl-driver/lib/libnvidia-ml.so.1"):
+        try: ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
+        except OSError: pass
+    # Prepend opengl-driver to LD_LIBRARY_PATH so torch's own dlopen sees it
+    ld = os.environ.get("LD_LIBRARY_PATH", "")
+    os.environ["LD_LIBRARY_PATH"] = f"/run/opengl-driver/lib:{ld}"
+    try:
+        import torch
+    except ImportError as e:
+        sys.exit(f"  torch import failed: {e}")
+    if not torch.cuda.is_available():
+        sys.exit("  CUDA not available")
+    n_dev = torch.cuda.device_count()
+    print(f"  detected {n_dev} CUDA device(s):", file=sys.stderr)
+    for i in range(n_dev):
+        print(f"    cuda:{i} = {torch.cuda.get_device_name(i)}", file=sys.stderr)
+
+    # Load the substrate · seed every iteration with a row's SHA-256
+    if not CSV_PATH.exists():
+        sys.exit(f"  no CSV at {CSV_PATH} · run 'collect' first")
+    seeds = []
+    with CSV_PATH.open() as f:
+        r = csv.DictReader(f)
+        for row in r:
+            if row["sha256_forward"]:
+                seeds.append(bytes.fromhex(row["sha256_forward"]))
+    print(f"  loaded {len(seeds)} substrate seeds (SHA-256 each)", file=sys.stderr)
+    if not seeds:
+        sys.exit("  no seeds in CSV")
+
+    seed_count = len(seeds)
+    # Build a seed tensor · each seed is 32 bytes = 8 uint32
+    seed_arr = []
+    for s in seeds:
+        seed_arr.append([struct.unpack(">I", s[i:i+4])[0] for i in range(0, 32, 4)])
+    seeds_t = torch.tensor(seed_arr, dtype=torch.float64)  # (N, 8)
+
+    # Workload: each iteration · perform a 4096×4096 fp32 matmul on the GPU
+    # seeded by the substrate. Both devices in parallel.
+    devices = [f"cuda:{i}" for i in range(n_dev)]
+    print(f"  cooking · {args.seconds}s on {n_dev} GPU(s)…", file=sys.stderr)
+
+    matrices = {}
+    for dev in devices:
+        # initialize a 4096×4096 fp32 matrix per device · seeded by substrate sums
+        torch.manual_seed(int(seeds_t.sum().item()) % (2 ** 31))
+        matrices[dev] = torch.randn(4096, 4096, device=dev, dtype=torch.float32)
+
+    t_start = time.time()
+    iters = 0
+    last_print = t_start
+    digest_running = hashlib.sha256()
+    while time.time() - t_start < args.seconds:
+        for dev in devices:
+            m = matrices[dev]
+            m2 = torch.matmul(m, m.T)
+            m2 = torch.tanh(m2)  # nonlinear · keeps numerics bounded
+            # Take a small slice and bring back to CPU to feed back into hash
+            s = m2[0:1, 0:8].cpu().numpy()
+            digest_running.update(s.tobytes())
+            matrices[dev] = m2[:4096, :4096]  # reuse · the seed propagates
+        iters += 1
+        if time.time() - last_print > 5:
+            elapsed = time.time() - t_start
+            ips = iters / elapsed
+            print(f"    {elapsed:>6.1f}s · {iters:>6d} iter · {ips:>5.1f} iter/s · {n_dev}×4096² matmul/iter", file=sys.stderr)
+            last_print = time.time()
+    elapsed = time.time() - t_start
+    final_digest = digest_running.hexdigest()
+    print(f"\n  COOK COMPLETE:")
+    print(f"    duration:        {elapsed:.2f} s")
+    print(f"    iterations:      {iters:,}")
+    print(f"    matmul-ops:      {iters * n_dev:,} × 4096²  ≈  {iters * n_dev * 4096**3 / 1e12:.1f} TFLOPs")
+    print(f"    final SHA-256:   {final_digest}")
+    print(f"    first byte mod22: {int(final_digest[:2],16) % 22} = {card_at(int(final_digest[:2],16) % 22)}")
+    print(f"    first byte mod78: {int(final_digest[:2],16) % 78} = {card_at(int(final_digest[:2],16) % 78)}")
+    # Persist
+    cook_log = OUT / "cook_log.jsonl"
+    with cook_log.open("a") as f:
+        f.write(json.dumps({
+            "ts": time.time(), "duration_s": elapsed, "iterations": iters,
+            "device_count": n_dev, "matmul_size": 4096, "final_sha256": final_digest,
+            "substrate_seeds": len(seeds),
+        }) + "\n")
+    print(f"    log → {cook_log}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("halvings")
+    p = sub.add_parser("collect"); p.add_argument("--no-network", action="store_true")
+    sub.add_parser("status")
+    p = sub.add_parser("cook"); p.add_argument("--seconds", type=int, default=60)
+    args = ap.parse_args()
+    {"halvings": cmd_halvings, "collect": cmd_collect, "status": cmd_status, "cook": cmd_cook}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

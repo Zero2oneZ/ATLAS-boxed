@@ -1,0 +1,154 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cap — the permission-gated capability resolver (cold PTC code).
+
+When an operation needs a secret (api key, oauth, card), the PTC calls `cap check` FIRST.
+It answers DETERMINISTICALLY — no model, no secret value exposed:
+  * exists?     is the secret in the vault?              (name-only check, no decryption)
+  * scope?      does THIS chat/scope have labeled access? (per-secret grant)
+  * tier?       is the scope ADMIN or END-USER?          (admin = broad; user = grant-gated)
+  → verdict:  GRANT · DENY · ASK_HUMAN
+
+The secret VALUE only ever flows through cold code (`cap use` → vault get → the operation).
+A model never sees it — only the verdict. When the verdict is ASK_HUMAN (missing secret, or a
+user-scope without a grant), availability becomes a TWEEN operation carrying the human-in-the-
+loop question. The access DECISION is audited to CCU (scope + secret NAME + verdict) — never
+the value.
+
+USAGE:
+  cap scope-tier <scope> admin|user               label a scope's tier (admin action)
+  cap grant <scope> <secret> [--by admin]         authorize a user-scope for one secret
+  cap check <secret> --scope <s>                   the deterministic verdict (no value)
+  cap use   <secret> --scope <s>                   cold-code fetch IFF granted (value→stdout)
+  cap ask   <secret> --scope <s>                   verdict ASK_HUMAN → open a tween op + question
+Store: stores/caps.sqlite (ACL — not secret). Values stay in ~/.atlas_vault via bin/vault.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, sqlite3, subprocess, sys, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CAPS = ATLAS / "stores" / "caps.sqlite"
+VAULT = Path.home() / ".atlas_vault" / "vault.json"
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _db():
+    CAPS.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(CAPS); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS scope_tiers(scope TEXT PRIMARY KEY, tier TEXT, ts TEXT);
+    CREATE TABLE IF NOT EXISTS grants(scope TEXT, secret TEXT, granted_by TEXT, ts TEXT,
+        PRIMARY KEY(scope, secret));
+    """)
+    return c
+
+
+def _vault_names() -> set[str]:
+    """Existence check WITHOUT decryption — the vault file's keys are plaintext names."""
+    if not VAULT.exists():
+        return set()
+    try:
+        return set(json.loads(VAULT.read_text()).get("secrets", {}).keys())
+    except Exception:
+        return set()
+
+
+def _audit(scope, secret, verdict):
+    """Audit the access DECISION to CCU — scope + secret NAME + verdict only. Never the value."""
+    c = ccu.db()
+    ccu.pin(c, f"cap:{scope}:{secret}", f"scope:{scope}", "case_use",
+            from_kind="capability", to_kind="scope", scope="rl0",
+            dims={"case_use": "secret_access", "reasoning": f"{verdict} {secret} for {scope}"})
+    c.commit()
+
+
+def _verdict(secret, scope, c) -> dict:
+    exists = secret in _vault_names()
+    tier = (c.execute("SELECT tier FROM scope_tiers WHERE scope=?", (scope,)).fetchone() or {"tier": "user"})["tier"]
+    granted = c.execute("SELECT 1 FROM grants WHERE scope=? AND secret=?", (scope, secret)).fetchone() is not None
+    if not exists:
+        v = "ASK_HUMAN"; reason = f"secret '{secret}' not in vault — provision it offline via `vault set` (admin)"
+    elif tier == "admin":
+        v = "GRANT"; reason = "admin scope — access to available secrets"
+    elif granted:
+        v = "GRANT"; reason = f"user scope explicitly granted '{secret}'"
+    else:
+        v = "ASK_HUMAN"; reason = f"user scope '{scope}' not authorized for '{secret}' — needs an admin grant"
+    return {"secret": secret, "scope": scope, "tier": tier, "exists": exists,
+            "in_scope": granted, "verdict": v, "reason": reason}
+
+
+def cmd_scope_tier(a):
+    c = _db(); c.execute("INSERT OR REPLACE INTO scope_tiers VALUES(?,?,?)",
+                         (a.scope, a.tier, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))); c.commit()
+    print(json.dumps({"scope": a.scope, "tier": a.tier}))
+
+
+def cmd_grant(a):
+    c = _db(); c.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)",
+                         (a.scope, a.secret, a.by, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))); c.commit()
+    print(json.dumps({"granted": a.secret, "to_scope": a.scope, "by": a.by}))
+
+
+def cmd_check(a):
+    c = _db(); res = _verdict(a.secret, a.scope, c)
+    _audit(a.scope, a.secret, res["verdict"])
+    print(json.dumps(res, indent=2))
+
+
+def cmd_use(a):
+    """Cold-code deterministic fetch — only on GRANT. Value → stdout, never logged, never a model."""
+    c = _db(); res = _verdict(a.secret, a.scope, c)
+    _audit(a.scope, a.secret, res["verdict"] + ":use")
+    if res["verdict"] != "GRANT":
+        print(json.dumps({"DENIED": res["verdict"], "reason": res["reason"],
+                          "next": "cap ask" if res["verdict"] == "ASK_HUMAN" else None}), file=sys.stderr)
+        raise SystemExit(3)
+    # deterministic vault access (offline); value goes ONLY to this cold process
+    p = subprocess.run([str(ATLAS / "bin" / "vault"), "--force", "get", a.secret],
+                       capture_output=True)
+    if p.returncode != 0:
+        print(p.stderr.decode()[:120], file=sys.stderr); raise SystemExit(p.returncode)
+    sys.stdout.buffer.write(p.stdout)                     # the raw secret, to the cold process
+
+
+def cmd_ask(a):
+    """ASK_HUMAN → availability becomes a tween operation carrying the human question."""
+    c = _db(); res = _verdict(a.secret, a.scope, c)
+    if res["verdict"] == "GRANT":
+        print(json.dumps({"no_question_needed": res})); return
+    prompt = (f"Capability needed: '{a.secret}' for scope '{a.scope}'. {res['reason']} "
+              f"Grant it? (options below)")
+    options = (["provision the secret offline (vault set), then grant this scope",
+                "grant this scope access (admin)", "deny / skip this operation"]
+               if not res["exists"] else
+               ["grant this scope access (admin)", "elevate scope to admin", "deny / skip"])
+    try:
+        run = json.loads(subprocess.run([str(ATLAS / "bin" / "tween"), "new", prompt],
+                                        capture_output=True, text=True, timeout=10).stdout)["run"]
+        subprocess.run([str(ATLAS / "bin" / "tween"), "task", run, "--kind", "recall_pins",
+                        "--target", f"cap:{a.secret}"], capture_output=True, timeout=10)
+    except Exception:
+        run = None
+    _audit(a.scope, a.secret, "ASK_HUMAN")
+    print(json.dumps({"verdict": "ASK_HUMAN", "tween_op": run, "question": prompt,
+                      "options": options, "note": "human-in-the-loop; no value touched"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="cap")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("scope-tier"); st.add_argument("scope"); st.add_argument("tier", choices=["admin", "user"])
+    g = sub.add_parser("grant"); g.add_argument("scope"); g.add_argument("secret"); g.add_argument("--by", default="admin")
+    for cmd in ("check", "use", "ask"):
+        p = sub.add_parser(cmd); p.add_argument("secret"); p.add_argument("--scope", required=True)
+    a = ap.parse_args()
+    {"scope-tier": cmd_scope_tier, "grant": cmd_grant, "check": cmd_check,
+     "use": cmd_use, "ask": cmd_ask}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""ltx_video — LTX-2.3 image-to-video bridge (S043).
+
+Takes a still image (S042 frame_0000.png by default) + a text prompt, runs LTX-2.3
+in image-to-video mode via the local LTX2.3-Studio install, and saves the result
+to videos/<cid>.mp4.
+
+USAGE:
+  bin/ltx_video --image <path.png> --prompt "..." [--duration 5] [--out path.mp4]
+  bin/ltx_video --scene <cid> --prompt "..."                          # uses first S042 frame
+  bin/ltx_video --diag                                                # check install state
+  bin/ltx_video --scene <cid> --prompt "..." --keyframe-end <path.png>  # i2v with end frame
+
+INSTALL prerequisite (one-time, see CLAUDE memory `ltx-video-install`):
+  cd /home/tom/models/LTX2.3-Studio
+  bash setup.sh            # clones comfyui to ~/comfyui, downloads ~50 GB of weights
+
+i2v workflow node patches:
+  #149  LoadImage              — start frame
+  #5437 LoadImage              — end frame (optional; defaults to start)
+  #5536 CLIPTextEncode         — positive prompt
+  #5537 CLIPTextEncode         — negative prompt
+  #209:629 EmptyLTXVLatentVideo — frame count (= duration_sec * fps)
+
+OUTPUTS:
+  videos/<cid>.mp4 OR --out path
+  labels.ltx_video_path stamped per entity (if --scene)
+  cascade_signals.jsonl ltx_video_run event with model, duration, runtime
+"""
+import argparse, datetime, hashlib, json, os, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+PASSES_D = ATLAS / "passes"
+VIDEOS_D = ATLAS / "videos"
+SCENES_D = ATLAS / "scenes"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+STEP_ID  = "S043"
+
+LTX_ROOT  = Path("/home/tom/models/LTX2.3-Studio")
+LTX_ENV   = LTX_ROOT / ".venv" / "bin" / "python"
+LTX_WF    = LTX_ROOT / "workflows" / "i2v.json"
+LTX_COMFY = LTX_ROOT / "comfyui"   # backend.py _comfy_dir() returns LTX_ROOT/comfyui locally (only ~/comfyui when on HF Spaces)
+
+VIDEOS_D.mkdir(exist_ok=True)
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _log(event, **kw):
+    try: open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+# ── diag ─────────────────────────────────────────────────────────────────
+def diag():
+    print(f"  LTX root:        {LTX_ROOT}  {'✓' if LTX_ROOT.exists() else '✗ MISSING'}")
+    print(f"  LTX env python:  {LTX_ENV}   {'✓' if LTX_ENV.exists() else '✗ MISSING'}")
+    print(f"  i2v workflow:    {LTX_WF}    {'✓' if LTX_WF.exists() else '✗ MISSING'}")
+    print(f"  ~/comfyui:       {LTX_COMFY} {'✓' if LTX_COMFY.exists() else '✗ MISSING'}")
+    setup_sh = LTX_ROOT / "setup.sh"
+    weights_dir = LTX_COMFY / "models"
+    if not LTX_COMFY.exists():
+        print()
+        print(f"  ╔══ INSTALL REQUIRED ══")
+        print(f"  ║ ~/comfyui is not present. LTX-2.3 Studio's backend needs it.")
+        print(f"  ║ Run:")
+        print(f"  ║   cd {LTX_ROOT}")
+        print(f"  ║   bash setup.sh")
+        print(f"  ║ This will clone ComfyUI into ~/comfyui and download ~50 GB of weights")
+        print(f"  ║ (LTX-2.3 22B + Gemma-3-12B text encoder + VAEs + LoRAs).")
+        print(f"  ║ Estimated time: 30-90 min depending on connection.")
+        print(f"  ║ S043 wiring is in place; it will run as soon as setup completes.")
+        return 2
+    if not weights_dir.exists():
+        print()
+        print(f"  ⚠ ~/comfyui present but ~/comfyui/models missing — partial install.")
+        return 3
+    return 0
+
+# ── input resolution ─────────────────────────────────────────────────────
+def find_first_pass_frame(cid):
+    """Locate the first frame from a S042 pass render."""
+    candidates = []
+    for d in (PASSES_D / cid, PASSES_D / f"{cid}.zsphere", PASSES_D / f"{cid}.pixal3d",
+              PASSES_D / f"{cid}.trellis2"):
+        if d.exists():
+            pngs = sorted(d.glob("frame_*.png"))
+            if pngs: return pngs[0]
+    return None
+
+# ── runner script (lives in ATLAS so we control it; LTX env Python runs it) ──
+RUNNER_SCRIPT = r'''
+"""Invoked under LTX-2.3 Studio env python. Loads i2v.json, patches it, executes."""
+import json, os, shutil, sys, pathlib
+
+CFG = json.loads(os.environ["ATLAS_LTX_CFG"])
+
+LTX_ROOT  = pathlib.Path(CFG["ltx_root"])
+WF_PATH   = pathlib.Path(CFG["workflow"])
+IMG_START = CFG["image_start"]
+IMG_END   = CFG.get("image_end") or IMG_START
+PROMPT    = CFG["prompt"]
+NEG       = CFG.get("negative_prompt") or "blurry, low quality, distorted"
+DURATION  = float(CFG["duration"])
+FPS       = int(CFG.get("fps", 24))
+SEED      = int(CFG.get("seed", 42))
+OUT_PATH  = pathlib.Path(CFG["out_path"])
+
+# Pre-add comfyui to sys.path so the `utils` package resolves to
+# comfyui/utils/ (with install_util.py). Then EAGERLY import utils.install_util
+# and register it in sys.modules so that when KJNodes -> server ->
+# app.frontend_management does `from utils.install_util import ...` later,
+# the binding is already live and can't be shadowed by `comfy/utils.py`.
+sys.path.insert(0, str(LTX_ROOT / "comfyui"))
+sys.path.insert(0, str(LTX_ROOT))
+# enable Sage Attention BEFORE any comfy import (comfy/cli_args.py parses argv at import time)
+if "--use-sage-attention" not in sys.argv:
+    sys.argv.append("--use-sage-attention")
+import importlib.util as _iu  # noqa: E402
+_spec = _iu.spec_from_file_location("utils", str(LTX_ROOT / "comfyui" / "utils" / "__init__.py"), submodule_search_locations=[str(LTX_ROOT / "comfyui" / "utils")])
+_pkg = _iu.module_from_spec(_spec); _spec.loader.exec_module(_pkg)
+sys.modules["utils"] = _pkg
+_iu_spec = _iu.spec_from_file_location("utils.install_util", str(LTX_ROOT / "comfyui" / "utils" / "install_util.py"))
+_iu_mod = _iu.module_from_spec(_iu_spec); _iu_spec.loader.exec_module(_iu_mod)
+sys.modules["utils.install_util"] = _iu_mod
+from backend import ComfyUILibraryBackend  # noqa: E402
+
+backend = ComfyUILibraryBackend()
+
+# load i2v workflow
+wf = json.loads(WF_PATH.read_text())
+
+# copy input image into ComfyUI's input dir so LoadImage can find it
+COMFY_INPUT_DIR = (LTX_ROOT / "comfyui") / "input"
+COMFY_INPUT_DIR.mkdir(parents=True, exist_ok=True)
+start_name = "atlas_start_" + pathlib.Path(IMG_START).name
+end_name   = "atlas_end_"   + pathlib.Path(IMG_END).name
+shutil.copy(IMG_START, COMFY_INPUT_DIR / start_name)
+shutil.copy(IMG_END,   COMFY_INPUT_DIR / end_name)
+
+# patch nodes
+wf["149"]["inputs"]["image"]  = start_name
+if "5437" in wf:
+    wf["5437"]["inputs"]["image"] = end_name
+if "5536" in wf:
+    wf["5536"]["inputs"]["text"] = PROMPT
+if "5537" in wf:
+    wf["5537"]["inputs"]["text"] = NEG
+# duration: EmptyLTXVLatentVideo.length
+LATENT_NODE = "209:629"
+n_frames = int(round(DURATION * FPS))
+if LATENT_NODE in wf:
+    wf[LATENT_NODE]["inputs"]["length"] = n_frames
+
+# submit via async runner; backend.submit yields events; we want OutputEvent
+import asyncio
+async def run():
+    async for ev in backend.submit("i2v", wf):
+        ev_kind = type(ev).__name__
+        if ev_kind == "ProgressEvent":
+            step = getattr(ev, "step", 0); total = getattr(ev, "total_steps", 0)
+            stage = getattr(ev, "stage_label", getattr(ev, "stage", ""))
+            print(f"[ltx] progress {stage} {step}/{total}", flush=True)
+        elif ev_kind == "OutputEvent":
+            vpath = getattr(ev, "video_path", None)
+            apath = getattr(ev, "audio_path", None)
+            print(f"[ltx] output: video={vpath} audio={apath}", flush=True)
+            return vpath
+        elif ev_kind == "ErrorEvent":
+            print(f"[ltx] ERROR: {getattr(ev,'category','?')}: {getattr(ev,'message','?')}", flush=True)
+            tb = getattr(ev, "traceback", "")
+            if tb: print(f"[ltx] TB:\n{tb}", flush=True)
+            sys.exit(3)
+result = asyncio.run(run())
+
+# find produced mp4 in ComfyUI output dir
+COMFY_OUT = (LTX_ROOT / "comfyui") / "output"
+mp4s = sorted(COMFY_OUT.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+if mp4s:
+    shutil.copy(mp4s[0], OUT_PATH)
+    print(f"[ltx] DONE: {OUT_PATH}")
+else:
+    print(f"[ltx] no mp4 produced in {COMFY_OUT}")
+    sys.exit(4)
+'''
+
+def run_ltx(cfg, runtime_timeout=1800):
+    """Spawn LTX env Python with the runner script.
+
+    NixOS needs LD_LIBRARY_PATH to find libstdc++ + libGL/libxcb for torch
+    and OpenCV-style libs (same gotcha as our ComfyUI install — see memory
+    `trellis2-nixos-install`). Pass TRITON_LIBCUDA_PATH so triton bypasses
+    `/sbin/ldconfig` which doesn't exist on NixOS."""
+    f = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False)
+    f.write(RUNNER_SCRIPT); f.close()
+    env = os.environ.copy()
+    env["ATLAS_LTX_CFG"] = json.dumps(cfg, default=str)
+    env["LD_LIBRARY_PATH"] = ":".join([
+        "/nix/store/mg151w65chcirlr7398jrz916wrfh3gg-glib-2.86.3/lib",  # libgthread-2.0 (cv2)
+        "/nix/store/44iwa5fdrx4hgzf3l9j9q9y5zffwgigy-libglvnd-1.7.0/lib",
+        "/nix/store/fc1g44pg3i10wfzh3gb4m54pfgclsn76-libxcb-1.17.0/lib",
+        "/nix/store/zp16vi3cfg1yrw5qfrwzqg5b8fvw85md-e2fsprogs-1.47.3/lib",
+        "/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib",
+        "/run/opengl-driver/lib",
+    ] + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
+    env["NIX_LD"] = "/run/current-system/sw/share/nix-ld/lib/ld.so"
+    env["TRITON_LIBCUDA_PATH"] = "/run/opengl-driver/lib"
+    t0 = time.time()
+    r = subprocess.run([str(LTX_ENV), f.name], env=env, capture_output=True,
+                       text=True, timeout=runtime_timeout)
+    os.unlink(f.name)
+    return r, time.time() - t0
+
+# ── label stamping ───────────────────────────────────────────────────────
+def stamp_scene(cid, mp4_path, cfg, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities"
+    now = _now()
+    prov = {"by": "ltx_video", "step_id": STEP_ID, "substep": "S043c", "at": now}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["ltx_video_path"]   = {"value": str(mp4_path), **prov}
+        e["labels"]["ltx_video_params"] = {"value": {
+            "image_start": cfg["image_start"], "image_end": cfg["image_end"],
+            "prompt": cfg["prompt"], "duration_s": cfg["duration"],
+            "fps": cfg["fps"], "seed": cfg["seed"]
+        }, **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp"); tmp.write_text(json.dumps(scene, indent=2)); tmp.replace(sp)
+    return len(entities), None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", help="cascade scene cid")
+    ap.add_argument("--image", help="explicit start image path")
+    ap.add_argument("--keyframe-end", help="optional end-frame image (i2v interpolation)")
+    ap.add_argument("--prompt", help="text prompt for video styling")
+    ap.add_argument("--negative", default="blurry, low quality, distorted")
+    ap.add_argument("--duration", type=float, default=5.0, help="output duration in seconds")
+    ap.add_argument("--fps",      type=int,   default=24)
+    ap.add_argument("--seed",     type=int,   default=42)
+    ap.add_argument("--out",      help="explicit output mp4 path")
+    ap.add_argument("--diag",     action="store_true")
+    ap.add_argument("--dry",      action="store_true")
+    args = ap.parse_args()
+
+    if args.diag: sys.exit(diag())
+
+    if not args.prompt: ap.error("--prompt required")
+
+    # resolve start image
+    if args.image:
+        img_start = Path(args.image)
+    elif args.scene:
+        img_start = find_first_pass_frame(args.scene)
+        if not img_start:
+            ap.error(f"no S042 passes for {args.scene} — run bin/blender_passes first")
+    else:
+        ap.error("provide --image or --scene")
+    if not img_start.exists(): ap.error(f"start image missing: {img_start}")
+
+    img_end = Path(args.keyframe_end) if args.keyframe_end else img_start
+
+    cid = args.scene or img_start.stem
+    out_path = Path(args.out) if args.out else VIDEOS_D / f"{cid}.mp4"
+
+    cfg = {
+        "ltx_root":         str(LTX_ROOT),
+        "workflow":         str(LTX_WF),
+        "image_start":      str(img_start),
+        "image_end":        str(img_end),
+        "prompt":           args.prompt,
+        "negative_prompt":  args.negative,
+        "duration":         args.duration,
+        "fps":              args.fps,
+        "seed":             args.seed,
+        "out_path":         str(out_path),
+    }
+
+    print(f"  scene/cid:   {cid}")
+    print(f"  start img:   {img_start}")
+    print(f"  end img:     {img_end}")
+    print(f"  prompt:      {args.prompt}")
+    print(f"  duration:    {args.duration}s @ {args.fps} fps  (= {int(args.duration*args.fps)} frames)")
+    print(f"  out:         {out_path}")
+
+    # pre-flight: confirm LTX installation
+    rc_diag = diag() if (not LTX_COMFY.exists() or not LTX_ENV.exists()) else 0
+    if rc_diag != 0:
+        print(f"  ✗ LTX not ready — see diag above")
+        sys.exit(rc_diag)
+
+    if args.dry:
+        print("  [dry] not invoking LTX runner")
+        return
+
+    print(f"  → invoking LTX runner...")
+    r, dt = run_ltx(cfg)
+    # propagate tail of LTX runner output for visibility
+    for line in (r.stdout or "").splitlines()[-25:]: print(f"    {line}")
+    if r.returncode != 0:
+        print(f"  ✗ LTX runner failed (rc={r.returncode}) in {dt:.1f}s")
+        for line in (r.stderr or "").splitlines()[-15:]: print(f"    STDERR: {line}")
+        sys.exit(1)
+    if not out_path.exists():
+        print(f"  ✗ runner returned 0 but no mp4 at {out_path}")
+        sys.exit(2)
+
+    n_ents = 0
+    if args.scene:
+        n_ents, err = stamp_scene(args.scene, out_path, cfg, dry=args.dry)
+        print(f"  ✓ stamped {n_ents} entities" + (f" ({err})" if err else ""))
+
+    sz = out_path.stat().st_size
+    print(f"  ✓ {out_path}  ({sz//1024} KB, {dt:.1f}s end-to-end)")
+    _log("ltx_video_run", cid=cid, image_start=str(img_start), image_end=str(img_end),
+         prompt=args.prompt[:200], duration=args.duration, fps=args.fps,
+         elapsed_s=round(dt, 2), bytes=sz, mp4=str(out_path), entities_labeled=n_ents)
+
+if __name__ == "__main__":
+    main()

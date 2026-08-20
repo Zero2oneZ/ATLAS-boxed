@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""material — the multilayer material editor pass: ordered blend, engine-mapped, fed back to the model.
+
+Formalizes the LAYER_STACK (from the Godot controllers + avatar_bake) into ONE ordered material:
+each layer = a captured byproduct (by-pass/<pass>), a blend mode, a compositing order, a colorspace
+(calibrated: albedo=sRGB, normal/depth/ao=linear Non-Color), and a slot in EVERY engine.
+
+Post gen-1 render, the structured layers feed BACK to the model as DETERMINISTIC conditioning for
+gen-2 (not naive pixel feedback — that mode-collapses; structured byproducts don't).
+
+  material order              the canonical ordered blend stack + per-engine slot map (emits material.json)
+  material feedback           the gen-1 → gen-2 conditioning plan (what returns to the model)
+"""
+import json, os, sys
+ATLAS="/data/Projects/ATLAS"; OUT=os.path.join(ATLAS,"atoms")
+
+# ordered multilayer blend. order = material-build/composite order (low first = base).
+# colorspace per the calibration (sRGB color data vs linear non-color data).
+LAYERS=[
+ {"pass":"albedo",  "order":0,  "blend":"base",        "cs":"sRGB",   "uniform":"u_albedo",
+  "godot":"albedo_texture", "three":"map",            "blender":"Base Color"},
+ {"pass":"depth",   "order":10, "blend":"displacement","cs":"linear", "uniform":"u_depth",
+  "godot":"shader u_depth / heightmap", "three":"displacementMap", "blender":"Displacement (Material Output)"},
+ {"pass":"normal",  "order":12, "blend":"normal_map",  "cs":"linear", "uniform":"u_normal",
+  "godot":"normal_texture (+normal_enabled)", "three":"normalMap", "blender":"Normal (via Normal Map node)"},
+ {"pass":"ao",      "order":14, "blend":"multiply",    "cs":"linear", "uniform":"u_ao",
+  "godot":"ao_texture (+ao_enabled)", "three":"aoMap (needs uv2)", "blender":"multiply → Base/Roughness"},
+ {"pass":"alpha",   "order":15, "blend":"alpha",       "cs":"linear", "uniform":"u_alpha",
+  "godot":"transparency=ALPHA + albedo.a", "three":"alphaMap", "blender":"Alpha"},
+ {"pass":"opacity", "order":16, "blend":"opacity",     "cs":"linear", "uniform":"u_opacity",
+  "godot":"material opacity", "three":"opacity", "blender":"Alpha (mul)"},
+ {"pass":"emission","order":20, "blend":"additive",    "cs":"sRGB",   "uniform":"u_emission",
+  "godot":"emission_texture (+emission_enabled)", "three":"emissiveMap", "blender":"Emission"},
+]
+
+# gen-1 → gen-2 feedback: structured byproducts that DETERMINISTICALLY condition the next generation.
+FEEDBACK=[
+ {"layer":"depth",  "to":"ControlNet depth",  "how":"depth map → depth-ControlNet, holds geometry across gen-2"},
+ {"layer":"normal", "to":"ControlNet normal", "how":"normal map → normal-ControlNet, holds surface across gen-2"},
+ {"layer":"pose",   "to":"ControlNet openpose","how":"skeleton → pose-ControlNet, holds the dunk pose"},
+ {"layer":"albedo", "to":"IPAdapter / img2img init","how":"composited albedo → identity/style anchor (NOT raw pixels)"},
+ {"layer":"alpha",  "to":"inpaint mask",      "how":"matte → region-lock, regenerate only inside subject"},
+]
+
+def cmd_order(_):
+    os.makedirs(OUT,exist_ok=True)
+    layers=sorted(LAYERS,key=lambda l:l["order"])
+    json.dump({"layers":layers,"feedback":FEEDBACK,
+               "note":"colorspace-calibrated; engine slots via CALIBRATION.md; fed by by-pass/ byproducts"},
+              open(os.path.join(OUT,"material.json"),"w"),indent=1)
+    print("MATERIAL EDITOR — ordered multilayer blend (base → top):\n")
+    print(f"  {'#':>2} {'PASS':9} {'BLEND':12} {'CS':6} {'GODOT':30} THREE.JS / BLENDER")
+    for l in layers:
+        print(f"  {l['order']:>2} {l['pass']:9} {l['blend']:12} {l['cs']:6} {l['godot']:30} {l['three']} / {l['blender']}")
+    print("\n  ↑ each layer is a captured by-pass/ byproduct (no-waste). order = composite order.")
+    print("  ↑ same material binds to Godot / three.js / Blender via the calibrated slots above.")
+    print(f"  → emitted {OUT}/material.json")
+
+def cmd_feedback(_):
+    print("GEN-1 → GEN-2 self-feeding (deterministic, structured — NOT pixel feedback):\n")
+    for f in FEEDBACK:
+        print(f"  {f['layer']:8} → {f['to']:22} · {f['how']}")
+    print("\n  WHY structured (not img2img of the pixels): naive 'feed render back in' MODE-COLLAPSES")
+    print("  (each pass blurs toward the mean). Feeding STRUCTURED byproducts (depth/normal/pose/matte)")
+    print("  as ControlNet/IPAdapter conditioning holds geometry+identity while gen-2 improves detail.")
+    print("  Guard: codie-v4 mode-collapse detector watches gen-N for ring/collapse (NOTES-FOR-INFERENCE).")
+
+CMDS={"order":cmd_order,"feedback":cmd_feedback}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "order"
+    (CMDS.get(c) or cmd_order)(sys.argv[2:] if len(sys.argv)>1 else [])

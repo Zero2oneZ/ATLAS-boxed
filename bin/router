@@ -1,0 +1,283 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""router — ATLAS claude-code-router CLI.
+
+Vendored at .tools/claude-code-router/ · config at addons/router/ · env at .env.router.
+
+Closed-vocab task taxonomy (passes/model_routing_v0.json) routes every LLM call
+to the smallest competent model:
+  - ollama local for TASK/LOOPS/SCAN_TREE/LABEL/AUDIT/EMBED/SUMMARIZE/CODE/VISION/INTAKE/CRITIQUE/NAMING
+  - codie (zero2onez) for CODIE/PLAN/TRANSLATE
+  - anthropic for DEFAULT/THINK/LONGCONTEXT/CHAT only
+
+USAGE:
+  router install                    # pnpm install in .tools/ · ollama pull required models
+  router start                      # spawn ccr on :3456 in background
+  router stop                       # SIGTERM the running daemon
+  router status                     # is it up · which models loaded
+  router seed                       # cp .env.router.example → .env.router if missing
+  router which <KIND>               # print resolved provider,model for kind
+  router list                       # print full task taxonomy
+  router call <KIND> "<prompt>"     # one-shot call · prints answer
+  router test                       # smoke-fire one call per local kind
+
+Doctrine: addons/router/CLAUDE.md
+"""
+from __future__ import annotations
+import argparse, json, os, signal, subprocess, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROUTER_DIR = ATLAS / ".tools" / "claude-code-router"
+ADDON_DIR = ATLAS / "addons" / "router"
+CONFIG = ADDON_DIR / "config.json"
+CUSTOM = ADDON_DIR / "custom-router.js"
+ENV_FILE = ATLAS / ".env.router"
+ENV_EXAMPLE = ATLAS / ".env.router.example"
+DOCTRINE = ATLAS / "passes" / "model_routing_v0.json"
+PID_FILE = ATLAS / "stores" / "router.pid"
+LOG_FILE = ATLAS / "logs" / "router.log"
+
+TASK_KINDS = [
+    "DEFAULT", "THINK", "LONGCONTEXT", "BACKGROUND",
+    "TASK", "LOOPS", "SCAN_TREE", "LABEL", "AUDIT",
+    "EMBED", "CODIE", "SUMMARIZE", "PLAN", "CODE",
+    "CHAT", "VISION", "INTAKE", "CRITIQUE", "NAMING", "TRANSLATE",
+]
+
+
+def _load_env() -> dict[str, str]:
+    """Parse .env.router into a dict (no shell exec)."""
+    env: dict[str, str] = {}
+    if not ENV_FILE.exists():
+        return env
+    for line in ENV_FILE.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _endpoint() -> str:
+    env = _load_env()
+    host = env.get("ATLAS_ROUTER_HOST", "127.0.0.1")
+    port = env.get("ATLAS_ROUTER_PORT", "3456")
+    return f"http://{host}:{port}"
+
+
+def cmd_seed(_):
+    if ENV_FILE.exists():
+        print(f"already exists: {ENV_FILE}")
+        return
+    if not ENV_EXAMPLE.exists():
+        sys.stderr.write(f"missing template: {ENV_EXAMPLE}\n"); sys.exit(2)
+    ENV_FILE.write_text(ENV_EXAMPLE.read_text())
+    os.chmod(ENV_FILE, 0o600)
+    print(f"created: {ENV_FILE}  (mode 600 · gitignored)")
+    print(f"edit and fill: ANTHROPIC_API_KEY · ATLAS_ROUTER_APIKEY")
+
+
+def cmd_install(_):
+    if not ROUTER_DIR.exists():
+        sys.stderr.write(f"missing vendored repo: {ROUTER_DIR}\n"); sys.exit(2)
+    print("→ pnpm install in .tools/claude-code-router/")
+    r = subprocess.run(["pnpm", "install"], cwd=ROUTER_DIR)
+    if r.returncode != 0:
+        print("(pnpm not found · try: nix shell nixpkgs#nodejs nixpkgs#pnpm)")
+        sys.exit(r.returncode)
+    print("→ pnpm build")
+    subprocess.run(["pnpm", "build"], cwd=ROUTER_DIR)
+    print("→ ollama pull required models")
+    doctrine = json.loads(DOCTRINE.read_text())
+    for m in doctrine.get("ollama_models_required", []):
+        print(f"  pulling {m}")
+        subprocess.run(["ollama", "pull", m])
+    print("done.")
+
+
+def cmd_status(_):
+    pid = None
+    if PID_FILE.exists():
+        try: pid = int(PID_FILE.read_text().strip())
+        except: pass
+    alive = False
+    if pid:
+        try: os.kill(pid, 0); alive = True
+        except OSError: alive = False
+    try:
+        with urllib.request.urlopen(_endpoint() + "/v1/models", timeout=2) as r:
+            up = (r.status == 200)
+    except Exception:
+        up = False
+    print(json.dumps({
+        "endpoint": _endpoint(),
+        "pid_file": str(PID_FILE),
+        "pid": pid,
+        "process_alive": alive,
+        "http_up": up,
+        "env_present": ENV_FILE.exists(),
+        "config_present": CONFIG.exists(),
+    }, indent=2))
+
+
+def cmd_start(args):
+    if not ENV_FILE.exists():
+        sys.stderr.write("no .env.router · run: bin/router seed\n"); sys.exit(2)
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            os.kill(pid, 0)
+            print(f"already running pid={pid} · {_endpoint()}"); return
+        except: pass
+    env = os.environ.copy()
+    env.update(_load_env())
+    # ccr lives at .tools/claude-code-router (pnpm workspace). cli is in packages/cli.
+    cli = ROUTER_DIR / "packages" / "cli" / "dist" / "cli.js"
+    if not cli.exists():
+        sys.stderr.write(f"cli not built: {cli}\n  run: bin/router install\n"); sys.exit(2)
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    cmd = ["node", str(cli), "start", "--config", str(CONFIG)]
+    print(f"→ starting: {' '.join(cmd)}")
+    print(f"  log → {LOG_FILE}")
+    f = open(LOG_FILE, "a")
+    proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env,
+                            cwd=ROUTER_DIR, start_new_session=True)
+    PID_FILE.parent.mkdir(exist_ok=True)
+    PID_FILE.write_text(str(proc.pid))
+    time.sleep(2)
+    print(f"started pid={proc.pid} · {_endpoint()}")
+
+
+def cmd_stop(_):
+    if not PID_FILE.exists():
+        print("not running (no pid file)"); return
+    pid = int(PID_FILE.read_text().strip())
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(f"sent SIGTERM to {pid}")
+    except OSError as e:
+        print(f"could not signal {pid}: {e}")
+    PID_FILE.unlink(missing_ok=True)
+
+
+def cmd_which(args):
+    kind = args.kind.upper()
+    if kind not in TASK_KINDS:
+        sys.stderr.write(f"unknown kind: {kind}\n  known: {', '.join(TASK_KINDS)}\n"); sys.exit(2)
+    env = _load_env()
+    resolved = env.get(f"CLAUDE_MODEL_{kind}", "(unset)")
+    doctrine = json.loads(DOCTRINE.read_text())
+    spec = doctrine["task_kinds"].get(kind, {})
+    print(json.dumps({
+        "kind": kind,
+        "env_var": f"CLAUDE_MODEL_{kind}",
+        "resolved": resolved,
+        "default": f"{spec.get('default_provider','?')},{spec.get('default_model','?')}",
+        "use_case": spec.get("use_case"),
+        "fallback": spec.get("fallback"),
+    }, indent=2))
+
+
+def cmd_list(_):
+    doctrine = json.loads(DOCTRINE.read_text())
+    env = _load_env()
+    print(f"{'KIND':<14} {'RESOLVED':<48} USE CASE")
+    print("-" * 100)
+    for k in TASK_KINDS:
+        resolved = env.get(f"CLAUDE_MODEL_{k}", "(unset)")
+        spec = doctrine["task_kinds"].get(k, {})
+        print(f"{k:<14} {resolved:<48} {spec.get('use_case','')}")
+
+
+def cmd_call(args):
+    env = _load_env()
+    kind = args.kind.upper()
+    if kind not in TASK_KINDS:
+        sys.stderr.write(f"unknown kind: {kind}\n"); sys.exit(2)
+    body = {
+        "model": "router",
+        "messages": [{"role": "user", "content": args.prompt}],
+        "metadata": {"task_kind": kind},
+        "max_tokens": args.max_tokens,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        _endpoint() + "/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-Atlas-Task": kind,
+            "Authorization": f"Bearer {env.get('ATLAS_ROUTER_APIKEY','')}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as r:
+            resp = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"HTTP {e.code}: {e.read().decode()[:500]}\n"); sys.exit(1)
+    except urllib.error.URLError as e:
+        sys.stderr.write(f"connection error: {e}\n  is the router running? bin/router start\n"); sys.exit(1)
+    if args.raw:
+        print(json.dumps(resp, indent=2)); return
+    try:
+        msg = resp["choices"][0]["message"]["content"]
+    except Exception:
+        msg = json.dumps(resp)
+    print(msg)
+
+
+def cmd_test(_):
+    """One smoke call per LOCAL kind (skip anthropic/codie unless keyed)."""
+    env = _load_env()
+    local_kinds = [k for k in TASK_KINDS if env.get(f"CLAUDE_MODEL_{k}","").startswith("ollama,")]
+    print(f"testing {len(local_kinds)} local kinds...")
+    for k in local_kinds:
+        body = {
+            "model": "router",
+            "messages": [{"role":"user","content":"reply with one word: ok"}],
+            "metadata": {"task_kind": k},
+            "max_tokens": 8,
+            "stream": False,
+        }
+        req = urllib.request.Request(
+            _endpoint() + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type":"application/json","X-Atlas-Task":k,
+                     "Authorization": f"Bearer {env.get('ATLAS_ROUTER_APIKEY','')}"},
+        )
+        try:
+            t0 = time.time()
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            dt = (time.time()-t0)*1000
+            msg = resp.get("choices",[{}])[0].get("message",{}).get("content","?")[:40]
+            print(f"  ✓ {k:<14} {dt:>6.0f}ms  → {msg}")
+        except Exception as e:
+            print(f"  ✗ {k:<14} ERR {str(e)[:80]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install").set_defaults(func=cmd_install)
+    sub.add_parser("seed").set_defaults(func=cmd_seed)
+    sub.add_parser("start").set_defaults(func=cmd_start)
+    sub.add_parser("stop").set_defaults(func=cmd_stop)
+    sub.add_parser("status").set_defaults(func=cmd_status)
+    p = sub.add_parser("which"); p.add_argument("kind"); p.set_defaults(func=cmd_which)
+    sub.add_parser("list").set_defaults(func=cmd_list)
+    p = sub.add_parser("call")
+    p.add_argument("kind"); p.add_argument("prompt")
+    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--raw", action="store_true")
+    p.set_defaults(func=cmd_call)
+    sub.add_parser("test").set_defaults(func=cmd_test)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,407 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""focus — generate FOCUS_PLAN_<session_cid>.md for an ATLAS session.
+
+Walks the CLAUDE.md hierarchy + skills.md hierarchy from session cwd up to
+ATLAS root + cross-joins to the session's events · assets · plans · chains.
+Emits ONE markdown file per session so the agent (and future-Claude) has
+instant context recap without re-reading every doctrine doc.
+
+Naming pattern (Tom 2026-06-21):
+  focus_plans/by_session/FOCUS_PLAN_<session_cid>.md     CANONICAL
+  focus_plans/by_terminal/<terminal_id>.md               → symlink
+  focus_plans/by_project/<project_basename>/<cid>.md     → symlink
+  focus_plans/current.md                                 → symlink (newest live)
+
+USAGE:
+  focus init [--session <cid>]            # generate for current $ATLAS_SESSION_CID
+  focus show [<cid>]                      # print current FOCUS_PLAN
+  focus path [<cid>]                      # just the canonical path
+  focus refresh [<cid>]                   # rebuild (e.g. after new events/assets)
+  focus list [--project P --limit N]      # all FOCUS_PLAN files
+  focus current                           # show what `current.md` points at
+
+Companion: bin/atlas_session (mints cid + writes sessions table)
+Schema: passes/focus_plan_schema_v0.json
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, sqlite3, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+FOCUS_ROOT = ATLAS / "focus_plans"
+
+# Phase F1: canonical schema loader (writer · UPDATE sessions)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _conn() -> sqlite3.Connection:
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _safe(s: str | None) -> str:
+    if not s: return "_unknown"
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in s)[:80]
+
+
+def claude_md_hierarchy(cwd: str) -> list[tuple[str, int]]:
+    """Walk from cwd UP to ATLAS root, collecting CLAUDE.md + .cc/CLAUDE.context.md found."""
+    out = []
+    p = Path(cwd).resolve()
+    stop = ATLAS.parent.resolve()
+    while True:
+        for fname in ("CLAUDE.md", ".cc/CLAUDE.context.md", "skills.md", "briefing.md"):
+            fp = p / fname
+            if fp.exists() and fp.is_file():
+                try: lines = fp.read_text(errors="replace").count("\n") + 1
+                except Exception: lines = 0
+                out.append((str(fp), lines))
+        if p == stop or p == p.parent: break
+        p = p.parent
+    seen, dedup = set(), []
+    for path, lines in out:
+        if path in seen: continue
+        seen.add(path); dedup.append((path, lines))
+    return dedup
+
+
+def session_row(cid: str) -> dict | None:
+    c = _conn()
+    r = c.execute("SELECT * FROM sessions WHERE session_cid=?", (cid,)).fetchone()
+    c.close()
+    return dict(r) if r else None
+
+
+def _events_summary(cid: str, limit: int = 10) -> list[dict]:
+    c = _conn()
+    rows = [dict(r) for r in c.execute(
+        "SELECT id, ts_iso, bin, kind, path FROM events WHERE session=? ORDER BY id DESC LIMIT ?",
+        (cid, limit)).fetchall()]
+    c.close()
+    return rows
+
+
+def _assets_summary(cid: str, limit: int = 10) -> list[dict]:
+    c = _conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT cid, kind, workflow_kind, path FROM assets WHERE session_cid=? ORDER BY created_at DESC LIMIT ?",
+            (cid, limit)).fetchall()]
+    except Exception: rows = []
+    c.close()
+    return rows
+
+
+def _plans_for_session(cid: str, limit: int = 5) -> list[dict]:
+    plans_dir = ATLAS / "plans"
+    out = []
+    for p in sorted(plans_dir.glob("*.json"), key=os.path.getmtime, reverse=True)[:200]:
+        try: row = json.loads(p.read_text())
+        except Exception: continue
+        intent = (row.get("intent") or "")
+        if cid in intent or cid in p.stem: out.append(row)
+        if len(out) >= limit: break
+    return out
+
+
+def _stats(cid: str) -> dict:
+    c = _conn()
+    out = {
+        "events": c.execute("SELECT COUNT(*) FROM events WHERE session=?", (cid,)).fetchone()[0],
+    }
+    try: out["assets"] = c.execute("SELECT COUNT(*) FROM assets WHERE session_cid=?", (cid,)).fetchone()[0]
+    except Exception: out["assets"] = 0
+    c.close()
+    return out
+
+
+def render_focus_plan(cid: str) -> str:
+    row = session_row(cid)
+    if not row:
+        return f"# FOCUS_PLAN · {cid}\n\nSession row not found in stores/events.sqlite sessions table.\n"
+    cwd = row.get("cwd") or "/data/Projects/ATLAS"
+    hierarchy = claude_md_hierarchy(cwd)
+    events = _events_summary(cid)
+    assets = _assets_summary(cid)
+    plans = _plans_for_session(cid)
+    stats = _stats(cid)
+
+    lines = []
+    lines.append(f"# FOCUS_PLAN · session `{cid}`\n")
+    lines.append(f"**Generated**: {_iso()}  (regenerate via `bin/focus refresh {cid}`)\n")
+    lines.append(f"## Session identity\n")
+    lines.append(f"| Field | Value |")
+    lines.append(f"|---|---|")
+    lines.append(f"| session_cid | `{cid}` |")
+    lines.append(f"| terminal_id | `{row.get('terminal_id')}` |")
+    lines.append(f"| chat_id (intake_name) | `{row.get('intake_name') or '_unnamed'}` |")
+    lines.append(f"| project | `{row.get('project')}` |")
+    lines.append(f"| cwd | `{cwd}` |")
+    lines.append(f"| git_head | `{row.get('git_head')}` ({row.get('git_branch')}) |")
+    lines.append(f"| status | `{row.get('status')}` |")
+    lines.append(f"| started_at | {row.get('started_at')} |")
+    lines.append(f"| ended_at | {row.get('ended_at') or '_live_'} |")
+    lines.append(f"| chat_jsonl | `{row.get('chat_jsonl')}` |")
+    lines.append("")
+
+    intake_scope = row.get("intake_scope")
+    if intake_scope:
+        lines.append(f"## Session focus\n")
+        lines.append(f"**Intake scope**: {intake_scope}\n")
+
+    lines.append(f"## CLAUDE.md / skills.md / briefing.md hierarchy ({len(hierarchy)} files)\n")
+    if not hierarchy:
+        lines.append("_(none found — cwd is outside any documented project)_\n")
+    else:
+        for path, lc in hierarchy:
+            rel = path.replace(str(ATLAS) + "/", "ATLAS/").replace(str(ATLAS.parent) + "/", "")
+            kind = Path(path).name
+            lines.append(f"- **{kind}** · {lc}L · `{rel}`")
+        lines.append("")
+
+    lines.append(f"## Session stats\n")
+    lines.append(f"- events: {stats['events']}")
+    lines.append(f"- assets: {stats['assets']}")
+    lines.append(f"- plans linked: {len(plans)}")
+    fa = read_focus_array(cid)
+    if fa is not None:
+        loc = fa.get("location") or {}
+        lines.append(f"- FocusArray: `{fa.get('cid')}` · {len(fa.get('buttons_clicked') or [])} clicks · "
+                     f"{len(fa.get('tabs') or [])} tabs · loc `{loc.get('url','')[:60]}` "
+                     f"(`bin/focus array {cid}`)")
+    lines.append("")
+
+    if events:
+        lines.append(f"## Recent events (last {len(events)})\n")
+        lines.append("| ts | bin | kind | path |")
+        lines.append("|---|---|---|---|")
+        for e in events:
+            ts = (e.get("ts_iso") or "")[11:19]
+            p = (e.get("path") or "")[-60:]
+            lines.append(f"| {ts} | {e['bin']} | {e['kind']} | `{p}` |")
+        lines.append("")
+
+    if assets:
+        lines.append(f"## Linked assets (last {len(assets)})\n")
+        lines.append("| cid | kind | workflow | path |")
+        lines.append("|---|---|---|---|")
+        for a in assets:
+            p = (a.get("path") or "")[-60:]
+            lines.append(f"| `{a['cid']}` | {a['kind']} | {a.get('workflow_kind') or '-'} | `{p}` |")
+        lines.append("")
+
+    if plans:
+        lines.append(f"## Linked plans (last {len(plans)})\n")
+        for p in plans:
+            lines.append(f"- `{p.get('plan_id')}` · {p.get('status')} · {p.get('intent','')[:80]}")
+        lines.append("")
+
+    lines.append(f"## How to use this file\n")
+    lines.append(f"- `bin/focus refresh {cid}` regenerates after new events/assets/plans land")
+    lines.append(f"- `bin/atlas_session show {cid}` for raw row")
+    lines.append(f"- `bin/atlas_where session {cid}` for full event timeline")
+    lines.append(f"- `bin/asset by-session {cid}` for all produced artifacts (after wire-up)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _paths_for(cid: str, row: dict | None = None) -> dict:
+    row = row or session_row(cid) or {}
+    by_session = FOCUS_ROOT / "by_session" / f"FOCUS_PLAN_{cid}.md"
+    by_terminal = FOCUS_ROOT / "by_terminal" / f"{row.get('terminal_id') or 'cc-unknown'}.md"
+    project = _safe(row.get("project") or "_unknown")
+    by_project = FOCUS_ROOT / "by_project" / project / f"{cid}.md"
+    by_chat = FOCUS_ROOT / "by_chat" / f"{_safe(row.get('intake_name') or '_unnamed')}__{cid}.md"
+    return {"by_session": by_session, "by_terminal": by_terminal,
+            "by_project": by_project, "by_chat": by_chat}
+
+
+# ── FocusArray host (spec §6a · the UNISON focus-array) ─────────────────────
+# focus is the per-session cross-join renderer; it also HOSTS the content-addressed
+# FocusArray that contextd folds the real click/tab/storage stream into. Persisted as
+# FOCUS_ARRAY_<session_cid>.json ALONGSIDE the FOCUS_PLAN_<session_cid>.md markdown, so
+# location/user/tabs/context/buttons survive a browser/loop restart (replaces the capped
+# in-memory ring as source of truth). Other components read it via read_focus_array().
+
+def focus_array_path(cid: str) -> Path:
+    """Canonical path of a session's persisted FocusArray (next to FOCUS_PLAN_<cid>.md)."""
+    return FOCUS_ROOT / "by_session" / f"FOCUS_ARRAY_{cid}.json"
+
+
+def _fa_canonical(array: dict) -> str:
+    """Stable serialization for content-addressing — excludes the volatile cid/ts fields."""
+    body = {k: v for k, v in array.items() if k not in ("cid", "ts")}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _fa_cid(canonical: str) -> str:
+    """blake3(canonical)[:32] — the one CID scheme (§9 D1); sha256 fallback if blake3 absent."""
+    try:
+        import blake3
+        return blake3.blake3(canonical.encode()).hexdigest()[:32]
+    except Exception:
+        return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def write_focus_array(cid: str, array: dict) -> dict:
+    """Content-address + persist a FocusArray for a session. Writes the live JSON and an
+    immutable per-cid snapshot so history survives restart. Returns a small summary."""
+    array = dict(array)
+    array["session_cid"] = cid
+    array["ts"] = _iso()
+    canonical = _fa_canonical(array)
+    array["cid"] = _fa_cid(canonical)
+    path = focus_array_path(cid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(array, indent=2, default=str))
+    os.replace(tmp, path)                       # atomic — never a half-written array
+    try:                                        # immutable content-addressed snapshot (append-only history)
+        snap = FOCUS_ROOT / "by_session" / "array_snapshots" / cid
+        snap.mkdir(parents=True, exist_ok=True)
+        sp = snap / f"{array['cid']}.json"
+        if not sp.exists():
+            sp.write_text(json.dumps(array, separators=(",", ":"), default=str))
+    except Exception:
+        pass
+    return {"session_cid": cid, "cid": array["cid"], "path": str(path),
+            "buttons": len(array.get("buttons_clicked") or []),
+            "tabs": len(array.get("tabs") or []),
+            "storage": (array.get("context") or {}).get("count", 0)}
+
+
+def read_focus_array(cid: str) -> dict | None:
+    """THE read function other components call to get a session's current FocusArray.
+    Returns the persisted dict, or None if no interactions have been folded in yet."""
+    path = focus_array_path(cid)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+
+def write_focus_plan(cid: str) -> dict:
+    body = render_focus_plan(cid)
+    row = session_row(cid)
+    paths = _paths_for(cid, row)
+    for p in paths.values(): p.parent.mkdir(parents=True, exist_ok=True)
+    canonical = paths["by_session"]
+    canonical.write_text(body)
+    for kind, p in paths.items():
+        if kind == "by_session": continue
+        try:
+            if p.exists() or p.is_symlink(): p.unlink()
+            p.symlink_to(canonical.resolve())
+        except Exception: pass
+    cur = FOCUS_ROOT / "current.md"
+    try:
+        if cur.exists() or cur.is_symlink(): cur.unlink()
+        cur.symlink_to(canonical.resolve())
+    except Exception: pass
+    if row:
+        c = _conn()
+        try:
+            c.execute("ALTER TABLE sessions ADD COLUMN focus_plan TEXT")
+        except sqlite3.OperationalError: pass
+        c.execute("UPDATE sessions SET focus_plan=? WHERE session_cid=?", (str(canonical), cid))
+        c.commit(); c.close()
+    return {"session_cid": cid, "canonical": str(canonical),
+            "symlinks": {k: str(v) for k, v in paths.items() if k != "by_session"},
+            "current": str(cur), "bytes": canonical.stat().st_size}
+
+
+def _resolve_cid(args_cid: str | None) -> str:
+    if args_cid: return args_cid
+    env = os.environ.get("ATLAS_SESSION_CID")
+    if env: return env
+    sys.stderr.write("no session cid given and $ATLAS_SESSION_CID not set\n"); sys.exit(2)
+
+
+def cmd_init(args):
+    cid = _resolve_cid(args.session)
+    print(json.dumps(write_focus_plan(cid), indent=2))
+
+
+def cmd_show(args):
+    cid = _resolve_cid(args.cid)
+    canonical = FOCUS_ROOT / "by_session" / f"FOCUS_PLAN_{cid}.md"
+    if not canonical.exists():
+        write_focus_plan(cid)
+    sys.stdout.write(canonical.read_text())
+
+
+def cmd_path(args):
+    cid = _resolve_cid(args.cid)
+    p = FOCUS_ROOT / "by_session" / f"FOCUS_PLAN_{cid}.md"
+    print(str(p))
+
+
+def cmd_refresh(args):
+    cid = _resolve_cid(args.cid)
+    print(json.dumps(write_focus_plan(cid), indent=2))
+
+
+def cmd_list(args):
+    out = []
+    by_session = FOCUS_ROOT / "by_session"
+    if by_session.exists():
+        for p in sorted(by_session.glob("FOCUS_PLAN_*.md"), key=os.path.getmtime, reverse=True):
+            cid = p.stem.replace("FOCUS_PLAN_", "")
+            row = session_row(cid) or {}
+            if args.project and row.get("project") != args.project: continue
+            out.append({"session_cid": cid, "path": str(p),
+                        "terminal_id": row.get("terminal_id"),
+                        "project": row.get("project"),
+                        "chat_id": row.get("intake_name"),
+                        "status": row.get("status"),
+                        "bytes": p.stat().st_size})
+            if len(out) >= args.limit: break
+    print(json.dumps({"count": len(out), "focus_plans": out}, indent=2))
+
+
+def cmd_array(args):
+    cid = _resolve_cid(args.cid)
+    fa = read_focus_array(cid)
+    if fa is None:
+        print(json.dumps({"session_cid": cid, "focus_array": None,
+                          "path": str(focus_array_path(cid)),
+                          "note": "no FocusArray yet — contextd folds page.click/tab.*/storage.event into it"}, indent=2))
+        return
+    print(json.dumps(fa, indent=2, default=str))
+
+
+def cmd_current(_args):
+    cur = FOCUS_ROOT / "current.md"
+    if not cur.exists(): print(json.dumps({"error": "no current"})); sys.exit(2)
+    try: tgt = os.readlink(cur)
+    except OSError: tgt = str(cur)
+    print(json.dumps({"current": str(cur), "→": tgt}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init"); p.add_argument("--session", "--cid", dest="session"); p.set_defaults(func=cmd_init)
+    p = sub.add_parser("show"); p.add_argument("cid", nargs="?"); p.set_defaults(func=cmd_show)
+    p = sub.add_parser("path"); p.add_argument("cid", nargs="?"); p.set_defaults(func=cmd_path)
+    p = sub.add_parser("refresh"); p.add_argument("cid", nargs="?"); p.set_defaults(func=cmd_refresh)
+    p = sub.add_parser("list"); p.add_argument("--project"); p.add_argument("--limit", type=int, default=30); p.set_defaults(func=cmd_list)
+    p = sub.add_parser("array"); p.add_argument("cid", nargs="?"); p.set_defaults(func=cmd_array)
+    sub.add_parser("current").set_defaults(func=cmd_current)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

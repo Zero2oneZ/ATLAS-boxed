@@ -1,0 +1,138 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_new_case — bootstrap a fresh per-client case directory.
+
+Stamps loras/datasets/<client>/ from loras/_templates/, replacing
+{{PLACEHOLDERS}} with values for this case. Idempotent: refuses to clobber
+an existing case unless --force.
+
+Usage:
+  bin/lora_new_case <client_id>
+  bin/lora_new_case <client_id> --name "Real Name" --trigger "<token>"
+  bin/lora_new_case <client_id> --force        # overwrite existing case
+  bin/lora_new_case <client_id> --dry          # show what would happen
+
+After creation:
+  loras/datasets/<client_id>/
+    raw/                    drop their photos here
+    case.yaml               edit pricing + license posture
+    consent.json            FILL IN signed_at + name + acknowledges:true
+    briefing.md             send to the client
+    CLAUDE.md               per-case AI context
+    recipes/                copies of selected spread recipes
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Templates live at /data/Projects/ATLAS/loras/_templates/
+  - Pipeline master doc at /data/Projects/ATLAS/loras/CLAUDE.md
+  - Placeholders are {{CLIENT_ID}} / {{CLIENT_NAME}} / {{LEGAL_NAME}} /
+    {{CREATED_AT}}; substitute by simple string-replace, never templating engine
+  - Stage 0 (intake) is what populates manifest.json + cropped/ — this script
+    only creates the empty raw/ and the configs
+"""
+import argparse, json, shutil, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEMPLATES = ATLAS / "loras" / "_templates"
+DATASETS = ATLAS / "loras" / "datasets"
+
+
+def _now():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _render(text, mapping):
+    for k, v in mapping.items():
+        text = text.replace("{{" + k + "}}", v)
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("client_id", help="short slug, used as dataset dir name + trigger root")
+    ap.add_argument("--name", default="", help="client's display name for briefing/CLAUDE.md")
+    ap.add_argument("--legal-name", default="", help="legal name for consent.json")
+    ap.add_argument("--trigger", default=None, help="LoRA trigger token (default <id>_woman)")
+    ap.add_argument("--recipes", nargs="*", default=["spread.editorial"],
+                    help="spread recipe slugs to copy into the case (default: editorial)")
+    ap.add_argument("--force", action="store_true", help="overwrite existing case")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    client_id = args.client_id
+    if not client_id.replace("_", "").replace("-", "").isalnum():
+        sys.exit(f"invalid client_id: {client_id!r}  (alnum + _-)")
+
+    dest = DATASETS / client_id
+    if dest.exists() and not args.force:
+        sys.exit(f"case already exists: {dest}  (re-run with --force to overwrite)")
+
+    mapping = {
+        "CLIENT_ID":   client_id,
+        "CLIENT_NAME": args.name or client_id,
+        "LEGAL_NAME":  args.legal_name or args.name or "",
+        "CREATED_AT":  _now(),
+        "TRIGGER":     args.trigger or f"{client_id}_woman",
+    }
+
+    plan = [
+        ("case.yaml",       TEMPLATES / "case.yaml.template",        dest / "case.yaml"),
+        ("consent.json",    TEMPLATES / "consent.json.template",     dest / "consent.json"),
+        ("briefing.md",     TEMPLATES / "briefing.md.template",      dest / "briefing.md"),
+        ("CLAUDE.md",       TEMPLATES / "CLAUDE.md.template",        dest / "CLAUDE.md"),
+        ("attributes.json", TEMPLATES / "attributes.json.template",  dest / "attributes.json"),
+    ]
+    for slug in args.recipes:
+        src = TEMPLATES / "recipes" / f"{slug}.yaml"
+        if not src.exists():
+            print(f"  ✗ recipe missing: {src}", file=sys.stderr)
+            sys.exit(2)
+        plan.append((f"recipes/{slug}.yaml", src, dest / "recipes" / f"{slug}.yaml"))
+
+    print(f"client_id:  {client_id}")
+    print(f"name:       {mapping['CLIENT_NAME']}")
+    print(f"trigger:    {mapping['TRIGGER']}")
+    print(f"dest:       {dest}")
+    print(f"recipes:    {', '.join(args.recipes)}")
+    print()
+
+    if args.dry:
+        for label, src, dst in plan:
+            print(f"  [dry]  {label}  ←  {src.name}")
+        print(f"  [dry]  raw/   (empty dir)")
+        return
+
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "raw").mkdir(exist_ok=True)
+    for label, src, dst in plan:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not src.exists():
+            print(f"  ✗ template missing: {src}", file=sys.stderr)
+            continue
+        if label.startswith("recipes/"):
+            # copy recipe yamls verbatim — they're not templated
+            shutil.copy2(src, dst)
+        else:
+            rendered = _render(src.read_text(), mapping)
+            dst.write_text(rendered)
+        print(f"  ✓ {label}")
+
+    # marker file telling the AI this case follows the standard layout
+    (dest / ".lora_case_v1").write_text(json.dumps({
+        "client_id": client_id,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "trigger": mapping["TRIGGER"],
+        "templates_version": "v1",
+        "recipes": args.recipes,
+    }, indent=2) + "\n")
+
+    print()
+    print("next:")
+    print(f"  1. drop photos into  {dest}/raw/")
+    print(f"  2. fill in            {dest}/consent.json   (acknowledges_ai_likeness: true)")
+    print(f"  3. review             {dest}/case.yaml      (license + render prefs)")
+    print(f"  4. run                bin/lora intake    {client_id}")
+    print(f"  5. then               bin/lora zeroshot  {client_id}")
+
+
+if __name__ == "__main__":
+    main()

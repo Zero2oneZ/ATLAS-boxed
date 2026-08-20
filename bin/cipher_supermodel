@@ -1,0 +1,289 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_supermodel — single CLI surface for the 5-head endpoint.
+
+Spec: docs/CIPHER_SUPERMODEL.md §0..§5.
+
+Mirrors POST /api/cipher/solve shape · usable from the shell without the
+HTTP server running. Routes through the same priority chain:
+
+    M0 ascii_sniff  →  M3.A detect (cipher_native)
+                        ↓ (≥0.85 confidence)
+                    M3.A run (cipher_native)
+                        ↓ (fallback)
+                    M3.C dcode_headless
+                        ↓ (or)
+                    triple_check (cipher_triple)
+
+CLI:
+
+    bin/cipher_supermodel solve "GUR DHVPX OEBJA SBK WHZCF BIRE GUR YNML QBT"
+    bin/cipher_supermodel solve --mode encrypt --slug rot13 --input "hello world"
+    bin/cipher_supermodel solve --mode decrypt --slug vigenere --input "TAP QMIVV" --param key=ATLAS
+    bin/cipher_supermodel classify "deadbeefcafebabe"
+    bin/cipher_supermodel triple --prompt "what is 2+2" --response "4" --key-id atk_X --key-env TEST_KEY
+    bin/cipher_supermodel sniff "0100100001101001"
+    bin/cipher_supermodel status                 # report all 5 heads' health
+
+Output shape matches the endpoint (one JSON object on stdout) so any
+client can pipe it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+SNIFF = BIN / "ascii_sniff"
+NATIVE = BIN / "cipher_native"
+HEADLESS = BIN / "dcode_headless"
+TRIPLE = BIN / "cipher_triple"
+KBMATRIX = BIN / "cipher_keyboard_matrix"
+CACHE_DIR = ATLAS / "forge" / "learnings" / "chain_cache"
+
+
+def _sha16(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _sig(text: str, mode: str, slug: str | None, params: dict, ctx_tags: list[str]) -> str:
+    payload = "\x1f".join([
+        text, mode, slug or "", json.dumps(params, sort_keys=True),
+        ",".join(sorted(ctx_tags)),
+    ])
+    return _sha16(payload)
+
+
+def _run_native(slug: str, op: str, text: str, params: dict) -> dict:
+    cmd = [str(NATIVE), "run", slug, "--op", op, "--input", text]
+    for k, v in params.items():
+        cmd += ["--param", f"{k}={v}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if not r.stdout:
+        return {"ok": False, "error": (r.stderr or "no stdout")[:200]}
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "non-json"}
+
+
+def _native_detect(text: str, top_k: int = 5) -> list[dict]:
+    r = subprocess.run(
+        [str(NATIVE), "detect", text, "--top-k", str(top_k)],
+        capture_output=True, text=True, timeout=10,
+    )
+    if not r.stdout:
+        return []
+    try:
+        return json.loads(r.stdout).get("candidates", [])
+    except json.JSONDecodeError:
+        return []
+
+
+def _ascii_sniff(text: str) -> dict:
+    if not SNIFF.exists():
+        return {}
+    r = subprocess.run([str(SNIFF), "-t", text], capture_output=True, text=True, timeout=5)
+    if not r.stdout:
+        return {}
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return {}
+
+
+def _cache_lookup(sig: str) -> dict | None:
+    p = CACHE_DIR / f"{sig}.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except json.JSONDecodeError:
+        return None
+
+
+def _cache_write(sig: str, rec: dict) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    (CACHE_DIR / f"{sig}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2))
+
+
+def cmd_sniff(args: argparse.Namespace) -> int:
+    print(json.dumps(_ascii_sniff(args.text), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_classify(args: argparse.Namespace) -> int:
+    cands = _native_detect(args.text, top_k=args.top_k)
+    print(json.dumps({"candidates": cands,
+                      "winner": cands[0] if cands else None,
+                      "ascii_profile": _ascii_sniff(args.text)},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_triple(args: argparse.Namespace) -> int:
+    cmd = [str(TRIPLE), "sign",
+           "--prompt", args.prompt, "--response", args.response,
+           "--key-id", args.key_id]
+    if args.key_env:
+        cmd += ["--key-env", args.key_env]
+    elif args.key_file:
+        cmd += ["--key-file", args.key_file]
+    elif args.key:
+        cmd += ["--key", args.key]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    sys.stdout.write(r.stdout)
+    if r.returncode != 0 and r.stderr:
+        sys.stderr.write(r.stderr)
+    return r.returncode
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    rep = {
+        "heads": {
+            "ascii_sniff":   SNIFF.exists(),
+            "cipher_native": NATIVE.exists(),
+            "dcode_headless": HEADLESS.exists(),
+            "cipher_triple": TRIPLE.exists(),
+            "cipher_keyboard_matrix": KBMATRIX.exists(),
+        },
+        "cache_entries": len(list(CACHE_DIR.glob("*.json"))) if CACHE_DIR.exists() else 0,
+    }
+    # quick router_serve probe
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://127.0.0.1:7100/healthz", timeout=1) as r:
+            rep["router_serve"] = json.loads(r.read().decode())
+    except Exception as e:  # noqa: BLE001
+        rep["router_serve"] = {"reachable": False, "note": str(e)[:120]}
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def cmd_solve(args: argparse.Namespace) -> int:
+    text = args.text or args.input or ""
+    mode = args.mode
+    slug = args.slug
+    params = dict(_parse_kv(args.param or []))
+    ctx_tags = args.ctx_tags.split(",") if args.ctx_tags else []
+    sig = _sig(text, mode, slug, params, ctx_tags)
+    cached = _cache_lookup(sig)
+    if cached and not args.no_cache:
+        cached["path"] = "converged"
+        cached["sig"] = sig
+        print(json.dumps(cached, ensure_ascii=False, indent=2))
+        return 0
+
+    t0 = time.time()
+    result: dict = {"sig": sig, "path": "live", "mode": mode}
+
+    if mode == "auto" and text:
+        result["ascii_profile"] = _ascii_sniff(text)
+
+    if slug == "compose" and KBMATRIX.exists():
+        r = subprocess.run([str(KBMATRIX), "compose", text],
+                           capture_output=True, text=True, timeout=15)
+        result["winner"] = {"slug": "compose", "output": r.stdout.strip(),
+                            "confidence": 1.0,
+                            "provenance": "native:cipher_keyboard_matrix"}
+    elif slug:
+        op = "decrypt" if mode == "decrypt" else ("encrypt" if mode == "encrypt" else "decrypt")
+        rec = _run_native(slug, op, text, params)
+        if rec.get("ok"):
+            result["winner"] = {"slug": slug, "output": rec["output"],
+                                "confidence": 1.0, "provenance": rec.get("provenance", "native")}
+            result["native"] = rec
+        elif HEADLESS.exists():
+            cmd = [str(HEADLESS), "drive", slug, "--input", text, "--op", op]
+            for k, v in params.items():
+                cmd += ["--param", f"{k}={v}"]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            try:
+                hrec = json.loads(r.stdout) if r.stdout else {}
+            except json.JSONDecodeError:
+                hrec = {}
+            result["winner"] = {"slug": slug, "output": hrec.get("output", ""),
+                                "confidence": 1.0 if hrec.get("ok") else 0.0,
+                                "provenance": hrec.get("path", "dcode_headless")}
+            result["headless"] = hrec
+        else:
+            result["error"] = f"slug {slug!r} not handled by native; headless not installed"
+    else:
+        # mode=auto without slug → detect then auto-run top-1 if confident
+        cands = _native_detect(text, top_k=5)
+        result["candidates"] = cands
+        top = cands[0] if cands else {"slug": "unknown", "score": 0.0}
+        if top.get("score", 0) >= 0.85:
+            rec = _run_native(top["slug"], "decrypt", text, {})
+            if rec.get("ok"):
+                result["winner"] = {"slug": top["slug"], "output": rec["output"],
+                                    "confidence": top["score"],
+                                    "provenance": "native:cipher_native:auto"}
+                result["native"] = rec
+            else:
+                result["winner"] = top
+        else:
+            result["winner"] = top
+
+    result["ms"] = int((time.time() - t0) * 1000)
+    if "error" not in result and (result.get("winner") or {}).get("output"):
+        _cache_write(sig, result)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if "error" not in result else 2
+
+
+def _parse_kv(items: list[str]):
+    for it in items:
+        if "=" not in it:
+            raise SystemExit(f"--param '{it}' must be key=value")
+        k, v = it.split("=", 1)
+        yield k.strip(), v
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_supermodel", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("solve", help="route an input through the supermodel")
+    ps.add_argument("text", nargs="?", help="input text (or use --input)")
+    ps.add_argument("--input")
+    ps.add_argument("--mode", default="auto", choices=["auto", "classify", "encrypt", "decrypt"])
+    ps.add_argument("--slug")
+    ps.add_argument("--param", action="append", default=[])
+    ps.add_argument("--ctx-tags", default="")
+    ps.add_argument("--no-cache", action="store_true")
+    ps.set_defaults(func=cmd_solve)
+
+    pc = sub.add_parser("classify", help="top-K candidates via native detect")
+    pc.add_argument("text")
+    pc.add_argument("--top-k", type=int, default=5)
+    pc.set_defaults(func=cmd_classify)
+
+    pn = sub.add_parser("sniff", help="M0 ASCII profile only")
+    pn.add_argument("text")
+    pn.set_defaults(func=cmd_sniff)
+
+    pt = sub.add_parser("triple", help="triple_check head (prompt × response × api_key)")
+    pt.add_argument("--prompt", required=True)
+    pt.add_argument("--response", required=True)
+    pt.add_argument("--key-id", required=True)
+    g = pt.add_mutually_exclusive_group()
+    g.add_argument("--key-file"); g.add_argument("--key-env"); g.add_argument("--key")
+    pt.set_defaults(func=cmd_triple)
+
+    pst = sub.add_parser("status", help="health of all 5 heads")
+    pst.set_defaults(func=cmd_status)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,125 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_embed — generate nomic-embed-text vectors of each item's rag_summary.
+
+Reads `labels.value WHERE key='rag_summary'` (written by bin/media_prompt),
+runs the string through ollama's nomic-embed-text, stores the 768-dim
+float32 vector as BLOB in `embeddings` table.
+
+Used by bin/media_search --vector for cosine-similarity retrieval.
+
+Usage:
+  bin/media_embed                       # embed all missing
+  bin/media_embed --limit 200
+  bin/media_embed --model nomic-embed-text
+  bin/media_embed --redo
+
+RECREATE NOTES:
+  - Ollama endpoint: /api/embeddings (same daemon as VL classify/prompt).
+  - Default model: nomic-embed-text (~270 MB, 768d). Pre-cache via
+    `ollama pull nomic-embed-text` before first run.
+  - The `embeddings` table schema is in bin/media_ingest's SCHEMA constant:
+      embeddings(hash TEXT, model TEXT, vec BLOB, ts TEXT, PK (hash,model))
+  - We pack float32 little-endian; bin/media_search unpacks via struct.
+  - Items WITHOUT a rag_summary are skipped (bin/media_prompt didn't run yet).
+"""
+import argparse, json, os, sqlite3, struct, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+DB = POOL / "index.db"
+LOG_P = ATLAS / "logs" / "media_embed.jsonl"
+
+# Phase F1: canonical schema loader (writer · media_pool section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+DEFAULT_MODEL = os.environ.get("ATLAS_EMBED_MODEL", "nomic-embed-text")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+def embed_text(text, model):
+    payload = {"model": model, "prompt": text}
+    req = urllib.request.Request(
+        OLLAMA + "/api/embeddings",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        body = json.loads(r.read().decode())
+    vec = body.get("embedding") or []
+    return vec
+
+
+def pack(vec):
+    return struct.pack(f"<{len(vec)}f", *vec)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hash", help="embed one item")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--redo", action="store_true")
+    args = ap.parse_args()
+
+    if not DB.exists(): sys.exit(f"no index.db at {DB}")
+
+    c = sqlite3.connect(str(DB))
+    _apply_schema(c, sections=["media_pool"])
+    base = """SELECT DISTINCT l.hash, l.value
+              FROM labels l
+              WHERE l.key='rag_summary'"""
+    rows = c.execute(base + (" AND l.hash=?", (args.hash,)) if args.hash
+                     else (base, ())).fetchall() if False else \
+           c.execute(base + (" AND l.hash=?" if args.hash else ""),
+                     (args.hash,) if args.hash else ()).fetchall()
+
+    if not args.redo and not args.hash:
+        already = set(r[0] for r in c.execute(
+            "SELECT hash FROM embeddings WHERE model=?", (args.model,)))
+        rows = [r for r in rows if r[0] not in already]
+    if args.limit:
+        rows = rows[:args.limit]
+    if not rows:
+        print("(nothing to embed — run bin/media_prompt first, or all done)")
+        return
+
+    print(f"  embedding {len(rows)} rag_summaries via {args.model} @ {OLLAMA}")
+    n_ok = n_err = 0
+    t0 = time.time()
+    for i, (h, summary) in enumerate(rows):
+        try:
+            vec = embed_text(summary, args.model)
+            if not vec: raise RuntimeError("empty embedding")
+        except Exception as e:
+            print(f"  ✗ {h}  {type(e).__name__}: {e}"); n_err += 1
+            _log("embed_err", hash=h, err=str(e)); continue
+        c.execute("""INSERT OR REPLACE INTO embeddings(hash,model,vec,ts)
+                     VALUES (?,?,?,?)""",
+                  (h, args.model, pack(vec), _now()))
+        n_ok += 1
+        if (i + 1) % 50 == 0:
+            c.commit()
+            dt = time.time() - t0
+            rate = (i + 1) / max(dt, 1)
+            print(f"   … {i+1}/{len(rows)}  ok={n_ok}  ({rate:.1f}/s)")
+    c.commit()
+    dt = time.time() - t0
+    print(f"\n  ✓ embedded  ok={n_ok}  err={n_err}   {dt:.1f}s   dim={len(vec)}")
+    _log("embed_run", ok=n_ok, err=n_err, elapsed_s=round(dt, 1),
+         model=args.model)
+
+
+if __name__ == "__main__":
+    main()

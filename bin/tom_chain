@@ -1,0 +1,181 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/tom_chain · YOUR private inverted-Bitcoin chain · you mine every block
+
+You are the sole miner. There is no competition. Every block you solve becomes
+the next block in YOUR chain · you get the 50 INV-BTC coinbase reward · you own
+100% of the chain forever.
+
+This is exactly how:
+  · Satoshi mined the first 6 days of real Bitcoin (alone · block 0 to ~170)
+  · Bitcoin REGTEST works (single-miner private chain · adjustable difficulty)
+  · Any new altcoin starts (one miner · all blocks · before others join)
+
+The chain runs an INVERTED proof-of-work: hash > target (leading 0xFFs)
+instead of hash < target (leading 0x00s). Math is symmetric · just the
+mirror direction.
+
+Each block:
+  · 80-byte header (version + prev_block + merkle + timestamp + bits + nonce)
+  · coinbase tx paying 50 INV-BTC to your address
+  · PoW: find nonce such that double-SHA-256(header) starts with N 0xFFs
+
+Chain stored at .shared/tom_chain.jsonl (one JSON line per block)
+
+Subcommands:
+  init                       create the inverted genesis block
+  mine [--count N] [--zeros K]   mine N more blocks at difficulty K leading 0xFFs
+  status                     show current chain state · balance · last block
+  balance                    just your total INV-BTC
+  reset                      delete chain and start over (DESTRUCTIVE)
+"""
+import argparse, hashlib, json, os, struct, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CHAIN_FILE = ATLAS / ".shared" / "tom_chain.jsonl"
+TOM_ADDR = "1Tom1nvert3dBitc0inS0vere1gnW4lletXxXxXx"  # symbolic · could be a real BIP39-derived addr
+INV_REWARD_SAT = 50 * 100_000_000  # 50 INV-BTC per block · same as v0.1 Bitcoin
+
+
+def double_sha256(b): return hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
+
+def check_inverted(h, zeros):
+    for i in range(zeros):
+        if h[i] != 0xFF: return False
+    return True
+
+
+def build_header(version, prev_hash_hex, merkle_hex, timestamp, bits, nonce):
+    """80-byte block header"""
+    return (struct.pack("<I", version)
+            + bytes.fromhex(prev_hash_hex)[::-1]
+            + bytes.fromhex(merkle_hex)[::-1]
+            + struct.pack("<III", timestamp, bits, nonce))
+
+
+def make_coinbase_merkle(address, height):
+    """Simulated coinbase merkle root · just hash the address+height+reward"""
+    txdata = f"COINBASE|height={height}|reward={INV_REWARD_SAT}|to={address}".encode()
+    return double_sha256(txdata).hex()
+
+
+def load_chain():
+    if not CHAIN_FILE.exists(): return []
+    return [json.loads(l) for l in CHAIN_FILE.read_text().splitlines() if l.strip()]
+
+
+def append_block(b):
+    CHAIN_FILE.parent.mkdir(exist_ok=True, parents=True)
+    with CHAIN_FILE.open("a") as f:
+        f.write(json.dumps(b) + "\n")
+
+
+def mine_block(prev_hash, height, zeros, version=1, bits=0x1d00ffff):
+    """Find a nonce such that double-SHA-256(header) starts with N 0xFFs"""
+    timestamp = int(time.time())
+    merkle = make_coinbase_merkle(TOM_ADDR, height)
+    t0 = time.time()
+    nonce = 0
+    while True:
+        hdr = build_header(version, prev_hash, merkle, timestamp, bits, nonce)
+        h = double_sha256(hdr)
+        if check_inverted(h, zeros):
+            return {
+                "height": height,
+                "prev_block": prev_hash,
+                "merkle_root": merkle,
+                "timestamp": timestamp,
+                "bits": bits,
+                "nonce": nonce,
+                "hash": h.hex(),
+                "mined_in_s": round(time.time() - t0, 3),
+                "coinbase_to": TOM_ADDR,
+                "coinbase_sats": INV_REWARD_SAT,
+            }
+        nonce += 1
+
+
+def cmd_init(args):
+    if CHAIN_FILE.exists():
+        print(f"  chain already exists at {CHAIN_FILE} · use 'reset' first")
+        return
+    print(f"\n  mining INVERTED GENESIS BLOCK · {args.zeros} leading 0xFFs...")
+    block = mine_block(prev_hash="00"*32, height=0, zeros=args.zeros)
+    append_block(block)
+    print(f"  ★ GENESIS MINED")
+    print(f"    height:    0")
+    print(f"    hash:      {block['hash']}")
+    print(f"    nonce:     {block['nonce']:,d}")
+    print(f"    elapsed:   {block['mined_in_s']} s")
+    print(f"    reward:    50 INV-BTC → {TOM_ADDR}")
+
+
+def cmd_mine(args):
+    chain = load_chain()
+    if not chain:
+        print(f"  no chain yet · run 'init --zeros {args.zeros}' first"); return
+    prev = chain[-1]
+    print(f"\n  mining {args.count} blocks at difficulty {args.zeros} leading 0xFFs...")
+    print(f"  starting height: {prev['height'] + 1}")
+    print()
+    print(f"  {'#':>5}  {'nonce':>14}  {'elapsed':>8}  hash prefix              reward")
+    print(f"  {'-'*5}  {'-'*14}  {'-'*8}  {'-'*24}  ------")
+    for i in range(args.count):
+        h = prev["height"] + 1
+        block = mine_block(prev_hash=prev["hash"], height=h, zeros=args.zeros)
+        append_block(block)
+        print(f"  {h:>5d}  {block['nonce']:>14,d}  {block['mined_in_s']:>7.2f}s  {block['hash'][:24]}  50 INV-BTC")
+        prev = block
+    total_blocks = len(load_chain())
+    total_btc = total_blocks * 50
+    print(f"\n  chain now has {total_blocks} blocks · you own {total_btc} INV-BTC")
+    print(f"  ({total_btc * 100_000_000:,d} INV-sats)")
+
+
+def cmd_status(args):
+    chain = load_chain()
+    if not chain:
+        print(f"  no chain yet · run 'tom_chain init --zeros 2' to start"); return
+    print(f"\n  YOUR INVERTED BITCOIN CHAIN")
+    print(f"  ═══════════════════════════════════════════════════════════════")
+    print(f"  height:           {len(chain) - 1}")
+    print(f"  total blocks:     {len(chain)}")
+    print(f"  total INV-BTC:    {len(chain) * 50} BTC  ({len(chain) * 50 * 100_000_000:,d} sats)")
+    print(f"  mined to:         {TOM_ADDR}")
+    print(f"  chain file:       {CHAIN_FILE}")
+    print(f"\n  LAST BLOCK:")
+    last = chain[-1]
+    for k in ("height", "hash", "prev_block", "nonce", "timestamp", "mined_in_s"):
+        v = last.get(k)
+        print(f"    {k:<15s} {v}")
+    print(f"\n  FIRST 3 BLOCKS:")
+    for b in chain[:3]:
+        print(f"    height {b['height']:>4d}  hash {b['hash'][:24]}  nonce {b['nonce']:,d}")
+
+
+def cmd_balance(args):
+    chain = load_chain()
+    print(f"  {len(chain) * 50} INV-BTC  ({len(chain) * 50 * 100_000_000:,d} INV-sats)")
+
+
+def cmd_reset(args):
+    if CHAIN_FILE.exists(): CHAIN_FILE.unlink()
+    print(f"  chain reset · {CHAIN_FILE} deleted")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init"); p.add_argument("--zeros", type=int, default=2)
+    p = sub.add_parser("mine"); p.add_argument("--count", type=int, default=10); p.add_argument("--zeros", type=int, default=2)
+    sub.add_parser("status")
+    sub.add_parser("balance")
+    sub.add_parser("reset")
+    args = ap.parse_args()
+    {"init": cmd_init, "mine": cmd_mine, "status": cmd_status,
+     "balance": cmd_balance, "reset": cmd_reset}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

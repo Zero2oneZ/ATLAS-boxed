@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""gpud — ATLAS GPU GOVERNOR daemon (stdlib http.server only).
+
+Loads ollama/governor.py Governor, exposes the HTTP API on 127.0.0.1:<port>:
+  GET  /health  -> {"ok":true}
+  GET  /status  -> full governor status JSON
+  POST /route   -> apply policy, ledger a lease, forward to backend, return placement+response
+  POST /pin     {"model":..}  / POST /unpin {"model":..}
+  POST /reap    {"pid":N,"confirm":true}  (SIGTERM only when confirmed AND pid is a flagged zombie)
+
+On boot: pins every config "pinned" model (keep_alive=-1) to the GPU1 daemon (fallback any live).
+Graceful: if NO daemon answers, /status still returns GPU/proc data; /route returns ok:false+error.
+
+  chmod +x bin/gpud ; ./bin/gpud [--port 11430]
+"""
+import argparse, json, os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE  = os.path.dirname(os.path.abspath(__file__))
+ATLAS = os.path.dirname(HERE)
+sys.path.insert(0, f"{ATLAS}/ollama")
+from governor import Governor, CFG          # noqa: E402
+
+GOV = None                                  # set in main()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass         # quiet
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        try:                                    # client may disconnect (e.g. curl --max-time) before a slow
+            self.send_response(code)            # /status returns; swallow the broken pipe so logs stay clean
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._send(200, {"ok": True})
+        if self.path == "/status":
+            try:
+                return self._send(200, GOV.status())
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": str(e)})
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        body = self._body()
+        try:
+            if self.path == "/route":
+                return self._send(200, GOV.route(body))
+            if self.path == "/admit":
+                return self._send(200, GOV.admit(body))
+            if self.path == "/pin":
+                return self._send(200, GOV.pin(body.get("model", "")))
+            if self.path == "/unpin":
+                return self._send(200, GOV.unpin(body.get("model", "")))
+            if self.path == "/reap":
+                r = GOV.reap(int(body.get("pid", -1)), bool(body.get("confirm", False)))
+                return self._send(200 if r.get("ok") else 400, r)
+        except Exception as e:
+            return self._send(500, {"ok": False, "error": str(e)})
+        self._send(404, {"ok": False, "error": "not found"})
+
+
+def main():
+    global GOV
+    cfg = json.load(open(CFG))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=cfg.get("port", 11430))
+    ap.add_argument("--host", default=cfg.get("host", "127.0.0.1"))
+    a = ap.parse_args()
+
+    GOV = Governor(CFG)
+    print(f"gpud · governor '{cfg.get('policy')}' · http://{a.host}:{a.port}", flush=True)
+
+    # boot: pin persistent defaults to GPU1 in the background so the listener comes up immediately
+    # (warming a model can take seconds, or block briefly if a daemon is mid-handshake — never delay /health).
+    def _boot_pin():
+        for r in GOV.pin_defaults():
+            tag = "pinned" if r.get("ok") else "pin-FAILED"
+            print(f"  {tag}: {r.get('model')} {('· '+r['error']) if r.get('error') else ''}", flush=True)
+    threading.Thread(target=_boot_pin, daemon=True).start()
+
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\ngpud stopped.")
+
+
+if __name__ == "__main__":
+    main()

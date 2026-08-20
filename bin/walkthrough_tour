@@ -1,0 +1,136 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""walkthrough_tour — package a captured video / scene into a spatial walkthrough.
+
+Wraps bin/space_capture (nerfstudio) where applicable, then emits the
+canonical walkthrough record + a chat-embeddable play.html under bundles/.
+
+Templates from passes/spatial_walkthrough_v0.json:
+  realestate · archviz · museum · retail · event_venue
+
+Usage:
+  bin/walkthrough_tour <video_or_capture_cid> --kind realestate [--label X]
+                       [--no-nerf]    # skip nerfstudio · just package the video
+                       [--dry]
+
+Writes:
+  walkthroughs/<walkthrough_cid>/scene.json
+  walkthroughs/<walkthrough_cid>/source.mp4    (symlink to input)
+  bundles/<walkthrough_cid>/play.html          (Three.js / model-viewer wrapper)
+  logs/walkthrough_tour.jsonl
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BIN, WALKTHROUGHS, CAPTURES, cid_from,
+                         write_manifest, emit_log, atlas_log_emit, now_iso,
+                         comfy_env, load_pass)
+
+BUNDLES = ATLAS / "bundles"
+
+
+def resolve_source(arg):
+    p = Path(arg)
+    if p.is_file(): return p
+    cdir = CAPTURES / arg
+    for cand in (cdir / "source.mp4", cdir / "source.webm", cdir / "source.mkv"):
+        if cand.is_file(): return cand
+    if (cdir / "manifest.json").is_file():
+        m = json.loads((cdir / "manifest.json").read_text())
+        cp = m.get("captured_path")
+        if cp and Path(cp).is_file(): return Path(cp)
+    sys.exit(f"✗ could not resolve source: {arg}")
+
+
+def emit_play_html(dst_dir, walkthrough_cid, video_path, kind, label):
+    """Tiny self-contained player. For nerf/splat outputs the embed swaps to
+    the splat viewer; for raw video we use a <video> tag in a styled card."""
+    src_rel = os.path.relpath(video_path, dst_dir)
+    html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>walkthrough · {kind} · {label}</title>
+<style>
+body{{margin:0;background:#0a0a0e;color:#e6edf3;font:13px/1.4 system-ui;display:flex;flex-direction:column;height:100vh}}
+header{{padding:8px 12px;border-bottom:1px solid #2a2a33;display:flex;gap:8px;align-items:center}}
+header .lbl{{color:#7d8590;font-size:11px;text-transform:uppercase;letter-spacing:.05em}}
+header .name{{flex:1;color:#e6edf3;font-weight:600}}
+header .pill{{background:#15151c;color:#39ff14;padding:2px 8px;border-radius:11px;font-size:11px;border:1px solid #2a2a33}}
+.body{{flex:1;display:flex;align-items:center;justify-content:center;background:#000}}
+video{{max-width:100%;max-height:100%}}
+</style></head>
+<body>
+<header>
+  <span class="lbl">walkthrough</span>
+  <span class="name">{label or walkthrough_cid}</span>
+  <span class="pill">{kind}</span>
+</header>
+<div class="body"><video src="{src_rel}" controls autoplay muted loop playsinline></video></div>
+</body></html>"""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    (dst_dir / "play.html").write_text(html)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("source", help="video path OR capture_cid")
+    ap.add_argument("--kind", required=True,
+                    choices=("realestate","archviz","museum","retail","event_venue"))
+    ap.add_argument("--label", default="")
+    ap.add_argument("--no-nerf", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    sw = load_pass("spatial_walkthrough")
+    if not sw: sys.exit("✗ passes/spatial_walkthrough_v0.json missing")
+    template = next((k for k in sw.get("kinds", []) if k["id"] == args.kind), None)
+    if not template: sys.exit(f"✗ template not found: {args.kind}")
+
+    src_path = resolve_source(args.source)
+    walkthrough_cid = cid_from(f"{args.source}|{args.kind}|{int(time.time())}", 16)
+    dst_dir = WALKTHROUGHS / walkthrough_cid
+    bundle_dir = BUNDLES / walkthrough_cid
+
+    record = {
+        "schema": "walkthrough_tour_v0",
+        "walkthrough_cid": walkthrough_cid,
+        "kind": args.kind,
+        "label": args.label,
+        "source_path": str(src_path),
+        "template": template,
+        "nerf_uri": None,
+        "splat_uri": None,
+        "mesh_uri": None,
+        "play_html": str(bundle_dir / "play.html"),
+        "status": "packaged_video_only" if args.no_nerf else "planned_nerf",
+        "created_at": now_iso(),
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    # symlink (or copy if cross-fs)
+    try: (dst_dir / "source.mp4").symlink_to(src_path)
+    except FileExistsError: pass
+    except OSError: (dst_dir / "source.mp4").write_bytes(src_path.read_bytes())
+
+    # Optional: hand off to bin/space_capture for nerf/splat
+    if not args.no_nerf and (BIN / "space_capture").is_file():
+        try:
+            r = subprocess.run([str(BIN / "space_capture"), str(src_path),
+                                "--out", str(dst_dir / "nerf"), "--dry"],
+                               env=comfy_env(), capture_output=True, text=True, timeout=60)
+            record["nerf_dispatch"] = {"stdout": r.stdout[:400], "stderr": r.stderr[:400], "rc": r.returncode}
+            record["status"] = "nerf_dispatched"
+        except Exception as e:
+            record["nerf_dispatch_error"] = str(e)
+
+    emit_play_html(bundle_dir, walkthrough_cid, dst_dir / "source.mp4", args.kind, args.label)
+    write_manifest(dst_dir / "scene.json", record)
+    emit_log("walkthrough_tour.jsonl", "packaged", **{k: record[k] for k in
+             ("walkthrough_cid","kind","label","source_path","status")})
+    atlas_log_emit("walkthrough_tour", "emit_walkthrough",
+                   path=str(dst_dir / "scene.json"), cid_=walkthrough_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

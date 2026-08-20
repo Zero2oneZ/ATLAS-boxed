@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""bake_particles — sprite-mode particle recipe baker (S044).
+
+Reads S042 RGBA pass frames, extracts the alpha channel as per-pixel emission
+density, writes alpha-only PNGs + a particles.json recipe per cascade cell.
+
+Outputs:
+  particles/<cid>/density_NNNN.png   single-channel L PNGs (alpha only)
+  particles/<cid>/particles.json     recipe (emit_type, per-frame stats, source)
+
+Stamps scene entities:
+  labels.particle_recipe_path
+  labels.particle_emit_type
+  labels.particle_emit_full
+
+Usage:
+  bin/bake_particles --scene <cid>                         # default
+  bin/bake_particles --passes <dir> --cid <name>           # no cascade cell
+  bin/bake_particles --scene <cid> --entity-class creature_large  # override
+  bin/bake_particles --scene <cid> --dry                   # no writes
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from PIL import Image
+
+ROOT        = Path(__file__).resolve().parents[1]
+SCENES_D    = ROOT / "scenes"
+PASSES_D    = ROOT / "passes"
+PARTICLES_D = ROOT / "particles"
+LOG_P       = ROOT / "logs" / "bake_particles.jsonl"
+STEP_ID     = "S044"
+
+# class → primary/secondary particle type. v0 taxonomy; extend as needed.
+EMIT_BY_CLASS = {
+    "creature_large":   {"primary": "fire",      "secondary": "ember"},
+    "creature_small":   {"primary": "dust",      "secondary": "fur"},
+    "humanoid":         {"primary": "dust",      "secondary": "breath"},
+    "vehicle_ground":   {"primary": "dust",      "secondary": "smoke"},
+    "vehicle_air":      {"primary": "jet_trail", "secondary": "vapor"},
+    "vehicle_water":    {"primary": "spray",     "secondary": "ripple"},
+    "natural_tree":     {"primary": "leaf",      "secondary": "pollen"},
+    "natural_water":    {"primary": "spray",     "secondary": "ripple"},
+    "natural_sky":      {"primary": "cloud",     "secondary": "wind"},
+    "fixture_light":    {"primary": "glow",      "secondary": "spark"},
+    "object_tech":      {"primary": "spark",     "secondary": "glow"},
+}
+DEFAULT_EMIT = {"primary": "dust", "secondary": "ambient"}
+
+# adjective tokens that override the class default.
+ADJECTIVE_OVERRIDE = {
+    "mech":  {"primary": "spark", "secondary": "smoke"},
+    "fire":  {"primary": "fire",  "secondary": "ember"},
+    "ice":   {"primary": "frost", "secondary": "mist"},
+    "ghost": {"primary": "glow",  "secondary": "wisp"},
+    "wet":   {"primary": "spray", "secondary": "drip"},
+    "magic": {"primary": "glow",  "secondary": "sparkle"},
+}
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def find_passes_dir(cid):
+    if not PASSES_D.exists():
+        return None
+    for d in PASSES_D.iterdir():
+        if d.is_dir() and d.name.startswith(cid):
+            return d
+    return None
+
+
+def pick_emit(entity):
+    """Resolve emit recipe: adjective override > class lookup > default."""
+    if not entity:
+        return DEFAULT_EMIT, "default"
+    raw_adjs = entity.get("adjectives") or ""
+    if isinstance(raw_adjs, (list, tuple)):
+        raw_adjs = " ".join(str(x) for x in raw_adjs)
+    adjs = str(raw_adjs).lower()
+    for tok, recipe in ADJECTIVE_OVERRIDE.items():
+        if tok in adjs:
+            return recipe, f"adjective:{tok}"
+    cls = entity.get("class", "")
+    if cls in EMIT_BY_CLASS:
+        return EMIT_BY_CLASS[cls], f"class:{cls}"
+    return DEFAULT_EMIT, f"default(class={cls or '?'})"
+
+
+def alpha_stats(im, W, H):
+    """Mass + bbox + centroid from a single RGBA frame's alpha channel."""
+    a = im.split()[-1] if im.mode == "RGBA" else im.convert("RGBA").split()[-1]
+    bbox = a.getbbox()
+    hist = a.histogram()
+    weighted = sum(i * h for i, h in enumerate(hist))
+    mass_pct = round(100.0 * weighted / (255 * W * H), 3)
+    if not bbox:
+        return {"mass_pct": mass_pct, "bbox": None, "bbox_norm": None, "centroid_norm": None}
+    cx = (bbox[0] + bbox[2]) / 2.0 / W
+    cy = (bbox[1] + bbox[3]) / 2.0 / H
+    return {
+        "mass_pct":      mass_pct,
+        "bbox":          [bbox[0], bbox[1], bbox[2], bbox[3]],
+        "bbox_norm":     [round(bbox[0] / W, 4), round(bbox[1] / H, 4),
+                          round(bbox[2] / W, 4), round(bbox[3] / H, 4)],
+        "centroid_norm": [round(cx, 4), round(cy, 4)],
+    }
+
+
+def bake_for_cid(cid, passes_dir, scene_entity, dry=False):
+    out_dir = PARTICLES_D / cid
+    if not dry:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    frames = sorted(passes_dir.glob("frame_*.png"))
+    if not frames:
+        return None, None, "no frame_*.png in passes dir"
+
+    recipe, recipe_src = pick_emit(scene_entity)
+    per_frame = []
+    for src in frames:
+        idx = src.stem.split("_", 1)[1]
+        dst = out_dir / f"density_{idx}.png"
+        im = Image.open(src)
+        W, H = im.size
+        if not dry:
+            (im.split()[-1] if im.mode == "RGBA" else im.convert("RGBA").split()[-1]).save(
+                dst, "PNG", optimize=True
+            )
+        st = alpha_stats(im, W, H)
+        st["density_path"] = str(dst.relative_to(ROOT))
+        st["src_path"]     = str(src.relative_to(ROOT))
+        per_frame.append(st)
+
+    masses = [f["mass_pct"] for f in per_frame]
+    summary = {
+        "frame_count":     len(per_frame),
+        "nonempty_frames": sum(1 for m in masses if m > 0),
+        "mass_pct_mean":   round(sum(masses) / max(1, len(masses)), 3),
+        "mass_pct_peak":   round(max(masses, default=0.0), 3),
+        "centroid_first":  per_frame[0].get("centroid_norm"),
+        "centroid_last":   per_frame[-1].get("centroid_norm"),
+        "frame_w":         W,
+        "frame_h":         H,
+    }
+
+    recipe_doc = {
+        "_schema":       "particle_recipe_v0",
+        "_step":         STEP_ID,
+        "_produced_at":  _now(),
+        "mode":          "sprite",
+        "cid":           cid,
+        "entity_class":  (scene_entity or {}).get("class"),
+        "entity_name":   (scene_entity or {}).get("name"),
+        "adjectives":    (scene_entity or {}).get("adjectives"),
+        "emit":          recipe,
+        "emit_source":   recipe_src,
+        "summary":       summary,
+        "frames":        per_frame,
+        "source_passes": str(passes_dir.relative_to(ROOT)),
+    }
+
+    recipe_path = out_dir / "particles.json"
+    if not dry:
+        tmp = recipe_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(recipe_doc, indent=2))
+        tmp.replace(recipe_path)
+    return recipe_path, recipe_doc, None
+
+
+def stamp_scene(cid, recipe_path, recipe_doc, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists():
+        return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities:
+        return 0, "no entities"
+    prov = {"by": "bake_particles", "step_id": STEP_ID, "substep": "S044a", "at": _now()}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["particle_recipe_path"] = {"value": str(recipe_path.relative_to(ROOT)), **prov}
+        e["labels"]["particle_emit_type"]   = {"value": recipe_doc["emit"]["primary"], **prov}
+        e["labels"]["particle_emit_full"]   = {"value": recipe_doc["emit"], **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), None
+
+
+def bake_one(cid, passes_dir, scene_entity, scene_path, dry):
+    """Single-scene bake + stamp. Returns (ok, recipe_path, summary_dict, err)."""
+    passes_dir = Path(passes_dir).resolve()
+    recipe_path, recipe_doc, err = bake_for_cid(cid, passes_dir, scene_entity, dry=dry)
+    if err:
+        return False, None, None, err
+    if scene_path and scene_path.exists():
+        stamp_scene(cid, recipe_path, recipe_doc, dry=dry)
+    return True, recipe_path, recipe_doc["summary"], None
+
+
+def run_all(fallback_passes, dry):
+    """Sweep scenes/*.json. For each: find matching passes dir, else use fallback. Skip if neither."""
+    fallback = Path(fallback_passes).resolve() if fallback_passes else None
+    scenes = sorted(SCENES_D.glob("*.json"))
+    n_baked = n_skipped = n_failed = 0
+    for sp in scenes:
+        cid = sp.stem
+        scene = json.loads(sp.read_text())
+        ents = scene.get("entities") or []
+        ent = ents[0] if ents else None
+        if not ent:
+            n_skipped += 1
+            print(f"  - {cid}  (skip: no entities)")
+            continue
+        pdir = find_passes_dir(cid) or fallback
+        if not pdir:
+            n_skipped += 1
+            print(f"  - {cid}  (skip: no passes, no fallback)")
+            continue
+        recipe, src = pick_emit(ent)
+        ok, rp, summ, err = bake_one(cid, pdir, ent, sp, dry)
+        if not ok:
+            n_failed += 1
+            print(f"  ✗ {cid}  {err}")
+            continue
+        n_baked += 1
+        src_tag = "(scene-passes)" if find_passes_dir(cid) else "(fallback)"
+        print(f"  ✓ {cid}  {ent.get('name','?')} ({ent.get('class','?')})  "
+              f"→ {recipe['primary']}+{recipe['secondary']}  "
+              f"{summ['nonempty_frames']}/{summ['frame_count']} frames {src_tag}")
+    print(f"\nbaked={n_baked} skipped={n_skipped} failed={n_failed} (dry={dry})")
+    return n_baked, n_skipped, n_failed
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", help="cascade cid → resolves S042 passes + entity class")
+    ap.add_argument("--passes", help="explicit passes dir (overrides scene resolution)")
+    ap.add_argument("--cid", help="explicit cid for output naming when --passes given without --scene")
+    ap.add_argument("--entity-class", help="override entity class for emit selection")
+    ap.add_argument("--all", action="store_true", help="sweep every scene in scenes/")
+    ap.add_argument("--fallback-passes", help="passes dir to use when --all hits a scene with no matching dir")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.all:
+        run_all(args.fallback_passes, args.dry)
+        return
+
+    if not args.scene and not args.passes:
+        ap.error("provide --scene, --passes, or --all")
+
+    scene_entity = None
+    if args.scene:
+        sp = SCENES_D / f"{args.scene}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            ents = scene.get("entities") or []
+            if ents:
+                scene_entity = ents[0]
+        cid = args.scene
+        passes_dir = Path(args.passes) if args.passes else find_passes_dir(cid)
+    else:
+        passes_dir = Path(args.passes)
+        cid = args.cid or passes_dir.name
+        if args.entity_class:
+            scene_entity = {"class": args.entity_class, "name": cid, "adjectives": ""}
+
+    if args.entity_class and scene_entity:
+        scene_entity = dict(scene_entity); scene_entity["class"] = args.entity_class
+
+    if not passes_dir or not Path(passes_dir).exists():
+        ap.error(f"passes dir not found (looked under {PASSES_D})")
+    passes_dir = Path(passes_dir).resolve()
+
+    recipe_preview, src_preview = pick_emit(scene_entity)
+    print(f"  cid:        {cid}")
+    print(f"  passes:     {passes_dir.relative_to(ROOT) if passes_dir.is_relative_to(ROOT) else passes_dir}")
+    print(f"  entity:     {(scene_entity or {}).get('name','?')}  ({(scene_entity or {}).get('class','?')})")
+    print(f"  adjectives: {(scene_entity or {}).get('adjectives','?')}")
+    print(f"  emit:       {recipe_preview['primary']} + {recipe_preview['secondary']}  ({src_preview})")
+
+    t0 = time.time()
+    recipe_path, recipe_doc, err = bake_for_cid(cid, passes_dir, scene_entity, dry=args.dry)
+    dt = time.time() - t0
+    if err:
+        print(f"  ✗ bake failed: {err}")
+        sys.exit(1)
+
+    nonempty = recipe_doc["summary"]["nonempty_frames"]
+    total = recipe_doc["summary"]["frame_count"]
+    print(f"  ✓ frames:   {total}  ({nonempty} non-empty)")
+    print(f"  ✓ mass:     mean {recipe_doc['summary']['mass_pct_mean']}%  peak {recipe_doc['summary']['mass_pct_peak']}%")
+    print(f"  ✓ recipe:   {recipe_path.relative_to(ROOT)}")
+    print(f"  ✓ time:     {dt:.2f}s")
+
+    if args.scene:
+        n_ents, serr = stamp_scene(cid, recipe_path, recipe_doc, dry=args.dry)
+        if serr:
+            print(f"  ! stamp:    {serr}")
+        else:
+            print(f"  ✓ stamped:  {n_ents} entities")
+
+    _log("bake", cid=cid, mode="sprite",
+         primary=recipe_doc["emit"]["primary"], secondary=recipe_doc["emit"]["secondary"],
+         frames=total, nonempty=nonempty, dt=round(dt, 3), dry=args.dry)
+
+
+if __name__ == "__main__":
+    main()

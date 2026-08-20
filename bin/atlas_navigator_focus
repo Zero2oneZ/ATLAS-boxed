@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""atlas_navigator_focus — update claude_focus.json so the Navigator dashboard shows what Claude sees.
+
+Usage (Claude should call this when focus shifts):
+    atlas_navigator_focus --id 42 --model qwen3.5:27b --status active
+    atlas_navigator_focus --path "BACKEND/logic/media_pipeline" --status thinking
+    atlas_navigator_focus --path "FRONTEND/navigator/index.html" --status editing
+    atlas_navigator_focus --clear
+
+The file is written to the same directory as the navigator (FRONTEND/navigator/claude_focus.json).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+NAVIGATOR_DIR = Path("/data/Projects/ATLAS/FRONTEND/navigator")
+FOCUS_PATH = NAVIGATOR_DIR / "claude_focus.json"
+LAYOUT_PATH = NAVIGATOR_DIR / "layout_proposal_v3.json"
+
+
+def resolve_id_from_path(path_str: str, layout: dict) -> int | None:
+    """Walk the layout tree to find a node whose path ends with path_str."""
+    def walk(node: dict, current: str):
+        full = f"{current}/{node['name']}" if current else node["name"]
+        if full == path_str or full.endswith(path_str) or node["name"] == path_str:
+            return node["id"]
+        for c in node.get("children", []):
+            found = walk(c, full)
+            if found is not None:
+                return found
+        return None
+    return walk(layout.get("tree", layout), "")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Update Claude focus for ATLAS Navigator")
+    parser.add_argument("--id", type=int, help="Node ID from layout_proposal_v3.json")
+    parser.add_argument("--path", type=str, help="Path string to resolve to node ID")
+    parser.add_argument("--model", default="qwen3.5:27b", help="Current model name")
+    parser.add_argument("--status", default="active", help="Status: active | thinking | editing | idle")
+    parser.add_argument("--clear", action="store_true", help="Clear focus (set to idle)")
+    args = parser.parse_args()
+
+    focus_id = None
+
+    if args.clear:
+        focus_id = 0
+    elif args.id is not None:
+        focus_id = args.id
+    elif args.path:
+        if not LAYOUT_PATH.exists():
+            print(f"ERROR: layout not found: {LAYOUT_PATH}", file=sys.stderr)
+            sys.exit(1)
+        with open(LAYOUT_PATH, "r", encoding="utf-8") as f:
+            layout = json.load(f)
+        focus_id = resolve_id_from_path(args.path, layout)
+        if focus_id is None:
+            print(f"WARNING: path '{args.path}' not found in layout — writing raw path", file=sys.stderr)
+    else:
+        print("Usage: atlas_navigator_focus --id 42 | --path BACKEND/logic/arena | --clear", file=sys.stderr)
+        sys.exit(1)
+
+    payload = {
+        "focus_id": focus_id,
+        "focus_path": args.path if args.path else "",
+        "model": args.model,
+        "status": "idle" if args.clear else args.status,
+        "updated": datetime.now(timezone.utc).isoformat(),
+    }
+
+    NAVIGATOR_DIR.mkdir(parents=True, exist_ok=True)
+    with open(FOCUS_PATH, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+    print(f"Focus written → {FOCUS_PATH}  id={focus_id} status={payload['status']}")
+
+
+if __name__ == "__main__":
+    main()

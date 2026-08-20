@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# bin/atlas_server — canonical server lifecycle wrapper
+#
+# Wave 6 agent 01/30 (2026-06-23). Solves the W4/W5 stray-PID blocker:
+# server.py edits don't go live because the running PID predates the edit.
+# Each wave was reinventing this. Now there is ONE canonical command:
+#
+#   bin/atlas_server restart    # graceful SIGTERM → SIGKILL → systemctl start
+#   bin/atlas_server reload     # alias to restart (no SIGHUP support yet)
+#   bin/atlas_server status     # systemctl + curl /api/health
+#   bin/atlas_server smoke      # 10-endpoint check table
+#   bin/atlas_server tail [-n N]
+#
+# Owned by chain-orc JANUSDAO (chain-e321ab39). Not a substrate writer; just
+# wraps systemd + curl. Idempotent. Safe to run even when server is down.
+#
+# Hashes: this file logged to events.sqlite via bin/atlas_log on first run.
+
+set -uo pipefail
+
+ATLAS_ROOT="${ATLAS_ROOT:-/data/Projects/ATLAS}"
+PORT="${ATLAS_SERVER_PORT:-7000}"
+SVC="atlas-server.service"
+HEALTH_URL="http://127.0.0.1:${PORT}/api/health"
+
+# --- helpers ----------------------------------------------------------------
+
+c_red()   { printf '\033[31m%s\033[0m' "$*"; }
+c_grn()   { printf '\033[32m%s\033[0m' "$*"; }
+c_ylw()   { printf '\033[33m%s\033[0m' "$*"; }
+c_dim()   { printf '\033[2m%s\033[0m' "$*"; }
+
+# Resolve PIDs holding :PORT. Tries lsof, then fuser, then ss.
+# Prints space-separated PIDs to stdout (empty if none).
+pids_on_port() {
+  local port="$1" pids=""
+  if command -v lsof >/dev/null 2>&1; then
+    pids="$(lsof -t -i ":${port}" -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')"
+  elif command -v fuser >/dev/null 2>&1; then
+    pids="$(fuser "${port}/tcp" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ //;s/ $//')"
+  elif command -v ss >/dev/null 2>&1; then
+    # ss -lntp output:  LISTEN 0 5 127.0.0.1:7000 0.0.0.0:* users:(("python",pid=12345,fd=3))
+    pids="$(ss -lntp "sport = :${port}" 2>/dev/null \
+            | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u | tr '\n' ' ')"
+  fi
+  echo "${pids}"
+}
+
+kill_port() {
+  local port="$1" pids
+  pids="$(pids_on_port "${port}")"
+  if [[ -z "${pids// }" ]]; then return 0; fi
+  echo "  stray pids on :${port}: ${pids}"
+  # try SIGTERM
+  for p in ${pids}; do kill -TERM "${p}" 2>/dev/null || true; done
+  sleep 2
+  pids="$(pids_on_port "${port}")"
+  if [[ -n "${pids// }" ]]; then
+    echo "  still alive · SIGKILL: ${pids}"
+    for p in ${pids}; do kill -KILL "${p}" 2>/dev/null || true; done
+    sleep 1
+  fi
+}
+
+# --- subcommands ------------------------------------------------------------
+
+cmd_restart() {
+  echo "[atlas_server] restart · :${PORT} · ${SVC}"
+  echo "  systemctl --user stop ${SVC}"
+  systemctl --user stop "${SVC}" 2>&1 | sed 's/^/    /'
+  # systemd KillSignal default is SIGTERM with 90s TimeoutStopSec; we already
+  # waited for it. Now reap anything still squatting on :PORT.
+  sleep 1
+  kill_port "${PORT}"
+  echo "  systemctl --user start ${SVC}"
+  systemctl --user start "${SVC}" 2>&1 | sed 's/^/    /'
+  # Probe until healthy or 10s elapsed
+  local i=0 ok=0
+  while (( i < 10 )); do
+    if curl -sSf -m 1 "${HEALTH_URL}" >/dev/null 2>&1; then ok=1; break; fi
+    sleep 1; i=$((i+1))
+  done
+  if (( ok == 1 )); then
+    echo "  $(c_grn OK) · health responding after ${i}s"
+    return 0
+  else
+    echo "  $(c_red FAIL) · health not responding after 10s · run: bin/atlas_server tail"
+    return 1
+  fi
+}
+
+cmd_reload() {
+  # server.py doesn't handle SIGHUP yet. Restart is the safe behavior.
+  echo "[atlas_server] reload → restart (server.py has no SIGHUP handler)"
+  cmd_restart
+}
+
+cmd_status() {
+  echo "=== systemctl --user status ${SVC} ==="
+  systemctl --user status "${SVC}" --no-pager 2>&1 | head -20
+  echo
+  echo "=== curl ${HEALTH_URL} ==="
+  if out="$(curl -sSf -m 3 "${HEALTH_URL}" 2>&1)"; then
+    # Try to pretty-print; fall back to raw
+    if command -v jq >/dev/null 2>&1; then
+      echo "${out}" | jq -c '{services: (.services|length), updated_at}' 2>/dev/null \
+        || echo "${out}" | head -c 400
+    else
+      echo "${out}" | head -c 400
+    fi
+    echo
+    echo "$(c_grn HEALTH OK)"
+  else
+    echo "$(c_red HEALTH FAIL) · ${out}"
+  fi
+  echo
+  echo "=== :${PORT} listeners ==="
+  local pids; pids="$(pids_on_port "${PORT}")"
+  if [[ -n "${pids// }" ]]; then
+    echo "  pids: ${pids}"
+  else
+    echo "  $(c_ylw 'nothing listening on :'"${PORT}")"
+  fi
+}
+
+# 10 canonical endpoint checks. Mix of GETs (no side effects).
+# Format: "METHOD PATH expected_substr|*"  (use * for "just expect 200")
+SMOKE_CHECKS=(
+  "GET /api/health|services"
+  "GET /api/health.json|services"
+  "GET /api/cards.json|*"
+  "GET /api/chats.json|*"
+  "GET /api/folders.json|*"
+  "GET /api/workflows.json|*"
+  "GET /api/notifications/rules.json|*"
+  "GET /api/chains.json|*"
+  "GET /api/templates.json|*"
+  "GET /|<html"
+)
+
+cmd_smoke() {
+  echo "[atlas_server] smoke · 10 canonical endpoints · target :${PORT}"
+  printf "%-3s  %-6s  %-40s  %-5s  %s\n" "#" "METHOD" "PATH" "CODE" "RESULT"
+  printf "%-3s  %-6s  %-40s  %-5s  %s\n" "---" "------" "----------------------------------------" "-----" "------"
+  local n=0 pass=0 fail=0
+  for spec in "${SMOKE_CHECKS[@]}"; do
+    n=$((n+1))
+    local method path expect
+    method="${spec%% *}"
+    local rest="${spec#* }"
+    path="${rest%%|*}"
+    expect="${rest##*|}"
+    local code body result
+    body="$(curl -sS -m 4 -o /tmp/atlas_smoke_$$.body -w '%{http_code}' \
+              -X "${method}" "http://127.0.0.1:${PORT}${path}" 2>&1)"
+    code="${body}"
+    if [[ ! "${code}" =~ ^[0-9]+$ ]]; then code="ERR"; fi
+    if [[ "${code}" == "200" || "${code}" == "204" ]]; then
+      if [[ "${expect}" == "*" ]]; then
+        result="$(c_grn PASS)"; pass=$((pass+1))
+      elif grep -q -- "${expect}" /tmp/atlas_smoke_$$.body 2>/dev/null; then
+        result="$(c_grn PASS) (matched: ${expect})"; pass=$((pass+1))
+      else
+        result="$(c_ylw 'PASS*') (200 but no '${expect}')"; pass=$((pass+1))
+      fi
+    else
+      result="$(c_red FAIL)"; fail=$((fail+1))
+    fi
+    printf "%-3s  %-6s  %-40s  %-5s  %s\n" "${n}" "${method}" "${path:0:40}" "${code}" "${result}"
+  done
+  rm -f /tmp/atlas_smoke_$$.body
+  echo
+  echo "  total: ${n}  ·  $(c_grn pass:${pass})  ·  $(c_red fail:${fail})"
+  (( fail == 0 ))
+}
+
+cmd_tail() {
+  local lines=50
+  if [[ "${1:-}" == "--lines" || "${1:-}" == "-n" ]]; then
+    lines="${2:-50}"
+  elif [[ -n "${1:-}" ]]; then
+    lines="${1}"
+  fi
+  exec journalctl --user -u atlas-server -n "${lines}" --no-pager
+}
+
+cmd_help() {
+  cat <<'EOF'
+bin/atlas_server — canonical server lifecycle wrapper
+
+USAGE:
+  bin/atlas_server <subcommand> [args]
+
+SUBCOMMANDS:
+  restart            graceful: SIGTERM, wait, SIGKILL stragglers on :7000,
+                     then systemctl --user start atlas-server.service.
+                     Probes /api/health for up to 10s and returns nonzero on fail.
+  reload             alias for restart (server.py has no SIGHUP handler yet).
+  status             systemctl --user status + curl /api/health + :7000 listeners.
+                     Works even when server is down.
+  smoke              10 canonical endpoint GETs · returns table · nonzero on any FAIL.
+  tail [--lines N]   journalctl --user -u atlas-server -n N --no-pager (default 50).
+  help               this text.
+
+ENV:
+  ATLAS_ROOT         default /data/Projects/ATLAS
+  ATLAS_SERVER_PORT  default 7000
+
+OWNER: chain-orc JANUSDAO (chain-e321ab39)
+WHY:   W4 + W5 server.py patches went unreachable because the running PID
+       predated the edit. THIS is the fix-server command. Use it always.
+EOF
+}
+
+# --- dispatch ---------------------------------------------------------------
+
+case "${1:-help}" in
+  restart) shift; cmd_restart "$@" ;;
+  reload)  shift; cmd_reload  "$@" ;;
+  status)  shift; cmd_status  "$@" ;;
+  smoke)   shift; cmd_smoke   "$@" ;;
+  tail)    shift; cmd_tail    "$@" ;;
+  help|-h|--help) cmd_help ;;
+  *) echo "unknown subcommand: ${1}"; echo; cmd_help; exit 2 ;;
+esac

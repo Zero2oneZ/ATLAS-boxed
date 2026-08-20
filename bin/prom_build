@@ -1,0 +1,98 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prom_build — package an UE5 project (when UE5 is installed).
+
+Detects UnrealEditor-Cmd via env UE_EDITOR_CMD or in standard locations.
+When absent, writes a build plan + the exact UAT BuildCookRun command that
+WOULD have been run.
+
+Usage:
+  bin/prom_build <brief_cid_or_path> --platform linux|win|mac|android|ios|ps5|xb|quest [--out <dir>]
+"""
+import argparse, json, os, shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso, slug)
+
+
+PLATFORM_MAP = {
+    "linux":   "Linux",
+    "win":     "Win64",
+    "mac":     "Mac",
+    "android": "Android",
+    "ios":     "IOS",
+    "ps5":     "PS5",
+    "xb":      "XSX",
+    "quest":   "Android",   # Quest is Android variant
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--platform", required=True, choices=list(PLATFORM_MAP))
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "unreal" / brief["brief_cid"])
+    proj_root = out_dir / "uproject"
+    name = slug(brief.get("genre") or brief["brief_cid"][:8])
+    uproject = proj_root / f"{name}.uproject"
+
+    ue_cmd = (os.environ.get("UE_EDITOR_CMD") or
+              shutil.which("UnrealEditor-Cmd") or
+              "/data/Projects/MySpace++/studio/UnrealEngine_5.4/Engine/Binaries/Linux/UnrealEditor-Cmd")
+    uat = (os.environ.get("UE_UAT") or
+           "/data/Projects/MySpace++/studio/UnrealEngine_5.4/Engine/Build/BatchFiles/RunUAT.sh")
+
+    ue_present = Path(ue_cmd).is_file() if ue_cmd else False
+
+    plat = PLATFORM_MAP[args.platform]
+    archive_dir = out_dir / f"build_{args.platform}"
+
+    cmd = [uat, "BuildCookRun",
+           f"-project={uproject}",
+           "-noP4", "-platform=" + plat,
+           "-clientconfig=Development", "-cook", "-build", "-stage", "-package", "-archive",
+           f"-archivedirectory={archive_dir}"]
+
+    record = {
+        "schema": "prom_build_v0",
+        "agent": "PROMETHEUS",
+        "brief_cid": brief["brief_cid"],
+        "platform": args.platform,
+        "platform_ue": plat,
+        "archive_dir": str(archive_dir),
+        "ue_editor_cmd": ue_cmd,
+        "ue_uat": uat,
+        "ue_present": ue_present,
+        "command_planned": " ".join(cmd),
+        "status": "needs_ue5_install",
+        "created_at": now_iso(),
+    }
+
+    if ue_present:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            record["rc"] = r.returncode
+            record["stdout_tail"] = r.stdout[-400:]
+            record["stderr_tail"] = r.stderr[-400:]
+            record["status"] = "built" if r.returncode == 0 else "ue_failed"
+        except Exception as e:
+            record["error"] = str(e)
+            record["status"] = "ue_exception"
+
+    write_manifest(out_dir / "prom_build.json", record)
+    emit_log("prom_build.jsonl", record["status"], **{k: record[k] for k in
+             ("brief_cid","platform","archive_dir","status","ue_present")})
+    atlas_log_emit("prom_build", record["status"], path=str(out_dir / "prom_build.json"))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

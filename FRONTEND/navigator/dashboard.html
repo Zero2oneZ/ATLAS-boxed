@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ATLAS Navigator — Claude Focus Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0c15;
+    --panel: #11121f;
+    --border: #1e2038;
+    --text: #c8cce0;
+    --text-dim: #6b7094;
+    --accent: #00d2d3;
+    --accent-glow: rgba(0,210,211,0.35);
+    --folder: #f39c12;
+    --file: #74b9ff;
+    --focus: #ff6b6b;
+    --focus-glow: rgba(255,107,107,0.5);
+    --claude-active: #a29bfe;
+    --claude-glow: rgba(162,155,254,0.4);
+    --tree-line: #2d3150;
+    --success: #00b894;
+    --warn: #fdcb6e;
+    --error: #ff7675;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; overflow: hidden; }
+
+  /* Layout */
+  #app { display: grid; grid-template-columns: 320px 1fr 300px; grid-template-rows: 48px 1fr 28px; height: 100vh; gap: 1px; background: var(--border); }
+  #header { grid-column: 1 / -1; background: var(--panel); display: flex; align-items: center; padding: 0 16px; gap: 12px; border-bottom: 1px solid var(--border); }
+  #footer { grid-column: 1 / -1; background: var(--panel); display: flex; align-items: center; padding: 0 16px; font-size: 11px; color: var(--text-dim); border-top: 1px solid var(--border); }
+  #tree-pane { background: var(--panel); overflow-y: auto; padding: 12px; }
+  #content-pane { background: var(--bg); overflow-y: hidden; padding: 0; position: relative; display: flex; flex-direction: column; }
+  #session-pane { background: var(--panel); overflow-y: auto; padding: 12px; border-left: 1px solid var(--border); }
+
+  /* Header */
+  #header h1 { font-size: 14px; font-weight: 600; letter-spacing: 0.5px; color: var(--accent); }
+  #header .badge { font-size: 10px; padding: 2px 8px; border-radius: 12px; background: var(--border); color: var(--text-dim); }
+  #header .badge.active { background: var(--accent); color: var(--bg); }
+  #header .search { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  #header input[type="text"] { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; color: var(--text); font-size: 12px; width: 200px; outline: none; }
+  #header input[type="text"]:focus { border-color: var(--accent); }
+
+  /* Tree */
+  .tree { user-select: none; }
+  .tree-node { position: relative; }
+  .tree-row {
+    display: flex; align-items: center; gap: 6px;
+    padding: 3px 6px; border-radius: 5px; cursor: pointer;
+    font-size: 12.5px; transition: background 0.15s;
+  }
+  .tree-row:hover { background: rgba(255,255,255,0.04); }
+  .tree-row.focused {
+    background: linear-gradient(90deg, rgba(255,107,107,0.15) 0%, transparent 80%);
+    border-left: 2px solid var(--focus);
+    animation: focusPulse 2s ease-in-out infinite;
+  }
+  .tree-row.claude-sees {
+    background: linear-gradient(90deg, rgba(162,155,254,0.15) 0%, transparent 80%);
+    border-left: 2px solid var(--claude-active);
+    animation: claudePulse 2s ease-in-out infinite;
+  }
+  .tree-row.both-focus {
+    background: linear-gradient(90deg, rgba(255,107,107,0.15) 0%, rgba(162,155,254,0.15) 50%, transparent 100%);
+    border-left: 2px solid var(--focus);
+    animation: focusPulse 2s ease-in-out infinite;
+  }
+  @keyframes focusPulse {
+    0%, 100% { box-shadow: inset 3px 0 0 0 var(--focus); }
+    50% { box-shadow: inset 3px 0 8px 0 var(--focus-glow); }
+  }
+  @keyframes claudePulse {
+    0%, 100% { box-shadow: inset 3px 0 0 0 var(--claude-active); }
+    50% { box-shadow: inset 3px 0 8px 0 var(--claude-glow); }
+  }
+  .tree-toggle { width: 14px; height: 14px; display: flex; align-items: center; justify-content: center; font-size: 9px; color: var(--text-dim); flex-shrink: 0; cursor: pointer; transition: transform 0.15s; }
+  .tree-toggle.expanded { transform: rotate(90deg); }
+  .tree-toggle.leaf { opacity: 0; cursor: default; }
+  .tree-icon { font-size: 13px; flex-shrink: 0; }
+  .tree-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-desc { margin-left: auto; font-size: 10px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; opacity: 0; transition: opacity 0.2s; }
+  .tree-row:hover .tree-desc { opacity: 1; }
+  .tree-children { margin-left: 14px; padding-left: 8px; border-left: 1px solid var(--tree-line); }
+  .tree-children.collapsed { display: none; }
+
+  /* Content pane tabs */
+  .content-header {
+    display: flex; align-items: center; gap: 0; padding: 0 20px;
+    border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0;
+  }
+  .content-tab {
+    padding: 10px 16px; font-size: 12px; cursor: pointer; border-bottom: 2px solid transparent;
+    color: var(--text-dim); transition: all 0.15s; user-select: none;
+  }
+  .content-tab:hover { color: var(--text); }
+  .content-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .content-body-scroll { flex: 1; overflow-y: auto; padding: 20px; }
+
+  /* Breadcrumbs */
+  .breadcrumbs { font-size: 11px; color: var(--text-dim); margin-bottom: 16px; }
+  .breadcrumbs span { cursor: pointer; }
+  .breadcrumbs span:hover { color: var(--accent); text-decoration: underline; }
+  .breadcrumbs .sep { margin: 0 6px; opacity: 0.5; }
+
+  /* Meta cards */
+  .meta-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin-top: 16px;
+  }
+  .meta-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px 12px; font-size: 11px;
+  }
+  .meta-card .key { color: var(--text-dim); margin-bottom: 2px; }
+  .meta-card .val { color: var(--text); font-weight: 500; }
+
+  pre.codeblock {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 16px; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 12px;
+    line-height: 1.6; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+  }
+
+  /* Scripts explorer */
+  .scripts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .script-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    cursor: pointer;
+    transition: all 0.15s;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .script-card:hover {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-glow);
+  }
+  .script-card.selected {
+    border-color: var(--claude-active);
+    box-shadow: 0 0 0 1px var(--claude-glow);
+  }
+  .script-card.running {
+    border-color: var(--warn);
+    animation: runPulse 1s ease-in-out infinite;
+  }
+  @keyframes runPulse {
+    0%, 100% { box-shadow: 0 0 0 1px rgba(253,203,110,0.2); }
+    50% { box-shadow: 0 0 8px 1px rgba(253,203,110,0.4); }
+  }
+  .script-card .script-icon { font-size: 24px; }
+  .script-card .script-name { font-size: 13px; font-weight: 600; color: var(--text); }
+  .script-card .script-desc { font-size: 11px; color: var(--text-dim); line-height: 1.4; }
+  .script-card .script-meta { font-size: 10px; color: var(--text-dim); margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border); }
+
+  /* Terminal panel */
+  #terminal-panel {
+    background: #08090f;
+    border-top: 1px solid var(--border);
+    height: 220px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    transition: height 0.2s;
+  }
+  #terminal-panel.collapsed { height: 36px; }
+  .terminal-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    cursor: pointer; user-select: none;
+  }
+  .terminal-header .title { font-size: 11px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
+  .terminal-header .actions { display: flex; gap: 8px; }
+  .terminal-header .btn { font-size: 10px; padding: 2px 8px; border-radius: 4px; background: var(--border); color: var(--text-dim); cursor: pointer; border: none; }
+  .terminal-header .btn:hover { color: var(--text); }
+  .terminal-body {
+    flex: 1; overflow-y: auto; padding: 10px 14px;
+    font-family: 'SF Mono', 'Fira Code', monospace; font-size: 11.5px; line-height: 1.5;
+  }
+  .terminal-line { margin-bottom: 2px; }
+  .terminal-line.stdout { color: var(--text); }
+  .terminal-line.stderr { color: var(--error); }
+  .terminal-line.info { color: var(--text-dim); font-style: italic; }
+  .terminal-line.success { color: var(--success); }
+  .terminal-line.warn { color: var(--warn); }
+  .terminal-prompt { color: var(--accent); }
+
+  /* Session pane */
+  .session-header { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.8px; color: var(--text-dim); margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+  .claude-status { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px; border-radius: 6px; background: rgba(162,155,254,0.08); border: 1px solid rgba(162,155,254,0.15); }
+  .claude-status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--claude-active); box-shadow: 0 0 6px var(--claude-glow); animation: pulse 2s infinite; }
+  .claude-status .label { font-size: 12px; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+  .focus-panel { margin-bottom: 16px; }
+  .focus-panel .focus-title { font-size: 11px; color: var(--text-dim); margin-bottom: 6px; }
+  .focus-panel .focus-path {
+    font-family: monospace; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 5px; padding: 8px 10px; color: var(--focus); word-break: break-all;
+  }
+  .focus-panel .focus-path.claude { color: var(--claude-active); }
+  .log-list { display: flex; flex-direction: column; gap: 6px; }
+  .log-item {
+    font-size: 11px; padding: 6px 8px; border-radius: 4px; background: rgba(255,255,255,0.02);
+    border-left: 2px solid var(--tree-line); cursor: pointer; transition: all 0.15s;
+  }
+  .log-item:hover { background: rgba(255,255,255,0.05); border-left-color: var(--accent); }
+  .log-item .ts { font-size: 10px; color: var(--text-dim); margin-bottom: 2px; }
+  .log-item .msg { color: var(--text); }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #2d3150; }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <header id="header">
+    <h1>◈ ATLAS Navigator</h1>
+    <span class="badge active" id="claude-badge">Claude Online</span>
+    <span class="badge" id="model-badge">qwen3.5:27b</span>
+    <span style="margin-left:auto; display:flex; gap:10px; font-size:11px;">
+      <a href="http://127.0.0.1:7822/" target="_blank" style="color:var(--accent); text-decoration:none;">⛓ Ouro Chains</a>
+      <a href="http://127.0.0.1:7818/builder" target="_blank" style="color:var(--accent); text-decoration:none;">🏗 Builder</a>
+      <a href="http://127.0.0.1:7819/goals" target="_blank" style="color:var(--accent); text-decoration:none;">🎯 Goals</a>
+      <a href="http://127.0.0.1:7997/" target="_blank" style="color:var(--accent); text-decoration:none;">✨ Manifest Gallery</a>
+      <a href="http://127.0.0.1:7000/znix" target="_blank" style="color:var(--accent); text-decoration:none;">🎴 zNix Feed</a>
+    </span>
+    <div class="search">
+      <input type="text" id="tree-search" placeholder="Search layout…" autocomplete="off">
+      <span style="font-size:11px;color:var(--text-dim);">⌘K</span>
+    </div>
+  </header>
+
+  <nav id="tree-pane">
+    <div class="tree" id="tree-root"></div>
+  </nav>
+
+  <main id="content-pane">
+    <div class="content-header">
+      <div class="content-tab active" data-tab="tree" id="tab-tree">🌲 Tree View</div>
+      <div class="content-tab" data-tab="scripts" id="tab-scripts">⚡ Scripts Explorer</div>
+    </div>
+
+    <div class="content-body-scroll" id="content-body">
+      <!-- Tree view content -->
+      <div id="view-tree">
+        <div class="breadcrumbs" id="breadcrumbs">
+          <span data-id="0">ATLAS</span>
+        </div>
+        <div id="tree-content">
+          <h2>Welcome to ATLAS Navigator</h2>
+          <p style="color:var(--text-dim);font-size:13px;line-height:1.6;margin-bottom:16px;">
+            This dashboard reflects the canonical structure from <code>layout_proposal_v3.json</code>.
+            Click any node in the left tree to inspect. The right panel shows Claude's current focus.
+            When Claude reads or edits a file, its path glows in the tree.
+          </p>
+          <pre class="codeblock" id="welcome-json">Loading layout_proposal_v3.json…</pre>
+        </div>
+      </div>
+
+      <!-- Scripts view content -->
+      <div id="view-scripts" style="display:none;">
+        <h2 style="font-size:18px;font-weight:500;color:var(--accent);margin-bottom:12px;">Scripts Explorer</h2>
+        <p style="color:var(--text-dim);font-size:12px;margin-bottom:16px;">
+          Double-click a script to run it. Single-click to select. Output appears in the terminal panel below.
+        </p>
+        <div class="scripts-grid" id="scripts-grid">
+          <div style="color:var(--text-dim);font-size:12px;">Loading scripts…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Terminal panel -->
+    <div id="terminal-panel">
+      <div class="terminal-header" id="terminal-toggle">
+        <span class="title">🖥 Terminal</span>
+        <div class="actions">
+          <span class="btn" id="term-clear" title="Clear">Clear</span>
+          <span class="btn" id="term-collapse" title="Toggle">▼</span>
+        </div>
+      </div>
+      <div class="terminal-body" id="terminal-body"></div>
+    </div>
+  </main>
+
+  <aside id="session-pane">
+    <div class="session-header">Claude Session</div>
+    <div class="claude-status">
+      <div class="dot"></div>
+      <div class="label">Agent active · <span id="session-ts">--:--</span></div>
+    </div>
+
+    <div class="focus-panel">
+      <div class="focus-title">🎯 Human Focus (you clicked)</div>
+      <div class="focus-path" id="human-focus">--</div>
+    </div>
+
+    <div class="focus-panel">
+      <div class="focus-title">🤖 Claude Focus (agent sees)</div>
+      <div class="focus-path claude" id="claude-focus">--</div>
+    </div>
+
+    <div class="session-header" style="margin-top:20px;">Recent Activity</div>
+    <div class="log-list" id="activity-log">
+      <div class="log-item"><div class="ts">Navigator started</div><div class="msg">Dashboard initialized. Waiting for layout JSON.</div></div>
+    </div>
+  </aside>
+
+  <footer id="footer">
+    <span id="footer-status">Ready · 0 nodes loaded</span>
+    <span style="margin-left:auto;">layout_proposal_v3.json · recursive-proxy-centric · v3.0</span>
+  </footer>
+</div>
+
+<script>
+/* --------------------------------------------------------------------------
+   ATLAS Navigator — reads layout_proposal_v3.json, renders tree, tracks focus,
+   and exposes a Scripts Explorer that can execute bin/* scripts via the local
+   server API (server.py).
+   -------------------------------------------------------------------------- */
+
+const CONFIG = {
+  layoutPath: '../../layout_proposal_v3.json',
+  apiBase: '', // same-origin — served by server.py
+  pollInterval: 3000,
+};
+
+let treeData = null;
+let flatIndex = {};
+let currentFocusId = null;
+let claudeFocusId = null;
+let expanded = new Set([0]);
+let selectedScript = null;
+let terminalCollapsed = false;
+
+/* ---- Tabs ---------------------------------------------------------------- */
+
+function switchTab(name) {
+  document.querySelectorAll('.content-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.getElementById('view-tree').style.display = name === 'tree' ? '' : 'none';
+  document.getElementById('view-scripts').style.display = name === 'scripts' ? '' : 'none';
+  if (name === 'scripts') fetchScripts();
+}
+
+document.getElementById('tab-tree').addEventListener('click', () => switchTab('tree'));
+document.getElementById('tab-scripts').addEventListener('click', () => switchTab('scripts'));
+
+/* ---- Tree rendering ------------------------------------------------------ */
+
+function buildFlatIndex(node, parentPath = '') {
+  const path = parentPath ? `${parentPath}/${node.name}` : node.name;
+  flatIndex[node.id] = { ...node, path };
+  if (node.children) {
+    node.children.forEach(c => buildFlatIndex(c, path));
+  }
+}
+
+function renderTree(node, container) {
+  const row = document.createElement('div');
+  row.className = 'tree-row';
+  row.dataset.id = node.id;
+
+  const hasChildren = node.children && node.children.length > 0;
+  const isExpanded = expanded.has(node.id);
+
+  const icon = document.createElement('span');
+  icon.className = 'tree-icon';
+  icon.textContent = node.kind === 'folder' ? '📁' : '📄';
+
+  const toggle = document.createElement('span');
+  toggle.className = 'tree-toggle' + (hasChildren ? '' : ' leaf');
+  toggle.textContent = hasChildren ? '▶' : '';
+  if (isExpanded) toggle.classList.add('expanded');
+  if (hasChildren) {
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (expanded.has(node.id)) expanded.delete(node.id);
+      else expanded.add(node.id);
+      refreshTree();
+    });
+  }
+
+  const label = document.createElement('span');
+  label.className = 'tree-label';
+  label.textContent = node.name;
+
+  const desc = document.createElement('span');
+  desc.className = 'tree-desc';
+  desc.textContent = (node.description || '').slice(0, 60);
+
+  row.appendChild(toggle);
+  row.appendChild(icon);
+  row.appendChild(label);
+  row.appendChild(desc);
+
+  row.addEventListener('click', () => setHumanFocus(node.id));
+
+  container.appendChild(row);
+
+  if (hasChildren) {
+    const childWrap = document.createElement('div');
+    childWrap.className = 'tree-children' + (isExpanded ? '' : ' collapsed');
+    node.children.forEach(c => renderTree(c, childWrap));
+    container.appendChild(childWrap);
+  }
+}
+
+function refreshTree() {
+  const root = document.getElementById('tree-root');
+  root.innerHTML = '';
+  if (treeData) renderTree(treeData, root);
+  applyFocusStyles();
+}
+
+/* ---- Focus tracking ------------------------------------------------------ */
+
+function setHumanFocus(id) {
+  currentFocusId = id;
+  const node = flatIndex[id];
+  document.getElementById('human-focus').textContent = node ? node.path : '--';
+  updateBreadcrumbs(id);
+  showNodeContent(id);
+  applyFocusStyles();
+  logActivity(`Human focused: ${node ? node.name : id}`);
+  // Also notify server
+  notifyFocus({ focus_id: id, path: node ? node.path : null, status: 'human_focus' });
+}
+
+function setClaudeFocus(id) {
+  claudeFocusId = id;
+  const node = flatIndex[id];
+  document.getElementById('claude-focus').textContent = node ? node.path : '--';
+  applyFocusStyles();
+  if (node) logActivity(`Claude sees: ${node.name}`);
+}
+
+function applyFocusStyles() {
+  document.querySelectorAll('.tree-row').forEach(row => {
+    row.classList.remove('focused', 'claude-sees', 'both-focus');
+    const id = parseInt(row.dataset.id);
+    if (id === currentFocusId && id === claudeFocusId) {
+      row.classList.add('both-focus');
+    } else if (id === currentFocusId) {
+      row.classList.add('focused');
+    } else if (id === claudeFocusId) {
+      row.classList.add('claude-sees');
+    }
+  });
+}
+
+async function notifyFocus(payload) {
+  try {
+    await fetch(`${CONFIG.apiBase}/api/focus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) { /* server may not be running */ }
+}
+
+/* ---- Breadcrumbs + content --------------------------------------------- */
+
+function updateBreadcrumbs(id) {
+  const bc = document.getElementById('breadcrumbs');
+  bc.innerHTML = '';
+  const chain = [];
+  let nid = id;
+  while (nid !== undefined && nid !== null) {
+    const n = flatIndex[nid];
+    if (!n) break;
+    chain.unshift(n);
+    nid = n.parent_id !== undefined ? n.parent_id : (n.parentId !== undefined ? n.parentId : null);
+  }
+  chain.forEach((n, i) => {
+    const span = document.createElement('span');
+    span.textContent = n.name;
+    span.dataset.id = n.id;
+    span.style.cursor = 'pointer';
+    span.addEventListener('click', () => setHumanFocus(n.id));
+    bc.appendChild(span);
+    if (i < chain.length - 1) {
+      const sep = document.createElement('span');
+      sep.className = 'sep';
+      sep.textContent = '/';
+      bc.appendChild(sep);
+    }
+  });
+}
+
+function showNodeContent(id) {
+  const node = flatIndex[id];
+  const body = document.getElementById('tree-content');
+  if (!node) {
+    body.innerHTML = '<h2>Node not found</h2>';
+    return;
+  }
+  const isFolder = node.kind === 'folder';
+  const childrenCount = node.children ? node.children.length : 0;
+  const crossRoot = (node.description || '').includes('CROSS-ROOT') ? '✓ Yes' : '—';
+  const softLink = (node.description || '').includes('SOFT LINK') ? '✓ Yes' : '—';
+
+  body.innerHTML = `
+    <h2>${isFolder ? '📁' : '📄'} ${node.name}</h2>
+    <div class="meta-grid">
+      <div class="meta-card"><div class="key">Kind</div><div class="val">${node.kind}</div></div>
+      <div class="meta-card"><div class="key">ID</div><div class="val">${node.id}</div></div>
+      ${isFolder ? `<div class="meta-card"><div class="key">Children</div><div class="val">${childrenCount}</div></div>` : ''}
+      <div class="meta-card"><div class="key">Cross-Root</div><div class="val">${crossRoot}</div></div>
+      <div class="meta-card"><div class="key">Soft Link</div><div class="val">${softLink}</div></div>
+      <div class="meta-card"><div class="key">Path</div><div class="val" style="font-size:10px;">${node.path || ''}</div></div>
+    </div>
+    <pre class="codeblock" style="margin-top:16px;">${node.description || '(no description)'}</pre>
+  `;
+}
+
+/* ---- Scripts Explorer ---------------------------------------------------- */
+
+async function fetchScripts() {
+  const grid = document.getElementById('scripts-grid');
+  grid.innerHTML = '<div style="color:var(--text-dim);font-size:12px;">Loading scripts…</div>';
+  try {
+    const resp = await fetch(`${CONFIG.apiBase}/api/scripts`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const scripts = await resp.json();
+    renderScripts(scripts);
+  } catch (err) {
+    grid.innerHTML = `<div style="color:var(--error);font-size:12px;">Failed to load scripts: ${err.message}<br><span style="color:var(--text-dim)">Make sure server.py is running.</span></div>`;
+  }
+}
+
+function renderScripts(scripts) {
+  const grid = document.getElementById('scripts-grid');
+  grid.innerHTML = '';
+  if (!scripts || scripts.length === 0) {
+    grid.innerHTML = '<div style="color:var(--text-dim);font-size:12px;">No executable scripts found in bin/</div>';
+    return;
+  }
+  scripts.forEach(sc => {
+    const card = document.createElement('div');
+    card.className = 'script-card';
+    card.dataset.name = sc.name;
+    card.innerHTML = `
+      <div class="script-icon">⚡</div>
+      <div class="script-name">${sc.name}</div>
+      <div class="script-desc">${sc.description || 'No description.'}</div>
+      <div class="script-meta">${sc.path || ''}</div>
+    `;
+    card.addEventListener('click', () => selectScript(card, sc));
+    card.addEventListener('dblclick', () => runScript(sc));
+    grid.appendChild(card);
+  });
+}
+
+function selectScript(cardEl, sc) {
+  document.querySelectorAll('.script-card').forEach(c => c.classList.remove('selected'));
+  cardEl.classList.add('selected');
+  selectedScript = sc;
+  // Notify focus
+  notifyFocus({ focus_id: null, path: sc.path, status: 'script_selected', model: sc.name });
+  logActivity(`Selected script: ${sc.name}`);
+}
+
+async function runScript(sc) {
+  const cards = document.querySelectorAll('.script-card');
+  cards.forEach(c => { if (c.dataset.name === sc.name) c.classList.add('running'); });
+  appendTerminal(`$ ${sc.name}`, 'info');
+  logActivity(`Running script: ${sc.name}`);
+
+  try {
+    const resp = await fetch(`${CONFIG.apiBase}/api/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ script: sc.name, args: [] }),
+    });
+    const data = await resp.json();
+    cards.forEach(c => { if (c.dataset.name === sc.name) c.classList.remove('running'); });
+
+    if (data.ok) {
+      appendTerminal(`✓ Exit code ${data.returncode}`, 'success');
+    } else {
+      appendTerminal(`✗ Exit code ${data.returncode}`, 'warn');
+    }
+    if (data.stdout) {
+      data.stdout.split('\n').forEach(line => appendTerminal(line, 'stdout'));
+    }
+    if (data.stderr) {
+      data.stderr.split('\n').forEach(line => appendTerminal(line, 'stderr'));
+    }
+    logActivity(`Finished: ${sc.name} (code ${data.returncode})`);
+  } catch (err) {
+    cards.forEach(c => { if (c.dataset.name === sc.name) c.classList.remove('running'); });
+    appendTerminal(`Network / server error: ${err.message}`, 'stderr');
+    logActivity(`Failed to run ${sc.name}: ${err.message}`);
+  }
+}
+
+/* ---- Terminal ------------------------------------------------------------ */
+
+function appendTerminal(text, cls = 'stdout') {
+  const body = document.getElementById('terminal-body');
+  const line = document.createElement('div');
+  line.className = `terminal-line ${cls}`;
+  line.textContent = text;
+  body.appendChild(line);
+  body.scrollTop = body.scrollHeight;
+  // Auto-expand if collapsed and new output arrives
+  if (terminalCollapsed && cls !== 'info') {
+    toggleTerminal(false);
+  }
+}
+
+function toggleTerminal(forceState) {
+  const panel = document.getElementById('terminal-panel');
+  const btn = document.getElementById('term-collapse');
+  if (typeof forceState === 'boolean') terminalCollapsed = !forceState;
+  else terminalCollapsed = !terminalCollapsed;
+  panel.classList.toggle('collapsed', terminalCollapsed);
+  btn.textContent = terminalCollapsed ? '▲' : '▼';
+}
+
+document.getElementById('terminal-toggle').addEventListener('click', (e) => {
+  // Don't collapse if clicking buttons inside
+  if (e.target.closest('.btn')) return;
+  toggleTerminal();
+});
+document.getElementById('term-clear').addEventListener('click', (e) => {
+  e.stopPropagation();
+  document.getElementById('terminal-body').innerHTML = '';
+});
+document.getElementById('term-collapse').addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleTerminal();
+});
+
+/* ---- Activity log -------------------------------------------------------- */
+
+function logActivity(msg) {
+  const list = document.getElementById('activity-log');
+  const item = document.createElement('div');
+  item.className = 'log-item';
+  const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  item.innerHTML = `<div class="ts">${ts}</div><div class="msg">${msg}</div>`;
+  list.insertBefore(item, list.firstChild);
+  while (list.children.length > 50) list.removeChild(list.lastChild);
+}
+
+/* ---- Search -------------------------------------------------------------- */
+
+function filterTree(query) {
+  const q = query.toLowerCase().trim();
+  if (!q) {
+    refreshTree();
+    return;
+  }
+  expanded = new Set(Object.keys(flatIndex).map(Number));
+  refreshTree();
+  document.querySelectorAll('.tree-row').forEach(row => {
+    const id = parseInt(row.dataset.id);
+    const node = flatIndex[id];
+    const match = node && (node.name.toLowerCase().includes(q) || (node.description || '').toLowerCase().includes(q));
+    row.style.display = match ? '' : 'none';
+    if (!match) row.style.opacity = '0.15';
+    else { row.style.opacity = '1'; row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  });
+}
+
+/* ---- Claude focus polling ------------------------------------------------ */
+
+async function pollClaudeFocus() {
+  try {
+    const resp = await fetch(`${CONFIG.apiBase}/api/focus`, { cache: 'no-store' });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.focus_id !== undefined) setClaudeFocus(data.focus_id);
+      if (data.model) document.getElementById('model-badge').textContent = data.model;
+      if (data.status) {
+        const badge = document.getElementById('claude-badge');
+        badge.textContent = data.status;
+        badge.className = 'badge ' + (data.status === 'active' ? 'active' : '');
+      }
+    }
+  } catch (e) {
+    // Fallback to local file if server not running
+    try {
+      const resp2 = await fetch('claude_focus.json', { cache: 'no-store' });
+      if (resp2.ok) {
+        const data = await resp2.json();
+        if (data.focus_id !== undefined) setClaudeFocus(data.focus_id);
+        if (data.model) document.getElementById('model-badge').textContent = data.model;
+      }
+    } catch (e2) { /* silent */ }
+  }
+  document.getElementById('session-ts').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+/* ---- Keyboard shortcuts -------------------------------------------------- */
+
+function setupKeyboard() {
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      e.preventDefault();
+      document.getElementById('tree-search').focus();
+    }
+    if (e.key === 'Escape') {
+      document.getElementById('tree-search').value = '';
+      refreshTree();
+    }
+  });
+}
+
+/* ---- Init ---------------------------------------------------------------- */
+
+async function init() {
+  // Try server layout endpoint first, fallback to static file
+  let layout = null;
+  try {
+    const r1 = await fetch(`${CONFIG.apiBase}/api/layout`, { cache: 'no-store' });
+    if (r1.ok) layout = await r1.json();
+  } catch (e) {}
+  if (!layout) {
+    try {
+      const r2 = await fetch(CONFIG.layoutPath, { cache: 'no-store' });
+      if (r2.ok) layout = await r2.json();
+    } catch (e) {}
+  }
+
+  if (layout && layout.tree) {
+    treeData = layout.tree;
+    flatIndex = {};
+    buildFlatIndex(treeData);
+    if (layout.flat_index) {
+      Object.entries(layout.flat_index).forEach(([id, node]) => {
+        if (flatIndex[id]) flatIndex[id].parent_id = node.parent_id;
+      });
+    }
+    document.getElementById('footer-status').textContent = `Ready · ${Object.keys(flatIndex).length} nodes loaded · ${new Date().toLocaleTimeString()}`;
+    document.getElementById('welcome-json').textContent = JSON.stringify(layout.meta, null, 2);
+    logActivity(`Loaded layout_proposal_v3.json · ${Object.keys(flatIndex).length} nodes`);
+    refreshTree();
+  } else {
+    document.getElementById('welcome-json').textContent = `Failed to load layout. Make sure layout_proposal_v3.json exists or server.py is running.`;
+    logActivity(`Error loading layout`);
+  }
+
+  document.getElementById('tree-search').addEventListener('input', (e) => filterTree(e.target.value));
+  setInterval(pollClaudeFocus, CONFIG.pollInterval);
+  pollClaudeFocus();
+  setupKeyboard();
+}
+
+init();
+</script>
+
+</body>
+</html>

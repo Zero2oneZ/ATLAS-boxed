@@ -1,0 +1,463 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""contextd — the live context-engineering loop + web-app.
+
+Mirrors the chat design patterns (a live feed, labeled cards, a context bubble) but as a
+LIVE SYSTEM: it loops over the browser's event stream, and every navigation / label / box /
+harvest becomes a labeled node in a persistent context DAG (stores/context_dag.sqlite).
+Navigations auto-fire `site visit` (cache + decompose + harden). History accrues ACROSS
+PROMPTS via epochs — each run opens an epoch, the DAG persists, so context compounds.
+
+  contextd tick               one poll → process → append cycle (idempotent)
+  contextd serve [--port P]   background loop + web-app (feed + labeled DAG) on :7801
+  contextd show               the context DAG (nodes + edges)
+  contextd epoch [note]       open a new prompt-epoch (a history boundary)
+
+Store: stores/context_dag.sqlite · consumes the browser bridge /events · fires bin/site.
+"""
+from __future__ import annotations
+import argparse, hashlib, http.server, importlib.util, json, os, socketserver, sqlite3
+import subprocess, threading, time, urllib.request
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from urllib.parse import urlparse
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "context_dag.sqlite"
+BRIDGE = os.environ.get("CLAW_URL", "http://127.0.0.1:7799")
+_SELF_HOST = "127.0.0.1:7801"   # our own web-app host:port — skipped in the loop (set by serve)
+KIND_HUE = {"nav": 210, "site": 190, "label": 145, "harvest": 145, "box": 296, "canvas": 296,
+            "prompt": 50, "verb": 265, "grab": 296, "design": 330, "note": 50,
+            "innovate": 330, "navigate": 210, "click": 25, "tab": 55, "storage": 145}
+
+
+import atlaslib
+_cid, _now, _t, _load = atlaslib.cid, atlaslib.now, atlaslib.t, atlaslib.load_bin
+
+glean = _load("glean")   # reuse _claw (browser bridge) + _gen (local model) for the innovate chain
+focus = _load("focus")   # host of the persisted per-session FocusArray (spec §6a)
+
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+_SESSION_CACHE = None
+
+
+def _current_session() -> str:
+    """Resolve the session_cid the FocusArray is keyed to: $ATLAS_SESSION_CID, else the
+    newest live ATLAS session (fallback: newest live anywhere). Cached for the process."""
+    global _SESSION_CACHE
+    env = os.environ.get("ATLAS_SESSION_CID")
+    if env:
+        return env
+    if _SESSION_CACHE:
+        return _SESSION_CACHE
+    try:
+        sc = sqlite3.connect(str(EVENTS_DB)); sc.row_factory = sqlite3.Row
+        r = sc.execute("SELECT session_cid FROM sessions WHERE project='ATLAS' AND status='live' "
+                       "ORDER BY started_at DESC LIMIT 1").fetchone()
+        if not r:
+            r = sc.execute("SELECT session_cid FROM sessions WHERE status='live' "
+                           "ORDER BY started_at DESC LIMIT 1").fetchone()
+        sc.close()
+        if r:
+            _SESSION_CACHE = r["session_cid"]; return _SESSION_CACHE
+    except Exception:
+        pass
+    return "_no_session"
+
+
+def _session_scope(session: str) -> str:
+    try:
+        sc = sqlite3.connect(str(EVENTS_DB)); sc.row_factory = sqlite3.Row
+        r = sc.execute("SELECT project, cwd FROM sessions WHERE session_cid=?", (session,)).fetchone()
+        sc.close()
+        if r:
+            return r["project"] or r["cwd"] or "rlp-browser"
+    except Exception:
+        pass
+    return "rlp-browser"
+
+
+def _iso_ms(ms) -> str:
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((ms or 0) / 1000))
+    except Exception:
+        return _now()
+
+
+def _blank_fa(session: str) -> dict:
+    return {"session_cid": session, "user_cid": None, "ts": _now(),
+            "location": {"url": "", "route": "", "scope": "", "dom_state_cid": None},
+            "tabs": [], "buttons_clicked": [],
+            "context": {"storage_events": [], "count": 0, "last_origin": None, "digest_cid": None},
+            "mutations": {"digest": None, "settled_dom_cid": None}}
+
+
+def _fa_tab(fa: dict, tab_id):
+    for tb in fa["tabs"]:
+        if tb.get("tab_id") == tab_id:
+            return tb
+    tb = {"tab_id": tab_id, "url": "", "active": False, "dom_hash": None}
+    fa["tabs"].append(tb); return tb
+
+
+def current_focus_array(session: str | None = None) -> dict | None:
+    """Public accessor other components call to read a session's live FocusArray.
+    Delegates to the bin/focus host (source of truth persisted across restart)."""
+    return focus.read_focus_array(session or _current_session())
+
+
+def db():
+    return atlaslib.connect(DB, """
+    CREATE TABLE IF NOT EXISTS nodes(node_cid TEXT PRIMARY KEY, kind TEXT, label TEXT, ref TEXT,
+        data_json TEXT, epoch INTEGER, seq INTEGER, ts TEXT);
+    CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT, rel TEXT, ts TEXT, UNIQUE(src,dst,rel));
+    CREATE TABLE IF NOT EXISTS epochs(epoch INTEGER PRIMARY KEY AUTOINCREMENT, started TEXT, note TEXT);
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+    """)
+
+
+def _meta(c, k, default=None):
+    r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+def _setmeta(c, k, v):
+    c.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=?", (k, str(v), str(v)))
+
+
+def _cur_epoch(c, open_note=None):
+    if open_note is not None:
+        cur = c.execute("INSERT INTO epochs(started,note) VALUES(?,?)", (_now(), open_note))
+        c.commit(); return cur.lastrowid
+    r = c.execute("SELECT epoch FROM epochs ORDER BY epoch DESC LIMIT 1").fetchone()
+    if r: return r["epoch"]
+    cur = c.execute("INSERT INTO epochs(started,note) VALUES(?,?)", (_now(), "auto")); c.commit()
+    return cur.lastrowid
+
+
+def _add_node(c, kind, label, ref, data, epoch, seq):
+    nc = _cid(kind, ref, seq)
+    c.execute("""INSERT OR IGNORE INTO nodes(node_cid,kind,label,ref,data_json,epoch,seq,ts)
+                 VALUES(?,?,?,?,?,?,?,?)""",
+              (nc, kind, label[:120], ref, json.dumps(data)[:2000], epoch, seq, _now()))
+    return nc
+def _add_edge(c, src, dst, rel):
+    if src and dst:
+        c.execute("INSERT OR IGNORE INTO edges(src,dst,rel,ts) VALUES(?,?,?,?)", (src, dst, rel, _now()))
+
+
+def _describe_inject(node_id, name, text, verb="innovate", tab_id=None):
+    """The innovate chain: local model re-describes the region → inject into the button tooltip."""
+    if not node_id or not text:
+        return
+    prompt = (f"In 1-2 plain sentences, {verb} this UI region for a user. "
+              f"Name: {name or 'region'}. Content:\n{text[:800]}\n\nPlain re-description:")
+    try:
+        desc = glean._gen(prompt, fmt_json=False).strip().replace("\n", " ")[:360]
+    except Exception:
+        return
+    argv = ["call", "annotate.tooltip", "--args", json.dumps({"node_id": node_id, "text": "✨ " + desc})]
+    if tab_id:
+        argv += ["--tab", tab_id]        # target the exact tab the button lives on
+    glean._claw(argv)
+
+
+def _text_for(c, node_id):
+    r = c.execute("SELECT data_json FROM nodes WHERE data_json LIKE ? ORDER BY seq DESC LIMIT 1",
+                  (f'%"node_id": "{node_id}"%',)).fetchone()
+    if r:
+        try:
+            return json.loads(r["data_json"]).get("text", "")
+        except Exception:
+            return ""
+    return ""
+
+
+def _events(since):
+    try:
+        r = json.loads(urllib.request.urlopen(f"{BRIDGE}/events?since={since}", timeout=8).read())
+        return r.get("events", []), r.get("last_seq", since)
+    except Exception:
+        return [], since
+
+
+def cmd_tick(a=None):
+    """One cycle: pull new bridge events → auto-visit on nav → append DAG nodes."""
+    c = db(); epoch = _cur_epoch(c)
+    last = int(_meta(c, "last_seq", "0"))
+    events, newlast = _events(last)
+    added, visited = 0, 0
+    session = _current_session()          # fallback scope owner for events with no browser id
+    fas = {}                              # browser_session -> FocusArray, keyed by the WINDOW the events came from
+    def _fa(p):                           # load-once per browser session (spec §6a; the GUI reads by this same id)
+        bs = p.get("session_cid") or p.get("win_id") or session
+        f = fas.get(bs)
+        if f is None:
+            f = focus.read_focus_array(bs) or _blank_fa(bs)
+            fas[bs] = f
+        return f
+    for e in events:
+        seq, kind, p = e.get("seq"), e.get("kind", ""), e.get("payload", {})
+        if kind == "page.navigated":
+            url = p.get("url", ""); dom = urlparse(url).netloc or "file"
+            if _SELF_HOST and _SELF_HOST in url:
+                continue                      # skip our own web-app (no self-observation feedback)
+            nav = _add_node(c, "nav", f"{dom} · {p.get('title','') or url}", url, {"url": url}, epoch, seq); added += 1
+            # fold location + the tab's url into the FocusArray (tabs = tabsIndex + page.navigated)
+            f = _fa(p); tb = _fa_tab(f, p.get("tab_id")); tb["url"] = url
+            for o in f["tabs"]: o["active"] = (o.get("tab_id") == p.get("tab_id"))
+            f["location"]["url"] = url; f["location"]["route"] = urlparse(url).path or "/"
+            # auto-fire the site model (cache + decompose + harden)
+            try:
+                out = subprocess.run([str(ATLAS / "bin" / "site"), "visit", url, "--no-goto"],
+                                     capture_output=True, text=True, timeout=40).stdout
+                sv = json.loads(out); visited += 1
+                sn = _add_node(c, "site", f"{dom} v{sv.get('visit')} · {sv.get('hardened')} hardened",
+                               sv.get("structure_hash", ""), sv, epoch, seq); added += 1
+                _add_edge(c, nav, sn, "cached_as")
+            except Exception:
+                pass
+        elif kind == "gently.annotated":
+            per = p.get("per", {})
+            _add_node(c, "label", f"labeled {p.get('total',0)} (" + ", ".join(f"{v} {k}" for k, v in per.items()) + ")",
+                      str(seq), p, epoch, seq); added += 1
+        elif kind == "box.drawn":
+            _add_node(c, "box", f"box · {p.get('count',0)} els", str(seq), p, epoch, seq); added += 1
+        elif kind == "verb.gently.harvest":
+            _add_node(c, "harvest", "harvested rows", str(seq), {}, epoch, seq); added += 1
+        elif kind == "segment.grabbed":
+            # a segment dragged into the chat → cache it as a node (kind = the intent)
+            intent = p.get("intent", "chat"); n_el = p.get("count", 0)
+            lbl = {"chat": "→ chat", "label": "label", "note": "note", "design": "design"}.get(intent, intent)
+            extra = f": {p.get('note')}" if p.get("note") else ""
+            gn = _add_node(c, intent if intent in ("note", "design") else "grab",
+                           f"{lbl} · {n_el} els{extra}", str(seq), p, epoch, seq); added += 1
+            # pin the design/note into CCU so it persists in the unison graph
+            if intent in ("design", "note"):
+                atlaslib.register_root("segment:" + _cid(intent, seq), f"segment_{intent}",
+                                       f"{lbl} ({n_el} els){extra}", label=f"segment:{intent}",
+                                       dims={"case_use": intent})
+        elif kind == "emoji.stamped":
+            _add_node(c, "label", f"{p.get('emoji','⭐')} {p.get('label') or p.get('tag','')}", str(seq), p, epoch, seq); added += 1
+        elif kind == "annotation.committed":
+            op = p.get("operation", "notes"); nid = p.get("node_id", ""); nm = p.get("name", "")
+            enc = p.get("encapsulator", {}) or {}
+            sel = enc.get("css_selector") or enc.get("selector") or ""
+            knd = {"innovate": "innovate", "navigate": "navigate", "notes": "note"}.get(op, "grab")
+            _add_node(c, knd, f"{p.get('emoji','')} {nm} · {op} · {enc.get('selector','')}", str(seq), p, epoch, seq); added += 1
+            atlaslib.register_root("annot:" + _cid(nid, seq), f"annotation_{op}",
+                                   f"{p.get('emoji','')} {nm} @ {sel}: {(p.get('text') or '')[:140]}",
+                                   label=f"annot:{op}:{nm}",
+                                   dims={"case_use": op, "reasoning": nm, "css_selector": sel, "xpath": enc.get("xpath", "")})
+            if op == "innovate":
+                _describe_inject(nid, nm, p.get("text", ""), tab_id=p.get("tab_id"))
+        elif kind == "annotation.reexplain":
+            nid = p.get("node_id", "")
+            _describe_inject(nid, p.get("name", ""), _text_for(c, nid), verb="re-explain", tab_id=p.get("tab_id"))
+        elif kind == "page.click":
+            # buttons-clicked — one of Tom's 5 focus dims, previously DROPPED (§2.6/#4)
+            f = _fa(p); sel = p.get("selector") or p.get("recipe") or p.get("node_id") or ""
+            f["buttons_clicked"].append({
+                "seq": seq, "ts": _iso_ms(e.get("ts")), "tab_id": p.get("tab_id"),
+                "node_id": p.get("node_id"), "recipe": p.get("recipe"),
+                "selector": sel, "xpath": None, "text": p.get("text")})   # selector+text now flow from the bridge
+            if len(f["buttons_clicked"]) > 500:
+                f["buttons_clicked"] = f["buttons_clicked"][-500:]
+            _add_node(c, "click", f"click · {sel[:56]}" + (f" · tab {p.get('tab_id')}" if p.get('tab_id') else ""),
+                      str(p.get("node_id") or seq), p, epoch, seq); added += 1
+        elif kind in ("tab.new", "tab.activate", "tab.close"):
+            # tabs — the other previously-DROPPED focus dim
+            f = _fa(p); tid = p.get("tab_id")
+            if kind == "tab.close":
+                f["tabs"] = [tb for tb in f["tabs"] if tb.get("tab_id") != tid]
+            else:
+                tb = _fa_tab(f, tid)
+                if p.get("url"): tb["url"] = p.get("url")
+                if kind == "tab.activate":
+                    for o in f["tabs"]: o["active"] = (o.get("tab_id") == tid)
+            _add_node(c, "tab", f"{kind.split('.')[1]} · tab {tid}", str(tid), p, epoch, seq); added += 1
+        elif kind == "storage.event":
+            f = _fa(p); ctx = f["context"]
+            ctx["count"] = ctx.get("count", 0) + 1
+            ctx["last_origin"] = p.get("origin")
+            ctx["storage_events"].append({
+                "seq": seq, "ts": _iso_ms(e.get("ts")), "tab_id": p.get("tab_id"),
+                "origin": p.get("origin"), "storage_kind": p.get("storage_kind"),
+                "op": p.get("op"), "key": p.get("key")})
+            if len(ctx["storage_events"]) > 200:
+                ctx["storage_events"] = ctx["storage_events"][-200:]
+    persisted = None
+    for bs, fa in fas.items():            # an interaction landed → finalize + persist each window's array
+        fa["location"]["scope"] = _session_scope(bs) or "rlp-browser"
+        active = next((tb for tb in fa["tabs"] if tb.get("active")), None)
+        dh = (active or {}).get("dom_hash")   # dom_hash only known if a muts batch reached the ring
+        fa["location"]["dom_state_cid"] = dh
+        fa["mutations"]["settled_dom_cid"] = dh
+        # deterministic context digest — no model call (spec §6a: the array IS the mask)
+        fa["context"]["digest_cid"] = _cid("focus_ctx", bs, len(fa["buttons_clicked"]),
+                                           len(fa["tabs"]), fa["context"].get("count", 0))
+        fa["mutations"]["digest"] = f"{len(fa['buttons_clicked'])} clicks · {fa['context'].get('count', 0)} storage"
+        try:
+            _p2 = focus.write_focus_array(bs, fa)
+            if _p2: persisted = _p2
+        except Exception:
+            pass
+    _setmeta(c, "last_seq", newlast); c.commit()
+    out = {"epoch": epoch, "processed": len(events), "added": added, "auto_visited": visited,
+           "last_seq": newlast, "focus_session": (list(fas.keys()) or session)}
+    if persisted:
+        out["focus_array"] = persisted
+    return out
+
+
+def cmd_show(a):
+    c = db()
+    print(f"── context DAG · {c.execute('SELECT COUNT(*) FROM nodes').fetchone()[0]} nodes · "
+          f"{c.execute('SELECT COUNT(*) FROM edges').fetchone()[0]} edges · "
+          f"{c.execute('SELECT COUNT(*) FROM epochs').fetchone()[0]} epochs ──")
+    for n in c.execute("SELECT * FROM nodes ORDER BY seq DESC, ts DESC LIMIT 40"):
+        print(f"  e{n['epoch']} [{n['kind']:7}] {n['label'][:70]}")
+
+
+def cmd_epoch(a):
+    c = db(); ep = _cur_epoch(c, open_note=(a.note or "manual"))
+    print(json.dumps({"opened_epoch": ep, "note": a.note or "manual"}))
+
+
+# ── web-app state + HTML (mirrors the chat feed/card/bubble patterns) ──────
+def _state():
+    c = db()
+    counts = dict(c.execute("SELECT kind, COUNT(*) FROM nodes GROUP BY kind").fetchall())
+    epoch = c.execute("SELECT epoch,started,note FROM epochs ORDER BY epoch DESC LIMIT 1").fetchone()
+    feed = [dict(n) for n in c.execute(
+        "SELECT kind,label,ref,epoch,ts FROM nodes ORDER BY seq DESC, rowid DESC LIMIT 60")]
+    # site models as cards (from the site DB, via a read)
+    domains = []
+    sdb = ATLAS / "stores" / "sites.sqlite"
+    if sdb.exists():
+        sc = sqlite3.connect(sdb); sc.row_factory = sqlite3.Row
+        for d in sc.execute("SELECT * FROM domains ORDER BY visits DESC LIMIT 12"):
+            regs = [dict(r) for r in sc.execute(
+                "SELECT area,kind,selector,semantic_tag,stability FROM regions WHERE domain=? ORDER BY stability DESC LIMIT 8", (d["domain"],))]
+            domains.append({"domain": d["domain"], "visits": d["visits"], "regions": regs})
+        sc.close()
+    edges = [dict(e) for e in c.execute("SELECT src,dst,rel FROM edges ORDER BY rowid DESC LIMIT 80")]
+    return {"epoch": dict(epoch) if epoch else None, "counts": counts, "total": sum(counts.values()),
+            "feed": feed, "domains": domains, "edges": edges, "hues": KIND_HUE, "ts": _t()}
+
+
+HTML = r"""<!doctype html><html><head><meta charset=utf-8><title>ATLAS · context engine</title>
+<style>
+:root{--bg:oklch(16% .02 265);--bg2:oklch(21% .025 265);--bg3:oklch(26% .03 265);
+ --ln:oklch(32% .03 265);--fg:oklch(92% .02 265);--fg2:oklch(66% .03 265);--acc:oklch(72% .19 296);--acc2:oklch(80% .13 190)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+ font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+#top{position:sticky;top:0;z-index:5;background:linear-gradient(90deg,var(--bg3),var(--bg2));
+ border-bottom:1px solid var(--ln);padding:10px 16px;display:flex;align-items:center;gap:14px}
+#top b{color:var(--acc);letter-spacing:.12em}#dot{width:8px;height:8px;border-radius:50%;background:var(--acc2);
+ box-shadow:0 0 8px var(--acc2);animation:p 1.4s infinite}@keyframes p{50%{opacity:.35}}
+.pill{font-size:11px;color:var(--fg2);border:1px solid var(--ln);border-radius:11px;padding:1px 9px}
+#ctx{margin:12px 16px;padding:11px 14px;border-radius:12px;border:1px solid color-mix(in oklch,var(--acc2) 38%,transparent);
+ border-left:3px solid var(--acc2);background:color-mix(in oklch,var(--acc2) 10%,var(--bg2))}
+#ctx .h{font-weight:700;color:var(--acc2);margin-bottom:2px}#ctx .g{color:var(--fg2)}
+#wrap{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;padding:0 16px 40px}
+h2{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--fg2);margin:18px 0 8px}
+.row{display:flex;gap:9px;align-items:flex-start;padding:7px 10px;border-radius:10px;background:var(--bg2);
+ margin-bottom:7px;border-left:3px solid var(--k)}
+.row .k{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--k);min-width:52px}
+.row .l{flex:1;word-break:break-word}.row .tm{color:var(--fg2);font-size:10px}
+.card{background:var(--bg2);border:1px solid var(--ln);border-radius:12px;padding:11px 13px;margin-bottom:10px}
+.card .d{font-weight:700;color:var(--acc)}.card .v{color:var(--fg2);font-size:11px}
+.reg{display:flex;gap:8px;align-items:center;margin-top:6px;font-size:11px}
+.bar{height:6px;border-radius:3px;background:var(--acc2)}.tag{color:var(--acc2)}
+.sel{color:var(--fg2)}.empty{color:var(--fg2);padding:20px;text-align:center}
+</style></head><body>
+<div id=top><span id=dot></span><b>ATLAS CONTEXT ENGINE</b>
+ <span class=pill id=epoch>epoch —</span><span class=pill id=tot>0 nodes</span>
+ <span class=pill id=kinds></span><span class=pill id=clock></span>
+ <button class=pill id=freeze style="cursor:pointer;background:var(--bg3);color:var(--acc)" title="freeze JS updates">❚❚ freeze</button></div>
+<div id=ctx><div class=h>◈ live context loop</div>
+ <div class=g id=ctxg>Watching the browser. Every navigation is cached, decomposed and hardened into a labeled DAG; history compounds across prompts.</div></div>
+<div id=wrap>
+ <div><h2>▸ history feed (labeled DAG · newest first)</h2><div id=feed></div></div>
+ <div><h2>▸ site models (hardened across visits)</h2><div id=cards></div></div>
+</div>
+<script>
+const hue=(k)=>({nav:210,site:190,label:145,harvest:145,box:296,canvas:296,prompt:50,grab:296,design:330,note:50,innovate:330,navigate:210,click:25,tab:55,storage:145}[k]||265);
+let _sig=null, _frozen=false, _have=false;
+const stateSig=(s)=>s.total+'|'+(s.epoch?s.epoch.epoch:'-')+'|'
+  +s.feed.map(n=>n.kind+n.ref+n.ts).join(',')+'|'+s.domains.map(d=>d.domain+':'+d.visits).join(',');
+async function refresh(){
+ if(_frozen) return;
+ let s; try{ const r=await fetch('/api/context'); if(!r.ok) return; s=await r.json(); }catch(e){ return; }
+ if(!s || typeof s.total!=='number') return;      // ignore malformed/partial polls
+ clock.textContent=s.ts;                            // cheap heartbeat, always
+ const g=stateSig(s);
+ if(g===_sig) return;                               // CACHED: identical state → no repaint (kills the flicker)
+ if(_have && s.total===0) return;                   // never downgrade a populated view to the empty ("plain") state
+ _sig=g; if(s.total>0) _have=true;
+ epoch.textContent='epoch '+(s.epoch?s.epoch.epoch:'—');
+ tot.textContent=s.total+' nodes';
+ kinds.textContent=Object.entries(s.counts).map(([k,v])=>k+':'+v).join('  ');
+ feed.innerHTML = s.feed.length ? s.feed.map(n=>{
+   const h=hue(n.kind); return `<div class=row style="--k:oklch(70% .17 ${h})">
+    <span class=k>${n.kind}</span><span class=l>${esc(n.label)}</span><span class=tm>${(n.ts||'').slice(11,19)}</span></div>`;
+ }).join('') : '<div class=empty>no context yet — navigate in the browser</div>';
+ cards.innerHTML = s.domains.length ? s.domains.map(d=>`<div class=card>
+   <div class=d>${esc(d.domain)} <span class=v>· ${d.visits} visits · ${d.regions.length} regions</span></div>
+   ${d.regions.map(r=>`<div class=reg><span class=bar style="width:${Math.round((r.stability||0)*44)}px"></span>
+     <span class=sel>${esc(r.selector)}</span> → <span class=tag>&lt;${esc(r.semantic_tag||r.area)}&gt;</span></div>`).join('')}
+  </div>`).join('') : '<div class=empty>no site models yet</div>';
+}
+function esc(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+freeze.onclick=()=>{ _frozen=!_frozen; freeze.textContent=_frozen?'▶ frozen':'❚❚ freeze';
+  dot.style.animationPlayState=_frozen?'paused':'running'; if(!_frozen) refresh(); };
+refresh(); setInterval(refresh,2500);
+</script></body></html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, body, ctype="application/json"):
+        b = body.encode() if isinstance(body, str) else body
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path.startswith("/api/context"):
+            self._send(200, json.dumps(_state()))
+        elif self.path.startswith("/api/tick"):
+            self._send(200, json.dumps(cmd_tick()))
+        else:
+            self._send(200, HTML, "text/html; charset=utf-8")
+
+
+def cmd_serve(a):
+    global _SELF_HOST
+    _SELF_HOST = f"127.0.0.1:{a.port}"
+    c = db(); ep = _cur_epoch(c, open_note=f"serve {_now()}")
+    print(json.dumps({"serving": f"http://127.0.0.1:{a.port}", "epoch": ep,
+                      "loop_interval_s": a.interval, "note": "open the URL in the browser"}))
+    stop = threading.Event()
+    def loop():
+        while not stop.is_set():
+            try: cmd_tick()
+            except Exception: pass
+            stop.wait(a.interval)
+    threading.Thread(target=loop, daemon=True).start()
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer(("127.0.0.1", a.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: stop.set()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="contextd")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tick")
+    sub.add_parser("show")
+    e = sub.add_parser("epoch"); e.add_argument("note", nargs="?")
+    sv = sub.add_parser("serve"); sv.add_argument("--port", type=int, default=7801); sv.add_argument("--interval", type=float, default=3.0)
+    a = ap.parse_args()
+    if a.cmd == "tick": print(json.dumps(cmd_tick(), indent=2))
+    else: {"show": cmd_show, "epoch": cmd_epoch, "serve": cmd_serve}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

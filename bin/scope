@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# DB-LOADER-EXEMPT: external DB · not managed by db/schema/000_master.sql
+# reason: read-only query of /data/Projects/lasso-synth/data/crate_registry.db
+# (owned by lasso-synth · used here as a code-volume reference) · Phase F1 2026-06-24
+"""scope — the unified io-typed node space, and a typed chain-resolver for semantic-instruct.
+
+A semantic instruction ("render a basketball player and make him dunk") resolves to a FIXED CHAIN
+of TYPE STAGES. Each stage is filled by any node whose io_hash matches the slot (dynamic case use).
+The bones/3D-coords→ControlNet stage is just one slot — so the user never sees the rig ("masking").
+
+  scope                 the whole node-space you can see (code + media + comfy)
+  scope find <kw>       search typed nodes
+  scope produces <TYPE> nodes that output TYPE (interchangeable producers)
+  scope chain           resolve the bones→controlnet→render→animate pipeline from real nodes
+"""
+import json, os, sqlite3, sys
+ATLAS="/data/Projects/ATLAS"; IDX=os.path.join(ATLAS,"atoms","nodes_index.json")
+def load(): return json.load(open(IDX)) if os.path.exists(IDX) else {"nodes":{},"producers":{},"consumers":{}}
+
+def cmd_scope(_):
+    try: fns=sqlite3.connect("/data/Projects/lasso-synth/data/crate_registry.db").execute("SELECT COUNT(*) FROM crate_functions").fetchone()[0]
+    except Exception: fns=0
+    try: assets=len(json.load(open(os.path.join(ATLAS,"assets","manifest.json")))["assets"])
+    except Exception: assets=0
+    ix=load(); nodes=len(ix["nodes"])
+    print("ONE io-typed node-space (fixed hash = pole, symbolic name = morphs):")
+    print(f"  CODE  {fns:>6,} fns (Rust io types)   MEDIA {assets:>4} assets (cid)   COMFY {nodes:>4} nodes ({len(ix.get('producers',{}))} port types)")
+    print(f"  → semantic instruct resolves to a typed chain over the COMFY port-type graph; CODE shares the io_hash scheme.")
+
+def cmd_find(args):
+    ix=load(); q=" ".join(args).lower()
+    hits=[n for n in ix["nodes"].values() if q in n["name"].lower() or q in n.get("category","").lower()]
+    for n in hits[:30]: print(f"  {n['symbolic']:42} {n['io_sig']}")
+    print(f"  {len(hits)} match(es).")
+
+def cmd_produces(args):
+    ix=load(); t=(args[0] if args else "IMAGE").upper()
+    ps=ix.get("producers",{}).get(t,[])
+    print(f"{len(ps)} nodes produce {t} (interchangeable in any slot needing {t}):")
+    for n in ps[:30]: print(f"  {n}")
+
+def slot(ix, label, out_type, kw=None, consume=None):
+    """find interchangeable fillers for a stage: produce out_type (and optionally name-match kw, or consume a type)."""
+    cands = ix.get("producers",{}).get(out_type,[]) if out_type else list(ix["nodes"])
+    if consume:
+        cset=set(ix.get("consumers",{}).get(consume,[])); cands=[c for c in cands if c in cset] or cset and list(cset) or cands
+    if kw:
+        kws=[k.lower() for k in kw]
+        m=[c for c in cands if any(k in c.lower() for k in kws)]
+        cands = m or cands
+    return cands
+
+def cmd_chain(_):
+    ix=load()
+    print('SEMANTIC INSTRUCT → FIXED TYPED CHAIN (your bones→controlnet→render→animate pipeline)')
+    print('  instruction: "render a basketball player and make him dunk the basketball"\n')
+    stages=[
+      ("1. PROMPT → text cond",        "CONDITIONING", ["cliptextencode","textencode"], None,
+        "the words → CONDITIONING"),
+      ("2. CHECKPOINT → model",        "MODEL",        ["checkpoint","unet","loader"], None,
+        "base diffusion model"),
+      ("3. BONES/3D coords → pose img","IMAGE",        ["pose","openpose","dwpose","mediapipe","skeleton"], None,
+        "YOUR rig: 3D bones → pose image (the masked part)"),
+      ("4. pose → ControlNet cond",    "CONDITIONING", ["controlnet"], "CONTROL_NET",
+        "bones steer the diffusion via ControlNet"),
+      ("5. sample → latent",           "LATENT",       ["ksampler","sampler"], None,
+        "render the DUNK POSE first"),
+      ("6. decode → image",            "IMAGE",        ["vaedecode"], None,
+        "the rendered frame"),
+      ("7. ANIMATE outward → video",   "LATENT",       ["img2vid","imagetovideo","ltxv","svd","wan"], None,
+        "animation outward from the render"),
+      ("8. save",                      None,           ["savevideo","saveimage","createvideo"], None,
+        "deliverable"),
+    ]
+    for label,t,kw,consume,why in stages:
+        fillers=slot(ix,label,t,kw,consume)
+        ex=", ".join(fillers[:3]) if fillers else "(none found in index)"
+        print(f"  {label:32} [{(t or 'OUT'):12}] {len(fillers):>2} fillers · e.g. {ex}")
+        print(f"      └ {why}")
+    print("\n  FIXED: the type stages (the chain shape). DYNAMIC: which node fills each slot (io_hash match).")
+    print("  MASKED: stage 3-4 (bones→ControlNet) is just two slots — user only types the sentence.")
+    print("  The deterministic meta-model's job = pick the filler per slot. The chain is already type-valid.")
+
+CMDS={"find":cmd_find,"produces":cmd_produces,"chain":cmd_chain}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "scope"
+    (CMDS.get(c) or cmd_scope)(sys.argv[2:] if len(sys.argv)>1 else [])

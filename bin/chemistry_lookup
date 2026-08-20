@@ -1,0 +1,244 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""chemistry_lookup — material composition + state transitions for the substrate.
+
+Reads passes/chemistry_v0.json (curated ~30 materials). Each entry has:
+  formulas[], composition_pct, phase_default, density_g_ml, color_hex,
+  transitions[].trigger.driver (matches foam drivers per
+  atlas-temporal-foam-drivers-physics: ambient_temperature/water_contact/
+  UV_exposure/ignition_source/elapsed_time/etc), hazards[], ontology_anchor{}.
+
+Subcommands:
+  lookup <material>             full record
+  transitions <material>        just the state transition rules
+  triggers <material>           list driver axes this material reacts to
+  compatible <a> <b>            is reaction/hazard between A and B?
+  materials                     list all known materials
+  evolve <material> --t <s> --drivers <json>
+                                evaluate which transitions FIRE given driver state
+  serve [--port 9083]           HTTP /<material> /transitions/<m> /materials /evolve
+
+Composes with physics_rules_v0 (atlas-temporal-foam-drivers-physics):
+  physics_rules reference chemistry transitions; chemistry is the WHY,
+  physics_rule is the WHAT.
+"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+
+CHEM_PATH = Path("/data/Projects/ATLAS/passes/chemistry_v0.json")
+
+_CHEM = None
+def chem():
+    global _CHEM
+    if _CHEM is None:
+        _CHEM = json.loads(CHEM_PATH.read_text())
+    return _CHEM
+
+
+def materials():
+    return [k for k in chem() if not k.startswith("_")]
+
+
+def get(name: str):
+    c = chem()
+    if name not in c or name.startswith("_"):
+        return None
+    return c[name]
+
+
+def cmd_lookup(args):
+    rec = get(args.material)
+    if not rec:
+        print(json.dumps({"material": args.material, "found": False, "known": materials()[:8]}, indent=2))
+        sys.exit(2)
+    print(json.dumps({"material": args.material, **rec}, indent=2))
+
+
+def cmd_transitions(args):
+    rec = get(args.material)
+    if not rec:
+        print(json.dumps({"material": args.material, "found": False}, indent=2)); sys.exit(2)
+    print(json.dumps({"material": args.material,
+                       "phase_default": rec.get("phase_default"),
+                       "transitions": rec.get("transitions", [])}, indent=2))
+
+
+def cmd_triggers(args):
+    rec = get(args.material)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    drivers = set()
+    def walk(t):
+        if isinstance(t, dict):
+            if "driver" in t: drivers.add(t["driver"])
+            for v in t.values():
+                if isinstance(v, dict): walk(v)
+    for tr in rec.get("transitions", []):
+        walk(tr.get("trigger", {}))
+    print(json.dumps({"material": args.material, "driver_axes": sorted(drivers)}, indent=2))
+
+
+def cmd_compatible(args):
+    a, b = get(args.a), get(args.b)
+    if not (a and b):
+        print(json.dumps({"a": args.a, "b": args.b, "found": bool(a) and bool(b)})); sys.exit(2)
+    # Simple v0 compatibility heuristic
+    flags = []
+    a_haz = set(a.get("hazards", []))
+    b_haz = set(b.get("hazards", []))
+    a_incompat = set(a.get("compat", {}).get("incompatible_with", []))
+    b_incompat = set(b.get("compat", {}).get("incompatible_with", []))
+    if "flammable" in a_haz and "ignition_source" in str(b):
+        flags.append({"kind": "fire_risk", "reason": f"{args.a} is flammable; {args.b} adjacent ignition"})
+    if "open_flame" in a_incompat and "fire" in args.b.lower():
+        flags.append({"kind": "explicit_incompat", "reason": f"{args.a} lists open_flame incompatible"})
+    if a_haz & b_haz & {"flammable"}:
+        flags.append({"kind": "combined_flammables"})
+    print(json.dumps({"a": args.a, "b": args.b, "flags": flags,
+                       "a_hazards": list(a_haz), "b_hazards": list(b_haz)}, indent=2))
+
+
+def cmd_materials(args):
+    print(json.dumps({"count": len(materials()), "materials": materials()}, indent=2))
+
+
+def _trigger_fires(trigger, drivers, t):
+    """Evaluate whether a transition trigger fires given current drivers state.
+    Boolean trigger (no op/threshold) → fires when driver is truthy/present."""
+    if not isinstance(trigger, dict): return False
+    if "driver" not in trigger: return False
+    val = drivers.get(trigger["driver"])
+    if val is None: return False
+    op = trigger.get("op")
+    thr = trigger.get("threshold")
+    if op is None and thr is None:
+        fires = bool(val)
+    else:
+        op = op or "=="
+        fires = False
+        if op == ">=": fires = val >= thr
+        elif op == "<=": fires = val <= thr
+        elif op == ">":  fires = val >  thr
+        elif op == "<":  fires = val <  thr
+        elif op == "==": fires = val == thr
+    if not fires: return False
+    for key in ("and", "and2", "and3"):
+        if key in trigger:
+            if not _trigger_fires(trigger[key], drivers, t):
+                return False
+    return True
+
+
+def cmd_evolve(args):
+    rec = get(args.material)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    drivers = json.loads(args.drivers) if args.drivers else {}
+    cur_phase = args.current_phase or rec.get("phase_default")
+    fired = []
+    for tr in rec.get("transitions", []):
+        if tr.get("from") and tr["from"] != cur_phase: continue  # skip wrong-phase
+        if _trigger_fires(tr.get("trigger", {}), drivers, args.t):
+            fired.append({
+                "kind": tr.get("kind"),
+                "from": tr.get("from"), "to": tr.get("to"),
+                "products": tr.get("products", []),
+                "rate": tr.get("trigger", {}).get("rate"),
+            })
+    print(json.dumps({"material": args.material, "current_phase": cur_phase,
+                       "t": args.t, "drivers": drivers,
+                       "transitions_fired": fired}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver, time
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/materials", "/<material>",
+                            "/transitions/<material>", "/triggers/<material>",
+                            "/evolve/<material>?drivers=<json>&t=<seconds>"]})
+                if parts[0] == "materials":
+                    return self._json(200, {"count": len(materials()), "materials": materials()})
+                if parts[0] == "transitions" and len(parts) == 2:
+                    rec = get(parts[1])
+                    if not rec: return self._json(404, {"found": False})
+                    return self._json(200, {"material": parts[1],
+                                            "transitions": rec.get("transitions", [])})
+                if parts[0] == "triggers" and len(parts) == 2:
+                    rec = get(parts[1])
+                    if not rec: return self._json(404, {"found": False})
+                    drivers = set()
+                    def walk(t):
+                        if isinstance(t, dict):
+                            if "driver" in t: drivers.add(t["driver"])
+                            for v in t.values():
+                                if isinstance(v, dict): walk(v)
+                    for tr in rec.get("transitions", []):
+                        walk(tr.get("trigger", {}))
+                    return self._json(200, {"material": parts[1], "driver_axes": sorted(drivers)})
+                if parts[0] == "evolve" and len(parts) == 2:
+                    q = parse_qs(u.query)
+                    rec = get(parts[1])
+                    if not rec: return self._json(404, {"found": False})
+                    drivers = json.loads((q.get("drivers") or ["{}"])[0])
+                    t = float((q.get("t") or ["0"])[0])
+                    cur_phase = (q.get("phase") or [rec.get("phase_default")])[0]
+                    fired = []
+                    for tr in rec.get("transitions", []):
+                        if tr.get("from") and tr["from"] != cur_phase: continue
+                        if _trigger_fires(tr.get("trigger", {}), drivers, t):
+                            fired.append(tr)
+                    return self._json(200, {"material": parts[1], "current_phase": cur_phase,
+                                            "t": t, "drivers": drivers, "transitions_fired": fired})
+                if len(parts) == 1:
+                    rec = get(parts[0])
+                    if not rec: return self._json(404, {"found": False, "known": materials()[:8]})
+                    return self._json(200, {"material": parts[0], **rec})
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    chem()  # warm
+    print(f"⚗  chemistry_lookup serve · http://{args.host}:{args.port} · {len(materials())} materials")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("lookup"); p.add_argument("material"); p.set_defaults(func=cmd_lookup)
+    p = sub.add_parser("transitions"); p.add_argument("material"); p.set_defaults(func=cmd_transitions)
+    p = sub.add_parser("triggers"); p.add_argument("material"); p.set_defaults(func=cmd_triggers)
+    p = sub.add_parser("compatible"); p.add_argument("a"); p.add_argument("b"); p.set_defaults(func=cmd_compatible)
+    sub.add_parser("materials").set_defaults(func=cmd_materials)
+    p = sub.add_parser("evolve"); p.add_argument("material")
+    p.add_argument("--t", type=float, default=0)
+    p.add_argument("--drivers", help="JSON dict of driver:value pairs")
+    p.add_argument("--current-phase", help="override current phase (defaults to phase_default)")
+    p.set_defaults(func=cmd_evolve)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9083); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

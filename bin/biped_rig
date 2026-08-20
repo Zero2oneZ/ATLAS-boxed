@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""biped_rig — S028 — orchestrate the Rigify chain in headless Blender.
+
+Substeps (per build database steps/S028.json):
+  S028a  import hull GLB + decimate to --target-tri + remove doubles + fill holes
+  S028b  QuadriFlow retopo to --target-quad
+  S028c  add Rigify human meta-rig + scale to match mesh bbox (Z=height)
+         (snap-to-joint-anchors deferred to S028 v1 patch)
+  S028d  rigify_generate (must switch to POSE mode despite name)
+  S028e  parent the mesh to the rig with ARMATURE_AUTO (bone-heat skinning)
+  S028f  export GLB with skins, animations disabled
+
+Reads:  entity.labels.mesh_glb (from S016 hull_to_mesh) — the input hull
+        entity.labels.joint_anchors_3d (from S027 biped_locate) — optional anchor data
+Writes: entity.labels.skinned_glb {value, by, step_id:"S028", substep:"S028f", n_bones, ...}
+        entity.labels.S028a_result..S028f_result with per-substep metrics
+
+The Blender side runs as one python script via the studio NixOS wrapper
+(/data/Projects/MySpace++/studio/bin/blender — handles LD_LIBRARY_PATH).
+Substeps log a single line each via `S028-<id>: <json>` for ATLAS parsing.
+
+USAGE:
+  bin/biped_rig --scene <cid>                  # default: first entity, no joint anchors
+  bin/biped_rig --scene <cid> --entity rabbit  # specific entity
+  bin/biped_rig --scene <cid> --use-joints     # use labels.joint_anchors_3d if present
+  bin/biped_rig --scene <cid> --target-tri 6000 --target-quad 4000  # coarser
+"""
+import argparse, datetime, json, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+BLENDER_BIN = Path("/data/Projects/MySpace++/studio/bin/blender")
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+BLENDER_SCRIPT = '''
+import bpy, json, sys, os
+import addon_utils
+from mathutils import Vector
+
+INPUT_GLB    = {input_glb!r}
+OUTPUT_GLB   = {output_glb!r}
+TARGET_TRI   = {target_tri}
+TARGET_QUAD  = {target_quad}
+JOINTS_JSON  = {joints_json!r}
+
+def log(stage, **kw):
+    print(f"S028-{{stage}}: " + json.dumps(kw, default=str))
+
+# ensure Rigify is enabled (it ships with Blender but isn't on by default)
+try:
+    addon_utils.enable("rigify", default_set=True, persistent=False)
+except Exception as _e:
+    log("addon", status="warn", note=str(_e))
+
+# clear scene
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+
+# ── S028a: import + decimate + clean ─────────────────────────────────
+before = set(o.name for o in bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=INPUT_GLB)
+new_meshes = [o for o in bpy.data.objects
+              if o.name not in before and o.type == 'MESH']
+if not new_meshes:
+    log("S028a", status="failed", error="no mesh imported")
+    sys.exit(1)
+mesh = new_meshes[0]
+mesh.name = "BipedSubject"
+bpy.context.view_layer.objects.active = mesh
+bpy.ops.object.select_all(action='DESELECT')
+mesh.select_set(True)
+
+initial_tris = sum(max(len(p.vertices) - 2, 0) for p in mesh.data.polygons)
+ratio = max(0.01, min(1.0, TARGET_TRI / max(initial_tris, 1)))
+dec = mesh.modifiers.new(name="ATLAS_Decimate", type='DECIMATE')
+dec.decimate_type = 'COLLAPSE'
+dec.ratio = ratio
+bpy.ops.object.modifier_apply(modifier=dec.name)
+
+# manifold pass — edit-mode cleanup
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='SELECT')
+bpy.ops.mesh.remove_doubles(threshold=0.001)
+bpy.ops.mesh.fill_holes(sides=8)
+bpy.ops.object.mode_set(mode='OBJECT')
+decimated_tris = sum(max(len(p.vertices) - 2, 0) for p in mesh.data.polygons)
+log("S028a", initial_tris=initial_tris, target_tri=TARGET_TRI,
+    decimated_tris=decimated_tris, ratio=round(ratio, 3))
+
+# ── S028b: QuadriFlow retopo ─────────────────────────────────────────
+try:
+    bpy.ops.object.quadriflow_remesh(target_faces=TARGET_QUAD,
+                                      use_preserve_sharp=True)
+    n_quads = sum(1 for p in mesh.data.polygons if len(p.vertices) == 4)
+    n_total = len(mesh.data.polygons)
+    log("S028b", target_quad=TARGET_QUAD, actual_quads=n_quads,
+        total_faces=n_total)
+except Exception as e:
+    log("S028b", status="failed", error=str(e))
+    sys.exit(1)
+
+# ── S028c: meta-rig add + position by mesh bbox ──────────────────────
+try:
+    bpy.ops.object.armature_human_metarig_add()
+except Exception as e:
+    log("S028c", status="failed", error=f"metarig_add failed: {{e}}",
+        rigify_enabled=addon_utils.check("rigify")[0])
+    sys.exit(1)
+metarig = bpy.context.active_object
+metarig.name = "MetaRig"
+
+# scale to mesh height (Z axis), translate to mesh center
+verts_world = [mesh.matrix_world @ v.co for v in mesh.data.vertices]
+xs = [v.x for v in verts_world]; ys = [v.y for v in verts_world]; zs = [v.z for v in verts_world]
+bbox_min = Vector((min(xs), min(ys), min(zs)))
+bbox_max = Vector((max(xs), max(ys), max(zs)))
+center = (bbox_min + bbox_max) / 2
+size = bbox_max - bbox_min
+HUMAN_HEIGHT = 1.8
+scale_factor = max(0.05, size.z / HUMAN_HEIGHT)
+metarig.location = center
+metarig.scale = (scale_factor, scale_factor, scale_factor)
+bpy.context.view_layer.objects.active = metarig
+bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+method = "bbox_heuristic"
+anchors_used = 0
+if JOINTS_JSON:
+    try:
+        with open(JOINTS_JSON) as f:
+            doc = json.load(f)
+        anchors = doc.get("anchors") or {{}}
+        if anchors:
+            method = "vision_anchors_available"
+            anchors_used = len(anchors)
+            # snap-to-anchor would go here — deferred to v1 patch
+    except Exception as _e:
+        method = f"bbox_heuristic_after_error: {{_e}}"
+log("S028c", method=method, scale_factor=round(scale_factor, 3),
+    bbox_size_z=round(size.z, 3), anchors_present=anchors_used)
+
+# ── S028d: rigify_generate (pose-mode operator) ──────────────────────
+try:
+    bpy.context.view_layer.objects.active = metarig
+    metarig.select_set(True)
+    bpy.ops.object.mode_set(mode='POSE')
+    bpy.ops.pose.rigify_generate()
+    bpy.ops.object.mode_set(mode='OBJECT')
+except Exception as e:
+    log("S028d", status="failed", error=str(e))
+    sys.exit(1)
+
+# locate generated rig
+rig = None
+for o in bpy.data.objects:
+    if o.type == 'ARMATURE' and o.name != metarig.name:
+        rig = o; break
+n_bones = len(rig.pose.bones) if rig else 0
+log("S028d", rig_name=rig.name if rig else None, n_bones=n_bones)
+
+# ── S028e: ARMATURE_AUTO skinning ────────────────────────────────────
+if rig is None:
+    log("S028e", status="failed", error="no generated rig found")
+    sys.exit(1)
+try:
+    bpy.ops.object.select_all(action='DESELECT')
+    mesh.select_set(True)
+    rig.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+    log("S028e", method="bone_heat", parent=rig.name, child=mesh.name)
+except Exception as e:
+    log("S028e", status="failed", error=str(e))
+    sys.exit(1)
+
+# ── S028f: export skinned GLB ────────────────────────────────────────
+try:
+    bpy.ops.object.select_all(action='DESELECT')
+    mesh.select_set(True)
+    rig.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.export_scene.gltf(
+        filepath=OUTPUT_GLB,
+        use_selection=True,
+        export_skins=True,
+        export_animations=False,
+        export_materials='NONE',
+    )
+    bytes_out = os.path.getsize(OUTPUT_GLB)
+    log("S028f", glb=OUTPUT_GLB, bytes=bytes_out)
+    print("S028_COMPLETE")
+except Exception as e:
+    log("S028f", status="failed", error=str(e))
+    sys.exit(1)
+'''
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--entity")
+    ap.add_argument("--target-tri",  type=int, default=8000)
+    ap.add_argument("--target-quad", type=int, default=6000)
+    ap.add_argument("--use-joints", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    sp = ATLAS / "scenes" / f"{args.scene}.json"
+    if not sp.exists(): sys.exit(f"scene not found: {sp}")
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: sys.exit("scene has no entities")
+
+    target = None
+    if args.entity:
+        for e in entities:
+            if e.get("name") == args.entity: target = e; break
+        if not target: sys.exit(f"entity {args.entity!r} not in scene")
+    else:
+        for e in entities:
+            if e.get("name") == "subject_main": target = e; break
+        if not target: target = entities[0]
+    ent_name = target.get("name", "unnamed")
+
+    # find input hull GLB
+    hull = ((target.get("labels") or {}).get("mesh_glb") or {}).get("value")
+    if not hull:
+        hull = str(ATLAS / "scenes" / f"{args.scene}.hull.glb")
+    if not Path(hull).exists():
+        sys.exit(f"hull GLB not found: {hull}\n  run bin/hull_to_mesh --scene {args.scene} first")
+
+    # optional joints
+    joints_json = None
+    if args.use_joints:
+        j = ((target.get("labels") or {}).get("joint_anchors_3d") or {}).get("value")
+        if j and Path(j).exists(): joints_json = j
+
+    # output
+    out_dir = TEXTURES_DIR / args.scene
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_glb = out_dir / f"{ent_name}_rigged.glb"
+
+    # write Blender script
+    script_path = Path(f"/tmp/biped_rig_{args.scene}_{ent_name}.py")
+    script_path.write_text(BLENDER_SCRIPT.format(
+        input_glb=hull, output_glb=str(output_glb),
+        target_tri=args.target_tri, target_quad=args.target_quad,
+        joints_json=joints_json,
+    ))
+
+    if not args.quiet:
+        print(f"  ▶ S028 biped_rig on entity '{ent_name}'")
+        print(f"    input   : {hull}")
+        print(f"    output  : {output_glb}")
+        print(f"    joints  : {joints_json or '(none — bbox heuristics)'}")
+        print(f"    targets : tri={args.target_tri}  quad={args.target_quad}")
+        print(f"    blender script: {script_path}")
+        print(f"  ▶ running headless Blender...")
+
+    t0 = time.time()
+    r = subprocess.run([str(BLENDER_BIN), "-b", "-P", str(script_path)],
+                       capture_output=True, text=True, timeout=600)
+    dt = time.time() - t0
+
+    substep_logs = {}
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        if line.startswith("S028-"):
+            try:
+                stage, payload = line.split(":", 1)
+                stage = stage.replace("S028-", "").strip()
+                data = json.loads(payload.strip())
+                substep_logs[stage] = data
+            except Exception: continue
+
+    success = ("S028_COMPLETE" in r.stdout) and output_glb.exists()
+    if not args.quiet:
+        for stage in ("S028a", "S028b", "S028c", "S028d", "S028e", "S028f"):
+            if stage in substep_logs:
+                print(f"    {stage}: {json.dumps(substep_logs[stage])[:140]}")
+            else:
+                print(f"    {stage}: (no log)")
+        print(f"  {'✓' if success else '✗'} {dt:.1f}s")
+    if not success:
+        print("\n  blender stderr tail:")
+        for line in (r.stderr or "").splitlines()[-20:]:
+            print(f"    {line}")
+        sys.exit(1)
+
+    # label the entity
+    n_bones = substep_logs.get("S028d", {}).get("n_bones", 0)
+    n_faces = substep_logs.get("S028b", {}).get("total_faces", 0)
+    target.setdefault("labels", {})
+    target["labels"]["skinned_glb"] = {
+        "value": str(output_glb),
+        "by": "biped_rig",
+        "step_id": "S028",
+        "substep": "S028f-export-glb",
+        "n_bones": n_bones,
+        "n_faces": n_faces,
+        "rig_type": "rigify",
+        "use_joints": bool(joints_json),
+        "elapsed_s": round(dt, 2),
+        "at": _now(),
+    }
+    target["skinned_glb"] = str(output_glb)
+    for stage, payload in substep_logs.items():
+        target["labels"][f"{stage}_result"] = {
+            "value": payload, "by": "biped_rig",
+            "step_id": "S028", "substep": stage, "at": _now(),
+        }
+    tmp = sp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(sp)
+
+    _log("biped_rig_run", scene_cid=args.scene, step_id="S028",
+         entity=ent_name, output_glb=str(output_glb),
+         use_joints=bool(joints_json), n_bones=n_bones, n_faces=n_faces,
+         elapsed_s=round(dt, 2))
+
+    if not args.quiet:
+        print(f"\n  ✓ labels.skinned_glb attached to {ent_name}")
+        print(f"    next: S029 mcp-blender-named-tools (extend studio's MCP server)")
+
+if __name__ == "__main__":
+    main()

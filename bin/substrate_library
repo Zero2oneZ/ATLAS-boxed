@@ -1,0 +1,259 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/substrate_library · low-level character/byte witness library
+
+For every CHARACTER of the base wallet, every BYTE of the genesis hash, every
+DIGIT of the block height · this bin emits a row with the lowest-level
+representations: raw char · hex · ASCII decimal · binary · base58 value (where
+applicable) · the tarot card that this byte would map to under (mod 22) and (mod 78).
+
+PLUS · the 22 Major Arcana table · each with:
+  position · Hebrew letter · Liber 777 path · element · planet · zodiac sign ·
+  music note · frequency Hz · color hex · seed-hash that this card WOULD have
+  if it lived inside this system (from satoshi_22_wallets derivation).
+
+Every row VALIDATES the others · all converge to one canonical identity.
+
+Subcommands:
+  wallet            34-row table · each char of base wallet decomposed
+  hash              32-row table · each byte of genesis hash decomposed
+  height N          decompose block height N into digit-rows (default 0 · genesis)
+  majors            22-row table · The Fool through The World · full correspondences
+  fool              single full record for The Fool (special case)
+  all               wallet + hash + majors stacked
+  json              dump full structured library → .shared/substrate_library.json
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+B58_INDEX = {c: i for i, c in enumerate(B58_ALPHABET)}
+
+# Liber 777 / Golden Dawn correspondences · 22 majors
+# pos: (hebrew · path# · element · planet · zodiac · note · freq_Hz · color_hex · color_name)
+MAJORS_777 = {
+    0:  ("Aleph",   11, "Air",         "Uranus",  "Aquarius",    "E",  329.63, "#FFFF00", "Bright Yellow"),
+    1:  ("Beth",    12, "Mercury",     "Mercury", "Gemini-Virgo","E",  329.63, "#FFE700", "Yellow"),
+    2:  ("Gimel",   13, "Moon",        "Moon",    "Cancer",      "G#", 415.30, "#4682B4", "Blue (silver)"),
+    3:  ("Daleth",  14, "Venus",       "Venus",   "Taurus-Libra","F#", 369.99, "#50C878", "Emerald Green"),
+    4:  ("Heh",     15, "Aries",       "Mars",    "Aries",       "C",  261.63, "#FF2400", "Scarlet"),
+    5:  ("Vav",     16, "Taurus",      "Venus",   "Taurus",      "C#", 277.18, "#FF4F00", "Red-Orange"),
+    6:  ("Zayin",   17, "Gemini",      "Mercury", "Gemini",      "D",  293.66, "#FFA500", "Orange"),
+    7:  ("Cheth",   18, "Cancer",      "Moon",    "Cancer",      "D#", 311.13, "#FFBF00", "Amber"),
+    8:  ("Teth",    19, "Leo",         "Sun",     "Leo",         "E",  329.63, "#FFD700", "Greenish-Yellow"),
+    9:  ("Yod",     20, "Virgo",       "Mercury", "Virgo",       "F",  349.23, "#BDB76B", "Yellow-Green"),
+    10: ("Kaph",    21, "Jupiter",     "Jupiter", "Sagittarius", "A#", 466.16, "#8A2BE2", "Violet"),
+    11: ("Lamed",   22, "Libra",       "Venus",   "Libra",       "F#", 369.99, "#0000FF", "Emerald Green/Blue"),
+    12: ("Mem",     23, "Water",       "Neptune", "Pisces",      "G#", 415.30, "#00BFFF", "Deep Blue (sea)"),
+    13: ("Nun",     24, "Scorpio",     "Mars",    "Scorpio",     "G",  392.00, "#008080, ", "Green-Blue"),
+    14: ("Samekh",  25, "Sagittarius", "Jupiter", "Sagittarius", "G#", 415.30, "#6495ED", "Blue"),
+    15: ("Ayin",    26, "Capricorn",   "Saturn",  "Capricorn",   "A",  440.00, "#1A0033", "Indigo (black)"),
+    16: ("Peh",     27, "Mars",        "Mars",    "Aries-Scorpio","C", 261.63, "#FF2400", "Scarlet"),
+    17: ("Tzaddi",  28, "Aquarius",    "Uranus",  "Aquarius",    "A#", 466.16, "#9400D3", "Violet"),
+    18: ("Qoph",    29, "Pisces",      "Neptune", "Pisces",      "B",  493.88, "#DC143C", "Crimson (buff)"),
+    19: ("Resh",    30, "Sun",         "Sun",     "Leo",         "D",  293.66, "#FFD700", "Orange-Gold"),
+    20: ("Shin",    31, "Fire/Spirit", "Pluto",   "Aries-Sagittarius", "C", 261.63, "#E34234", "Vermilion"),
+    21: ("Tav",     32, "Saturn/Earth","Saturn",  "Capricorn",   "A",  440.00, "#191970", "Indigo (deep)"),
+}
+
+
+def major_name(pos): return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def derive_major_seed(pos):
+    name = major_name(pos)
+    genesis_bytes = bytes.fromhex(GENESIS_HASH)
+    payload = SATOSHI_ADDR.encode("utf-8") + genesis_bytes + name.encode("utf-8") + bytes([pos])
+    return hashlib.sha256(payload).hexdigest()
+
+
+def char_row(idx, ch, source):
+    o = ord(ch)
+    return {
+        "idx": idx, "source": source, "char": ch,
+        "hex": f"0x{o:02X}", "ascii_dec": o, "binary": f"{o:08b}",
+        "base58_idx": B58_INDEX.get(ch),
+        "card_mod_22": card_at(o % 22), "card_mod_78": card_at(o % 78),
+    }
+
+
+def byte_row(idx, b, source):
+    return {
+        "idx": idx, "source": source, "byte_dec": b,
+        "hex": f"0x{b:02X}", "binary": f"{b:08b}",
+        "char_repr": chr(b) if 32 <= b < 127 else f"\\x{b:02x}",
+        "card_mod_22": card_at(b % 22), "card_mod_78": card_at(b % 78),
+    }
+
+
+def cmd_wallet(args):
+    print(f"\n  WALLET CHAR-BY-CHAR DECOMPOSITION · '{SATOSHI_ADDR}' · {len(SATOSHI_ADDR)} chars\n")
+    print(f"  {'idx':>3}  {'char':<4s}  {'hex':>4s}  {'ascii':>5s}  {'binary':<10s}  {'b58idx':>6s}  {'card_mod22':<22s} {'card_mod78':<22s}")
+    print(f"  {'-'*3}  {'-'*4}  {'-'*4}  {'-'*5}  {'-'*10}  {'-'*6}  {'-'*22} {'-'*22}")
+    for i, ch in enumerate(SATOSHI_ADDR):
+        r = char_row(i, ch, "wallet")
+        b58 = "" if r["base58_idx"] is None else str(r["base58_idx"])
+        print(f"  {r['idx']:>3d}  '{r['char']}'   {r['hex']}  {r['ascii_dec']:>5d}  {r['binary']:<10s}  {b58:>6s}  {r['card_mod_22']:<22s} {r['card_mod_78']:<22s}")
+
+
+def cmd_hash(args):
+    print(f"\n  GENESIS HASH BYTE-BY-BYTE DECOMPOSITION · {GENESIS_HASH}\n")
+    bytes_arr = bytes.fromhex(GENESIS_HASH)
+    print(f"  {'idx':>3}  {'hex':>4s}  {'dec':>5s}  {'binary':<10s}  {'char':<6s}  {'card_mod22':<22s} {'card_mod78':<22s}")
+    print(f"  {'-'*3}  {'-'*4}  {'-'*5}  {'-'*10}  {'-'*6}  {'-'*22} {'-'*22}")
+    for i, b in enumerate(bytes_arr):
+        r = byte_row(i, b, "genesis_hash")
+        print(f"  {r['idx']:>3d}  {r['hex']}  {r['byte_dec']:>5d}  {r['binary']:<10s}  {r['char_repr']:<6s}  {r['card_mod_22']:<22s} {r['card_mod_78']:<22s}")
+
+
+def cmd_height(args):
+    h = str(args.n)
+    print(f"\n  BLOCK HEIGHT '{h}' DIGIT-BY-DIGIT DECOMPOSITION\n")
+    print(f"  {'idx':>3}  {'digit':>5s}  {'hex':>4s}  {'ascii':>5s}  {'binary':<10s}  {'card_mod22':<22s}")
+    for i, ch in enumerate(h):
+        r = char_row(i, ch, "block_height")
+        print(f"  {r['idx']:>3d}  '{r['char']}'    {r['hex']}  {r['ascii_dec']:>5d}  {r['binary']:<10s}  {r['card_mod_22']:<22s}")
+    # full-block as integer · binary representation
+    binstr = bin(args.n)[2:] if args.n > 0 else "0"
+    print(f"\n  full int binary: {binstr}  ({len(binstr)} bits)")
+    print(f"  full int hex:    {args.n:x}")
+
+
+def cmd_majors(args):
+    print(f"\n  THE 22 MAJOR ARCANA · full correspondence library\n")
+    print(f"  {'POS':>3}  {'CARD':<22s} {'HEB':<7s} {'PATH':>4s} {'ELEMENT':<13s} {'PLANET':<8s} {'ZODIAC':<18s} {'NOTE':<3s} {'Hz':>7s} {'COLOR HEX':<10s} {'SYSTEM SEED HEX (sha256[:32])':<32s}")
+    print(f"  {'-'*3}  {'-'*22} {'-'*7} {'-'*4} {'-'*13} {'-'*8} {'-'*18} {'-'*3} {'-'*7} {'-'*10} {'-'*32}")
+    for pos in range(22):
+        heb, path, element, planet, zodiac, note, hz, color_hex, color_name = MAJORS_777[pos]
+        seed = derive_major_seed(pos)
+        print(f"  {pos:>3d}  {major_name(pos):<22s} {heb:<7s} {path:>4d} {element:<13s} {planet:<8s} {zodiac:<18s} {note:<3s} {hz:>7.2f} {color_hex.strip(', '):<10s} {seed[:32]}")
+
+
+def cmd_fool(args):
+    pos = 0
+    heb, path, element, planet, zodiac, note, hz, color_hex, color_name = MAJORS_777[pos]
+    seed = derive_major_seed(pos)
+    out = {
+        "deck_pos": 0, "card": "The Fool",
+        "hebrew_letter": heb, "liber_777_path": path,
+        "element": element, "planet": planet, "zodiac": zodiac,
+        "music_note": note, "frequency_hz": hz,
+        "color_hex": color_hex.strip(", "), "color_name": color_name,
+        "system_seed_sha256": seed,
+        "system_seed_first_byte": f"0x{int(seed[:2],16):02X}",
+        "system_seed_decimal": int(seed[:2], 16),
+        "system_seed_binary": f"{int(seed[:2], 16):08b}",
+        "system_seed_mod_22": int(seed[:2], 16) % 22,
+        "system_seed_mod_22_card": card_at(int(seed[:2], 16) % 22),
+        "system_seed_mod_78": int(seed[:2], 16) % 78,
+        "system_seed_mod_78_card": card_at(int(seed[:2], 16) % 78),
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_all(args):
+    cmd_wallet(args); cmd_hash(args); cmd_majors(args)
+
+
+def cmd_trace(args):
+    """Show the EXACT SHA-256 derivation for each major (or one specific pos)
+    Breakdown: payload = base_wallet_bytes ‖ genesis_bytes ‖ major_name_bytes ‖ pos_byte
+              seed     = SHA-256(payload)
+    """
+    positions = [args.pos] if args.pos is not None else list(range(22))
+    wallet_b = SATOSHI_ADDR.encode("utf-8")
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    for pos in positions:
+        name = major_name(pos)
+        name_b = name.encode("utf-8")
+        pos_b = bytes([pos])
+        payload = wallet_b + genesis_b + name_b + pos_b
+        seed = hashlib.sha256(payload).hexdigest()
+        first_byte = int(seed[:2], 16)
+
+        print(f"\n  ═══════════════════════════════════════════════════════════════════════════")
+        print(f"  POS {pos:>2d}  ·  {name}")
+        print(f"  ═══════════════════════════════════════════════════════════════════════════")
+        print(f"  STEP 1 · base wallet (UTF-8, {len(wallet_b)} bytes)")
+        print(f"    text:  {SATOSHI_ADDR}")
+        print(f"    hex:   {wallet_b.hex()}")
+        print(f"  STEP 2 · genesis block hash ({len(genesis_b)} bytes)")
+        print(f"    hex:   {genesis_b.hex()}")
+        print(f"  STEP 3 · major name (UTF-8, {len(name_b)} bytes)")
+        print(f"    text:  '{name}'")
+        print(f"    hex:   {name_b.hex()}")
+        print(f"  STEP 4 · deck position (1 byte)")
+        print(f"    dec:   {pos}")
+        print(f"    hex:   {pos_b.hex()}")
+        print(f"  STEP 5 · concatenated payload ({len(payload)} bytes)")
+        print(f"    hex:   {payload.hex()}")
+        print(f"  STEP 6 · SHA-256(payload)")
+        print(f"    seed:  {seed}")
+        print(f"  STEP 7 · readouts")
+        print(f"    first_byte_hex:   0x{first_byte:02X}")
+        print(f"    first_byte_dec:   {first_byte}")
+        print(f"    first_byte_bin:   {first_byte:08b}")
+        print(f"    mod 22:           {first_byte % 22} = {card_at(first_byte % 22)}")
+        print(f"    mod 78:           {first_byte % 78} = {card_at(first_byte % 78)}")
+
+
+def cmd_json(args):
+    wallet_rows = [char_row(i, ch, "wallet") for i, ch in enumerate(SATOSHI_ADDR)]
+    hash_rows = [byte_row(i, b, "genesis_hash") for i, b in enumerate(bytes.fromhex(GENESIS_HASH))]
+    majors_rows = []
+    for pos in range(22):
+        heb, path, element, planet, zodiac, note, hz, color_hex, color_name = MAJORS_777[pos]
+        seed = derive_major_seed(pos)
+        majors_rows.append({
+            "pos": pos, "card": major_name(pos),
+            "hebrew": heb, "path": path,
+            "element": element, "planet": planet, "zodiac": zodiac,
+            "note": note, "freq_hz": hz,
+            "color_hex": color_hex.strip(", "), "color_name": color_name,
+            "system_seed_sha256": seed,
+        })
+    out = {
+        "base_wallet": SATOSHI_ADDR,
+        "genesis_block": GENESIS_HASH,
+        "wallet_chars": wallet_rows,
+        "genesis_bytes": hash_rows,
+        "majors": majors_rows,
+    }
+    out_file = ATLAS / ".shared" / "substrate_library.json"
+    out_file.parent.mkdir(exist_ok=True, parents=True)
+    out_file.write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=2))
+    print(f"\n  persisted → {out_file}  ({out_file.stat().st_size:,} bytes)", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("wallet")
+    sub.add_parser("hash")
+    p = sub.add_parser("height"); p.add_argument("n", type=int, nargs="?", default=0)
+    sub.add_parser("majors")
+    sub.add_parser("fool")
+    sub.add_parser("all")
+    sub.add_parser("json")
+    p = sub.add_parser("trace"); p.add_argument("pos", type=int, nargs="?", default=None)
+    args = ap.parse_args()
+    {"wallet": cmd_wallet, "hash": cmd_hash, "height": cmd_height, "majors": cmd_majors,
+     "fool": cmd_fool, "all": cmd_all, "json": cmd_json, "trace": cmd_trace}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

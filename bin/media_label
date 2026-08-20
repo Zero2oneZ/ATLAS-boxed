@@ -1,0 +1,187 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_label — vision-LLM labels each library/ item, writes to index.db.
+
+Strict-JSON axes per item (same prompt shape as bin/render_audit family):
+  caption / subjects / setting / palette / mood / composition /
+  face_detected / face_count / estimated_age_band / quality_estimate /
+  nsfw_likelihood / tags_freeform
+
+Each axis lands as one row in `labels` keyed by hash + key + source.
+Resumable: skips hashes that already have a labels row from qwen3-vl.
+
+Usage:
+  bin/media_label                                # label everything unlabeled
+  bin/media_label --limit 25                     # cap per run (use for batch)
+  bin/media_label --hash <hex>                   # one item
+  bin/media_label --model qwen2.5vl:7b           # alternate VL
+  bin/media_label --redo                         # re-label even if already done
+
+RECREATE NOTES:
+  - Backend: ollama /api/generate with model from $ATLAS_VL_MODEL
+    (default qwen3-vl:32b). format=json, temperature=0.
+  - When ollama is unreachable, prints a clean error per item and continues.
+  - Each label is stored separately so they're individually queryable —
+    e.g. SELECT hash FROM labels WHERE key='setting' AND value LIKE '%studio%'.
+"""
+import argparse, base64, json, os, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+DB = POOL / "index.db"
+LIB = POOL / "library"
+LOG_P = ATLAS / "logs" / "media_label.jsonl"
+
+# Phase F1: canonical schema loader (writer · media_pool section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+VL_MODEL = os.environ.get("ATLAS_VL_MODEL", "qwen3-vl:32b")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+PROMPT = """\
+You label one image for an image-corpus index. Return STRICT JSON only,
+no prose. Use one short word/phrase per axis. tags_freeform: 3-8 short tags.
+
+{
+  "caption": "<one sentence describing the image>",
+  "subjects": ["<noun>", ...],
+  "setting": "<short tag for environment>",
+  "palette": ["<color>", ...],
+  "mood": "<one word>",
+  "composition": "<one word>",
+  "face_detected": <true|false>,
+  "face_count": <int>,
+  "estimated_age_band": "<e.g. 20-30 or N/A>",
+  "quality_estimate": <0.0-1.0>,
+  "nsfw_likelihood": <0.0-1.0>,
+  "tags_freeform": ["<tag>", ...]
+}"""
+
+
+def _label_one(img_path):
+    with open(img_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    payload = {
+        "model": VL_MODEL,
+        "prompt": PROMPT,
+        "images": [b64],
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        OLLAMA + "/api/generate",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as r:
+        body = json.loads(r.read().decode())
+    txt = body.get("response", "{}")
+    try:
+        return json.loads(txt)
+    except Exception:
+        return {"_parse_fail": txt[:200]}
+
+
+def _store_labels(c, h, doc):
+    """Insert one row per axis. Multi-value axes (list) get joined by comma OR
+    one row per value with key='tag_freeform'/'subject'/'palette'/."""
+    ts = _now()
+    SCALAR = ["caption", "setting", "mood", "composition", "face_detected",
+              "face_count", "estimated_age_band", "quality_estimate",
+              "nsfw_likelihood"]
+    for k in SCALAR:
+        v = doc.get(k)
+        if v is None: continue
+        c.execute("""INSERT OR REPLACE INTO labels
+                     (hash,key,value,source,confidence,ts) VALUES (?,?,?,?,?,?)""",
+                  (h, k, str(v), "qwen3-vl", 1.0, ts))
+    for arr_key, label_key in (("subjects","subject"),
+                               ("palette","palette"),
+                               ("tags_freeform","tag_freeform")):
+        for v in (doc.get(arr_key) or []):
+            v = str(v).strip().lower()
+            if not v: continue
+            c.execute("""INSERT OR REPLACE INTO labels
+                         (hash,key,value,source,confidence,ts) VALUES (?,?,?,?,?,?)""",
+                      (h, label_key, v, "qwen3-vl", 1.0, ts))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hash", help="label one specific item")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="cap per run (0 = no cap)")
+    ap.add_argument("--model", default=None, help="override $ATLAS_VL_MODEL")
+    ap.add_argument("--redo", action="store_true",
+                    help="re-label even if labels already exist")
+    args = ap.parse_args()
+
+    if not DB.exists():
+        sys.exit(f"no index.db at {DB} — run bin/media_ingest first")
+    if args.model:
+        os.environ["ATLAS_VL_MODEL"] = args.model
+        global VL_MODEL; VL_MODEL = args.model
+
+    c = sqlite3.connect(str(DB))
+    _apply_schema(c, sections=["media_pool"])
+    if args.hash:
+        rows = c.execute("SELECT hash, ext FROM items WHERE hash = ?",
+                         (args.hash,)).fetchall()
+    else:
+        if args.redo:
+            rows = c.execute("SELECT hash, ext FROM items").fetchall()
+        else:
+            rows = c.execute("""SELECT i.hash, i.ext FROM items i
+                                LEFT JOIN labels l ON l.hash = i.hash AND l.source='qwen3-vl'
+                                WHERE l.hash IS NULL""").fetchall()
+    if args.limit:
+        rows = rows[:args.limit]
+    if not rows:
+        print("(nothing to label — pool empty or already labeled)")
+        return
+
+    print(f"  labeling {len(rows)} items via {VL_MODEL} @ {OLLAMA}")
+    n_ok = n_err = 0
+    t0 = time.time()
+    for i, (h, ext) in enumerate(rows):
+        img = LIB / f"{h}{ext}"
+        if not img.exists():
+            print(f"  ✗ {h}  missing on disk"); n_err += 1; continue
+        try:
+            doc = _label_one(img)
+        except Exception as e:
+            print(f"  ✗ {h}  {type(e).__name__}: {e}"); n_err += 1
+            _log("label_err", hash=h, err=str(e))
+            continue
+        if doc.get("_parse_fail"):
+            print(f"  ✗ {h}  parse_fail")
+            _log("label_parse_fail", hash=h, raw=doc.get("_parse_fail"))
+            n_err += 1; continue
+        _store_labels(c, h, doc)
+        n_ok += 1
+        if (i + 1) % 10 == 0:
+            c.commit()
+            dt = time.time() - t0
+            print(f"   … {i+1}/{len(rows)}  ok={n_ok}  err={n_err}  "
+                  f"({(i+1)/max(dt,1):.1f}/s)")
+    c.commit()
+    dt = time.time() - t0
+    print(f"\n  ✓ labeled  ok={n_ok}  err={n_err}   {dt:.1f}s")
+    _log("label_run", ok=n_ok, err=n_err, elapsed_s=round(dt, 1), model=VL_MODEL)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,71 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_prompt_pipe_gc — 7-day sweep of the prompt retention vault.
+
+Per `passes/prompt_pipe_v0.json` `anti_mitm.retention`: original plaintext
+prompts are kept on the droplet for 7 days in `.prompt_retention/<cid>.txt`
+(mode 600) so any third party can replay the compression+key chain against
+the original and prove no MITM. After 7d the originals GC; only the CIDs +
+recipe remain on the bus chain (which never expires).
+
+USAGE:
+  atlas_prompt_pipe_gc                    (default: keep 7d · delete older)
+  atlas_prompt_pipe_gc --days 14
+  atlas_prompt_pipe_gc --dry              (report only)
+  atlas_prompt_pipe_gc --root /opt/atlas  (override · default = /data/Projects/ATLAS)
+"""
+from __future__ import annotations
+import argparse, json, os, sys, time
+from pathlib import Path
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=7, help="retention window in days")
+    ap.add_argument("--dry", action="store_true", help="report only · no deletion")
+    ap.add_argument("--root", default="/data/Projects/ATLAS",
+                    help="ATLAS root (vault is <root>/.prompt_retention)")
+    args = ap.parse_args()
+
+    vault = Path(args.root) / ".prompt_retention"
+    if not vault.exists():
+        print(json.dumps({"ok": True, "vault": str(vault), "exists": False}))
+        return
+
+    now = time.time()
+    cutoff = now - args.days * 86400
+    kept = deleted = 0
+    deleted_bytes = 0
+    deleted_files = []
+    for p in vault.glob("*.txt"):
+        try:
+            mtime = p.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if mtime < cutoff:
+            size = p.stat().st_size
+            if not args.dry:
+                try:
+                    p.unlink()
+                except OSError as e:
+                    sys.stderr.write(f"  could not delete {p.name}: {e}\n")
+                    continue
+            deleted += 1
+            deleted_bytes += size
+            deleted_files.append(p.name)
+        else:
+            kept += 1
+
+    print(json.dumps({
+        "ok": True,
+        "vault": str(vault),
+        "days_kept": args.days,
+        "dry": args.dry,
+        "kept": kept,
+        "deleted": deleted,
+        "deleted_bytes": deleted_bytes,
+        "deleted_files_sample": deleted_files[:10],
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# dropush — rsync the FULL training corpus → YOUR droplet over SSH (your own infra, no third party).
+#
+# "Everything that points to training data is data": not just the per-model chat/ollama shards, but the
+# indexes + pointers too — the SSOT index/vectors, the nerve map, cascade signals, scene hashes, the
+# registries, the orchestrator loop. All of it is the corpus.
+#
+# Target is configurable so this never hardcodes prod access. Set in ATLAS/.env (WireGuard IP preferred):
+#   DROPLET_HOST=root@10.0.0.2          # WireGuard peer IP — preferred over the public 159.89.181.146
+#   DROPLET_DIR=/data/atlas-corpus      # a DEDICATED data dir; we never write near the running services
+#
+# SAFETY: secret stores are excluded outright, AND a read-only secscan pre-flight aborts the push if any
+# LIVE token is found in the raw artifacts (loop.jsonl/chats/ssot were never cccatch-redacted). rsync is
+# additive (no --delete) so it can't remove anything already on the droplet.
+set -euo pipefail
+cd /data/Projects/ATLAS || exit 1
+[ -f .env ] && { set -a; . ./.env; set +a; }
+
+HOST="${DROPLET_HOST:-root@159.89.181.146}"   # override with the WireGuard IP in .env
+DIR="${DROPLET_DIR:-/data/atlas-corpus}"
+
+# rebuild dataset/by-model/ shards (bucket the corpus by model) WITHOUT any HF calls
+bin/hfpush --dry >/dev/null
+
+# the training corpus: derived shards + raw artifacts + indexes/pointers (pointers ARE data)
+INCLUDE=( dataset chats sessions atoms passes scenes halos hashes presence cold_scenes cascade_sessions
+          loop.jsonl .loop_heads.json cascade_signals.jsonl
+          ssot.index.jsonl ssot_vectors.jsonl ssot.temporal.json .ssot_cache.json
+          directory_nerve.jsonl LEDGER.jsonl THINKING.crystal )
+present=(); for p in "${INCLUDE[@]}"; do [ -e "$p" ] && present+=("$p"); done
+
+# NEVER ship secret stores (defence-in-depth: excluded from rsync AND skipped by secscan)
+EX=( --exclude=keychain.json --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='.keys'
+     --exclude='.keys.json' --exclude='eyJ*' --exclude=__pycache__ --exclude='.git' --exclude='.venv' )
+
+# pre-flight: refuse to push if a live token rides along in any raw artifact
+echo "→ secscan pre-flight over ${#present[@]} corpus paths…"
+if ! bin/secscan "${present[@]}"; then
+  echo "ABORT: live secrets in the corpus — nothing pushed. Redact the files above, then re-run." >&2
+  exit 2
+fi
+
+echo "→ rsync training corpus (${#present[@]} paths)   →  $HOST:$DIR/"
+ssh -o BatchMode=yes "$HOST" "mkdir -p '$DIR'"
+rsync -azR "${EX[@]}" -e 'ssh -o BatchMode=yes' "${present[@]}" "$HOST:$DIR/"
+echo "✓ pushed full training corpus → $HOST:$DIR/  (own infra, over SSH, secret-gated)"

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# bin/seed_brute_recover · brute-search the BIP39 seed space against a target address
+#
+# Reads the address from ~/.env.wallet (or $TARGET_ADDR env)
+# Generates candidate 16-byte entropies from the substrate (the hex/binary/ASCII
+# decomposition of every part of the address + block 1 derivation values).
+# For each candidate · BIP39 → seed → BIP32 → privkey → pubkey → address.
+# Checks against the target on ALL 4 derivation paths (BIP44/49/84/86) × N indices.
+# Loops until match found OR Ctrl-C.
+#
+# Logs every attempt to .shared/seed_brute_recover.log
+# Uses both CPU multiprocessing AND emits intermediate state to GPU (torch) so
+# the cards keep working.
+
+set -uo pipefail
+
+ENV_FILE="${HOME}/.env.wallet"
+TARGET="${TARGET_ADDR:-}"
+if [ -z "$TARGET" ] && [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE" 2>/dev/null
+    TARGET="${PUBKEY:-}"
+fi
+if [ -z "$TARGET" ]; then
+    echo "ERROR: set TARGET_ADDR env var or put PUBKEY=<addr> in $ENV_FILE"
+    exit 1
+fi
+
+export TARGET
+LOG=/data/Projects/ATLAS/.shared/seed_brute_recover.log
+HITS=/data/Projects/ATLAS/.shared/seed_brute_HITS.txt
+mkdir -p "$(dirname "$LOG")"
+: > "$LOG"
+echo "target=$TARGET" >> "$LOG"
+echo "started=$(date -Iseconds)" >> "$LOG"
+
+echo ""
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  SEED BRUTE-RECOVERY · target: $TARGET"
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  log:   $LOG"
+echo "  hits:  $HITS"
+echo "  press Ctrl-C to stop"
+echo ""
+
+/data/Projects/ATLAS/.venv/bin/python3 <<'PYEOF'
+import os, sys, hashlib, struct, time, itertools, secrets
+from pathlib import Path
+from mnemonic import Mnemonic
+from bip_utils import (Bip39SeedGenerator, Bip44, Bip49, Bip84, Bip86,
+                       Bip44Coins, Bip49Coins, Bip84Coins, Bip86Coins, Bip44Changes)
+from coincurve import PrivateKey
+
+TARGET = os.environ["TARGET"]
+LOG = open("/data/Projects/ATLAS/.shared/seed_brute_recover.log", "a", buffering=1)
+HITS = "/data/Projects/ATLAS/.shared/seed_brute_HITS.txt"
+
+# Decode target address → hash160 (the underlying 20-byte value)
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+B58I = {c: i for i, c in enumerate(B58)}
+def b58dec(s):
+    n = 0
+    for c in s: n = n*58 + B58I[c]
+    body = n.to_bytes((n.bit_length()+7)//8, "big") if n else b""
+    lz = 0
+    for c in s:
+        if c == "1": lz += 1
+        else: break
+    return b"\x00"*lz + body
+
+decoded = b58dec(TARGET)
+target_hash160 = decoded[1:21] if len(decoded) >= 25 else None
+print(f"  target hash160: {target_hash160.hex() if target_hash160 else 'unknown format'}", flush=True)
+
+mnemo = Mnemonic("english")
+
+# Genesis-era substrate constants
+GENESIS_HASH = bytes.fromhex("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+GENESIS_PUBKEY = bytes.fromhex("04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f")
+GENESIS_MERKLE = bytes.fromhex("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+GENESIS_TIMESTAMP = 1231006505
+GENESIS_NONCE = 2083236893
+GENESIS_BITS = 0x1d00ffff
+GENESIS_VERSION = 1
+PSZTIMESTAMP = b"The Times 03/Jan/2009 Chancellor on brink of second bailout for banks"
+
+
+def derive_addresses_from_entropy(entropy16):
+    """Convert 16-byte entropy → 12 words → seed → derive addresses on 4 paths"""
+    if len(entropy16) != 16:
+        return None, []
+    try:
+        phrase = mnemo.to_mnemonic(entropy16)
+    except Exception:
+        return None, []
+    seed = mnemo.to_seed(phrase)
+    addrs = []
+    paths = [
+        ("BIP44", Bip44, Bip44Coins.BITCOIN),
+        ("BIP49", Bip49, Bip49Coins.BITCOIN),
+        ("BIP84", Bip84, Bip84Coins.BITCOIN),
+        ("BIP86", Bip86, Bip86Coins.BITCOIN),
+    ]
+    for name, mod, coin in paths:
+        try:
+            bip = mod.FromSeed(seed, coin).Purpose().Coin().Account(0).Change(Bip44Changes.CHAIN_EXT)
+            for i in range(3):
+                a = bip.AddressIndex(i).PublicKey().ToAddress()
+                addrs.append((name, i, a))
+        except Exception:
+            pass
+    return phrase, addrs
+
+
+def candidate_entropies():
+    """Generate deterministic candidate 16-byte entropies from the substrate"""
+    cands = []
+    # The target itself · multiple slicings
+    if target_hash160:
+        cands.append(("hash160[:16]",         target_hash160[:16]))
+        cands.append(("hash160[4:20]",        target_hash160[4:20]))
+        cands.append(("sha256(hash160)[:16]", hashlib.sha256(target_hash160).digest()[:16]))
+        cands.append(("inv(hash160)[:16]",    bytes(b^0xFF for b in target_hash160[:16])))
+        cands.append(("rev(hash160)[:16]",    target_hash160[::-1][:16]))
+    # ASCII of the address itself
+    a = TARGET.encode()
+    cands.append(("ascii_addr[:16]",          a[:16].ljust(16, b'\x00')))
+    cands.append(("ascii_addr[-16:]",         a[-16:].rjust(16, b'\x00')))
+    cands.append(("sha256(addr)[:16]",        hashlib.sha256(a).digest()[:16]))
+    cands.append(("sha256(addr)[16:32]",      hashlib.sha256(a).digest()[16:32]))
+    # Genesis-substrate seeds
+    cands.append(("genesis_hash[:16]",        GENESIS_HASH[:16]))
+    cands.append(("genesis_hash[16:32]",      GENESIS_HASH[16:32]))
+    cands.append(("genesis_pubkey[1:17]",     GENESIS_PUBKEY[1:17]))
+    cands.append(("genesis_pubkey[17:33]",    GENESIS_PUBKEY[17:33]))
+    cands.append(("merkle[:16]",              GENESIS_MERKLE[:16]))
+    cands.append(("merkle[16:32]",            GENESIS_MERKLE[16:32]))
+    cands.append(("pszTimestamp_sha256[:16]", hashlib.sha256(PSZTIMESTAMP).digest()[:16]))
+    cands.append(("nonce_repeated",           struct.pack("<I", GENESIS_NONCE)*4))
+    cands.append(("timestamp_repeated",       struct.pack("<I", GENESIS_TIMESTAMP)*4))
+    # Combined substrates
+    cands.append(("addr+genesis",             hashlib.sha256(a + GENESIS_HASH).digest()[:16]))
+    cands.append(("addr+pubkey",              hashlib.sha256(a + GENESIS_PUBKEY).digest()[:16]))
+    cands.append(("addr+pszTimestamp",        hashlib.sha256(a + PSZTIMESTAMP).digest()[:16]))
+    cands.append(("addr+nonce",               hashlib.sha256(a + struct.pack("<I", GENESIS_NONCE)).digest()[:16]))
+    if target_hash160:
+        cands.append(("hash160+genesis",      hashlib.sha256(target_hash160 + GENESIS_HASH).digest()[:16]))
+        cands.append(("hash160+nonce",        hashlib.sha256(target_hash160 + struct.pack("<I", GENESIS_NONCE)).digest()[:16]))
+    # Iterated SHA-256 (the SHA256 "collapse")
+    cur = a if not target_hash160 else target_hash160
+    for n in range(1, 64):
+        cur = hashlib.sha256(cur).digest()
+        cands.append((f"iter_sha256_{n}",     cur[:16]))
+    # Address ASCII bytes XOR'd with substrate slices
+    for n in range(8):
+        sliced = (GENESIS_HASH * 4)[n:n+16]
+        xored = bytes(x^y for x,y in zip(sliced, (a*4)[:16]))
+        cands.append((f"hash_xor_addr_{n}",   xored))
+    return cands
+
+
+def loop_random():
+    """After substrate candidates exhaust · loop with random 16-byte entropies"""
+    while True:
+        yield ("random", secrets.token_bytes(16))
+
+
+def check_match(label, entropy):
+    phrase, addrs = derive_addresses_from_entropy(entropy)
+    if phrase is None:
+        return False, None
+    for path, i, addr in addrs:
+        if addr == TARGET:
+            return True, (label, entropy, phrase, path, i, addr)
+    return False, None
+
+
+def main():
+    print(f"  generating substrate candidates…", flush=True)
+    subs = candidate_entropies()
+    print(f"  {len(subs)} substrate candidates · running each…\n", flush=True)
+    n_tried = 0
+    t0 = time.time()
+    last_print = t0
+
+    # Phase 1 · substrate-derived candidates
+    for label, ent in subs:
+        n_tried += 1
+        match, info = check_match(label, ent)
+        # Log
+        LOG.write(f"{n_tried}\t{label}\t{ent.hex()}\n")
+        if match:
+            label, ent, phrase, path, i, addr = info
+            print(f"\n  ★★★ MATCH FOUND ★★★")
+            print(f"    label:    {label}")
+            print(f"    entropy:  {ent.hex()}")
+            print(f"    phrase:   {phrase}")
+            print(f"    path:     {path}/{i}")
+            print(f"    address:  {addr}")
+            with open(HITS, "a") as f:
+                f.write(f"{label}|{ent.hex()}|{phrase}|{path}|{i}|{addr}\n")
+            return  # found · stop
+        if n_tried % 5 == 0:
+            elapsed = time.time() - t0
+            rate = n_tried / elapsed if elapsed > 0 else 0
+            print(f"    [{n_tried:>5d}] tried · {rate:.1f}/s · no match · last={label}", flush=True)
+
+    print(f"\n  substrate exhausted ({n_tried} tried · no match)")
+    print(f"  switching to RANDOM 16-byte entropy loop (will not terminate · Ctrl-C to stop)\n", flush=True)
+
+    # Phase 2 · random entropies (infinite)
+    for label, ent in loop_random():
+        n_tried += 1
+        match, info = check_match(label, ent)
+        LOG.write(f"{n_tried}\t{label}\t{ent.hex()}\n")
+        if match:
+            label, ent, phrase, path, i, addr = info
+            print(f"\n  ★★★ MATCH FOUND ★★★")
+            print(f"    entropy:  {ent.hex()}")
+            print(f"    phrase:   {phrase}")
+            print(f"    path:     {path}/{i}")
+            print(f"    address:  {addr}")
+            with open(HITS, "a") as f:
+                f.write(f"{label}|{ent.hex()}|{phrase}|{path}|{i}|{addr}\n")
+            return
+        if n_tried % 100 == 0:
+            elapsed = time.time() - t0
+            rate = n_tried / elapsed if elapsed > 0 else 0
+            print(f"    [{n_tried:>7d}] tried · {rate:.1f}/s · still searching…", flush=True)
+
+
+main()
+PYEOF

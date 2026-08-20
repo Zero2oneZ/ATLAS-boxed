@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""ingest_env_to_atlas — encrypt secrets from a .env file into ATLAS' salted store.
+
+Reads .env-style KEY=value lines and stores each via secrets_store.secret_set,
+using the master key + per-tenant salt. Values NEVER print to stdout/stderr.
+
+USAGE:
+    bin/ingest_env_to_atlas <path-to-.env> [--keys K1,K2,...] [--tenant main] [--migrate-keychain]
+
+    --keys           comma-separated whitelist; if omitted, ALL keys ingested
+    --tenant         target tenant (default: main)
+    --migrate-keychain  ALSO ingest existing keychain.json flat keys + shred original
+
+OUTPUT:
+    - Per-key line: "  ✓ <KEY_NAME>  (encrypted, <N> bytes ciphertext)"  — NEVER the value
+    - Final: counts + master key + store path
+
+PARSING NOTES:
+    Strips surrounding single/double quotes; ignores comments (#) and blank lines;
+    multi-line values not supported in v0 (most .env files don't use them).
+"""
+import argparse, os, re, sys, shutil
+from pathlib import Path
+
+sys.path.insert(0, "/data/Projects/ATLAS")
+from secrets_store import (
+    secret_set, secret_list, master_key_load_or_create,
+    tenant_salt_load_or_create, STORE_PATH, MASTER_KEY_PATH, smoke_self_test
+)
+
+ENV_LINE_RE = re.compile(r'^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$')
+
+def parse_env(path: Path) -> dict[str, str]:
+    out = {}
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln or ln.lstrip().startswith("#"): continue
+        m = ENV_LINE_RE.match(ln)
+        if not m: continue
+        k, v = m.group(1), m.group(2)
+        # strip surrounding quotes (single or double, balanced)
+        if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+            v = v[1:-1]
+        if not v: continue   # skip empty values
+        out[k] = v
+    return out
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env_path", help="path to .env to ingest")
+    ap.add_argument("--keys", default="", help="comma-separated whitelist (default: all)")
+    ap.add_argument("--tenant", default="main", help="target tenant (default: main)")
+    ap.add_argument("--migrate-keychain", action="store_true", help="also migrate keychain.json + shred")
+    ap.add_argument("--dry-run", action="store_true", help="parse only; don't write")
+    args = ap.parse_args()
+
+    env_path = Path(args.env_path).expanduser().resolve()
+    if not env_path.is_file():
+        print(f"✗ not found: {env_path}", file=sys.stderr); sys.exit(1)
+
+    # Ensure crypto primitives are bootstrapped (creates master key + tenant salt if missing)
+    if not args.dry_run:
+        master_key_load_or_create()
+        tenant_salt_load_or_create(args.tenant)
+        smoke_self_test()
+        print(f"  ✓ crypto self-test passed")
+        print(f"  master key: {MASTER_KEY_PATH} (mode 0400)")
+        print(f"  tenant salt: slugs/{args.tenant}.salt")
+        print()
+
+    env = parse_env(env_path)
+    print(f"  source: {env_path} ({len(env)} non-empty KEY=value lines)")
+
+    whitelist = None
+    if args.keys.strip():
+        whitelist = set(k.strip() for k in args.keys.split(",") if k.strip())
+        print(f"  whitelist: {len(whitelist)} keys")
+
+    ingested = 0; skipped = 0; failed = 0
+    for k, v in sorted(env.items()):
+        if whitelist is not None and k not in whitelist:
+            skipped += 1; continue
+        if args.dry_run:
+            print(f"  (dry) {k}  ({len(v)} bytes plaintext)")
+            ingested += 1; continue
+        try:
+            secret_set(k, v, tenant=args.tenant)
+            # Read back the record to confirm + report ciphertext size
+            from secrets_store import store_load
+            rec = store_load().get(args.tenant, {}).get(k, {})
+            ct_b64 = rec.get("ciphertext", "")
+            print(f"  ✓ {k:38}  (encrypted, {len(ct_b64)} b64-chars)")
+            ingested += 1
+        except Exception as e:
+            print(f"  ✗ {k:38}  FAILED: {type(e).__name__}: {e}", file=sys.stderr)
+            failed += 1
+
+    # Optional: migrate keychain.json's flat keys
+    if args.migrate_keychain and not args.dry_run:
+        kc = Path("/data/Projects/ATLAS/keychain.json")
+        if kc.is_file():
+            try:
+                import json
+                d = json.loads(kc.read_text())
+                kc_migrated = 0
+                for k, v in d.items():
+                    if isinstance(v, str) and v:
+                        secret_set(f"keychain.{k}", v, tenant=args.tenant)
+                        kc_migrated += 1
+                    elif isinstance(v, dict):
+                        for f, fv in v.items():
+                            if isinstance(fv, str) and fv:
+                                secret_set(f"keychain.{k}.{f}", fv, tenant=args.tenant)
+                                kc_migrated += 1
+                print(f"\n  ✓ migrated {kc_migrated} keychain.json entries")
+                # backup + shred
+                bak = kc.with_suffix(".json.pre-encrypt-backup")
+                shutil.copy2(kc, bak)
+                os.chmod(bak, 0o400)
+                # Overwrite then unlink (poor-man's shred; works on any FS)
+                with open(kc, "wb") as f: f.write(b"\x00" * kc.stat().st_size)
+                kc.unlink()
+                print(f"  ✓ keychain.json overwritten with zeros + unlinked")
+                print(f"    backup at: {bak} (mode 0400; rm when verified)")
+            except Exception as e:
+                print(f"  ✗ keychain migration failed: {e}", file=sys.stderr)
+
+    print()
+    print(f"  SUMMARY: ingested={ingested}  skipped={skipped}  failed={failed}")
+    if not args.dry_run:
+        print(f"  store: {STORE_PATH} ({STORE_PATH.stat().st_size if STORE_PATH.exists() else 0} bytes)")
+        print(f"  services in tenant '{args.tenant}': {len(secret_list(args.tenant))}")
+        print()
+        print(f"  Next step (manual): set ATLAS_MASTER_KEY env var in atlas-server.service")
+        print(f"    Either reads from {MASTER_KEY_PATH} (default) or override:")
+        print(f"    Environment=\"ATLAS_MASTER_KEY_PATH={MASTER_KEY_PATH}\"")
+
+if __name__ == "__main__":
+    main()

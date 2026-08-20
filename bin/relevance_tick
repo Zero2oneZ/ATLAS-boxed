@@ -1,0 +1,133 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""relevance_tick — the tiny relevance "little guy" that keeps the CCU pin-cache warm.
+
+One tick does three passes, each degrading gracefully so Ollama being down never stalls it:
+
+  1. DRAIN   — embed pending embed_queue rows IFF Ollama is up (delegates to `ccu drain`).
+               Down → stays lazy, no-op. This is the vector half.
+  2. CROSS-LINK (symbolic, works TODAY, no model) — the self-growing DAG:
+        * across codedag corpora (= projects): shared *significant* symbol names →
+          `part_of_idea` pins between project root_cids. This is the "3 apps are 1 idea"
+          detector — it finds projects that share vocabulary and strings them together.
+        * every project root_cid is noted into ccu_fts so `ccu recall` surfaces projects.
+  3. DECAY   — age old pins (weight *= 0.98 per tick beyond a grace window) so recent,
+               relevant work dominates and stale links fade — "relate without over-
+               contextualizing importance."
+
+Runnable as a one-shot tick (schedule it like the other bin/*_tick watchdogs).
+The "tiny model" (gen_bridge qwen2.5:3b) is only invoked to LABEL a cluster when Ollama
+is up (CliffsNotes); symbolic cross-linking needs no model at all.
+
+USAGE:  relevance_tick [--drain-limit 64] [--min-shared 2] [--quiet]
+Store:  stores/ccu.sqlite (pins/embed_queue/ccu_fts).  Corpora: codedag/corpus/*.sqlite
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, sqlite3, subprocess, sys, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CORPUS_DIR = ATLAS / "codedag" / "corpus"
+
+# reuse the ccu primitives (extensionless bin → explicit loader)
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+# names too generic to signal shared intent (would link everything to everything)
+_STOP = {"main", "run", "test", "init", "setup", "build", "parse", "load", "save", "get",
+         "set", "make", "call", "send", "recv", "start", "stop", "next", "step", "emit",
+         "cmd_main", "handler", "process", "update", "render", "index", "search", "query"}
+
+
+def _significant_names(db_path: Path) -> dict[str, str]:
+    """{symbol_name: any_node_cid} for function/class names worth treating as intent
+    signal — len≥4, not a stopword, not dunder."""
+    try:
+        c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+        rows = c.execute("SELECT name, node_cid FROM nodes WHERE kind IN ('function','class')").fetchall()
+        c.close()
+    except sqlite3.Error:
+        return {}
+    out = {}
+    for r in rows:
+        n = r["name"] or ""
+        if len(n) >= 4 and n.lower() not in _STOP and not n.startswith("__"):
+            out.setdefault(n, r["node_cid"])
+    return out
+
+
+def _root_cid(db_path: Path) -> str | None:
+    try:
+        c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        r = c.execute("SELECT root_cid FROM repo_state WHERE id=1").fetchone(); c.close()
+        return r[0] if r else None
+    except sqlite3.Error:
+        return None
+
+
+def pass_drain(limit: int) -> dict:
+    try:
+        p = subprocess.run([str(ATLAS / "bin" / "ccu"), "drain", "--limit", str(limit)],
+                           capture_output=True, text=True, timeout=30)
+        return json.loads((p.stdout or "{}").strip().splitlines()[-1])
+    except Exception as e:
+        return {"drained": 0, "reason": f"drain failed: {type(e).__name__}"}
+
+
+def pass_cross_link(c, min_shared: int) -> dict:
+    """The self-growing DAG: string projects together by shared significant symbols."""
+    projects = sorted(CORPUS_DIR.glob("*.sqlite"))
+    names = {p.stem: _significant_names(p) for p in projects}
+    roots = {p.stem: _root_cid(p) for p in projects}
+    # note every project so `ccu recall` can surface whole projects, not just files
+    for proj, root in roots.items():
+        if root:
+            ccu.note(c, root, "project", f"project {proj}", scope=f"rlp-{proj}", label=f"project:{proj}")
+    linked = 0
+    names_list = [(p, s) for p, s in names.items() if s]
+    for i in range(len(names_list)):
+        for j in range(i + 1, len(names_list)):
+            (pa, sa), (pb, sb) = names_list[i], names_list[j]
+            shared = set(sa) & set(sb)
+            # containment guard: if shared ≈ all of the smaller project, it's duplication
+            # / a subset corpus, NOT two ideas that happen to relate — skip it.
+            overlap = len(shared) / max(1, min(len(sa), len(sb)))
+            if overlap > 0.85:
+                continue
+            if len(shared) >= min_shared and roots.get(pa) and roots.get(pb):
+                ccu.pin(c, roots[pa], roots[pb], "part_of_idea",
+                        from_kind="project", to_kind="project",
+                        weight=float(len(shared)), scope="rl1",
+                        dims={"application": f"{pa}↔{pb}", "relevance": len(shared),
+                              "reasoning": "shared symbols: " + ", ".join(sorted(shared)[:8])})
+                linked += 1
+    return {"projects": len(projects), "idea_links": linked}
+
+
+def pass_decay(c, grace_hours: int = 24) -> dict:
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - grace_hours * 3600))
+    c.execute("UPDATE pins SET decay = MAX(0.05, decay*0.98) WHERE ts_iso < ?", (cutoff,))
+    faded = c.execute("SELECT COUNT(*) FROM pins WHERE decay < 0.5").fetchone()[0]
+    return {"decayed_below_0.5": faded}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="relevance_tick")
+    ap.add_argument("--drain-limit", type=int, default=64)
+    ap.add_argument("--min-shared", type=int, default=2)
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args()
+    c = ccu.db()
+    out = {
+        "tick": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "drain": pass_drain(a.drain_limit),
+        "cross_link": pass_cross_link(c, a.min_shared),
+        "decay": pass_decay(c),
+    }
+    c.commit()
+    if not a.quiet:
+        print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

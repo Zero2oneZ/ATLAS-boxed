@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""audit_root_md — ollama-powered audit of ATLAS root .md files.
+
+Pipeline per file:
+  1. blake3 hash content (skip if hash already in DB and mtime unchanged)
+  2. Send first 16KB to qwen2.5vl:3b → 300-word digest
+  3. Send digest to nomic-embed-text → embedding vector
+  4. INSERT into sqlite at .audit/root_md.sqlite
+
+Future-substrate placeholder:
+  - bs_artisan_signature TEXT column reserved for when BS-ARTISAN MCP tool
+    (toroidal foam) is wired in as production embedder. nomic-embed-text is
+    the v1 baseline; BS-ARTISAN is v2.
+
+Usage:
+  audit_root_md                       audit all *.md in /data/Projects/ATLAS/
+  audit_root_md --target <dir>        audit different root
+  audit_root_md --stats               print summary of audit DB
+  audit_root_md --digest <path>       print digest of one file
+  audit_root_md --search <query>      semantic search via nomic-embed cosine
+  audit_root_md --reset               drop + recreate DB
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import struct
+import sys
+import time
+from pathlib import Path
+
+import urllib.request
+import urllib.error
+
+OLLAMA = "http://localhost:11434"
+DIGEST_MODEL = "qwen2.5:3b"
+EMBED_MODEL = "nomic-embed-text:latest"
+DEFAULT_TARGET = Path("/data/Projects/ATLAS")
+DB_PATH = Path("/data/Projects/ATLAS/.audit/root_md.sqlite")
+DIGEST_INPUT_CAP = 16_384  # chars sent to model; bigger files get the first 16K
+DIGEST_PROMPT = """You are summarizing an ATLAS project document for an architecture index.
+
+Produce a digest in this exact format (300 words MAX, plain text):
+
+PURPOSE: <one sentence>
+STATUS: <one of: load-bearing | stale | superseded | brain-dump | unknown>
+KEY CLAIMS: <3-5 bullet points; what the doc asserts that matters>
+CROSS-REFS MADE: <list of other doc/crate/memory paths it cites>
+SHOULD BE CITED FROM: <which memory files or docs should reference this>
+TOP RISK: <one sentence: what's the worst-case if this doc is wrong or ignored>
+
+Do not add preamble. Begin output directly with PURPOSE:.
+
+DOCUMENT FOLLOWS:
+"""
+
+
+def blake3_hex(data: bytes) -> str:
+    """Fallback to blake2b if blake3 not installed (most distros lack it)."""
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=32).hexdigest()
+
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §7 (audit).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def db_open(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    _apply_schema(con, sections=["audit"])
+    return con
+
+
+def ollama_request(endpoint: str, payload: dict, timeout: int = 600) -> dict:
+    req = urllib.request.Request(
+        f"{OLLAMA}{endpoint}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def ollama_generate(model: str, prompt: str, timeout: int = 600) -> str:
+    res = ollama_request("/api/generate", {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.2, "num_predict": 600},
+    }, timeout=timeout)
+    return res.get("response", "").strip()
+
+
+def ollama_embed(model: str, text: str) -> list[float]:
+    res = ollama_request("/api/embeddings", {
+        "model": model,
+        "prompt": text,
+    }, timeout=120)
+    return res.get("embedding", [])
+
+
+def embedding_to_blob(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def blob_to_embedding(blob: bytes) -> list[float]:
+    n = len(blob) // 4
+    return list(struct.unpack(f"{n}f", blob))
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    import math
+    dot = sum(x*y for x, y in zip(a, b))
+    na = math.sqrt(sum(x*x for x in a))
+    nb = math.sqrt(sum(y*y for y in b))
+    if na == 0 or nb == 0: return 0.0
+    return dot / (na * nb)
+
+
+def audit_file(con: sqlite3.Connection, path: Path) -> dict:
+    """Audit one .md file. Returns status dict."""
+    data = path.read_bytes()
+    hash_ = blake3_hex(data)
+    mtime = int(path.stat().st_mtime)
+    size = len(data)
+    loc = data.count(b"\n") + 1
+
+    cur = con.execute("SELECT hash, mtime FROM docs WHERE path = ?", (str(path),))
+    row = cur.fetchone()
+    if row and row[0] == hash_ and row[1] == mtime:
+        return {"path": str(path), "status": "cached", "hash": hash_}
+
+    text = data[:DIGEST_INPUT_CAP].decode("utf-8", errors="replace")
+    t0 = time.time()
+    try:
+        digest = ollama_generate(DIGEST_MODEL, DIGEST_PROMPT + text)
+    except Exception as e:
+        return {"path": str(path), "status": "digest_failed", "error": str(e)}
+    digest_secs = round(time.time() - t0, 1)
+
+    t0 = time.time()
+    try:
+        vec = ollama_embed(EMBED_MODEL, digest)
+    except Exception as e:
+        return {"path": str(path), "status": "embed_failed", "error": str(e), "digest": digest}
+    embed_secs = round(time.time() - t0, 1)
+
+    now = int(time.time())
+    con.execute("""
+        INSERT OR REPLACE INTO docs
+        (hash, path, mtime, size_bytes, loc, digest, digest_model, embedding,
+         embedding_model, embedding_dim, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        hash_, str(path), mtime, size, loc, digest, DIGEST_MODEL,
+        embedding_to_blob(vec), EMBED_MODEL, len(vec), now, now,
+    ))
+    con.commit()
+    return {
+        "path": str(path), "status": "ok", "hash": hash_, "loc": loc,
+        "digest_secs": digest_secs, "embed_secs": embed_secs,
+        "embed_dim": len(vec),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--target", default=str(DEFAULT_TARGET))
+    ap.add_argument("--db", default=str(DB_PATH))
+    ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--digest", help="print digest for one path")
+    ap.add_argument("--search", help="semantic search via nomic-embed cosine")
+    ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    db_path = Path(args.db)
+    if args.reset and db_path.exists():
+        db_path.unlink()
+        print(f"reset: {db_path}")
+
+    con = db_open(db_path)
+
+    if args.stats:
+        c = con.execute("SELECT COUNT(*), SUM(size_bytes), SUM(loc) FROM docs").fetchone()
+        print(f"docs:    {c[0]}")
+        print(f"bytes:   {c[1] or 0:,}")
+        print(f"loc:     {c[2] or 0:,}")
+        print()
+        print("by category:")
+        for cat, count in con.execute("SELECT COALESCE(category,'(unset)'), COUNT(*) FROM docs GROUP BY category ORDER BY 2 DESC"):
+            print(f"  {cat:20s} {count}")
+        return
+
+    if args.digest:
+        row = con.execute("SELECT digest FROM docs WHERE path = ?", (args.digest,)).fetchone()
+        if row: print(row[0])
+        else:   print("not found", file=sys.stderr)
+        return
+
+    if args.search:
+        try:
+            qvec = ollama_embed(EMBED_MODEL, args.search)
+        except Exception as e:
+            print(f"embed failed: {e}", file=sys.stderr); sys.exit(1)
+        rows = con.execute("SELECT path, embedding, digest FROM docs").fetchall()
+        scored = []
+        for path, blob, digest in rows:
+            if not blob: continue
+            score = cosine(qvec, blob_to_embedding(blob))
+            scored.append((score, path, digest))
+        scored.sort(reverse=True)
+        for score, path, digest in scored[:10]:
+            print(f"{score:.3f}  {path}")
+            print(f"        {(digest or '').split(chr(10))[0][:120]}")
+        return
+
+    target = Path(args.target)
+    md_files = sorted(target.glob("*.md"))
+    if not args.quiet:
+        print(f"audit_root_md: {len(md_files)} files in {target}")
+        print(f"  digest model: {DIGEST_MODEL}")
+        print(f"  embed model:  {EMBED_MODEL}")
+        print(f"  db:           {db_path}")
+        print()
+
+    t_start = time.time()
+    ok = cached = failed = 0
+    for path in md_files:
+        result = audit_file(con, path)
+        s = result["status"]
+        if s == "ok":
+            ok += 1
+            if not args.quiet:
+                print(f"  ✅ {path.name:35s} loc={result['loc']:>6} "
+                      f"digest={result['digest_secs']}s embed={result['embed_secs']}s "
+                      f"dim={result['embed_dim']}")
+        elif s == "cached":
+            cached += 1
+            if not args.quiet:
+                print(f"  ⏭  {path.name:35s} (cached)")
+        else:
+            failed += 1
+            print(f"  ❌ {path.name:35s} {s}: {result.get('error','')}", file=sys.stderr)
+
+    elapsed = round(time.time() - t_start, 1)
+    print()
+    print(f"audit complete: {ok} new · {cached} cached · {failed} failed · {elapsed}s wall")
+    print(f"db: {db_path}")
+    print()
+    print("next:  audit_root_md --stats")
+    print("       audit_root_md --search 'your query here'")
+    print("       audit_root_md --digest /data/Projects/ATLAS/<file>.md")
+
+
+if __name__ == "__main__":
+    main()

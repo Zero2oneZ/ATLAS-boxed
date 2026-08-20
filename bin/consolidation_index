@@ -1,0 +1,253 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""consolidation_index — the cross-project connections + knowledge DB.
+
+Walks every project root (+ selected /home/tom), extracts the STRUCTURE (Rust crates · bins ·
+GUIs · daemons/services · libs · deps/imports · READMEs), classifies each unit for consolidation
+into ATLAS (addon | daemon | gui | crate | lib | reference | skip), and lands it all in
+stores/consolidation.sqlite + pins into the CCU unison graph. Deterministic · loopable · $0.
+
+Skips the heavy non-code (node_modules · .git · target · venv · models · data · *.safetensors …)
+so ~500G of trees index by their code skeleton, not their weight.
+
+  consolidation_index scan [--root R] [--max N]   walk → sqlite + CCU pins
+  consolidation_index report                       the consolidation plan (what → addon/daemon/gui)
+  consolidation_index dag [--project P]            relationship DAG (project → units → deps)
+  consolidation_index stats                        coverage: units/crates/guis/daemons per project
+  consolidation_index loop [--every S]             re-scan + harden on an interval
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+DB = ATLAS / "stores" / "consolidation.sqlite"
+
+ROOTS = {
+    "ATLAS":        Path("/data/Projects/ATLAS"),
+    "gently":       Path("/data/Projects/gently"),
+    "MediaLab":     Path("/data/Projects/MediaLab"),
+    "TrollzDotFun": Path("/home/tom/Projects/TrollzDotFun"),
+    "lyv-realty":   Path("/data/Projects/lyv-realty-ai"),
+    "zero2onez":    Path("/data/Projects/zero2onez"),
+    "MySpace++":    Path("/data/Projects/MySpace++"),
+    "nix-sec-box":  Path("/home/tom/nix-security-box"),
+}
+SKIP_DIR = {".git", "node_modules", "target", "venv", ".venv", "__pycache__", "dist", "build",
+            ".cache", ".hf_cache", "models", "model", "weights", "data", "pgdata", "outputs",
+            ".next", ".turbo", "vendor", "site-packages", "wheels", ".mypy_cache", ".ruff_cache",
+            "checkpoints", "ComfyUI/models", ".backups", "reference"}
+SKIP_EXT = {".safetensors", ".pth", ".pt", ".ckpt", ".bin", ".gguf", ".onnx", ".png", ".jpg",
+            ".jpeg", ".webp", ".mp4", ".webm", ".glb", ".fbx", ".wav", ".mp3", ".zip", ".tar",
+            ".gz", ".parquet", ".sqlite", ".db", ".lock", ".pyc", ".so", ".o", ".a"}
+CODE_EXT = {".py", ".rs", ".js", ".jsx", ".ts", ".tsx", ".html", ".move", ".sh", ".sql", ".json", ".toml", ".md"}
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _cid(s): return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
+
+def db():
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS units(
+      id TEXT PRIMARY KEY, project TEXT, path TEXT, rel TEXT, kind TEXT, lang TEXT,
+      name TEXT, bytes INTEGER, consolidation TEXT, maps_to TEXT, note TEXT, seen_at TEXT,
+      level TEXT, rating INTEGER, automatic INTEGER);
+    CREATE TABLE IF NOT EXISTS deps(src TEXT, dst TEXT, kind TEXT, UNIQUE(src,dst,kind));
+    CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, root TEXT, units INTEGER,
+      crates INTEGER, bins INTEGER, guis INTEGER, daemons INTEGER, scanned_at TEXT);
+    CREATE INDEX IF NOT EXISTS ix_units_proj ON units(project);
+    CREATE INDEX IF NOT EXISTS ix_units_cons ON units(consolidation);
+    """); c.commit(); return c
+
+# ── classification ────────────────────────────────────────────────────────
+DAEMON_HINT = re.compile(r"serve_forever|HTTPServer|app\.run|uvicorn|axum|listen\(|systemd|\.service|while True:.*sleep|serve\(|Server\(")
+GUI_HINT    = re.compile(r"comfyui|comfy|graph.?builder|dag.?builder|node.?editor|streamlit|xterm|react|<!doctype|createElement|st\.", re.I)
+def classify(rel: str, name: str, ext: str, head: str):
+    """→ (kind, lang, consolidation, maps_to, note)"""
+    low = (rel + " " + name).lower()
+    lang = {".py":"python",".rs":"rust",".js":"js",".jsx":"jsx",".ts":"ts",".tsx":"tsx",".html":"html",
+            ".move":"move",".sh":"bash",".sql":"sql",".toml":"toml",".md":"md",".json":"json"}.get(ext,"?")
+    if name == "Cargo.toml":
+        return "crate", "rust", "crate", "backend/crate", "Rust crate — candidate backend/daemon"
+    if name.endswith(".service") or "/systemd" in rel:
+        return "daemon", "config", "daemon", "orchestration-daemon", "systemd service — a daemon to run"
+    if ext == ".move":
+        return "contract", "move", "reference", "BWZX-provenance", "Move contract — provenance layer (token PENDING)"
+    if "comfyui" in low or "comfy" in low or (GUI_HINT.search(head or "") and ("comfy" in low or "workflow" in low)):
+        return "gui", lang, "gui", "builder/comfyui", "ComfyUI / node pipeline — HIGH (Tom flagged)"
+    if ext in (".html", ".jsx", ".tsx") or ("streamlit" in low) or (ext==".py" and GUI_HINT.search(head or "")):
+        hi = "graph-builder / node-editor GUI — HIGH" if re.search(r"graph|dag|node.?edit|builder", low) else "GUI surface"
+        return "gui", lang, "gui", "legacy-gui", hi
+    if "/bin/" in rel or name.endswith(".sh") or (head or "").startswith("#!"):
+        cons = "daemon" if (DAEMON_HINT.search(head or "")) else "addon"
+        return "bin", lang, cons, ("orchestration-daemon" if cons=="daemon" else "addon-tool"), "executable — " + cons
+    if ext == ".py" and DAEMON_HINT.search(head or ""):
+        return "service", lang, "daemon", "orchestration-daemon", "python service/loop — daemon candidate"
+    if ext in (".py", ".rs", ".js", ".ts"):
+        return "lib", lang, "lib", "shared-lib", "library module"
+    if name in ("README.md", "CLAUDE.md") or ext == ".md":
+        return "doc", "md", "reference", "knowledge", "doc/knowledge"
+    return "config", lang, "reference", "config", "config/data"
+
+# ── LEVEL + RATING against the CORE (Tom's priority: the context engine / prompt harness /
+#    orchestration loop is r0/r1; everything else is a leveled relevance-addon). ────────────
+CORE_RE = re.compile(r"compress|codie|\btoken|context.?window|scoped|prompt.?pipe|prompt.?harness|"
+                     r"cascade|recipe_cid|orchestrat|route_api|ai_cache|\bccu\b|wordgraph|embed|"
+                     r"\bvector|reason|\bcache|\bpbb\b|trick_router|context.?dag|foam|crystal|scene_compose", re.I)
+AUTO_RE = re.compile(r"daemon|_hook|watch|\bauto|cron|trigger|schedul|\.service|\bpoll|while\s+True|serve_forever", re.I)
+
+def rate(rel, name, head, kind, cons, project):
+    """→ (level, rating 1-5, automatic bool). CORE = CODE whose IDENTITY (path/name) is the
+    context engine — not a doc that merely mentions 'cache'. Docs → reference."""
+    low = (rel + " " + name).lower(); body = (head or "")[:800]; rl = rel.lower()
+    is_doc  = kind in ("doc", "config", "contract") or name.endswith((".md", ".json", ".toml"))
+    is_code = (not is_doc) and kind in ("bin", "lib", "service", "daemon")
+    is_core = (is_code and bool(CORE_RE.search(low))          # identity match, code only
+               and not any(x in rl for x in ("dcode_tools", "blender", "site-packages", "worktree", "/examples/")))
+    is_auto = is_code and bool(AUTO_RE.search(low) or AUTO_RE.search(body))
+    if project == "ATLAS" and ("experimental_webbroswer" in rl or "atlas_explorer" in low):
+        level = "r1-gui"                 # the GUI app core (ATLAS browser + explorer)
+    elif is_core:
+        level = "r0-engine"              # the context engine / prompt harness / orchestration core — THE priority
+    elif cons == "daemon":
+        level = "addon-daemon"           # backend orchestration daemon (relevance-run)
+    elif cons == "crate":
+        level = "backend-crate"
+    elif (cons == "addon" or kind == "bin") and not is_doc:
+        level = "addon"                  # relevance-used tool
+    elif kind == "gui":
+        level = "old-gui"                # separate code from functionality · rate · add-if-fits
+    elif is_doc:
+        level = "reference"
+    else:
+        level = "relevance"
+    rating = {"r0-engine":5,"r1-gui":4,"addon-daemon":4,"backend-crate":4 if is_core else 3,
+              "addon":3,"old-gui":2,"reference":1,"relevance":1}.get(level, 2)
+    return level, rating, is_auto
+
+IMPORT_RE = {
+    "python": re.compile(r"^\s*(?:from\s+(\w[\w.]*)\s+import|import\s+(\w[\w.]*))", re.M),
+    "rust":   re.compile(r"^\s*use\s+(\w[\w:]*)", re.M),
+    "js":     re.compile(r"(?:require\(['\"]([^'\"]+)|from\s+['\"]([^'\"]+))", re.M),
+}
+
+def scan(only_root=None, maxn=4000):
+    c = db(); total = 0; per = {}
+    roots = {only_root: ROOTS[only_root]} if only_root else ROOTS
+    for proj, root in roots.items():
+        if not root.is_dir(): continue
+        pu = {"units":0,"crates":0,"bins":0,"guis":0,"daemons":0}
+        n = 0   # PER-PROJECT cap so a huge tree (ATLAS) doesn't starve the rest
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in SKIP_DIR and not d.startswith(".") or d in (".claude",)]
+            rel_dir = os.path.relpath(dp, root)
+            if any(s in rel_dir.split(os.sep) for s in SKIP_DIR): continue
+            for fn in fns:
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in SKIP_EXT: continue
+                if ext not in CODE_EXT and fn not in ("Cargo.toml",) and not fn.endswith(".service"): continue
+                p = Path(dp) / fn
+                try:
+                    b = p.stat().st_size
+                    if b > 400_000: continue          # skip giant generated files
+                    head = p.read_text("utf-8", "replace")[:2000]
+                except Exception: continue
+                rel = os.path.relpath(str(p), root)
+                kind, lang, cons, maps, note = classify(rel, fn, ext, head)
+                level, rating, auto = rate(rel, fn, head, kind, cons, proj)
+                uid = f"{proj}:{rel}"
+                c.execute("INSERT OR REPLACE INTO units VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (uid, proj, str(p), rel, kind, lang, fn, b, cons, maps, note, _now(),
+                           level, rating, int(auto)))
+                pu["units"]+=1
+                if kind=="crate": pu["crates"]+=1
+                if kind=="bin": pu["bins"]+=1
+                if kind=="gui": pu["guis"]+=1
+                if cons=="daemon": pu["daemons"]+=1
+                ir = IMPORT_RE.get({"python":"python","rust":"rust","js":"js","jsx":"js","ts":"js","tsx":"js"}.get(lang))
+                if ir:
+                    for m in ir.finditer(head):
+                        dep = next((g for g in m.groups() if g), None)
+                        if dep and not dep.startswith("."):
+                            c.execute("INSERT OR IGNORE INTO deps VALUES (?,?,?)", (uid, dep.split(".")[0], "import"))
+                n += 1; total += 1
+                if total % 500 == 0: c.commit()
+                if n >= maxn: break
+            if n >= maxn: break
+        c.execute("INSERT OR REPLACE INTO projects VALUES (?,?,?,?,?,?,?,?)",
+                  (proj, str(root), pu["units"], pu["crates"], pu["bins"], pu["guis"], pu["daemons"], _now()))
+        per[proj] = pu; c.commit()
+        # pin a project summary into the CCU unison graph (best-effort)
+        try:
+            import atlaslib
+            atlaslib.register_root(f"consolidation:{proj}", "project",
+                f"{proj}: {pu['units']} code units · {pu['crates']} crates · {pu['bins']} bins · {pu['guis']} GUIs · {pu['daemons']} daemons",
+                scope="rlp-consolidation", label=f"consolidation · {proj}")
+        except Exception: pass
+    c.commit(); c.close()
+    return per, total
+
+def report():
+    c = db()
+    print("# Consolidation plan — LEVELED against the core context engine\n")
+    print("## LEVEL breakdown (where each thing fits the updated app)")
+    order = ["r0-engine","r1-gui","addon-daemon","backend-crate","addon","old-gui","relevance"]
+    rows = dict(c.execute("SELECT level, count(*) FROM units GROUP BY level").fetchall())
+    for lv in order:
+        if rows.get(lv): print(f"  {lv:14} {rows[lv]:6}")
+    print()
+    print("## r0-ENGINE — the CORE (context · compression · prompt-harness · orchestration · cache) — THE priority")
+    for pr, ct in c.execute("SELECT project, count(*) FROM units WHERE level='r0-engine' GROUP BY project ORDER BY 2 DESC").fetchall():
+        print(f"  {pr:14} {ct:5}")
+    print("  top core units (rating 5):")
+    for pr, rel, note in c.execute("SELECT project, rel, note FROM units WHERE level='r0-engine' ORDER BY project LIMIT 18").fetchall():
+        print(f"    {pr:12} {rel[:56]}")
+    print()
+    print("## AUTOMATIC wins (self-managing · rating≥4 · daemon/hook/loop/watch/cache) — the low-level prize")
+    for pr, rel, mt in c.execute("SELECT project, rel, maps_to FROM units WHERE automatic=1 AND rating>=4 ORDER BY rating DESC, project LIMIT 22").fetchall():
+        print(f"    {pr:12} {rel[:52]:52} → {mt}")
+    print()
+    print("# Consolidation buckets\n")
+    for cons in ("crate", "daemon", "gui", "addon", "lib", "reference"):
+        rows = c.execute("SELECT project, count(*), group_concat(DISTINCT maps_to) FROM units WHERE consolidation=? GROUP BY project ORDER BY 2 DESC", (cons,)).fetchall()
+        tot = sum(r[1] for r in rows)
+        if not tot: continue
+        print(f"## {cons.upper()} · {tot}")
+        for pr, ct, maps in rows[:8]:
+            print(f"  {pr:14} {ct:5}  → {maps}")
+        print()
+    print("## ComfyUI / graph-builder GUIs (Tom-flagged HIGH)")
+    for pr, rel, note in c.execute("SELECT project, rel, note FROM units WHERE consolidation='gui' AND (note LIKE '%HIGH%') ORDER BY project LIMIT 25").fetchall():
+        print(f"  {pr:12} {rel[:60]:60} {note}")
+    c.close()
+
+def stats():
+    c = db()
+    print(f"{'project':14}{'units':>7}{'crates':>8}{'bins':>7}{'guis':>7}{'daemons':>9}  scanned")
+    for r in c.execute("SELECT name,units,crates,bins,guis,daemons,scanned_at FROM projects ORDER BY units DESC"):
+        print(f"{r[0]:14}{r[1]:>7}{r[2]:>8}{r[3]:>7}{r[4]:>7}{r[5]:>9}  {r[6]}")
+    t = c.execute("SELECT count(*),count(DISTINCT project),(SELECT count(*) FROM deps) FROM units").fetchone()
+    print(f"\nTOTAL: {t[0]} units · {t[1]} projects · {t[2]} dep-edges  → {DB}")
+    c.close()
+
+def main():
+    ap = argparse.ArgumentParser(prog="consolidation_index")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan"); s.add_argument("--root"); s.add_argument("--max", type=int, default=6000)
+    sub.add_parser("report"); sub.add_parser("stats"); sub.add_parser("dag").add_argument("--project")
+    lp = sub.add_parser("loop"); lp.add_argument("--every", type=int, default=1800)
+    a = ap.parse_args()
+    if a.cmd == "scan":
+        per, n = scan(a.root, a.max); print(json.dumps({"scanned": n, "per_project": per}, indent=1)); stats()
+    elif a.cmd == "report": report()
+    elif a.cmd == "stats": stats()
+    elif a.cmd == "dag":
+        c = db()
+        for r in c.execute("SELECT src,dst,count(*) FROM deps GROUP BY dst ORDER BY 3 DESC LIMIT 30"):
+            print(f"  {r[2]:4}× ← {r[1]}")
+    elif a.cmd == "loop":
+        while True:
+            per, n = scan(None, 6000); print(f"[{_now()}] re-scanned {n} units"); stats(); time.sleep(a.every)
+
+if __name__ == "__main__":
+    main()

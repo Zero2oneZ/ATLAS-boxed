@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""hull_to_depth — per-orbital-view depth maps from the voxel hull.
+
+For each of the 6 axis-aligned orthographic views, depth is the index of the
+first solid voxel along that view's ray (argmax along the view axis). Encoded
+as grayscale: near=0 (dark), far=255 (light, including background).
+
+Output: textures/<cid>/_hull_depth_<view>.png (6 PNGs).
+Labels: labels.depth_maps = {view: path, ...} on every entity.
+
+Used by:
+  - downstream FLUX-Depth ControlNet conditioning (preserve composition)
+  - layer compositor's depth-aware blending
+  - bin/hull_textures for view-direction weighting
+"""
+import os, sys
+if not os.environ.get("ATLAS_HULL_DEPTH_BOOTSTRAPPED"):
+    try: import numpy, PIL
+    except ImportError:
+        os.environ["ATLAS_HULL_DEPTH_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.pillow",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, json, time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+Z123_ANGLES = {
+    "front":  (0, 0),  "right":  (0,  90), "back":   (0, 180),
+    "left":   (0, -90), "top":    (90, 0),  "bottom": (-90, 0),
+}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def extract_alpha(img_path):
+    arr = np.array(Image.open(img_path).convert("RGB")).astype(np.float32)
+    H, W = arr.shape[:2]
+    corners = np.array([arr[0, 0], arr[0, W-1], arr[H-1, 0], arr[H-1, W-1]])
+    bg = corners.mean(axis=0)
+    return np.clip(np.linalg.norm(arr - bg, axis=-1) / 60.0, 0.0, 1.0)
+
+def camera_basis(elev_deg, azim_deg):
+    e, a = np.radians(elev_deg), np.radians(azim_deg)
+    cd = np.array([np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)])
+    forward = -cd
+    up_world = np.array([0,0,1]) if abs(e)>np.radians(89) else np.array([0,1,0])
+    right = np.cross(forward, up_world); right /= np.linalg.norm(right)
+    up = np.cross(right, forward); up /= np.linalg.norm(up)
+    return right, up
+
+def carve_hull(cid, resolution, world_radius, threshold):
+    """Same algorithm as hull_to_mesh — voxel hull from 6 alpha views."""
+    R = resolution
+    coords = np.linspace(-world_radius, world_radius, R)
+    xs, ys, zs = np.meshgrid(coords, coords, coords, indexing='ij')
+    voxels = np.stack([xs.ravel(), ys.ravel(), zs.ravel()], axis=-1)
+    occupancy = np.ones(voxels.shape[0], dtype=bool)
+    for view, (elev, azim) in Z123_ANGLES.items():
+        p = ATLAS / "previews" / f"{cid}_orbit_{view}.png"
+        if not p.exists():
+            return None
+        alpha = extract_alpha(p)
+        H, W = alpha.shape
+        right, up = camera_basis(elev, azim)
+        u_c = voxels @ right; v_c = voxels @ up
+        px = ((u_c / world_radius + 1) / 2 * W).astype(int)
+        py = H - 1 - ((v_c / world_radius + 1) / 2 * H).astype(int)
+        in_bounds = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+        sampled = np.zeros(voxels.shape[0])
+        sampled[in_bounds] = alpha[py[in_bounds], px[in_bounds]]
+        occupancy &= sampled > threshold
+    return occupancy.reshape(R, R, R)
+
+def depth_from_volume(volume, view):
+    """For axis-aligned cameras, depth = argmax along the view's depth axis.
+
+    Convention: world Y is up, Z is forward toward camera at azimuth 0.
+    Volume axes: (x, y, z). front camera looks from +Z toward origin.
+    """
+    if view == "front":
+        # camera at +Z, depth axis = z (from far +Z to near -Z)
+        # iterate z descending and find first solid
+        flipped = volume[:, :, ::-1]
+        hit_any = flipped.any(axis=2)
+        first = np.argmax(flipped, axis=2)
+        depth = np.where(hit_any, first, volume.shape[2])
+        depth = np.transpose(depth)  # → (y, x)
+        depth = depth[::-1, :]       # y-flip to match image conv
+    elif view == "back":
+        hit_any = volume.any(axis=2)
+        first = np.argmax(volume, axis=2)
+        depth = np.where(hit_any, first, volume.shape[2])
+        depth = np.transpose(depth)
+        depth = depth[::-1, ::-1]
+    elif view == "right":
+        # camera at +X, looking -X
+        flipped = volume[::-1, :, :]
+        hit_any = flipped.any(axis=0)
+        first = np.argmax(flipped, axis=0)
+        depth = np.where(hit_any, first, volume.shape[0])
+        depth = np.transpose(depth)
+        depth = depth[::-1, :]
+    elif view == "left":
+        hit_any = volume.any(axis=0)
+        first = np.argmax(volume, axis=0)
+        depth = np.where(hit_any, first, volume.shape[0])
+        depth = np.transpose(depth)
+        depth = depth[::-1, ::-1]
+    elif view == "top":
+        # camera at +Y, looking -Y
+        flipped = volume[:, ::-1, :]
+        hit_any = flipped.any(axis=1)
+        first = np.argmax(flipped, axis=1)
+        depth = np.where(hit_any, first, volume.shape[1])
+        # depth shape is (x, z); we want (z, x) flipped
+        depth = np.transpose(depth)
+    elif view == "bottom":
+        hit_any = volume.any(axis=1)
+        first = np.argmax(volume, axis=1)
+        depth = np.where(hit_any, first, volume.shape[1])
+        depth = np.transpose(depth)[::-1, :]
+    else:
+        return None
+    return depth
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--resolution", type=int, default=128)
+    ap.add_argument("--size", type=int, default=256)
+    ap.add_argument("--threshold", type=float, default=0.3)
+    ap.add_argument("--world-radius", type=float, default=1.0)
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    cid = args.scene
+    if not args.quiet:
+        print(f"  ▶ carving hull at {args.resolution}³ for depth raycast...")
+    t0 = time.time()
+    volume = carve_hull(cid, args.resolution, args.world_radius, args.threshold)
+    if volume is None:
+        sys.exit(f"  ✗ missing orbital views for {cid}")
+    dt_hull = time.time() - t0
+    if not args.quiet:
+        print(f"  ✓ {volume.sum():,} solid voxels in {dt_hull:.2f}s")
+
+    out_dir = TEXTURES_DIR / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_paths = {}
+    t0 = time.time()
+    for view in Z123_ANGLES:
+        depth = depth_from_volume(volume, view)
+        if depth is None: continue
+        # normalize: 0 = near (dark), 255 = far/background
+        depth_norm = (depth.astype(np.float32) / args.resolution * 255).clip(0, 255).astype(np.uint8)
+        img = Image.fromarray(depth_norm, mode="L").resize(
+            (args.size, args.size), Image.LANCZOS)
+        out_path = out_dir / f"_hull_depth_{view}.png"
+        img.save(out_path)
+        out_paths[view] = str(out_path)
+        if not args.quiet:
+            print(f"      {view:6s} mean_depth={depth_norm.mean():.1f} → {out_path.name}")
+    dt = time.time() - t0
+    if not args.quiet:
+        print(f"  ✓ {len(out_paths)} depth maps in {dt:.2f}s")
+
+    # label every entity (broadcast)
+    sp = ATLAS / "scenes" / f"{cid}.json"
+    if sp.exists():
+        scene = json.loads(sp.read_text())
+        now = _now()
+        for entity in (scene.get("entities") or []):
+            entity.setdefault("labels", {})
+            entity["labels"]["depth_maps"] = {
+                "value": out_paths, "by": "hull_to_depth",
+                "n_views": len(out_paths), "resolution": args.size, "at": now,
+            }
+            entity["depth_maps"] = out_paths
+        tmp = sp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+
+    _log("hull_to_depth_run", scene_cid=cid, n_views=len(out_paths),
+         resolution=args.resolution, size=args.size,
+         hull_carve_s=round(dt_hull, 2), raycast_s=round(dt, 2))
+
+if __name__ == "__main__":
+    main()

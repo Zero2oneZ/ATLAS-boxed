@@ -1,0 +1,131 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""nft_transfer_verify — verify on-chain ownership of a minted asset.
+
+The "swap digital jewelry from one phone to another" pattern needs a way
+to check WHO currently owns a token before rendering its visual on a user's
+device. This bin is the verifier:
+
+  bin/nft_transfer_verify --chain sui --token-id 0x… --owner-wallet sui::…
+  bin/nft_transfer_verify --token-cid <16hex>     # looks up mints/<chain>/<cid>.json
+
+Output (JSON):
+  {chain, token_id, claimed_owner, current_owner, owner_matches, last_tx_hash, fetched_at}
+
+NETWORK CALL — talks to chain RPC via JANUS (when wired) or directly when an
+RPC endpoint is exported (env: ATLAS_RPC_SUI / ATLAS_RPC_SOLANA / ATLAS_RPC_ETH / etc.).
+If no RPC is available, prints a "rpc_unavailable" record so the caller knows
+to render a "pending verification" state instead of failing closed.
+"""
+import argparse, json, os, sys, urllib.request
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, MINTS, write_manifest, emit_log, atlas_log_emit,
+                         now_iso, load_pass)
+
+
+def rpc_endpoint(chain_id):
+    env_map = {
+        "sui":      "ATLAS_RPC_SUI",
+        "solana":   "ATLAS_RPC_SOLANA",
+        "ethereum": "ATLAS_RPC_ETH",
+        "polygon":  "ATLAS_RPC_POLYGON",
+        "base":     "ATLAS_RPC_BASE",
+    }
+    env_var = env_map.get(chain_id)
+    return os.environ.get(env_var) if env_var else None
+
+
+def evm_owner_of(rpc_url, contract, token_id):
+    """eth_call to ownerOf(uint256). Returns address (lowercased) or None."""
+    # ownerOf selector = 0x6352211e ; pad token_id to 32 bytes
+    try:
+        tid = int(token_id, 16) if str(token_id).startswith("0x") else int(token_id)
+    except Exception:
+        tid = 0
+    data = "0x6352211e" + f"{tid:064x}"
+    body = json.dumps({
+        "jsonrpc": "2.0", "method": "eth_call", "id": 1,
+        "params": [{"to": contract, "data": data}, "latest"],
+    }).encode()
+    req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        payload = json.loads(r.read())
+    result = (payload or {}).get("result") or ""
+    if isinstance(result, str) and len(result) >= 66:
+        return ("0x" + result[-40:]).lower()
+    return None
+
+
+def sui_owner_of(rpc_url, object_id):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "sui_getObject",
+                       "params": [object_id, {"showOwner": True}]}).encode()
+    req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        payload = json.loads(r.read())
+    o = (payload.get("result") or {}).get("data", {}).get("owner")
+    if isinstance(o, dict):
+        return (o.get("AddressOwner") or o.get("Shared") or "").lower() or None
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--chain")
+    ap.add_argument("--token-id")
+    ap.add_argument("--owner-wallet", default="")
+    ap.add_argument("--token-cid", help="lookup mints/<chain>/<token_cid>.json")
+    ap.add_argument("--contract", default="", help="EVM contract address (if EVM chain)")
+    args = ap.parse_args()
+
+    chain = args.chain
+    token_id = args.token_id
+    contract = args.contract
+    claimed = (args.owner_wallet or "").lower()
+
+    if args.token_cid:
+        hit = None
+        nl = load_pass("nft_ownership_layer") or {}
+        for c in nl.get("chains", []):
+            p = MINTS / c["id"] / f"{args.token_cid}.json"
+            if p.is_file(): hit = json.loads(p.read_text()); break
+        if not hit: sys.exit(f"✗ token_cid not found in mints/: {args.token_cid}")
+        chain = hit["chain"]
+        token_id = hit.get("tx_hash") or hit.get("token_id") or hit["token_cid"]
+        claimed = (hit.get("owner_wallet") or "").lower()
+        contract = hit.get("contract", "")
+
+    if not chain or not token_id:
+        ap.error("need --chain and --token-id (or --token-cid)")
+
+    rpc = rpc_endpoint(chain)
+    result = {
+        "schema": "nft_transfer_verify_v0",
+        "chain": chain, "token_id": token_id, "claimed_owner": claimed,
+        "fetched_at": now_iso(), "current_owner": None, "owner_matches": None,
+        "status": "rpc_unavailable",
+    }
+    if not rpc:
+        emit_log("nft_transfer_verify.jsonl", "rpc_unavailable", **result)
+        print(json.dumps(result, indent=2)); return
+
+    try:
+        if chain in ("ethereum", "polygon", "base"):
+            current = evm_owner_of(rpc, contract, token_id)
+        elif chain == "sui":
+            current = sui_owner_of(rpc, token_id)
+        else:
+            current = None
+            result["status"] = "chain_unsupported"
+        result["current_owner"] = current
+        result["owner_matches"] = (current is not None and current == claimed)
+        result["status"] = "verified" if current is not None else "lookup_returned_null"
+    except Exception as e:
+        result["error"] = str(e); result["status"] = "rpc_error"
+
+    emit_log("nft_transfer_verify.jsonl", result["status"], **result)
+    atlas_log_emit("nft_transfer_verify", result["status"], cid_=str(token_id)[:16])
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

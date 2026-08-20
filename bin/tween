@@ -1,0 +1,187 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""tween — the ephemeral staging buffer BETWEEN the two frontier passes.
+
+The two-pass loop:
+  PASS 1  prompt → frontier aia REASONS → an action-chain: "go deep into x, y, z".
+  SLAVES  each action-chain item is a deterministic instruction handed to a tiny/slave
+          model: describe-this-chat · describe-this-code · recall-these-pins · scrape-url.
+  TWEEN   the slaves' results accumulate HERE, awaiting assembly — ordered / async /
+          linear / non-linear. Relevance scores are transient: added, cached, thrown away.
+  ASSEMBLE the aia says "assemble in THIS order" → a perfect prompt.
+  PASS 2  the perfect prompt → frontier aia → the goal action.
+
+$0 TODAY: the slaves fall back to DETERMINISTIC description from the indexes we already
+built (genesis "why" + codedag + CCU pins) when no model is up. A model only polishes.
+
+USAGE:
+  tween new "<prompt>"                     open a run (pass-1 prompt)
+  tween plan <run>                         auto-derive the action-chain from ccu route
+  tween task <run> --kind K --target CID [--seq N]   add a slave task by hand
+  tween dispatch <run>                     run pending slaves (deterministic fallback)
+  tween assemble <run>                     build the perfect 2nd-pass prompt (ordered)
+  tween show <run>   ·   tween gc <run>     inspect · throw away transient scores
+Store: stores/tween.sqlite (ephemeral — safe to wipe; never holds source of truth).
+"""
+from __future__ import annotations
+import argparse, hashlib, importlib.util, json, os, sqlite3, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "tween.sqlite"
+CCU_DB = ATLAS / "stores" / "ccu.sqlite"
+SLAVE_KINDS = {"describe_code", "describe_chat", "recall_pins", "scrape_url", "similarity"}
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _cid(*p: str) -> str:
+    return hashlib.blake2b("\x1f".join(p).encode(), digest_size=8).hexdigest()
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def db() -> sqlite3.Connection:
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB, timeout=15); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS runs(run_cid TEXT PRIMARY KEY, prompt TEXT, mode TEXT,
+        status TEXT DEFAULT 'open', assembled TEXT, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS tasks(task_cid TEXT PRIMARY KEY, run_cid TEXT, seq INTEGER,
+        kind TEXT, target TEXT, mode TEXT DEFAULT 'linear', status TEXT DEFAULT 'pending',
+        result TEXT, relevance REAL, ts TEXT);
+    CREATE INDEX IF NOT EXISTS ix_task_run ON tasks(run_cid, seq);
+    """)
+    return c
+
+
+def _ccu():
+    return sqlite3.connect(f"file:{CCU_DB}?mode=ro", uri=True) if CCU_DB.exists() else None
+
+
+# ── the deterministic slaves ($0 fallback — a model would polish these) ──────────
+def _slave(kind: str, target: str) -> str:
+    c = _ccu()
+    if not c:
+        return f"[{kind}:{target}] (no ccu store)"
+    c.row_factory = sqlite3.Row
+    if kind in ("describe_code", "describe_chat", "recall_pins", "similarity"):
+        # pull the noted body (genesis reason / decision text) + pin neighborhood
+        row = c.execute("SELECT body,label FROM ccu_fts WHERE cid=? LIMIT 1", (target,)).fetchone()
+        pins = c.execute("""SELECT rel_kind,to_cid FROM pins WHERE from_cid=? OR to_cid=?
+                            ORDER BY weight DESC LIMIT 5""", (target, target)).fetchall()
+        if not row:
+            # target may be a phrase — recall it
+            hits = c.execute("""SELECT label,body FROM ccu_fts WHERE ccu_fts MATCH ?
+                                ORDER BY bm25(ccu_fts) LIMIT 2""", (target,)).fetchall()
+            body = " · ".join(h["label"] for h in hits) if hits else "(no match)"
+            return f"[{kind}] {target}: {body}"
+        nb = ", ".join(f"{p['rel_kind']}→{p['to_cid'][:8]}" for p in pins)
+        return f"[{kind}] {row['label']}\n   {(row['body'] or '')[:300]}\n   links: {nb}"
+    if kind == "scrape_url":
+        return f"[scrape_url] {target} — DEFERRED (needs network + a model; slot reserved)"
+    return f"[{kind}] {target}"
+
+
+def cmd_new(a):
+    run = _cid(a.prompt, _now()[:16])
+    c = db(); c.execute("INSERT OR REPLACE INTO runs(run_cid,prompt,mode,created_at) VALUES(?,?,?,?)",
+                        (run, a.prompt, a.mode, _now())); c.commit()
+    print(json.dumps({"run": run, "prompt": a.prompt, "mode": a.mode}))
+
+
+def cmd_plan(a):
+    """PASS-1 action-chain, auto-derived: run ccu route, turn each burst into a slave task."""
+    c = db()
+    r = c.execute("SELECT prompt FROM runs WHERE run_cid=?", (a.run,)).fetchone()
+    if not r:
+        print(json.dumps({"error": "no such run"})); return
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "ccu"), "route", r["prompt"], "--budget", str(a.budget)],
+                             capture_output=True, text=True, timeout=20)
+        route = json.loads(out.stdout)
+    except Exception as e:
+        print(json.dumps({"error": f"route failed: {e}"})); return
+    n = 0
+    for i, b in enumerate(route.get("burst_chain", [])):
+        scope = b.get("scope", "") or ""
+        kind = "describe_chat" if scope.startswith("chats") else "describe_code"
+        tc = _cid(a.run, str(i), b["cid"])
+        c.execute("""INSERT OR REPLACE INTO tasks(task_cid,run_cid,seq,kind,target,mode,status,ts)
+                     VALUES(?,?,?,?,?,?,'pending',?)""",
+                  (tc, a.run, i, kind, b["cid"], a.mode, _now())); n += 1
+    c.commit()
+    print(json.dumps({"run": a.run, "action_chain_tasks": n, "mode": a.mode,
+                      "note": "aia's 'go deep into x,y,z' — one slave task per burst"}))
+
+
+def cmd_task(a):
+    c = db()
+    seq = a.seq if a.seq is not None else (c.execute(
+        "SELECT COALESCE(MAX(seq),-1)+1 FROM tasks WHERE run_cid=?", (a.run,)).fetchone()[0])
+    tc = _cid(a.run, a.kind, a.target)
+    c.execute("""INSERT OR REPLACE INTO tasks(task_cid,run_cid,seq,kind,target,mode,status,ts)
+                 VALUES(?,?,?,?,?,?,'pending',?)""",
+              (tc, a.run, seq, a.kind, a.target, a.mode, _now())); c.commit()
+    print(json.dumps({"task": tc, "seq": seq, "kind": a.kind, "target": a.target[:16]}))
+
+
+def cmd_dispatch(a):
+    c = db()
+    pend = c.execute("SELECT * FROM tasks WHERE run_cid=? AND status='pending' ORDER BY seq", (a.run,)).fetchall()
+    done = 0
+    for t in pend:
+        res = _slave(t["kind"], t["target"])
+        c.execute("UPDATE tasks SET status='done', result=?, ts=? WHERE task_cid=?",
+                  (res, _now(), t["task_cid"])); done += 1
+    c.commit()
+    print(json.dumps({"run": a.run, "dispatched": done,
+                      "engine": "deterministic slaves ($0) — model polish when up"}))
+
+
+def cmd_assemble(a):
+    c = db()
+    r = c.execute("SELECT prompt FROM runs WHERE run_cid=?", (a.run,)).fetchone()
+    tasks = c.execute("SELECT * FROM tasks WHERE run_cid=? AND status='done' ORDER BY seq", (a.run,)).fetchall()
+    parts = [f"# Perfect prompt (pass-2 context) for: {r['prompt']}\n"]
+    for t in tasks:
+        parts.append(f"## [{t['seq']}] {t['kind']} · {t['target'][:12]}\n{t['result']}\n")
+    perfect = "\n".join(parts)
+    c.execute("UPDATE runs SET assembled=?, status='assembled' WHERE run_cid=?", (perfect, a.run)); c.commit()
+    print(perfect)
+    print(f"\n— assembled {len(tasks)} bursts → perfect prompt ({len(perfect)} chars) ready for frontier pass-2 —")
+
+
+def cmd_show(a):
+    c = db()
+    r = c.execute("SELECT * FROM runs WHERE run_cid=?", (a.run,)).fetchone()
+    tasks = c.execute("SELECT seq,kind,target,status FROM tasks WHERE run_cid=? ORDER BY seq", (a.run,)).fetchall()
+    print(json.dumps({"run": a.run, "prompt": r["prompt"] if r else None, "status": r["status"] if r else None,
+                      "tasks": [dict(t) for t in tasks]}, indent=2))
+
+
+def cmd_gc(a):
+    c = db(); c.execute("UPDATE tasks SET relevance=NULL WHERE run_cid=?", (a.run,)); c.commit()
+    print(json.dumps({"run": a.run, "gc": "transient relevance scores cleared"}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="tween")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("prompt"); n.add_argument("--mode", default="linear")
+    pl = sub.add_parser("plan"); pl.add_argument("run"); pl.add_argument("--budget", type=int, default=6)
+    pl.add_argument("--mode", default="linear")
+    tk = sub.add_parser("task"); tk.add_argument("run"); tk.add_argument("--kind", required=True, choices=sorted(SLAVE_KINDS))
+    tk.add_argument("--target", required=True); tk.add_argument("--seq", type=int); tk.add_argument("--mode", default="linear")
+    for cmd in ("dispatch", "assemble", "show", "gc"):
+        sub.add_parser(cmd).add_argument("run")
+    a = ap.parse_args()
+    {"new": cmd_new, "plan": cmd_plan, "task": cmd_task, "dispatch": cmd_dispatch,
+     "assemble": cmd_assemble, "show": cmd_show, "gc": cmd_gc}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

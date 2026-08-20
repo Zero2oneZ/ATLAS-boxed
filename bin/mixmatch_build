@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""
+mixmatch_build — fold every cross-project micro-app + tool into ONE typed
+node vocabulary, then define mix-match toolboxes (ComfyUI-style workflow chains).
+
+Sources folded:
+  - TrollzDotFun   (92 web/game/ide surfaces)
+  - MySpace++      (morph_engine lineage + studio creative tools)
+  - gently         (app surfaces + composable tool crates, incl. gently-comfy)
+  - ComfyUI        (comfyui_node_db: ~650 typed nodes, anchored here)
+
+Emits (into passes/, ATLAS canon surface):
+  passes/mixmatch_type_bridge_v0.json   unified IO type vocabulary + compat rules
+  passes/mixmatch_nodes_v0.json         every surface typed as a node
+  passes/mixmatch_toolboxes_v0.json     curated cross-project workflow chains
+
+Design: nodes share the ComfyUI core IO types (IMAGE/LATENT/AUDIO/VIDEO/MASK/
+STRING/...) plus a small APP-domain extension set (WALLET/AGENT/FLOW/SCENE_SPINE/
+MESH3D/GLYPH/CODIE/BB/...). Because the types match, the existing routing engine
+(MediaLab studio/node_registry.py :: can_connect / gently-comfy compiler) can
+matchmake these nodes with the 650 ComfyUI nodes with no new engine.
+"""
+import json, hashlib, os, sys
+
+ROOT = "/data/Projects/ATLAS"
+PASSES = os.path.join(ROOT, "passes")
+
+def blake_like(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
+
+# ---------------------------------------------------------------------------
+# 1. TYPE BRIDGE  — ComfyUI core types (anchor) + APP-domain extension types
+# ---------------------------------------------------------------------------
+CORE_TYPES = {  # subset of comfyui_node_db core_types we actually wire to
+    "IMAGE": "Pixel image tensor [B,H,W,C]",
+    "LATENT": "Latent-space tensor",
+    "MASK": "Binary/float mask",
+    "CONDITIONING": "Prompt embedding",
+    "AUDIO": "Audio waveform dict",
+    "VIDEO": "Video tensor / file ref",
+    "STRING": "Text string / prompt",
+    "MODEL": "Diffusion model",
+    "CONTROL_NET": "ControlNet model",
+    "INT": "Integer widget/wire",
+    "FLOAT": "Float widget/wire",
+    "BOOLEAN": "Bool widget/wire",
+}
+APP_TYPES = {  # NEW extension types spanning the products
+    "WALLET":      "Connected wallet / keypair / signer",
+    "TX":          "Signed or submitted on-chain transaction",
+    "AGENT":       "AI agent spec or running instance",
+    "PROFILE":     "User / creator / identity profile record",
+    "FLOW":        "Agentic chain / DAG pipeline spec",
+    "SCENE_SPINE": "MySpace++ scene-spine JSON (room/asset/skeleton)",
+    "MESH3D":      "3D mesh / .blend / godot scene / morph blob",
+    "STEP_CHAIN":  "morph_engine kernel chain (GEO->GEO steps)",
+    "GLYPH":       "SVG glyph / sigil / badge / emblem",
+    "DOC":         "Document / living-doc / DOCX artifact",
+    "CID":         "Content id / BLAKE3-or-sha256 hash handle",
+    "CODIE":       "CODIE-compressed code payload",
+    "BB":          "Executable .bb / pbb program",
+    "POST":        "Social post payload (multi-platform)",
+    "SCOPE":       "DevMesh / nixstring scope descriptor",
+    "PROOF":       "Cryptographic proof / audit record",
+    "RECON":       "Recon / threat / attack-path data",
+    "CARD":        "GUI card / manifest tile / node card",
+    "SPRITE":      "Sprite sheet / animation frame set",
+}
+# supertype coercions the router honours (producer_type -> also satisfies)
+COERCE = {
+    "SPRITE": ["IMAGE"],        # a sprite sheet is an image
+    "MESH3D": ["MESH3D"],
+    "CID":    ["STRING"],       # a cid is a string handle downstream
+    "GLYPH":  ["IMAGE"],        # a glyph renders to an image
+    "CODIE":  ["STRING"],
+    "PROFILE":["STRING"],
+}
+
+# ---------------------------------------------------------------------------
+# 2. NODES  — compact tuple form:
+#    (node_id, display, source, category, path, kind,
+#     [ (in_name,in_type), ... ], [ (out_name,out_type), ... ], purpose)
+# ---------------------------------------------------------------------------
+N = []
+def node(nid, disp, src, cat, path, kind, ins, outs, purpose):
+    N.append(dict(node_id=nid, display_name=disp, source=src, category=cat,
+                  path=path, kind=kind,
+                  inputs=[dict(name=a, type=b) for a, b in ins],
+                  outputs=[dict(index=i, name=a, type=b) for i,(a,b) in enumerate(outs)],
+                  purpose=purpose))
+
+# ---- TrollzDotFun -----------------------------------------------------------
+node("TROLLZ:characters","Character Picker","TROLLZ","identity/character",
+     "apps/web/characters.html","microapp",[("pick","INT")],
+     [("face","IMAGE"),("choice","PROFILE")],"pick 1 of 12 character faces")
+node("TROLLZ:mint","Agent Mint","TROLLZ","commerce/mint",
+     "apps/web/mint.html","microapp",[("wallet","WALLET"),("spec","AGENT"),("art","IMAGE")],
+     [("tx","TX"),("agent","AGENT")],"mint an AI agent as an NFT")
+node("TROLLZ:emblem","Emblem Designer","TROLLZ","identity/glyph",
+     "apps/web/emblem.html","microapp",[("wallet","WALLET"),("brief","STRING")],
+     [("emblem","GLYPH"),("meta","PROFILE")],"design an emblem / badge")
+node("TROLLZ:og_card","OG Card Renderer","TROLLZ","media/card",
+     "apps/web/og-card.html","microapp",[("params","PROFILE")],
+     [("card","IMAGE")],"render an OG social card")
+node("TROLLZ:flows","Flow Builder","TROLLZ","dev/flow",
+     "apps/web/flows.html","microapp",[("wallet","WALLET"),("intent","STRING")],
+     [("flow","FLOW"),("tx","TX")],"build an agentic chain (flow)")
+node("TROLLZ:builder","Canvas GUI Builder","TROLLZ","dev/flow",
+     "apps/web/builder.html","microapp",[("wallet","WALLET"),("spec","STRING")],
+     [("layout","CARD")],"canvas GUI layout builder")
+node("TROLLZ:codie","CODIE Compressor","TROLLZ","codie",
+     "apps/web/codie.html","microapp",[("src","STRING")],
+     [("codie","CODIE")],"44-keyword CODIE compression UI")
+node("TROLLZ:codie_exe","CODIE.EXE Runtime","TROLLZ","codie",
+     "apps/web/codie-exe.html","microapp",[("codie","CODIE")],
+     [("output","STRING")],"run CODIE.EXE payloads")
+node("TROLLZ:neural_doom","Neural DOOM Studio","TROLLZ","game/render",
+     "apps/web/neural_doom.html","microapp",[("scene","STRING")],
+     [("frames","IMAGE"),("proof","BB")],"WebGL neural-DOOM render studio")
+node("TROLLZ:research","Research Agent","TROLLZ","agent/rag",
+     "apps/web/research.html","microapp",[("query","STRING")],
+     [("answer","DOC")],"research-agent console")
+node("TROLLZ:ask","ASK Builder","TROLLZ","commerce/terms",
+     "apps/web/ask.html","microapp",[("wallet","WALLET"),("terms","STRING")],
+     [("ask","DOC")],"investment-terms ASK builder")
+node("TROLLZ:kyc","KYC Verify","TROLLZ","identity/auth",
+     "apps/web/kyc.html","microapp",[("wallet","WALLET"),("capture","IMAGE")],
+     [("status","PROOF")],"identity verification flow")
+node("TROLLZ:qr","QR Auth","TROLLZ","identity/auth",
+     "apps/web/qr.html","microapp",[("scan","IMAGE")],
+     [("token","PROOF")],"QR-based auth handshake")
+node("TROLLZ:dance","Dance Auth","TROLLZ","identity/auth",
+     "apps/web/dance.html","microapp",[("motion","VIDEO")],
+     [("signal","PROOF")],"motion/biometric dance auth")
+node("TROLLZ:phantom","Phantom Wallet","TROLLZ","commerce/wallet",
+     "apps/web/phantom.html","microapp",[("connect","STRING")],
+     [("wallet","WALLET"),("sig","PROOF")],"Phantom wallet connect/sign")
+node("TROLLZ:payment","Buy SYNTH","TROLLZ","commerce/pay",
+     "apps/web/payment.html","microapp",[("wallet","WALLET"),("amount","FLOAT")],
+     [("tx","TX")],"buy SYNTH checkout")
+node("TROLLZ:stake","Stake SYNTH","TROLLZ","commerce/pay",
+     "apps/web/stake.html","microapp",[("wallet","WALLET"),("amount","FLOAT")],
+     [("tx","TX")],"stake SYNTH")
+node("TROLLZ:prizes","Prize Desk","TROLLZ","commerce/pay",
+     "apps/web/prizes.html","microapp",[("wallet","WALLET")],
+     [("tx","TX")],"redeem earnings at prize desk")
+node("TROLLZ:creator_studio","Creator Studio","TROLLZ","creator",
+     "apps/web/creator-studio.html","microapp",[("wallet","WALLET"),("upload","IMAGE")],
+     [("media","IMAGE"),("profile","PROFILE")],"creator content studio")
+node("TROLLZ:creator_store","Creator Store","TROLLZ","creator/commerce",
+     "apps/web/creator-store.html","microapp",[("profile","PROFILE")],
+     [("storefront","CARD"),("tx","TX")],"creator storefront")
+node("TROLLZ:influencer","Influencer Hub","TROLLZ","creator",
+     "apps/web/influencer.html","microapp",[("wallet","WALLET"),("upload","IMAGE")],
+     [("page","CARD"),("media","IMAGE")],"influencer profile/monetize")
+node("TROLLZ:social","Social Composer","TROLLZ","social",
+     "apps/web/social.html","microapp",[("wallet","WALLET"),("media","IMAGE")],
+     [("post","POST")],"social hub / feed composer")
+node("TROLLZ:studio_ionet","IO.net Media Studio","TROLLZ","media",
+     "apps/web/studio.html","microapp",[("wallet","WALLET"),("upload","IMAGE")],
+     [("render","IMAGE")],"IO.net media studio")
+node("TROLLZ:livepeer","Livepeer Pipeline","TROLLZ","media/video",
+     "apps/web/livepeer.html","microapp",[("upload","VIDEO")],
+     [("stream","VIDEO")],"Livepeer media pipeline")
+node("TROLLZ:goblix","GoBlox World Builder","TROLLZ","game",
+     "apps/web/goblix.html","microapp",[("wallet","WALLET"),("brief","STRING")],
+     [("world","MESH3D")],"build a game world")
+node("TROLLZ:scope_setup","Scope Setup","TROLLZ","dev/scope",
+     "apps/web/scope-setup.html","microapp",[("wallet","WALLET"),("spec","STRING")],
+     [("scope","SCOPE")],"create a DevMesh scope")
+node("TROLLZ:manifold_vault","Manifold Proof Vault","TROLLZ","security",
+     "apps/web/manifold-vault.html","microapp",[("upload","DOC")],
+     [("proof","PROOF"),("cid","CID")],"audit & cryptographic proof vault")
+node("TROLLZ:audit","Audit Queue","TROLLZ","security",
+     "apps/web/audit.html","microapp",[("wallet","WALLET")],
+     [("decision","PROOF")],"admin audit queue")
+node("TROLLZ:starter","Project Starter","TROLLZ","dev",
+     "apps/web/starter.html","microapp",[("wallet","WALLET"),("idea","STRING")],
+     [("project","FLOW")],"start-a-project wizard")
+node("TROLLZ:docs","Living Docs","TROLLZ","docs",
+     "apps/web/docs.html","microapp",[("scope","SCOPE")],
+     [("doc","DOC")],"living docs viewer")
+
+# ---- MySpace++ --------------------------------------------------------------
+node("MYSPACE:morph_v14","Morph Engine v14","MYSPACE","3d/morph",
+     "studio/loom/morph_engine_v14.html","microapp",
+     [("prompt","STRING"),("chain","STEP_CHAIN")],
+     [("blob","MESH3D")],"per-component construct+chain 3D shell (head of lineage)")
+node("MYSPACE:step_registry","Kernel Registry (127)","MYSPACE","3d/morph",
+     "studio/loom/step_registry.json","lib",[("pick","STRING")],
+     [("chain","STEP_CHAIN")],"127 typed GEO->GEO kernels feeding the morph chain")
+node("MYSPACE:workspace","Loom Workspace","MYSPACE","3d/morph",
+     "studio/loom/workspace.html","microapp",[("nodes","STEP_CHAIN")],
+     [("stack","MESH3D")],"stackable top-down node workspace")
+node("MYSPACE:spriteforge","SpriteForge","MYSPACE","media/sprite",
+     "studio/spriteforge/index.html","microapp",[("photo","IMAGE"),("prompt","STRING")],
+     [("sheet","SPRITE")],"AI game-sprite generator from photos")
+node("MYSPACE:wardrobe","Wardrobe Studio","MYSPACE","media/fashion",
+     "studio/wardrobe_studio.py","tool",[("photo","IMAGE")],
+     [("tryon","IMAGE"),("mesh","MESH3D")],"bg-removal + virtual try-on + image->3D")
+node("MYSPACE:paperdoll3d","Paperdoll3D","MYSPACE","3d",
+     "studio/paperdoll3d.py","tool",[("photo","IMAGE")],
+     [("mesh","MESH3D")],"image -> paper-doll 3D")
+node("MYSPACE:yt_cutter","YouTube Cutter","MYSPACE","media/video",
+     "studio/yt_cutter.py","tool",[("url","STRING")],
+     [("clip","VIDEO")],"time-slider YT cut editor")
+node("MYSPACE:comfy_conduit","ComfyUI Conduit","MYSPACE","render/bridge",
+     "studio/comfy.py","tool",[("workflow","FLOW")],
+     [("media","IMAGE")],"submit workflow to ComfyUI, poll history")
+node("MYSPACE:dag_studio","DAG Studio","MYSPACE","dev/flow",
+     "studio/frontend/index.html","microapp",[("graph","FLOW")],
+     [("pipeline","FLOW")],"visual DAG pipeline builder")
+node("MYSPACE:dag_render","DAG Render","MYSPACE","render",
+     "studio/dag_render.py","tool",[("pipeline","FLOW")],
+     [("media","IMAGE")],"pipeline as one io_hash DAG w/ frontier scheduler")
+node("MYSPACE:weave","WEAVE WebGPU Worker","MYSPACE","compute",
+     "studio/weave/webgpu_worker.html","microapp",[("tasks","FLOW")],
+     [("results","STRING")],"WebGPU distributed compute worker")
+node("MYSPACE:intent_to_spine","Intent->Spine","MYSPACE","scene",
+     "studio/intent_to_spine.py","tool",[("intent","STRING")],
+     [("spine","SCENE_SPINE")],"text intent -> scene spine")
+node("MYSPACE:floorplan_to_spine","Floorplan->Spine","MYSPACE","scene",
+     "studio/floorplan_to_spine.py","tool",[("plan","IMAGE")],
+     [("spine","SCENE_SPINE")],"floorplan image -> scene spine")
+node("MYSPACE:skeleton_to_spine","Skeleton->Spine","MYSPACE","scene",
+     "studio/skeleton_to_spine.py","tool",[("skeleton","SCENE_SPINE")],
+     [("spine","SCENE_SPINE")],"skeleton -> scene spine")
+node("MYSPACE:scene_to_blender","Spine->Blender","MYSPACE","scene/3d",
+     "studio/scene_to_blender.py","tool",[("spine","SCENE_SPINE")],
+     [("blend","MESH3D")],"scene spine -> Blender scene")
+node("MYSPACE:scene_to_godot","Spine->Godot","MYSPACE","scene/3d",
+     "studio/scene_to_godot.py","tool",[("spine","SCENE_SPINE")],
+     [("godot","MESH3D")],"scene spine -> Godot scene")
+node("MYSPACE:godot_shell","Godot Web Shell","MYSPACE","game",
+     "studio/godot/templates/myspace_web_shell.html","microapp",[("game","MESH3D")],
+     [("play","VIDEO")],"HTML shell wrapping exported Godot game")
+node("MYSPACE:pinterest","Pinterest Harvest","MYSPACE","social/harvest",
+     "studio/pinterest_app.py","tool",[("query","STRING")],
+     [("pins","IMAGE")],"search Pinterest + auto-save pins")
+node("MYSPACE:social_studio","Social Distribution","MYSPACE","social",
+     "studio/social_app.py","tool",[("media","IMAGE")],
+     [("post","POST")],"cross-platform social distribution")
+node("MYSPACE:stage","Interior Stage","MYSPACE","scene",
+     "studio/stage.py","tool",[("intent","STRING")],
+     [("spine","SCENE_SPINE")],"build interior-design digital stage")
+node("MYSPACE:pump_surf","Pump Surf Radar","MYSPACE","finance",
+     "studio/dapp/templates/pump_surf.html","microapp",[("feed","STRING")],
+     [("radar","CARD")],"pump.fun bot-vs-human radar")
+node("MYSPACE:promo_pages","Remotion Promo","MYSPACE","media/video",
+     "studio/remotion/packages/promo-pages/homepage.html","microapp",[("prompt","STRING")],
+     [("video","VIDEO")],"marketing + prompt-submit video site")
+
+# ---- gently (app surfaces) --------------------------------------------------
+node("GENTLY:hash_state","Hash State Explorer","GENTLY","hash/viz",
+     "apps/hash-state/index.html","microapp",[("hash","CID")],
+     [("view","IMAGE"),("audio","AUDIO")],"9-layer Blake3 multi-dim hash render")
+node("GENTLY:glyph_editor","Glyph Editor","GENTLY","identity/glyph",
+     "apps/glyph-editor/index.html","microapp",[("strokes","STRING")],
+     [("glyph","GLYPH")],"draw/edit sigil glyphs")
+node("GENTLY:badge_forge","Identity Badge Forge","GENTLY","identity/glyph",
+     "apps/companion/gently_identity_badge_forge.html","microapp",[("fields","PROFILE")],
+     [("badge","GLYPH")],"forge GentlyOS identity badge")
+node("GENTLY:notebook","GentlyOS Notebook","GENTLY","dev",
+     "crates/gently-notebook/assets/index.html","microapp",[("code","STRING")],
+     [("output","DOC")],"web notebook (Jupyter-like)")
+node("GENTLY:planner","Planner & Doc Builder","GENTLY","docs",
+     "crates/gently-face/static/planner.html","microapp",[("intent","STRING")],
+     [("doc","DOC"),("flow","FLOW")],"plan + doc construction surface")
+node("GENTLY:threatscope","THREATSCOPE Dashboard","GENTLY","security",
+     "crates/threatscope/node-reference/server/ui/index.html","microapp",[("events","RECON")],
+     [("paths","RECON")],"attack-path correlation dashboard")
+node("GENTLY:gentlyos_gui","GentlyOS Canvas Shell","GENTLY","dev/flow",
+     "crates/gentlyos-gui","microapp",[("task","STRING"),("draw","CARD")],
+     [("flow","FLOW"),("app","CARD")],"canvas OS shell: task+app-draw -> flows")
+
+# ---- gently (composable tool crates) ---------------------------------------
+node("GENTLY:comfy","gently-comfy Engine","GENTLY","engine",
+     "crates/gently-comfy","crate",[("graph","FLOW")],
+     [("pipeline","FLOW")],"native ComfyUI-style node-graph compiler")
+node("GENTLY:bb","gently-bb Runtime","GENTLY","runtime",
+     "gently-cc/bb","crate",[("prog","BB")],
+     [("result","CID")],".bb stack-machine runtime")
+node("GENTLY:mlkitchen","ml-kitchen pbb VM","GENTLY","runtime/render",
+     "crates/ml-kitchen","crate",[("prog","BB")],
+     [("frames","IMAGE")],"paint-bytecode VM (canvas/doom/render)")
+node("GENTLY:codie_codec","CODIE Codec","GENTLY","codie",
+     "crates/codie-codec","crate",[("text","STRING")],
+     [("codie","CODIE")],"CODIE compression codec")
+node("GENTLY:codie_oracle","CODIE Oracle Router","GENTLY","route",
+     "crates/codie-oracle","crate",[("query","STRING")],
+     [("route","STRING")],"zero-LLM cold routing (15 symbols)")
+node("GENTLY:content_hash","Content-Address Store","GENTLY","hash",
+     "crates/gently-content-hash","crate",[("content","STRING")],
+     [("cid","CID")],"content <-> CID store")
+node("GENTLY:crystal","Session Crystal","GENTLY","session",
+     "crates/gently-crystal","crate",[("state","STRING")],
+     [("crystal","CID")],"session/checkpoint crystallization")
+node("GENTLY:cipher","gently-cipher","GENTLY","crypto",
+     "crates/gently-cipher","crate",[("plain","STRING"),("key","STRING")],
+     [("cipher","STRING")],"AES-GCM symmetric cipher")
+node("GENTLY:dance_crypto","gently-dance Handshake","GENTLY","crypto",
+     "crates/gently-dance","crate",[("keys","STRING")],
+     [("secret","STRING")],"key/handshake dance primitive")
+node("GENTLY:steg","gently-steg","GENTLY","crypto/media",
+     "crates/gently-steg","crate",[("image","IMAGE"),("payload","STRING")],
+     [("stego","IMAGE")],"steganographic encode/detect")
+node("GENTLY:watermark","gently-watermark","GENTLY","media",
+     "gently-cc/watermark","crate",[("content","IMAGE")],
+     [("marked","IMAGE")],"watermark embed/extract")
+node("GENTLY:morph_id","gently-morph","GENTLY","identity",
+     "gently-cc/morph","crate",[("identity","PROFILE")],
+     [("morphed","PROFILE")],"temporary identity transfer")
+node("GENTLY:inference","gently-inference","GENTLY","ml",
+     "crates/gently-inference","crate",[("prompt","STRING")],
+     [("output","IMAGE")],"ML inference routing (LoRA+GPU)")
+node("GENTLY:voiceforge","gently-voiceforge","GENTLY","audio",
+     "crates/gently-voiceforge","crate",[("text","STRING")],
+     [("speech","AUDIO")],"voice synth + cloning (XTTS v2)")
+node("GENTLY:audio","gently-audio","GENTLY","audio",
+     "crates/gently-audio","crate",[("params","STRING")],
+     [("audio","AUDIO")],"audio synth/processing")
+node("GENTLY:visual","gently-visual","GENTLY","render",
+     "crates/gently-visual","crate",[("scene","SCENE_SPINE")],
+     [("image","IMAGE")],"visual rendering primitive")
+node("GENTLY:rag","gently-rag","GENTLY","rag",
+     "crates/gently-rag","crate",[("query","STRING")],
+     [("context","DOC")],"retrieval-augmented generation")
+node("GENTLY:search","gently-search","GENTLY","rag",
+     "crates/gently-search","crate",[("query","STRING")],
+     [("results","DOC")],"search over semantic index")
+node("GENTLY:digest","gently-digest","GENTLY","rag",
+     "crates/gently-digest","crate",[("content","DOC")],
+     [("digest","DOC")],"content digest / summarization")
+node("GENTLY:lasso","lasso Extractor","GENTLY","dev",
+     "crates/lasso","crate",[("src","STRING")],
+     [("corpus","DOC")],"codebase -> .lasso function sidecars")
+node("GENTLY:face_svg","gently-face-svg (Embassy)","GENTLY","identity",
+     "crates/gently-face-svg","crate",[("identity","PROFILE"),("wallet","WALLET")],
+     [("agent_svg","GLYPH")],"4-layer SVG-as-agent (identity+wallet+VDB)")
+node("GENTLY:wallet_gen","telos-wallet-gen","GENTLY","crypto",
+     "crates/telos-wallet-gen","crate",[("seed","STRING")],
+     [("wallet","WALLET")],"HD wallet generation")
+node("GENTLY:swap","telos-swap","GENTLY","finance",
+     "crates/telos-swap","crate",[("pair","STRING"),("amount","FLOAT")],
+     [("tx","TX")],"DEX swap computation")
+node("GENTLY:recon","telos-recon","GENTLY","security",
+     "crates/telos-recon","crate",[("target","STRING")],
+     [("recon","RECON")],"LDAP/DNS/network enum")
+node("GENTLY:ipfs","gently-ipfs","GENTLY","storage",
+     "crates/gently-ipfs","crate",[("content","STRING")],
+     [("cid","CID")],"IPFS pin/fetch")
+
+# ---- ComfyUI anchor nodes (representative; full 650 live in comfyui_node_db) -
+node("COMFY:CheckpointLoaderSimple","Load Checkpoint","COMFY","loaders",
+     "comfyui_node_db","comfy",[("ckpt_name","STRING")],
+     [("MODEL","MODEL"),("CLIP","STRING"),("VAE","STRING")],"load a diffusion checkpoint")
+node("COMFY:CLIPTextEncode","CLIP Text Encode","COMFY","conditioning",
+     "comfyui_node_db","comfy",[("text","STRING"),("clip","STRING")],
+     [("CONDITIONING","CONDITIONING")],"encode a prompt")
+node("COMFY:KSampler","KSampler","COMFY","sampling",
+     "comfyui_node_db","comfy",[("model","MODEL"),("positive","CONDITIONING"),("latent","LATENT")],
+     [("LATENT","LATENT")],"denoise a latent")
+node("COMFY:VAEDecode","VAE Decode","COMFY","latent",
+     "comfyui_node_db","comfy",[("samples","LATENT")],
+     [("IMAGE","IMAGE")],"decode latent -> image")
+node("COMFY:VAEEncode","VAE Encode","COMFY","latent",
+     "comfyui_node_db","comfy",[("pixels","IMAGE")],
+     [("LATENT","LATENT")],"encode image -> latent")
+node("COMFY:IPAdapterApply","IPAdapter Apply","COMFY","ipadapter",
+     "comfyui_node_db","comfy",[("model","MODEL"),("image","IMAGE")],
+     [("MODEL","MODEL")],"image-prompt a model (face/style transfer)")
+node("COMFY:ControlNetApply","ControlNet Apply","COMFY","conditioning",
+     "comfyui_node_db","comfy",[("conditioning","CONDITIONING"),("control_net","CONTROL_NET"),("image","IMAGE")],
+     [("CONDITIONING","CONDITIONING")],"apply a controlnet (canny/depth)")
+node("COMFY:UpscaleModelApply","Upscale (ESRGAN)","COMFY","upscaling",
+     "comfyui_node_db","comfy",[("image","IMAGE")],
+     [("IMAGE","IMAGE")],"GAN upscale an image")
+node("COMFY:FaceDetailer","FaceDetailer (Impact)","COMFY","impact/detail",
+     "comfyui_node_db","comfy",[("image","IMAGE")],
+     [("IMAGE","IMAGE")],"detect + refine faces")
+node("COMFY:LTXVideo","LTX Video Gen","COMFY","video",
+     "comfyui_node_db","comfy",[("conditioning","CONDITIONING"),("image","IMAGE")],
+     [("VIDEO","VIDEO")],"canny/depth -> video (LTX 2.0)")
+node("COMFY:LoadAudio","Load/Gen Audio","COMFY","audio",
+     "comfyui_node_db","comfy",[("prompt","STRING")],
+     [("AUDIO","AUDIO")],"audio generation node")
+
+# ---- PRODUCT capability nodes (Trollz commerce layer) -----------------------
+# Sellable single-function microapps. Each maps to an in-repo capability
+# (FLUX.1-dev / gently-comfy|visual|artisan|inference|audio|dance / livepeer /
+# studio.html / creative-ad-agent) and mounts by flipping a FEATURE_* flag on
+# the owner's app-site.html slug — buy once, runs with no post-sale config.
+def pnode(nid, disp, cat, ins, outs, purpose, ptype, tier, backing, mount):
+    node(nid, disp, "TROLLZ", cat, "apps/web/app-site.html", "product", ins, outs, purpose)
+    N[-1]["commerce"] = dict(type=ptype, tier=tier, backing=backing, mount=mount)
+
+pnode("PROD:bg_remove","Background Remover","image/edit",[("image","IMAGE")],
+      [("cutout","MASK"),("png","IMAGE")],"remove background -> alpha cutout","FLOW","$",
+      "gently-comfy/rembg (studio bg-remove)","embed")
+pnode("PROD:bg_swap","Background Swap","image/edit",[("image","IMAGE"),("bg","STRING")],
+      [("composite","IMAGE")],"swap background via FLUX","FLOW","$","studio bg-swap + FLUX.1-dev","embed")
+pnode("PROD:upscale","Upscale / Restore","image/edit",[("image","IMAGE")],
+      [("hires","IMAGE")],"upscale + restore","FLOW","$","gently-inference upscaler","embed")
+pnode("PROD:img2pose","Image-to-Pose","image/character",[("image","IMAGE")],
+      [("pose","SCENE_SPINE"),("reposed","IMAGE")],"extract pose + repose","FLOW","$$",
+      "gently-comfy controlnet/openpose","embed")
+pnode("PROD:relight","Relight / Studio Light","image/edit",[("image","IMAGE")],
+      [("relit","IMAGE")],"studio relight","FLOW","$","gently-visual","embed")
+pnode("PROD:restore_old","Old Photo Restore","image/edit",[("photo","IMAGE")],
+      [("restored","IMAGE")],"restore damaged photos","FLOW","$","gently-inference","embed")
+pnode("PROD:char_create","Consistent Character Creator","character",
+      [("refs","IMAGE"),("name","STRING")],[("token","AGENT"),("sheet","IMAGE")],
+      "train a consistent character token + sheet","FLOW","$$$",
+      "FLUX.1-dev + gently-artisan LoRA + characters.html","slug")
+pnode("PROD:char_pose_pack","Consistent Pose Pack","character",
+      [("token","AGENT"),("poses","STRING")],[("renders","IMAGE")],
+      "N consistent renders from a char token","FLOW","$$","char token + img2pose","embed")
+pnode("PROD:avatar_forge","Avatar / Emblem Forge","character",[("selfie","IMAGE")],
+      [("avatar","IMAGE"),("emblem","GLYPH")],"selfie/prompt -> avatar + emblem","ONE-SHOT","$",
+      "emblem.html + FLUX","slug")
+pnode("PROD:img2video","Image-to-Video","video",[("image","IMAGE"),("motion","STRING")],
+      [("clip","VIDEO")],"animate a still -> short clip","FLOW","$$",
+      "livepeer + gently-comfy AnimateDiff","embed")
+pnode("PROD:talking_head","Talking Avatar","video",[("portrait","IMAGE"),("audio","AUDIO")],
+      [("video","VIDEO")],"lip-synced talking avatar","FLOW","$$$","gently-dance + gently-audio","embed")
+pnode("PROD:clip_cutter","Auto Clip / Reels","video",[("video","VIDEO")],
+      [("clips","VIDEO")],"long video -> vertical clips","FLOW","$$","livepeer + inference","embed")
+pnode("PROD:product_to_3d","Product-to-3D","3d",[("images","IMAGE")],
+      [("mesh","MESH3D")],"product photos -> 3D mesh/GLB","FLOW","$$$","gently-visual + comfy","viewer")
+pnode("PROD:ue_bridge","Send-to-Unreal","3d",[("mesh","MESH3D")],
+      [("asset","MESH3D")],"3D/GLB -> UE-ready asset","ONE-SHOT","$$$",
+      "ue-plugin GentlyShopComponent","ue.html")
+pnode("PROD:bad_pic_to_ad","Make Ads from Bad Pictures","ads",[("photo","IMAGE")],
+      [("creatives","IMAGE")],"rough product photo -> polished ad creatives","FLOW","$$",
+      "bg-remove+relight+FLUX + creative-ad-agent","embed")
+pnode("PROD:ad_variants","Ad Variant Generator","ads",[("hero","IMAGE"),("copy","STRING")],
+      [("variants","IMAGE")],"1 hero -> N ad sizes/variants","FLOW","$$","creative-ad-agent-cf","embed")
+pnode("PROD:og_card_maker","Social Card Maker","ads",[("title","STRING"),("image","IMAGE")],
+      [("og","IMAGE")],"title+image -> OG social card","ONE-SHOT","$","og-card.html","slug")
+pnode("PROD:headshot_pack","AI Headshot Pack","photo",[("selfies","IMAGE")],
+      [("headshots","IMAGE")],"10-20 selfies -> pro headshot set","FLOW","$$","FLUX + char token","embed")
+pnode("PROD:photo_album","Photo Album Builder","photo",[("images","IMAGE")],
+      [("album","CARD")],"image set -> shareable album page","TOOLBOX","$$","gallery.html pattern","slug")
+pnode("PROD:product_catalog","Product Catalog Sheet","photo",[("images","IMAGE")],
+      [("catalog","DOC")],"product images -> catalog/lookbook","FLOW","$$","bg-swap + album","embed")
+pnode("PROD:voice_clip","Voice / Audio Gen","audio",[("text","STRING")],
+      [("audio","AUDIO")],"text (+voice ref) -> audio clip","FLOW","$$","gently-audio","embed")
+pnode("PROD:qr_brand","Branded QR","utility",[("url","STRING"),("logo","IMAGE")],
+      [("qr","IMAGE")],"styled branded QR","ONE-SHOT","$","qr.html","slug")
+pnode("PROD:link_in_bio","Link / Store Page","utility",[("links","STRING")],
+      [("page","CARD")],"links -> bio/store page","ONE-SHOT","$","creator-store.html","slug")
+# flagships — installable single-page (PWA) apps
+pnode("PROD:dressing_room","Clothing Dressing Room","fashion",
+      [("body","IMAGE"),("garment","IMAGE")],[("tryon","IMAGE")],
+      "virtual try-on: body + garment -> try-on look (buyable)","TOOLBOX","$$",
+      "gently-visual + gently-comfy ControlNet/IDM-VTON + FLUX + creator-store checkout","slug (PWA)")
+pnode("PROD:photobucket","PhotoBucket Show","fashion",
+      [("photos","IMAGE"),("theme","STRING")],[("show","CARD"),("mp4","VIDEO")],
+      "photo set -> animated shareable slideshow app (Y2K/Polaroid/VHS)","TOOLBOX","$",
+      "gallery.html + scene.js/sdf.js/bubbles.js WebGL + livepeer MP4 + gently-visual stylize","slug (PWA)")
+
+# deploy tiers — GPU (G0 on-device WASM/WebGPU .. G3 heavy cloud) x DEVICE (M/D/MD) x cost.
+# Lets the catalog drive serving-cost: keep popular apps on G0/G1 (near-free, high volume),
+# monetize G3 (video/3D/talking-head) as premium per-run.
+TIERS = {
+ "bg-remove":("MD","G0","U2Net/MODNet WASM on-device = free GPU; mass-market loss-leader"),
+ "og-card-maker":("MD","G0","canvas only"),"qr-brand":("MD","G0","canvas only"),
+ "photo-album":("M","G0","client render"),"link-in-bio":("MD","G0","static"),
+ "avatar-forge":("M","G1","FLUX-schnell, batchable"),"upscale":("MD","G1","RealESRGAN small"),
+ "relight":("MD","G1","light cloud"),"restore-old":("MD","G1","light cloud"),
+ "voice-clip":("M","G1","small TTS"),"product-catalog":("MD","G1","layout render"),
+ "img2pose":("D","G2","ControlNet openpose"),"bg-swap":("MD","G2","FLUX inpaint"),
+ "bad-pic-to-ad":("MD","G2","chain G0+G2"),"headshot-pack":("M","G2","FLUX+LoRA batch"),
+ "char-create":("D","G2","LoRA train, amortized"),"char-pose-pack":("D","G2","batch renders"),
+ "ad-variants":("MD","G2","FLUX variants"),
+ "dressing-room":("M","G2","G0 pose preview on-device, G2 only on Generate = ~5-10x fewer calls"),
+ "photobucket":("M","G0","G0 WebGL default; G1 stylize + G3 MP4 upsell"),
+ "product-to-3d":("D","G3","premium tier"),"ue-bridge":("D","G3","premium"),
+ "img2video":("MD","G3","livepeer/AnimateDiff"),"talking-head":("D","G3","premium"),
+}
+for _n in N:
+    if _n["kind"]!="product": continue
+    _k = _n["node_id"].split(":")[1].replace("_","-")
+    if _k in TIERS:
+        d,g,c = TIERS[_k]
+        _n["commerce"].update(device=d, gpu=g, cost_note=c)
+
+# ---------------------------------------------------------------------------
+# 3. TOOLBOXES — curated mix-match chains (ComfyUI-standard common workflows,
+#    but composed ACROSS the four projects). Each step references a node_id.
+# ---------------------------------------------------------------------------
+def tb(tid, name, emoji, need, chain, note):
+    return dict(id=tid, name=name, emoji=emoji, comfy_need=need,
+                chain=chain, note=note)
+
+TOOLBOXES = [
+ tb("tbx_character_foundry","Character Foundry","🧬","txt2img + face-transfer + mint",
+    ["TROLLZ:characters","COMFY:IPAdapterApply","COMFY:CheckpointLoaderSimple",
+     "COMFY:KSampler","COMFY:VAEDecode","COMFY:FaceDetailer","MYSPACE:morph_v14","TROLLZ:mint"],
+    "Pick a face -> IPAdapter-condition a checkpoint -> sample+decode+detail -> "
+    "give it a 3D morph body -> mint as an agent NFT. Cross: Trollz identity + ComfyUI gen + MySpace 3D."),
+ tb("tbx_creator_storefront","Creator Storefront Kit","🛍️","img gen + card render + distribute",
+    ["MYSPACE:spriteforge","GENTLY:inference","COMFY:UpscaleModelApply",
+     "TROLLZ:og_card","TROLLZ:creator_store","MYSPACE:social_studio"],
+    "Photo->sprite, gen+upscale hero art, render OG card, stand up a storefront, "
+    "auto-distribute. Cross: MySpace sprite + gently inference + Trollz commerce + social."),
+ tb("tbx_scene_to_render","Scene-to-Render","🏠","intent->controlnet->image",
+    ["MYSPACE:intent_to_spine","MYSPACE:scene_to_blender","GENTLY:visual",
+     "COMFY:ControlNetApply","COMFY:KSampler","COMFY:VAEDecode","TROLLZ:studio_ionet"],
+    "Text intent -> scene spine -> Blender/visual render -> controlnet-guide a ComfyUI "
+    "pass -> publish in the IO.net studio. Cross: MySpace scene + gently visual + ComfyUI."),
+ tb("tbx_sprite_game","Sprite & Game Kit","🎮","sprite gen + game shell",
+    ["MYSPACE:spriteforge","COMFY:UpscaleModelApply","TROLLZ:goblix",
+     "MYSPACE:scene_to_godot","MYSPACE:godot_shell"],
+    "Generate + upscale sprites, build a GoBlox world, export to Godot, play in a web shell. "
+    "Cross: MySpace sprite/godot + Trollz world builder + ComfyUI upscale."),
+ tb("tbx_compression","Compression / Codec","🗜️","(dev) code compaction",
+    ["TROLLZ:codie","GENTLY:codie_codec","GENTLY:codie_oracle","TROLLZ:codie_exe"],
+    "CODIE-compress a payload, route it cold with the oracle, run it. Cross: Trollz UI + gently codec."),
+ tb("tbx_identity_auth","Identity & Auth","🔐","(dev) sovereign identity",
+    ["TROLLZ:phantom","TROLLZ:kyc","TROLLZ:dance","GENTLY:face_svg",
+     "GENTLY:cipher","GENTLY:badge_forge"],
+    "Connect wallet, KYC + dance-auth, mint a 4-layer SVG-agent identity, encrypt it, "
+    "forge a badge. Cross: Trollz auth surfaces + gently crypto/embassy-SVG."),
+ tb("tbx_morph_studio","Morph & Shape Studio","🌀","latent shape editing",
+    ["MYSPACE:step_registry","MYSPACE:morph_v14","GENTLY:comfy","GENTLY:mlkitchen"],
+    "Assemble GEO->GEO kernels, drive the v14 morph shell, compile via gently-comfy, "
+    "render frames through the pbb VM. Cross: MySpace morph + gently engines."),
+ tb("tbx_video_clip","Video Clip Pipeline","🎬","img->video + stream",
+    ["MYSPACE:yt_cutter","COMFY:LTXVideo","TROLLZ:livepeer","MYSPACE:promo_pages"],
+    "Cut a source clip, generate LTX video, stream via Livepeer, wrap in a Remotion promo. "
+    "Cross: MySpace video tools + ComfyUI LTX + Trollz Livepeer."),
+ tb("tbx_tryon_fashion","Try-On / Fashion","👗","img2img + face-transfer",
+    ["MYSPACE:wardrobe","COMFY:IPAdapterApply","COMFY:FaceDetailer",
+     "TROLLZ:og_card","TROLLZ:influencer"],
+    "Virtual try-on, IPAdapter identity-lock + face-detail, render a card, publish to an "
+    "influencer page. Cross: MySpace wardrobe + ComfyUI + Trollz creator."),
+ tb("tbx_flow_dag","Flow / DAG Builder","🔀","(dev) pipeline authoring",
+    ["TROLLZ:flows","MYSPACE:dag_studio","GENTLY:comfy","MYSPACE:comfy_conduit","MYSPACE:dag_render"],
+    "Author an agentic flow, lay it out visually, compile in gently-comfy, submit to ComfyUI, "
+    "render. Cross: every project's DAG surface unified on one FLOW type."),
+ tb("tbx_voice_audio","Voice & Audio","🔊","txt->audio",
+    ["GENTLY:voiceforge","GENTLY:audio","COMFY:LoadAudio","MYSPACE:social_studio"],
+    "Synth/clone a voice, mix with gently-audio + a ComfyUI audio node, distribute. "
+    "Cross: gently audio stack + ComfyUI AUDIO + MySpace social."),
+ tb("tbx_neural_doom","Neural Render / DOOM","👾","neural frame render",
+    ["TROLLZ:neural_doom","GENTLY:mlkitchen","GENTLY:bb"],
+    "Render neural-DOOM frames, cross-render through the pbb doom VM, emit a .bb proof. "
+    "Cross: Trollz WebGL doom + gently ml-kitchen/bb."),
+ tb("tbx_research_rag","Research / RAG","📚","(dev) grounded answers",
+    ["TROLLZ:research","GENTLY:rag","GENTLY:search","GENTLY:digest","TROLLZ:docs"],
+    "Ask a research agent, ground it with gently-rag/search, digest, publish as living docs. "
+    "Cross: Trollz research surface + gently RAG stack."),
+ tb("tbx_security","Security / Threat","🛡️","(dev) audit + proof",
+    ["GENTLY:recon","GENTLY:threatscope","TROLLZ:audit","TROLLZ:manifold_vault","GENTLY:content_hash"],
+    "Recon a target, correlate attack paths, run it through the audit queue, seal a proof in the "
+    "manifold vault + content-hash it. Cross: gently security + Trollz audit."),
+ tb("tbx_token_commerce","Token & Commerce","💰","(dev) on-chain value",
+    ["GENTLY:wallet_gen","TROLLZ:phantom","TROLLZ:payment","GENTLY:swap","TROLLZ:stake","TROLLZ:prizes"],
+    "Generate/connect a wallet, buy SYNTH, swap on the DEX, stake, redeem at the prize desk. "
+    "Cross: gently wallet/DEX + Trollz commerce surfaces."),
+ tb("tbx_hash_provenance","Hash & Provenance","🔗","(dev) content addressing",
+    ["GENTLY:content_hash","GENTLY:crystal","GENTLY:hash_state","GENTLY:ipfs","GENTLY:watermark"],
+    "Content-address an artifact, crystallize the session, explore the hash, pin to IPFS, "
+    "watermark. Cross: gently hash/session/media — the ATLAS hash-as-code spine."),
+]
+
+# ---- PRODUCT chemistry-sets (sellable, mount to a slug, rerun via /flows) ----
+PRODUCT_TBX = [
+ tb("prod_character_studio","Consistent Character Studio","🎭","flagship $$$",
+    ["PROD:char_create","PROD:char_pose_pack","PROD:bg_swap","PROD:img2video"],
+    "Ref selfies -> consistent character in any pose/scene, stills + clips. Highest "
+    "retention (repeat runs). Sell as the premium 1-page dashboard app."),
+ tb("prod_product_glowup","Product Glow-Up","✨","mass-market $$",
+    ["PROD:bg_remove","PROD:relight","PROD:bg_swap","PROD:ad_variants","PROD:og_card_maker"],
+    "Phone photo of a product -> ad set + social cards. Best normie-buyer impulse flow "
+    "(= the 'make ads from bad pictures' chain)."),
+ tb("prod_to_commerce","Product-to-Commerce","🛒","pro $$$",
+    ["PROD:product_to_3d","PROD:ue_bridge","PROD:product_catalog"],
+    "Product photos -> 3D asset + catalog + UE-ready shop item."),
+ tb("prod_pose_scene_swap","Pose & Scene Swap","🔁","$$",
+    ["PROD:img2pose","PROD:char_pose_pack","PROD:bg_swap"],
+    "One image -> same subject in new poses + backgrounds."),
+ tb("prod_content_engine","Creator Content Engine","📹","subscription $$$",
+    ["PROD:char_create","PROD:talking_head","PROD:clip_cutter","PROD:photo_album"],
+    "Face + script -> talking videos, reels, album. Repeatable daily (subscription-feel)."),
+ tb("prod_memories","Memories / Restore","💾","impulse $",
+    ["PROD:restore_old","PROD:upscale","PROD:photo_album"],
+    "Damaged photos -> restored, upscaled, shareable album."),
+]
+TOOLBOXES = TOOLBOXES + PRODUCT_TBX
+
+# storefront bundles + mount substrate (the commerce metadata layer)
+PRODUCTS = dict(_schema="mixmatch_products_v0",
+  _note="Commerce layer over the mix-match nodes: sellable microapps carry a "
+        "commerce{type,tier,backing,mount} block; buying flips a FEATURE_* flag on the "
+        "owner's app-site.html slug (buy once, no post-sale config). Chemistry-set "
+        "toolboxes (prod_*) are repeatable /flows templates.",
+  mount_substrate=dict(
+    slug_surface="apps/web/app-site.html",
+    slug_vars=["{{APP_SLUG}}","{{OWNER_HANDLE}}","{{OWNER_WALLET}}","{{AGENT_ID}}","{{SYNTH_EARNED}}"],
+    feature_flags=["{{FEATURE_EMBED}}","{{FEATURE_MEMBERS}}","{{FEATURE_PUBLIC_CHAT}}","{{FEATURE_SEO}}"],
+    checkout=["apps/web/creator-store.html","apps/web/mint.html","apps/web/payment.html (SYNTH)"],
+    flow_engine="apps/web/flows.html + /flows API (/flows/synthesize, /flows/templates, /flows/chain/:hash)",
+    generative_backbone=["models/FLUX.1-dev","gently-comfy","gently-visual","gently-artisan",
+                         "gently-inference","gently-audio","gently-dance","livepeer","studio.html",
+                         "creative-ad-agent"]),
+  bundles=[
+    dict(id="set_starter", name="Starter Set", tier="$",
+         items=["PROD:bg_remove","PROD:upscale","PROD:og_card_maker","PROD:qr_brand"],
+         pitch="impulse, one-tap results"),
+    dict(id="set_creator", name="Creator Set", tier="$$",
+         items=["PROD:char_create","PROD:headshot_pack","PROD:photo_album","PROD:link_in_bio"],
+         pitch="one-time buy, mounts to slug"),
+    dict(id="set_seller", name="Seller Set", tier="$$",
+         items=["PROD:bad_pic_to_ad","PROD:ad_variants","PROD:product_catalog"],
+         pitch="recurring value, best sales magnet"),
+    dict(id="set_studio", name="Studio Set", tier="$$$",
+         items=["prod_character_studio","prod_content_engine","tbx_video_clip"],
+         pitch="premium 1-page dashboard 'chemistry set' apps"),
+    dict(id="set_commerce", name="Commerce Set", tier="$$$",
+         items=["PROD:product_to_3d","PROD:ue_bridge"],
+         pitch="pro / Unreal crowd"),
+  ],
+  sell_priority=["PROD:bad_pic_to_ad","PROD:headshot_pack","prod_character_studio",
+                 "PROD:bg_remove","PROD:product_to_3d"])
+
+# ---------------------------------------------------------------------------
+# 4. router — the same matchmaking the engine does. For each toolbox, walk the
+#    chain in order; wire every input to the NEAREST earlier node output of a
+#    compatible type; unmatched inputs become external "seeds" (user/wallet/
+#    context). This turns each ordered chain into a validated typed DAG.
+# ---------------------------------------------------------------------------
+NById = {n["node_id"]: n for n in N}
+def satisfies(out_t, in_t):
+    if out_t == in_t: return True
+    if out_t in COERCE and in_t in COERCE[out_t]: return True
+    return False
+
+def route_chain(chain):
+    wires, seeds = [], []
+    for pos, nid in enumerate(chain):
+        for inp in NById[nid]["inputs"]:
+            src = None
+            for j in range(pos-1, -1, -1):           # nearest earlier producer
+                up = NById[chain[j]]
+                for o in up["outputs"]:
+                    if satisfies(o["type"], inp["type"]):
+                        src = dict(from_node=chain[j], from_out=o["name"],
+                                   to_node=nid, to_in=inp["name"], type=inp["type"])
+                        break
+                if src: break
+            if src: wires.append(src)
+            else:   seeds.append(dict(node=nid, input=inp["name"], type=inp["type"]))
+    return wires, seeds
+
+# whole-set connectivity: directed type-compatible node pairs
+by_out = {n["node_id"]: [o["type"] for o in n["outputs"]] for n in N}
+by_in  = {n["node_id"]: [i["type"] for i in n["inputs"]] for n in N}
+edges = sum(1 for a in N for b in N if a["node_id"]!=b["node_id"]
+            and any(satisfies(ot, it) for ot in by_out[a["node_id"]] for it in by_in[b["node_id"]]))
+
+# resolve every toolbox into wires + seeds
+for t in TOOLBOXES:
+    w, s = route_chain(t["chain"])
+    t["wires"], t["seeds"] = w, s
+    t["coverage"] = f"{len(w)} wires / {len(s)} seeds"
+
+# ---------------------------------------------------------------------------
+# emit
+# ---------------------------------------------------------------------------
+bridge = dict(_schema="mixmatch_type_bridge_v0",
+    _note="Unified IO vocabulary: ComfyUI core types (anchor) + APP-domain extension "
+          "types. Because every cross-project node speaks these types, the existing "
+          "routing engine (MediaLab studio/node_registry.py can_connect / gently-comfy "
+          "compiler) matchmakes them with the 650 ComfyUI nodes with no new engine.",
+    core_types=CORE_TYPES, app_types=APP_TYPES, coercions=COERCE)
+
+nodes_doc = dict(_schema="mixmatch_nodes_v0",
+    _note="Every high-value cross-project micro-app / tool typed as a node. Format mirrors "
+          "comfyui_node_db node entries (node_id, category, inputs[typed], outputs[typed]) so "
+          "node_registry._load_* can ingest it as a new source.",
+    _sources=["TrollzDotFun","MySpace++","gently","ComfyUI(anchor)"],
+    count=len(N),
+    by_source={s: sum(1 for n in N if n["source"]==s) for s in ("TROLLZ","MYSPACE","GENTLY","COMFY")},
+    nodes=N)
+
+tbx_doc = dict(_schema="mixmatch_toolboxes_v0",
+    _note="Curated mix-match toolboxes: ComfyUI-standard common workflows (txt2img, img2img, "
+          "upscale, video, audio, face-detail) composed ACROSS the four projects. Each toolbox "
+          "is a DAG: 'chain' is the node order, 'wires' are the router-derived typed edges "
+          "(from_node.out -> to_node.in), 'seeds' are inputs the user/wallet/context supplies. "
+          "Wires are produced by the SAME type-matchmaking the runtime engine does, so every "
+          "toolbox is a validated, runnable graph — not a prose sequence.",
+    count=len(TOOLBOXES), type_compat_edges=edges,
+    total_wires=sum(len(t["wires"]) for t in TOOLBOXES),
+    total_seeds=sum(len(t["seeds"]) for t in TOOLBOXES),
+    toolboxes=TOOLBOXES)
+
+PRODUCTS["product_nodes"] = sum(1 for n in N if n["kind"]=="product")
+PRODUCTS["chemistry_sets"] = [t["id"] for t in PRODUCT_TBX]
+
+for name, doc in [("mixmatch_type_bridge_v0", bridge),
+                  ("mixmatch_nodes_v0", nodes_doc),
+                  ("mixmatch_toolboxes_v0", tbx_doc),
+                  ("mixmatch_products_v0", PRODUCTS)]:
+    doc["_cid"] = blake_like({k:v for k,v in doc.items() if not k.startswith("_cid")})
+    path = os.path.join(PASSES, name+".json")
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=2)
+    print(f"wrote {path}  cid={doc['_cid']}  bytes={os.path.getsize(path)}")
+
+print(f"\nNODES: {len(N)}  ({nodes_doc['by_source']})")
+print(f"TOOLBOXES: {len(TOOLBOXES)}")
+print(f"TYPE-COMPATIBLE DIRECTED EDGES across node set: {edges}")
+
+# ---------------------------------------------------------------------------
+# 5. standalone viewer — self-contained HTML (nixstring micro-app pattern:
+#    no build step, data embedded, works opened-from-disk or served).
+# ---------------------------------------------------------------------------
+SRC_HUE = {"TROLLZ":"320","MYSPACE":"265","GENTLY":"150","COMFY":"35"}
+DATA = json.dumps(dict(bridge=bridge, nodes=nodes_doc, tbx=tbx_doc), separators=(",",":"))
+HTML = """<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Mix-Match Toolbox · cross-project ComfyUI-style nodes</title>
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--line:#1e2633;--ink:#dbe4f0;--dim:#7d8aa0;--acc:#6ea8fe}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
+font:13px/1.5 ui-monospace,'JetBrains Mono',Menlo,monospace}
+header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+h1{font-size:16px;margin:0;font-weight:600}.sub{color:var(--dim)}
+.tabs{display:flex;gap:6px;padding:10px 20px;border-bottom:1px solid var(--line)}
+.tab{padding:5px 12px;border:1px solid var(--line);border-radius:6px;cursor:pointer;color:var(--dim)}
+.tab.on{color:var(--ink);border-color:var(--acc);background:#0f1523}
+main{padding:16px 20px;max-width:1200px}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card h3{margin:0 0 6px;font-size:13px}.card .p{color:var(--dim);font-size:12px}
+.pill{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11px;border:1px solid var(--line)}
+.io{margin-top:8px;font-size:11px}.io b{color:var(--dim);font-weight:500}
+.ty{color:#9ec5ff}.wire{font-size:11px;padding:2px 0;border-bottom:1px dashed var(--line)}
+.wire .f{color:#8fe} .wire .t{color:#fca} .seed{color:var(--dim);font-size:11px}
+.chain{margin:6px 0 10px;color:var(--dim)}.chain b{color:var(--ink)}
+.filt{margin-left:auto;display:flex;gap:6px}.filt span{cursor:pointer;padding:2px 8px;border:1px solid var(--line);border-radius:14px;font-size:11px}
+.filt span.on{border-color:var(--acc);color:var(--acc)}
+.tybadge{font-size:10px;padding:1px 6px;border-radius:10px;background:#0f1523;border:1px solid var(--line);color:#9ec5ff;margin:2px}
+small.k{color:var(--dim)}
+</style>
+<header><h1>Mix-Match Toolbox</h1>
+<span class=sub id=stat></span></header>
+<div class=tabs><div class=tab data-v=toolboxes>Toolboxes</div><div class=tab data-v=nodes>Node Palette</div><div class=tab data-v=types>IO Types</div>
+<div class=filt id=filt></div></div>
+<main id=view></main>
+<script>
+const D=""" + "JSON.parse(" + json.dumps(DATA) + ")" + """;
+const HUE=""" + json.dumps(SRC_HUE) + """;
+const NBY={};D.nodes.nodes.forEach(n=>NBY[n.node_id]=n);
+let SRC=null;
+const el=(h)=>{const d=document.createElement('div');d.innerHTML=h;return d.firstElementChild};
+const chip=(s)=>`<span class=pill style="border-color:hsl(${HUE[s]} 60% 45%);color:hsl(${HUE[s]} 70% 72%)">${s}</span>`;
+const short=(id)=>id.split(':')[1];
+document.getElementById('stat').innerHTML=
+ `${D.nodes.count} nodes · ${D.tbx.count} toolboxes · ${D.tbx.total_wires} wires · ${D.tbx.type_compat_edges} compatible edges · ${Object.keys(D.bridge.core_types).length}+${Object.keys(D.bridge.app_types).length} types`;
+function nodeCard(n){return `<div class=card><h3>${chip(n.source)} ${n.display_name} <small class=k>${n.node_id}</small></h3>
+ <div class=p>${n.purpose}</div>
+ <div class=io><b>in </b>${n.inputs.map(i=>i.name+':<span class=ty>'+i.type+'</span>').join(', ')||'—'}</div>
+ <div class=io><b>out</b>${n.outputs.map(o=>o.name+':<span class=ty>'+o.type+'</span>').join(', ')||'—'}</div></div>`}
+function tbxCard(t){return `<div class=card><h3>${t.emoji} ${t.name}</h3>
+ <div class=p>${t.comfy_need} · <b>${t.coverage}</b></div>
+ <div class=chain>${t.chain.map(s=>chip(NBY[s].source)+' '+short(s)).join(' <b>→</b> ')}</div>
+ <div class=p style=margin-bottom:6px>${t.note}</div>
+ ${t.wires.map(w=>`<div class=wire><span class=f>${short(w.from_node)}.${w.from_out}</span> =<span class=ty>${w.type}</span>⇒ <span class=t>${short(w.to_node)}.${w.to_in}</span></div>`).join('')}
+ <div class=seed style=margin-top:6px>seeds: ${t.seeds.map(s=>short(s.node)+'←'+s.input+':'+s.type).join(' · ')}</div></div>`}
+function render(v){
+ const m=document.getElementById('view');const f=document.getElementById('filt');
+ document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v===v));
+ f.innerHTML=(v==='nodes')?['TROLLZ','MYSPACE','GENTLY','COMFY'].map(s=>`<span class="${SRC===s?'on':''}" data-s=${s}>${s}</span>`).join(''):'';
+ f.querySelectorAll('span').forEach(s=>s.onclick=()=>{SRC=SRC===s.dataset.s?null:s.dataset.s;render('nodes')});
+ if(v==='toolboxes')m.innerHTML='<div class=grid>'+D.tbx.toolboxes.map(tbxCard).join('')+'</div>';
+ if(v==='nodes')m.innerHTML='<div class=grid>'+D.nodes.nodes.filter(n=>!SRC||n.source===SRC).map(nodeCard).join('')+'</div>';
+ if(v==='types'){const T=D.bridge;m.innerHTML='<h3>Core (ComfyUI anchor)</h3>'+
+   Object.entries(T.core_types).map(([k,v])=>`<div><span class=tybadge>${k}</span> <small class=k>${v}</small></div>`).join('')+
+   '<h3 style=margin-top:16px>App-domain (extension)</h3>'+
+   Object.entries(T.app_types).map(([k,v])=>`<div><span class=tybadge>${k}</span> <small class=k>${v}</small></div>`).join('')}
+}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>render(t.dataset.v));
+render('toolboxes');
+</script></html>"""
+vpath = os.path.join(ROOT, "web", "mixmatch.html")
+with open(vpath, "w") as f:
+    f.write(HTML)
+print(f"VIEWER: {vpath}  bytes={os.path.getsize(vpath)}")
+
+# ---------------------------------------------------------------------------
+# 6. builder palette — drop-in payload for GET /builder/components in
+#    TrollzDotFun apps/web/builder.html loadPalette() (builder.html:1723).
+#    Item shape {id,icon,label,desc,codie}; codie is load-bearing:
+#      embed:<id>   -> makeBlock mounts the microapp slug-embed (FEATURE_EMBED)
+#      flow:a>b>c   -> makeBlock chains via flows.html + /flows/synthesize
+#    Generated from the SAME product nodes + chemistry-sets so palette == catalog.
+# ---------------------------------------------------------------------------
+ICON = {"bg_remove":"✂","bg_swap":"🖼","upscale":"🔍","img2pose":"🕴","relight":"💡",
+ "restore_old":"🩹","char_create":"🧬","char_pose_pack":"🤸","avatar_forge":"😎",
+ "img2video":"🎬","talking_head":"🗣","clip_cutter":"✄","product_to_3d":"📦",
+ "ue_bridge":"🎮","bad_pic_to_ad":"✨","ad_variants":"🔁","og_card_maker":"🪧",
+ "photo_album":"📔","headshot_pack":"📸","product_catalog":"🛍","voice_clip":"🔊",
+ "qr_brand":"🔳","link_in_bio":"🔗","dressing_room":"👗","photobucket":"📼"}
+CAT_GROUP = {"image/edit":"Image Tools","image/character":"Image Tools","character":"Character / Consistency",
+ "video":"Video","3d":"3D / Product","ads":"Ads / Marketing","photo":"Photo / Album",
+ "audio":"Audio / Utility","utility":"Audio / Utility","fashion":"★ Downloadable Apps"}
+def kebab(nid): return nid.split(":")[1].replace("_","-")
+groups = {}
+for n in N:
+    if n["kind"]!="product": continue
+    g = CAT_GROUP.get(n["category"], n["category"])
+    groups.setdefault(g, []).append(dict(
+        id=kebab(n["node_id"]), icon=ICON.get(n["node_id"].split(":")[1],"🔧"),
+        label=n["display_name"], desc=n["purpose"], codie="embed:"+kebab(n["node_id"])))
+GROUP_ORDER = ["★ Downloadable Apps","Image Tools","Character / Consistency","Video","3D / Product",
+               "Ads / Marketing","Photo / Album","Audio / Utility"]
+palette = [dict(group=g, items=groups[g]) for g in GROUP_ORDER if g in groups]
+palette.append(dict(group="★ Chemistry Sets (Flows)", items=[dict(
+    id=t["id"].replace("prod_","flow-").replace("_","-"), icon="🧪", label=t["name"],
+    desc=t["comfy_need"], codie="flow:"+">".join(kebab(s) for s in t["chain"]))
+    for t in PRODUCT_TBX]))
+bpath = os.path.join(PASSES, "mixmatch_builder_palette_v0.json")
+bp = dict(_schema="mixmatch_builder_palette_v0",
+  _note="Drop-in payload for GET /builder/components (TrollzDotFun apps/web/builder.html "
+        "loadPalette@1723). Serve this array; each item is a draggable tile, codie=embed:<id> "
+        "or flow:a>b>c drives makeBlock. Generated from product nodes — palette == catalog.",
+  _endpoint="/builder/components", groups=palette)
+with open(bpath, "w") as f: json.dump(bp, f, indent=2)
+print(f"BUILDER PALETTE: {bpath}  groups={len(palette)}  items={sum(len(g['items']) for g in palette)}")

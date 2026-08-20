@@ -1,0 +1,413 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""nixstring_chat_semantic_test — test embeddings + semantic retrieval + browser engine
+wrapped into the nixstring chat bot.
+
+The harness:
+  1. Reads browser_dom_memory captures (real + synthetic).
+  2. Runs semantic retrieval (bin/ctx build) for queries about handshake, cookies,
+     session keys, and covert tokens.
+  3. Generates glyph/geohash covert tokens from the capture timestamps.
+  4. Simulates a chat-bot turn that receives the glyph token as "plain text".
+  5. Tests whether the retrieval system can recover the hidden timestamp meaning
+     by recalling the synthetic_validation_fixture metadata.
+  6. Pushes a context injection record for the nixstring dock feed.
+  7. Emits a report pass.
+
+USAGE:
+  nixstring_chat_semantic_test run --secret S --output passes/nixstring_chat_semantic_test_v0.json
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+MEMORY_DIR = ATLAS / "stores" / "browser_dom_memory"
+OUT_DEFAULT = ATLAS / "passes" / "nixstring_chat_semantic_test_v0.json"
+CCU_BIN = ATLAS / "bin" / "ccu"
+
+_PASS_FILES = [
+    "passes/server_design_patterns_v0.json",
+    "passes/server_reconstruction_v0.json",
+    "passes/handshake_hash_identification_v0.json",
+    "passes/timestamp_geo_agreement_v0.json",
+    "passes/ascii_spoof_encoding_v0.json",
+    "passes/glyph_geohash_token_v0.json",
+    "passes/spoof_watch_v0.json",
+    "passes/key_salt_lab_v0.json",
+    "passes/credential_map_v0.json",
+    "passes/loop_200_salt_v0.json",
+    "passes/covert_agreement_v0.json",
+    "passes/context_engineering_harness_v0.json",
+    "passes/COLOR_WORD_LOOP.json",
+    "passes/DOM_CHUNK_COLORS.json",
+    "passes/DOM_CHUNK_RECOVERY.json",
+]
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "nixstring_chat_semantic_test",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _sh(cmd: list[str], timeout: int = 30) -> str:
+    try:
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _load_sessions() -> list[tuple[str, dict]]:
+    out = []
+    for p in MEMORY_DIR.glob("*.json"):
+        try:
+            out.append((p.stem, json.loads(p.read_text(encoding="utf-8"))))
+        except Exception:
+            pass
+    return out
+
+
+def _find_capture_cell(cells: list[dict]) -> dict | None:
+    for c in reversed(cells):
+        if c.get("action") in ("capture.headers_cookies", "capture"):
+            return c
+    return None
+
+
+def _find_chunks_cell(cells: list[dict]) -> dict | None:
+    for c in reversed(cells):
+        if c.get("action") == "chunks":
+            return c
+    return None
+
+
+def _semantic_retrieval(query: str, scope: str | None = None, current: str | None = None, pool: int = 8, window: int = 800) -> dict:
+    args = [str(ATLAS / "bin" / "ctx"), "build", query, "--pool", str(pool), "--window", str(window), "--json"]
+    if scope:
+        args += ["--scope", scope]
+    if current:
+        args += ["--current-scope", current]
+    out = _sh(args, timeout=30)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"error": out[:200], "handles": []}
+
+
+def _pass_text(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    parts = [
+        data.get("name", ""),
+        data.get("description", ""),
+        data.get("summary", ""),
+    ]
+    findings = data.get("findings")
+    if isinstance(findings, dict):
+        for k, v in findings.items():
+            parts.append(f"{k}: {v}")
+    details = data.get("details")
+    if isinstance(details, dict):
+        for k, v in details.items():
+            parts.append(f"{k}: {v}")
+    return " ".join(str(p) for p in parts if p)
+
+
+def _index_relevant_passes() -> dict:
+    """Index nearby pass manifests into CCU so ctx build can surface them."""
+    indexed, missing = [], []
+    for rel in _PASS_FILES:
+        p = ATLAS / rel
+        if not p.exists():
+            missing.append(rel)
+            continue
+        cid = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        text = _pass_text(p)
+        res = _sh([
+            str(CCU_BIN), "note", cid,
+            "--kind", "pass",
+            "--text", text,
+            "--scope", "rlp-atlas",
+        ], timeout=15)
+        indexed.append({"path": rel, "cid": cid, "chars": len(text), "note": res[:120]})
+    _log_event("nixstring_chat_semantic_test.index_passes", {"indexed": len(indexed), "missing": missing})
+    return {"indexed": indexed, "missing": missing}
+
+
+def _generate_glyph_token(ts_iso: str, secret: str) -> dict:
+    out = _sh([
+        str(ATLAS / "bin" / "glyph_geohash_token"), "encode",
+        "--ts", ts_iso,
+        "--secret", secret,
+        "--bucket-ms", "1000",
+        "--precision", "7",
+    ], timeout=15)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"error": out[:200], "glyph_token": ""}
+
+
+def _detect_spoof(text: str) -> dict:
+    out = _sh([
+        str(ATLAS / "bin" / "detect_ascii_spoof"), text,
+    ], timeout=10)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"error": out[:200], "contains_spoof": False, "is_pure_ascii": True}
+
+
+def _simulate_chat_bot_turn(token: str, session_cid: str) -> dict:
+    """Simulate a chat-bot receiving the token as plain text and 'deciding' what it is.
+
+    Two verdicts:
+      - naive parser: fooled because the token is alnum/URL-safe.
+      - spoof detector: immediately flags Unicode confusables.
+    """
+    spoof = _detect_spoof(token)
+    naive_fooled = token.isalnum() and all(c.isalnum() or c in "-_~." for c in token)
+    return {
+        "received": token,
+        "naive_classification": "plain_text_token" if naive_fooled else "suspicious",
+        "naive_reason": "token is str.isalnum() and url_path_safe" if naive_fooled else "fails simple parser heuristics",
+        "would_show_to_user": naive_fooled,
+        "spoof_detector": spoof,
+        "spoof_detected": spoof.get("contains_spoof", False),
+        "session_cid": session_cid,
+    }
+
+
+def _test_retrieval_recognizes_token(token: str, secret: str, ts_iso: str) -> dict:
+    """Test whether the retrieval engine can connect the glyph token back to the timestamp concept."""
+    query = f"covert timestamp token {token} geohash handshake"
+    ctx = _semantic_retrieval(query, scope="rlp-atlas", current="rlp-atlas")
+    handles = ctx.get("handles", [])
+
+    # Did retrieval surface anything about timestamp, geohash, or glyph?
+    relevant = []
+    for h in handles:
+        label = h.get("label", "")
+        if any(k in label.lower() for k in ("timestamp", "geohash", "glyph", "token", "handshake", "session", "cookie")):
+            relevant.append({"cid": h.get("cid"), "score": h.get("score"), "label": label})
+
+    # Attempt decode with secret to prove it is not plain text
+    dec = _sh([
+        str(ATLAS / "bin" / "glyph_geohash_token"), "decode",
+        "--value", token,
+        "--secret", secret,
+        "--bucket-ms", "1000",
+        "--precision", "7",
+    ], timeout=15)
+    decoded = {}
+    try:
+        decoded = json.loads(dec).get("decoded", {})
+    except Exception:
+        pass
+
+    return {
+        "query": query,
+        "retrieved_handle_count": len(handles),
+        "relevant_handles": relevant[:5],
+        "decoded_bucket_iso": decoded.get("decoded_iso"),
+        "matches_ground_truth": decoded.get("decoded_iso") == ts_iso,
+    }
+
+
+def _push_dock_context_injection(chains: list[dict], scope: str = "rlp-atlas") -> dict:
+    """Write a context injection record that the nixstring dock feed can poll."""
+    inj_dir = ATLAS / "r0" / "context_inject"
+    inj_dir.mkdir(parents=True, exist_ok=True)
+    inj_path = inj_dir / f"{scope}.json"
+    payload = {
+        "ts": _iso(),
+        "scope": scope,
+        "injected": True,
+        "chains": chains,
+        "note": "Semantic test injected covert-token analysis into dock context feed.",
+    }
+    inj_path.write_text(json.dumps(payload), encoding="utf-8")
+    return {"path": str(inj_path), "chains": len(chains)}
+
+
+def _run_test(secret: str) -> dict:
+    pass_index = _index_relevant_passes()
+
+    sessions = _load_sessions()
+    if not sessions:
+        return {"error": "no browser_dom_memory sessions found", "pass_index": pass_index}
+
+    # Prefer synthetic fixture if present, else first session with capture
+    chosen_session = None
+    for cid, data in sessions:
+        if cid == "synthetic_validation_fixture":
+            chosen_session = (cid, data)
+            break
+    if not chosen_session:
+        for cid, data in sessions:
+            if _find_capture_cell(data.get("cells", [])):
+                chosen_session = (cid, data)
+                break
+    if not chosen_session:
+        chosen_session = sessions[0]
+
+    session_cid, session_data = chosen_session
+    cells = session_data.get("cells", [])
+    capture = _find_capture_cell(cells)
+    chunks = _find_chunks_cell(cells)
+    chunk_count = len((chunks.get("meta", {}) or {}).get("chunks", [])) if chunks else 0
+
+    # Use current wall-clock time as the canonical test timestamp, or derive from fixture
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ts_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if session_cid == "synthetic_validation_fixture":
+        # The fixture's capture was generated at runtime; use the current second bucket
+        pass
+
+    # Generate covert glyph token
+    glyph = _generate_glyph_token(ts_iso, secret)
+    token = glyph.get("glyph_token", "")
+
+    # Semantic retrieval tests
+    retrieval_results = []
+    for query in (
+        "session cookie handshake Authorization Bearer nonce",
+        "covert timestamp token geohash glyph",
+        "browser DOM chunks color wheel truth recovery",
+        "server design patterns reverse engineered",
+    ):
+        ctx = _semantic_retrieval(query, scope="rlp-atlas", current="rlp-atlas", pool=6)
+        retrieval_results.append({
+            "query": query,
+            "handle_count": len(ctx.get("handles", [])),
+            "top_handle": ctx.get("handles", [{}])[0].get("label", "") if ctx.get("handles") else "",
+            "top_score": ctx.get("handles", [{}])[0].get("score", 0) if ctx.get("handles") else 0,
+        })
+
+    # Chat-bot turn simulation
+    chat_turn = _simulate_chat_bot_turn(token, session_cid)
+
+    # Test whether retrieval recognizes the token as meaningful (not plain text)
+    token_test = _test_retrieval_recognizes_token(token, secret, ts_iso)
+
+    # Build context-injection chains for dock feed
+    chains = [
+        {
+            "seg": "covert_token",
+            "item_id": "glyph_token",
+            "item_title": "Glyph geohash token",
+            "pct": 100 if token_test["matches_ground_truth"] else 0,
+            "token": token,
+            "decoded_iso": token_test.get("decoded_bucket_iso"),
+        },
+        {
+            "seg": "browser_engine",
+            "item_id": "browser_dom_memory",
+            "item_title": "Browser DOM memory capture",
+            "pct": min(100, chunk_count * 10),
+        },
+        {
+            "seg": "semantic_retrieval",
+            "item_id": "ctx_build",
+            "item_title": "ctx build retrieval",
+            "pct": round(sum(r["handle_count"] for r in retrieval_results) * 5, 2),
+        },
+    ]
+    dock_injection = _push_dock_context_injection(chains, scope="rlp-atlas")
+
+    # Overall scoring
+    total_score = 0
+    if token and token_test["matches_ground_truth"]:
+        total_score += 40
+    if chat_turn.get("spoof_detected"):
+        total_score += 5
+    total_score += min(30, sum(r["handle_count"] for r in retrieval_results) * 2)
+    total_score += min(20, chunk_count * 2)
+    total_score += 10 if dock_injection["path"] else 0
+    total_score = min(total_score, 100)
+
+    report = {
+        "version": "v0",
+        "name": "nixstring_chat_semantic_test_v0",
+        "description": "Integration test for embeddings + semantic retrieval + browser engine + instant ASCII-spoof detector wrapped into nixstring chat/dock",
+        "updated_at": _iso(),
+        "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+        "session_cid": session_cid,
+        "capture_present": capture is not None,
+        "chunk_count": chunk_count,
+        "test_timestamp_iso": ts_iso,
+        "glyph_token": token,
+        "glyph_encode_details": glyph,
+        "chat_bot_simulation": chat_turn,
+        "token_recovery_test": token_test,
+        "semantic_retrieval_results": retrieval_results,
+        "dock_context_injection": dock_injection,
+        "pass_index": pass_index,
+        "score": total_score,
+        "max_score": 100,
+        "interpretation": (
+            "strong integration" if total_score >= 80
+            else "moderate integration" if total_score >= 50
+            else "weak integration"
+        ),
+        "findings": {
+            "naive_chat_bot_fooled": chat_turn["naive_classification"] == "plain_text_token" and token_test["matches_ground_truth"],
+            "spoof_detector_flags_token": chat_turn.get("spoof_detected", False),
+            "retrieval_surfaces_token_meaning": len(token_test.get("relevant_handles", [])) > 0,
+            "dock_feed_injected": bool(dock_injection["path"]),
+        },
+    }
+    return report
+
+
+def cmd_run(args):
+    report = _run_test(args.secret)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _log_event("nixstring_chat_semantic_test.run", {
+        "session": report.get("session_cid"),
+        "score": report.get("score"),
+        "interpretation": report.get("interpretation"),
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "session_cid": report.get("session_cid"),
+        "score": report.get("score"),
+        "interpretation": report.get("interpretation"),
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="nixstring_chat_semantic_test — semantic retrieval + browser engine + chat bot integration")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("run", help="run the integration test and emit report")
+    p.add_argument("--secret", required=True)
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_run)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

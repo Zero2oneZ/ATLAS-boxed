@@ -1,0 +1,304 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_brute_chain · spec docs/CIPHER_CHAIN_EXPANSION.md §2.2
+Depth-K combinatorial chain search. Given an unknown blob, enumerate every
+cipher chain up to depth K, score each candidate by english-sensibility +
+bigram-fit + entropy-normality + length-penalty, return top-K.
+
+Subcommands:
+  solve <text> [--depth K] [--top N] [--explain] [--emit-chain]
+  status
+"""
+import argparse, base64, hashlib, importlib.util, json, math, os, re, sys, time, urllib.parse
+from pathlib import Path
+from collections import Counter
+
+# NixOS bootstrap
+_NIX_GCC = "/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib"
+if _NIX_GCC not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = _NIX_GCC + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+ATLAS = Path("/data/Projects/ATLAS")
+CHAINS_DIR = ATLAS / "chains"
+
+# ── re-use CIPHER_REGISTRY from cipher_keyboard_matrix ──────────────────────
+import importlib.machinery
+_loader = importlib.machinery.SourceFileLoader("_ckm", str(ATLAS / "bin" / "cipher_keyboard_matrix"))
+_spec   = importlib.util.spec_from_loader("_ckm", _loader)
+_ckm    = importlib.util.module_from_spec(_spec); _loader.exec_module(_ckm)
+CIPHER_REGISTRY = _ckm.CIPHER_REGISTRY
+
+# ── NLTK ────────────────────────────────────────────────────────────────────
+import nltk
+for pkg, kind in [("words", "corpora"), ("wordnet", "corpora")]:
+    try: nltk.data.find(f"{kind}/{pkg}")
+    except LookupError: nltk.download(pkg, quiet=True)
+from nltk.corpus import words as nltk_words
+WORDS_SET = set(w.lower() for w in nltk_words.words())
+
+# ── decrypt registry (inverses of CIPHER_REGISTRY where applicable) ─────────
+MORSE_INV = {v: k for k, v in _ckm.MORSE.items()}
+NATO_INV  = {v.upper(): k for k, v in _ckm.NATO.items()}
+BACON_INV = {v: k for k, v in _ckm.BACON_TBL.items()}
+LEET_INV  = {v: k for k, v in _ckm.LEET.items()}
+
+def _shift(c, n):
+    return _ckm.shift_letter(c, n)
+
+def dec_rot13(s):       return _ckm.cipher_rot13(s)            # self-inverse
+def dec_caesar3(s):     return ''.join(_shift(c, -3) for c in s)
+def dec_caesar13(s):    return _ckm.cipher_rot13(s)
+def dec_atbash(s):      return _ckm.cipher_atbash(s)           # self-inverse
+def dec_rot47(s):       return _ckm.cipher_rot47(s)            # self-inverse
+def dec_ascii_shift_1(s): return ''.join(chr((ord(c)-1) & 0xff) if 32 <= ord(c) <= 126 else c for c in s)
+def dec_morse(s):
+    return ''.join(MORSE_INV.get(tok, '?') for tok in s.split(' ') if tok)
+def dec_base64(s):
+    try: return base64.b64decode(s + "=" * (-len(s) % 4)).decode('utf-8', 'replace')
+    except: return None
+def dec_base32(s):
+    try: return base64.b32decode(s + "=" * (-len(s) % 8)).decode('utf-8', 'replace')
+    except: return None
+def dec_base16(s):
+    try: return base64.b16decode(s.upper()).decode('utf-8', 'replace')
+    except: return None
+def dec_hex(s):
+    try:
+        s_clean = re.sub(r'\s', '', s)
+        return bytes.fromhex(s_clean).decode('utf-8', 'replace')
+    except: return None
+def dec_binary(s):
+    try:
+        bits = re.sub(r'\s', '', s)
+        if len(bits) % 8 != 0 or not all(c in "01" for c in bits): return None
+        return bytes(int(bits[i:i+8], 2) for i in range(0, len(bits), 8)).decode('utf-8', 'replace')
+    except: return None
+def dec_oct(s):
+    try:
+        toks = s.split()
+        return bytes(int(t, 8) for t in toks).decode('utf-8', 'replace')
+    except: return None
+def dec_a1z26(s):
+    try:
+        out = []
+        for tok in re.split(r'[-\s]+', s):
+            if tok.isdigit() and 1 <= int(tok) <= 26: out.append(chr(64 + int(tok)))
+            else: out.append(tok)
+        return ''.join(out)
+    except: return None
+def dec_nato(s):
+    return ''.join(NATO_INV.get(tok.upper(), '?') for tok in s.split() if tok)
+def dec_bacon(s):
+    return ''.join(BACON_INV.get(tok, '?') for tok in s.split() if tok)
+def dec_leet(s):
+    return ''.join(LEET_INV.get(c, c) for c in s)
+def dec_url(s):
+    try: return urllib.parse.unquote(s)
+    except: return None
+def dec_vigenere(s, key="KEY"):
+    out=[]; ki=0
+    for c in s:
+        if c.isalpha():
+            shift = -(ord(key[ki%len(key)].upper())-65)
+            out.append(_shift(c, shift)); ki+=1
+        else: out.append(c)
+    return ''.join(out)
+
+DECRYPT_REGISTRY = {
+    "rot13":         dec_rot13,
+    "caesar_3":      dec_caesar3,
+    "caesar_13":     dec_caesar13,
+    "atbash":        dec_atbash,
+    "rot47":         dec_rot47,
+    "ascii_shift_1": dec_ascii_shift_1,
+    "morse":         dec_morse,
+    "base64":        dec_base64,
+    "base32":        dec_base32,
+    "base16":        dec_base16,
+    "hex":           dec_hex,
+    "binary":        dec_binary,
+    "oct":           dec_oct,
+    "a1z26":         dec_a1z26,
+    "nato_phonetic": dec_nato,
+    "bacon":         dec_bacon,
+    "leet":          dec_leet,
+    "url_encoding":  dec_url,
+    "vigenere_KEY":  dec_vigenere,
+    # one-way hashes excluded: sha256, md5, blake2b
+}
+
+# ── scoring ─────────────────────────────────────────────────────────────────
+ENGLISH_BIGRAMS = {  # ~25 most common English bigrams + frequencies (normalized)
+    'th':3.88,'he':3.68,'in':2.28,'er':2.18,'an':2.14,'re':1.75,'on':1.76,
+    'at':1.49,'en':1.45,'nd':1.35,'ti':1.34,'es':1.34,'or':1.28,'te':1.20,
+    'of':1.17,'ed':1.17,'is':1.13,'it':1.12,'al':1.09,'ar':1.07,'st':1.05,
+    'to':1.04,'nt':1.04,'ng':0.95,'se':0.93,
+}
+ENGLISH_SHANNON_AVG = 4.10   # typical printable English text entropy
+
+WORD_RE = re.compile(r"[A-Za-z']+")
+
+def shannon(s):
+    if not s: return 0.0
+    f = Counter(s); n = len(s)
+    return -sum((c/n) * math.log2(c/n) for c in f.values())
+
+def english_sensibility(s):
+    toks = WORD_RE.findall(s.lower())
+    if not toks: return 0.0
+    return sum(1 for t in toks if t in WORDS_SET) / len(toks)
+
+def bigram_score(s):
+    s_low = s.lower()
+    bigrams = [s_low[i:i+2] for i in range(len(s_low)-1) if s_low[i:i+2].isalpha()]
+    if not bigrams: return 0.0
+    score = sum(ENGLISH_BIGRAMS.get(bg, 0) for bg in bigrams)
+    return min(1.0, score / (len(bigrams) * 1.0))   # cap at 1.0
+
+def entropy_normality(s):
+    if not s: return 0.0
+    h = shannon(s)
+    return max(0.0, 1.0 - abs(h - ENGLISH_SHANNON_AVG) / ENGLISH_SHANNON_AVG)
+
+def length_penalty(out, inp):
+    if not out or not inp: return 0.0
+    ratio = len(out) / len(inp)
+    if ratio <= 0: return 0.0
+    return 1.0 / (1.0 + math.log(max(0.1, ratio))**2)
+
+SCORE_WEIGHTS = {"sens": 0.50, "bigram": 0.30, "entropy": 0.15, "length": 0.05}
+
+def composite_score(out, inp):
+    if out is None or not out: return 0.0
+    s_sens = english_sensibility(out)
+    s_bg   = bigram_score(out)
+    s_ent  = entropy_normality(out)
+    s_len  = length_penalty(out, inp)
+    return (SCORE_WEIGHTS["sens"]    * s_sens +
+            SCORE_WEIGHTS["bigram"]  * s_bg   +
+            SCORE_WEIGHTS["entropy"] * s_ent  +
+            SCORE_WEIGHTS["length"]  * s_len), {
+              "sens": round(s_sens,4), "bigram": round(s_bg,4),
+              "entropy": round(s_ent,4), "length": round(s_len,4)
+            }
+
+# ── search ──────────────────────────────────────────────────────────────────
+def try_chain(input_str, chain):
+    """Apply a chain of decrypt ops left-to-right; return final string or None."""
+    cur = input_str
+    for step in chain:
+        fn = DECRYPT_REGISTRY.get(step["cipher"])
+        if fn is None: return None
+        try: cur = fn(cur)
+        except Exception: return None
+        if cur is None or cur == "": return None
+    return cur
+
+def brute_search(input_str, depth=2, prune_depth_2=50, prune_depth_3=100):
+    """Return list of {chain, output, score, breakdown} sorted by score desc."""
+    candidates = []
+    # depth-1
+    for cid in DECRYPT_REGISTRY:
+        chain = [{"op": "decrypt", "cipher": cid}]
+        out = try_chain(input_str, chain)
+        if out is None: continue
+        score, br = composite_score(out, input_str)
+        candidates.append({"chain": chain, "output": out, "score": score, "breakdown": br})
+    candidates.sort(key=lambda x: -x["score"])
+    if depth == 1: return candidates
+    # depth-2
+    seed_for_d2 = candidates[:prune_depth_2]
+    d2 = []
+    for base in seed_for_d2:
+        for cid in DECRYPT_REGISTRY:
+            chain = base["chain"] + [{"op": "decrypt", "cipher": cid}]
+            out = try_chain(input_str, chain)
+            if out is None: continue
+            score, br = composite_score(out, input_str)
+            if score > base["score"] * 0.5:   # only keep if not strictly worse
+                d2.append({"chain": chain, "output": out, "score": score, "breakdown": br})
+    d2.sort(key=lambda x: -x["score"])
+    candidates += d2
+    if depth == 2:
+        candidates.sort(key=lambda x: -x["score"])
+        return candidates
+    # depth-3
+    seed_for_d3 = d2[:prune_depth_3]
+    d3 = []
+    for base in seed_for_d3:
+        for cid in DECRYPT_REGISTRY:
+            chain = base["chain"] + [{"op": "decrypt", "cipher": cid}]
+            out = try_chain(input_str, chain)
+            if out is None: continue
+            score, br = composite_score(out, input_str)
+            if score > base["score"] * 0.5:
+                d3.append({"chain": chain, "output": out, "score": score, "breakdown": br})
+    candidates += d3
+    candidates.sort(key=lambda x: -x["score"])
+    return candidates
+
+# ── subcommands ─────────────────────────────────────────────────────────────
+def chain_str(chain):
+    return " → ".join(f"{s['cipher']}" for s in chain)
+
+def cmd_solve(args):
+    input_str = args.text
+    t0 = time.perf_counter()
+    candidates = brute_search(input_str, depth=args.depth)
+    dt_ms = (time.perf_counter() - t0) * 1000
+    top = candidates[:args.top]
+    print(f"  brute-force depth={args.depth} · {len(candidates)} candidates evaluated · {dt_ms:.0f}ms")
+    print(f"  input: {input_str[:60]}{'...' if len(input_str)>60 else ''}")
+    print(f"")
+    print(f"  {'rank':>4}  {'score':>6}  {'chain':<40}  decoded")
+    print(f"  ────  ──────  ────────────────────────────────────────  " + "─"*40)
+    for i, c in enumerate(top, 1):
+        out_preview = (c["output"] or "")[:50].replace("\n", "\\n")
+        print(f"  {i:>4}  {c['score']:.4f}  {chain_str(c['chain']):<40}  {out_preview}")
+    if args.explain and top:
+        print("")
+        print(f"  ═══ explain rank 1 ═══")
+        c = top[0]
+        for k, v in c["breakdown"].items():
+            print(f"    {k:10s}: {v:.4f}")
+        print(f"    composite : {c['score']:.4f}")
+        print(f"    full out  : {c['output'][:200]}")
+    if args.emit_chain:
+        CHAINS_DIR.mkdir(parents=True, exist_ok=True)
+        cid = hashlib.blake2b(input_str.encode(), digest_size=8).hexdigest()
+        path = CHAINS_DIR / f"brute_{cid}.jsonl"
+        with path.open("w") as f:
+            for i, c in enumerate(top, 1):
+                f.write(json.dumps({
+                    "rank": i, "input": input_str,
+                    "chain": c["chain"], "output": c["output"],
+                    "score": c["score"], "breakdown": c["breakdown"],
+                    "approved": c["score"] >= 0.9,
+                    "ts": int(time.time()),
+                }) + "\n")
+        print(f"\n  ✓ chain emitted: {path}")
+
+def cmd_status(args):
+    print(f"  ciphers with decrypt: {len(DECRYPT_REGISTRY)} / {len(CIPHER_REGISTRY)} registered")
+    print(f"  one-way excluded    : sha256, md5, blake2b")
+    print(f"  words corpus        : {len(WORDS_SET)} entries")
+    print(f"  scoring weights     : {SCORE_WEIGHTS}")
+    print(f"  chains/ dir         : {len(list(CHAINS_DIR.glob('brute_*.jsonl')))} brute runs")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("solve")
+    s.add_argument("text", help="the ciphertext blob to crack")
+    s.add_argument("--depth", type=int, default=2)
+    s.add_argument("--top", type=int, default=10)
+    s.add_argument("--explain", action="store_true")
+    s.add_argument("--emit-chain", action="store_true")
+    s.set_defaults(func=cmd_solve)
+
+    s = sub.add_parser("status"); s.set_defaults(func=cmd_status)
+    args = ap.parse_args(); args.func(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,187 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_install — control the ATLAS app on ANY environment.
+
+Fingerprints the environment (validates it), then DETERMINISTICALLY installs the exact dependencies
+for a case-use (nix preferred — reproducible, per the GentlyOS PPF nix model). If the OS won't allow
+a native build (mobile / locked / no package manager), it CLOUD-FALLBACKs: the device shells into the
+maintained container cluster (server-side-rendered experience) and contributes back as a node.
+
+  atlas_install fingerprint            environmental fingerprint + validation verdict
+  atlas_install plan <case-use>        what would install for this case-use on THIS env (dry)
+  atlas_install install <case-use>     validate → deterministic deps install (or cloud-fallback)
+  atlas_install cloud-fallback         register a thin-client node + the container-cluster shell target
+  atlas_install stub {ios|android}     emit the mobile app stub (webview → cloud SSR + contribute-back)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, platform, shutil, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+MATRIX = ATLAS / "passes" / "install_matrix_v0.json"
+
+def _run(c, t=6):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=t).stdout.strip()
+    except Exception: return ""
+def _has(x): return shutil.which(x) is not None
+def _matrix():
+    try: return json.loads(MATRIX.read_text())
+    except Exception: return {"methods": {}, "case_uses": {}}
+
+def fingerprint():
+    """Environmental fingerprint + validation. Verdict: native-ok | cloud-fallback."""
+    osname = platform.system(); arch = platform.machine()
+    is_nixos = Path("/etc/NIXOS").exists() or "nixos" in _run(["uname", "-v"]).lower()
+    pms = {m: _has(m) for m in ("nix", "apt-get", "dnf", "brew", "pacman", "pip", "cargo", "npm")}
+    # the node hardware footprint (reuse atlas_node)
+    node = {}
+    try: node = json.loads(_run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_node"), "manifest"], t=15) or "{}")
+    except Exception: pass
+    method = "nixos" if (is_nixos and pms.get("nix")) else "nix" if pms.get("nix") else \
+             "apt" if pms.get("apt-get") else "brew" if pms.get("brew") else None
+    mobile_or_locked = osname not in ("Linux", "Darwin", "Windows") or os.environ.get("ATLAS_LOCKED") == "1"
+    can_native = bool(method) and not mobile_or_locked
+    verdict = "native-ok" if can_native else "cloud-fallback"
+    runtimes = {"python": _has("python3") or _has("python3.11"), "ollama": _has("ollama") or bool(_run(["curl","-s","-m1","http://localhost:11434/api/tags"])),
+                "docker": _has("docker") or _has("podman"), "claude": _has("claude") or Path("/home/tom/.local/bin/claude").exists(),
+                "nix": pms.get("nix")}
+    fp = f"{osname}|{arch}|nixos={is_nixos}|method={method}|gpu={node.get('gpu_count',0)}"
+    return {"os": osname, "arch": arch, "nixos": is_nixos, "package_managers": {k:v for k,v in pms.items() if v},
+            "install_method": method, "runtimes": runtimes, "gpu_count": node.get("gpu_count", 0),
+            "total_vram_mb": node.get("total_vram_mb", 0), "capabilities": node.get("capabilities", []),
+            "verdict": verdict, "reason": ("locked/mobile OS or no package manager → cloud" if not can_native else f"native via {method}"),
+            "fingerprint": hashlib.sha256(fp.encode()).hexdigest()[:16], "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+def plan(case_use):
+    fp = fingerprint(); mx = _matrix(); cu = mx["case_uses"].get(case_use)
+    if not cu: return {"error": f"unknown case-use '{case_use}'", "known": list(mx["case_uses"].keys())}
+    method = cu.get("method_override") or fp["install_method"]
+    if fp["verdict"] == "cloud-fallback" or method == "cloud":
+        return {"case_use": case_use, "env": fp["fingerprint"], "verdict": "cloud-fallback",
+                "action": "device shells into the container cluster (SSR) + contributes back", "steps": ["atlas_install cloud-fallback"]}
+    m = mx["methods"].get({"nixos":"nixos","nix":"nix","apt":"apt","brew":"brew"}.get(method, method), {})
+    pkgs = cu.get("nix" if method in ("nixos","nix") else "apt" if method=="apt" else "brew", cu.get("nix", []))
+    steps = [m.get("cmd","?").replace("{pkg}", p) for p in pkgs]
+    steps += [mx["methods"]["pip"]["cmd"].replace("{pkg}", p) for p in cu.get("pip", [])]
+    # gate: does the env meet the case-use's needs?
+    unmet = [n for n in cu.get("needs", []) if
+             (n == "gpu" and fp["gpu_count"] == 0) or (n == "gpu_20gb" and fp["total_vram_mb"] < 20000)
+             or (n in ("python","ollama","claude","electron") and not fp["runtimes"].get(n, True))]
+    return {"case_use": case_use, "desc": cu.get("desc"), "method": method, "deterministic": m.get("det", False),
+            "env": fp["fingerprint"], "verdict": "native-ok" if not unmet else "unmet-needs",
+            "unmet_needs": unmet, "steps": steps}
+
+def _perm_gate(cap, approval=None):
+    """Consult the CLOUD-ORDER permission hierarchy (bin/atlas_perm) — NOT a boolean. A capability
+    frozen at LAW/FROZEN can never install; GATED needs a one-shot approval token; OPEN is free.
+    Shelled out (atlas_perm is extensionless) — fail-closed if it can't be consulted."""
+    cmd = [str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_perm"), "gate", cap]
+    if approval: cmd += ["--approval", approval]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout.strip()
+        return json.loads(out)
+    except Exception as e:
+        return {"allow": False, "cap": cap, "why": f"perm-gate unavailable ({e}) → fail-closed", "frozen": True}
+
+def _fresh_unique(case_use, steps):
+    """Every download is FRESH (re-fetched, never a stale reuse) but UNIQUE (stamped with an
+    install_cid bound to this session + device + moment). Same bytes, distinct provenance per pull."""
+    sid = os.environ.get("ATLAS_SESSION_ID") or os.environ.get("ATLAS_SESSION_CID", "no-session")
+    fp = fingerprint()["fingerprint"]
+    nonce = os.urandom(8).hex()
+    content_fp = hashlib.sha256("\n".join(steps).encode()).hexdigest()[:16]   # what would be pulled
+    install_cid = hashlib.sha256(f"{case_use}|{content_fp}|{sid}|{fp}|{nonce}".encode()).hexdigest()[:24]
+    # record the unique pull (append-only) so every fresh download is individually traceable
+    try:
+        import sqlite3
+        dbp = ATLAS / "stores" / "installs.sqlite"
+        newdb = not dbp.exists()
+        c = sqlite3.connect(dbp); c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS installs(install_cid TEXT PRIMARY KEY, case_use TEXT, "
+                  "session TEXT, device_fp TEXT, content_fp TEXT, ts TEXT)")
+        c.execute("INSERT OR REPLACE INTO installs VALUES (?,?,?,?,?,?)",
+                  (install_cid, case_use, sid, fp, content_fp, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        c.commit(); c.close()
+        if newdb: os.chmod(dbp, 0o600)
+    except Exception: pass
+    return {"install_cid": install_cid, "content_fp": content_fp, "session": sid, "device_fp": fp,
+            "fresh": True, "unique": True}
+
+def install(case_use, apply=False, approval=None):
+    # cloud-order permission gate FIRST — a frozen capability is blocked before we even resolve a
+    # plan (freeze wins over everything, known case-use or not). Fail-closed.
+    g = _perm_gate(case_use, approval)
+    if not g.get("allow"):
+        return {"case_use": case_use, "blocked": True, "permission": g,
+                "note": f"install refused by permission hierarchy: {g.get('why')}"}
+    p = plan(case_use)
+    if p.get("error"): return {**p, "permission": g}
+    if p["verdict"] == "cloud-fallback": return {**p, "permission": g, "note": "run: atlas_install cloud-fallback"}
+    if p.get("unmet_needs"): return {**p, "permission": g, "note": "env doesn't meet needs → cloud-fallback recommended"}
+    # every download fresh + unique
+    stamp = _fresh_unique(case_use, p["steps"])
+    ran = []
+    if apply:
+        env = {**os.environ, "PIP_NO_CACHE_DIR": "1", "ATLAS_INSTALL_CID": stamp["install_cid"]}  # fresh: no stale cache
+        for s in p["steps"]:
+            r = subprocess.run(["bash","-lc", s], capture_output=True, text=True, timeout=600, env=env)
+            ran.append({"step": s[:60], "ok": r.returncode == 0})
+    return {**p, "permission": g, "provenance": stamp, "applied": apply,
+            "ran": ran or "dry-run (add --apply to execute)"}
+
+def cloud_fallback():
+    """The device becomes a thin client shelling into the maintained container cluster (SSR),
+    and registers as a contributing node (CPU for logs/backup) — the benefit of the connection."""
+    try:
+        _run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_node"), "register"], t=15)
+        _run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"atlas_triangle"), "init"], t=15)
+    except Exception: pass
+    d = _run(["tailscale","status"])
+    hub = os.environ.get("ATLAS_CLOUD_HUB", "https://159.89.181.146")   # the droplet edge vertex (SSR entry)
+    return {"mode": "cloud-fallback", "client": "thin (SSR)", "shell_into": hub,
+            "experience": "server-side-rendered ATLAS via the container cluster",
+            "contributes": ["cpu:log-compute", "backup:relay"], "node": "registered (see atlas_node)",
+            "note": "the device gets a full cloud experience; we use its spare CPU for logs/backup — prepared either way"}
+
+STUB = {
+"ios": """// ATLAS iOS stub · SwiftUI WKWebView shell → cloud SSR + contribute-back.
+// Package via Xcode → App Store, or the user downloads from nixstring.com.
+import SwiftUI; import WebKit
+struct AtlasApp: App { var body: some Scene { WindowGroup { WebView(url: probeOrCloud()) } } }
+// probeOrCloud(): try a local engine (device native install); if the OS blocks it → the cloud hub (SSR).
+func probeOrCloud() -> URL { URL(string: ProcessInfo.processInfo.environment["ATLAS_HUB"] ?? "https://nixstring.com/app")! }
+struct WebView: UIViewRepresentable { let url: URL
+  func makeUIView(context: Context) -> WKWebView { let w = WKWebView(); w.load(URLRequest(url: url)); return w }
+  func updateUIView(_ v: WKWebView, context: Context) {} }
+// contribute-back: a BackgroundTasks handler posts device canary (CPU/idle) to the ATLAS hub.""",
+"android": """// ATLAS Android stub · WebView shell → cloud SSR + contribute-back.
+// Package via Android Studio → Play Store, or downloaded from nixstring.com.
+package com.nixstring.atlas
+import android.app.Activity; import android.os.Bundle; import android.webkit.WebView
+class AtlasActivity : Activity() {
+  override fun onCreate(s: Bundle?) { super.onCreate(s)
+    val w = WebView(this); w.settings.javaScriptEnabled = true
+    // try local engine; if the OS blocks a native build → the cloud hub (SSR)
+    w.loadUrl(System.getenv("ATLAS_HUB") ?: "https://nixstring.com/app"); setContentView(w) } }
+// contribute-back: a WorkManager job posts device canary (CPU/idle) to the ATLAS hub."""
+}
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_install")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("fingerprint")
+    for c in ("plan", "install"): sub.add_parser(c).add_argument("case_use")
+    sub.choices["install"].add_argument("--apply", action="store_true")
+    sub.choices["install"].add_argument("--approval", help="one-shot approval token for a GATED capability (atlas_perm approve <cap>)")
+    sub.add_parser("cloud-fallback"); sub.add_parser("matrix")
+    st = sub.add_parser("stub"); st.add_argument("platform", choices=["ios","android"])
+    a = ap.parse_args()
+    if a.cmd == "fingerprint": print(json.dumps(fingerprint(), indent=2))
+    elif a.cmd == "plan": print(json.dumps(plan(a.case_use), indent=2))
+    elif a.cmd == "install": print(json.dumps(install(a.case_use, a.apply, a.approval), indent=2))
+    elif a.cmd == "cloud-fallback": print(json.dumps(cloud_fallback(), indent=2))
+    elif a.cmd == "matrix": print(json.dumps(_matrix().get("case_uses", {}), indent=2))
+    elif a.cmd == "stub": print(STUB[a.platform])
+
+if __name__ == "__main__":
+    main()

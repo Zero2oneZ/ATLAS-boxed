@@ -1,0 +1,101 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""boot — the app-launch orchestrator. Three loops (past · present · future) as one state.
+
+Every launch runs this. The whole system is 3 loops that recursively update each other:
+
+  PAST      what was done + WHY        ← ccu digest · genesis decisions · ledger cliff-notes
+  PRESENT   the running loop           ← triage → r2 → route → tween → FRONTIER BRIEF → act
+  FUTURE    what needs doing           ← r2 open checkpoints · casc "going" · tween action-chain
+
+They feed each other recursively:  PRESENT executes → writes PAST (genesis pins auto-grow) →
+which informs FUTURE (r2 reconcile adds/reprioritizes) → which drives the next PRESENT.
+
+The HASH CHAIN is the executable: every action is an append-only, content-addressed record
+(events · recipe_cid → output_cid); given the same inputs the chain REPLAYS the same output
+(the transposition/cascade cache). So state IS code. The frontier just manages tasks and, via
+callbacks (`dig`, `tween`), decides when it wants more information.
+
+USAGE:  boot [--project P]     assemble the 3-loop launch state (what a fresh session loads)
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, subprocess
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU = ATLAS / "stores" / "ccu.sqlite"
+
+
+def _run(*argv, timeout=20):
+    try:
+        p = subprocess.run([str(ATLAS / "bin" / argv[0])] + list(argv[1:]),
+                           capture_output=True, text=True, timeout=timeout)
+        return p.stdout.strip()
+    except Exception as e:
+        return f"(err {type(e).__name__})"
+
+
+def _count(table):
+    try:
+        return sqlite3.connect(f"file:{CCU}?mode=ro", uri=True).execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def cmd_boot(a):
+    proj = a.project
+    # ── PAST — the history loop (what was done + why) ──
+    digest = _run("ccu", "digest", "--top", "4")
+    past = {
+        "decisions": _count("decisions"), "pins": _count("pins"), "vectors": _count("vectors"),
+        "digest_head": "\n".join(digest.splitlines()[:6]),
+        "recall": "ccu recall / dig \"<condition>\" → semantic history (cosine+FTS)",
+    }
+    # ── FUTURE — the intention loop (what needs doing) ──
+    stems = [l.strip() for l in _run("r2", "list", proj).splitlines() if l.strip()][:6]
+    future = {"open_checkpoints": stems or ["(none)"],
+              "sources": "r2 stems · casc 'going' · tween action-chain"}
+    # ── PRESENT — the running loop (ready to execute) ──
+    present = {
+        "pipeline": "triage → r2 reconcile → ccu route → tween → FRONTIER BRIEF → act",
+        "models": "frontier reasons · qwen2.5:3b swarm/slaves · nomic recall (Ollama warm)",
+        "frontier_role": "manage tasks · request info via callbacks (dig/tween) when needed",
+    }
+    # ── the hash chain = the executable ──
+    chain = {
+        "events": _count_events(), "recipe_cache": _count("recipes") if _has("recipes") else "n/a",
+        "property": "append-only · content-addressed · same inputs REPLAY same output → state IS code",
+    }
+    print(json.dumps({
+        "boot": "3-loop launch state", "project": proj,
+        "PAST_loop": past,
+        "PRESENT_loop": present,
+        "FUTURE_loop": future,
+        "recursion": "PRESENT → PAST (genesis pins) → FUTURE (r2 reconcile) → next PRESENT",
+        "hash_chain_executable": chain,
+    }, indent=2, ensure_ascii=False))
+
+
+def _has(table):
+    try:
+        sqlite3.connect(f"file:{CCU}?mode=ro", uri=True).execute(f"SELECT 1 FROM {table} LIMIT 1")
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _count_events():
+    ev = ATLAS / "stores" / "events.sqlite"
+    try:
+        return sqlite3.connect(f"file:{ev}?mode=ro", uri=True).execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="boot")
+    ap.add_argument("--project", default="atlas")
+    cmd_boot(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()

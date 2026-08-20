@@ -1,0 +1,378 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""yt_agent — YouTube (or any yt-dlp URL) → transcript → classified + filed.
+
+ONE COMMAND turns a video into a sortable transcript in media_pool/transcripts/:
+
+  bin/yt_agent <URL>                       # download → whisper → classify → file
+  bin/yt_agent --batch urls.txt            # one URL per line
+  bin/yt_agent --rebucket                  # re-classify everything already on disk
+  bin/yt_agent --list [--topic X]          # list ingested
+  bin/yt_agent --show <vid_id>             # show one record
+
+Pipeline (per URL):
+  1. yt-dlp pulls metadata (title/uploader/date/duration/description/tags)
+     + extracts mp3 audio to media_pool/audio/<channel>/<vid_id>.mp3
+  2. whisper medium en transcribes → out/<vid_id>.{txt,srt,json}
+  3. qwen2.5:3b (text) reads the FIRST ~3000 chars + the title and
+     classifies into 1 primary topic_bucket + 0-3 secondary tags
+  4. Files transcript copies into:
+        media_pool/transcripts/<topic_bucket>/<channel>/<date>__<slug>__<vid>.{txt,srt}
+     + writes a sidecar .meta.json with full provenance
+  5. Emits atlas_log event(kind=yt_agent_ingest) + registers asset
+
+Topic buckets (canonical, intentionally coarse — refinement via tags):
+   news · politics · business · finance · tech · ai · science · health
+   philosophy · esoteric · interview · podcast · education · how_to
+   music · comedy · gaming · sports · vlog · other
+
+RECREATE NOTES:
+  - NixOS: pulls atlas-comfy LD_LIBRARY_PATH for torch/whisper
+  - GPU pin: CUDA_VISIBLE_DEVICES=1 (GPU0 reserved for atlas-comfy diffusion)
+  - Whisper model default: medium (good EN, fits in ~4GB VRAM)
+  - Classifier model: qwen2.5:3b (text-only, ~2GB, fast)
+  - mp3 kept (compact); webm discarded
+  - vid_id is yt-dlp's native id (11-char for YT)
+  - cid = sha256(transcript_text)[:16]   ← content-address by the TRANSCRIPT,
+    so re-runs at different times collapse to the same record
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+VENV = ATLAS / ".venv"
+POOL = ATLAS / "media_pool"
+AUDIO_DIR = POOL / "audio"
+TRANS_ROOT = POOL / "transcripts"
+RAW_DIR = ATLAS / ".shared" / "yt_raw"
+LOG_P = ATLAS / "logs" / "yt_agent.jsonl"
+
+TOPIC_BUCKETS = [
+    "news","politics","business","finance","tech","ai","science","health",
+    "philosophy","esoteric","interview","podcast","education","how_to",
+    "music","comedy","gaming","sports","vlog","other",
+]
+
+YTDLP   = VENV / "bin" / "yt-dlp"
+WHISPER = VENV / "bin" / "whisper"
+
+
+def _ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    open(LOG_P, "a").write(json.dumps({"ts": _ts(), "event": event, **kw}, default=str) + "\n")
+
+
+def _comfy_env():
+    """Inherit atlas-comfy LD_LIBRARY_PATH so torch + whisper load on NixOS."""
+    env = os.environ.copy()
+    try:
+        r = subprocess.run(["systemctl","--user","show","atlas-comfy","-p","Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=",1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+    except Exception:
+        pass
+    env.setdefault("CUDA_VISIBLE_DEVICES", "1")
+    return env
+
+
+def _slug(s, n=60):
+    s = re.sub(r"[^\w\s-]", "", (s or "")).strip().lower()
+    s = re.sub(r"[\s_-]+", "_", s)
+    return s[:n] or "untitled"
+
+
+def fetch_meta_and_audio(url):
+    """Pull metadata + mp3 via yt-dlp. Returns (meta_dict, mp3_path)."""
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    # 1. metadata (no download) — gives us vid id + channel + title up-front
+    r = subprocess.run(
+        [str(YTDLP), "--skip-download", "-J", url],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"yt-dlp meta failed: {r.stderr[:400]}")
+    meta = json.loads(r.stdout)
+    vid_id = meta.get("id") or "unknown"
+
+    # 2. download + extract mp3
+    channel = _slug(meta.get("uploader") or meta.get("channel") or "unknown")
+    audio_dir = AUDIO_DIR / channel
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    mp3_path = audio_dir / f"{vid_id}.mp3"
+
+    if not mp3_path.exists():
+        r = subprocess.run(
+            [str(YTDLP), "-x", "--audio-format", "mp3",
+             "-o", str(audio_dir / f"{vid_id}.%(ext)s"), url],
+            capture_output=True, text=True, timeout=900,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"yt-dlp download failed: {r.stderr[:400]}")
+    return meta, mp3_path
+
+
+def transcribe(mp3_path, vid_id, model="medium", lang="en"):
+    """Whisper medium → out/<vid_id>.{txt,srt,vtt,tsv,json}. Returns dict of paths."""
+    out_dir = RAW_DIR / vid_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    txt_path = out_dir / f"{Path(mp3_path).stem}.txt"
+    if txt_path.exists() and txt_path.stat().st_size > 0:
+        return {ext: out_dir / f"{Path(mp3_path).stem}.{ext}"
+                for ext in ("txt","srt","vtt","tsv","json") if (out_dir / f"{Path(mp3_path).stem}.{ext}").exists()}
+
+    env = _comfy_env()
+    cmd = [str(WHISPER), str(mp3_path),
+           "--model", model, "--language", lang,
+           "--output_dir", str(out_dir), "--output_format", "all"]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(f"whisper failed (rc={r.returncode}): {r.stderr[-500:]}")
+    return {ext: out_dir / f"{Path(mp3_path).stem}.{ext}"
+            for ext in ("txt","srt","vtt","tsv","json")
+            if (out_dir / f"{Path(mp3_path).stem}.{ext}").exists()}
+
+
+def classify(title, description, transcript_head, model="qwen2.5:3b",
+             host="http://127.0.0.1:11434"):
+    """qwen2.5:3b via ollama HTTP API → strict JSON {topic, tags[], one_liner}.
+
+    HTTP API (not CLI) — CLI spinner pollutes stdout with ANSI escapes.
+    """
+    import urllib.request
+    schema = ("Return STRICT JSON with these keys ONLY: "
+              '{"topic": one of '
+              + json.dumps(TOPIC_BUCKETS) +
+              ', "tags": [up to 4 short snake_case tags], '
+              '"one_liner": "one sentence summary"}. '
+              "No prose. No code fence. No commentary.")
+    prompt = (
+        f"{schema}\n\n"
+        f"TITLE: {title}\n"
+        f"DESCRIPTION: {(description or '')[:600]}\n"
+        f"TRANSCRIPT_HEAD:\n{(transcript_head or '')[:3000]}\n"
+    )
+    body = json.dumps({
+        "model": model, "prompt": prompt, "stream": False, "format": "json",
+        "options": {"num_predict": 256, "temperature": 0.2},
+    }).encode()
+    req = urllib.request.Request(f"{host}/api/generate", data=body,
+                                  headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        payload = json.loads(resp.read())
+    raw = (payload.get("response") or "").strip()
+    try:
+        out = json.loads(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.S)
+        out = json.loads(m.group(0)) if m else {}
+    topic = out.get("topic") if out.get("topic") in TOPIC_BUCKETS else "other"
+    tags = [t for t in (out.get("tags") or []) if isinstance(t, str)][:4]
+    one_liner = (out.get("one_liner") or "").strip()[:240]
+    return {"topic": topic, "tags": tags, "one_liner": one_liner}
+
+
+def file_record(meta, transcript_paths, classification):
+    """Copy txt+srt into media_pool/transcripts/<topic>/<channel>/ + write .meta.json."""
+    vid_id  = meta.get("id") or "unknown"
+    channel = _slug(meta.get("uploader") or meta.get("channel") or "unknown")
+    title   = meta.get("title") or vid_id
+    date    = (meta.get("upload_date") or "00000000")
+    date_iso = f"{date[:4]}-{date[4:6]}-{date[6:8]}" if len(date) == 8 else "unknown"
+
+    txt_p = transcript_paths.get("txt")
+    transcript_text = txt_p.read_text(errors="ignore") if txt_p and Path(txt_p).is_file() else ""
+    transcript_cid = hashlib.sha256(transcript_text.encode()).hexdigest()[:16]
+
+    bucket = classification["topic"]
+    dst_dir = TRANS_ROOT / bucket / channel
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    basename = f"{date_iso}__{_slug(title, 50)}__{vid_id}"
+
+    out_paths = {}
+    for ext in ("txt", "srt"):
+        src = transcript_paths.get(ext)
+        if not src or not Path(src).is_file(): continue
+        dst = dst_dir / f"{basename}.{ext}"
+        if not dst.exists():
+            dst.write_bytes(Path(src).read_bytes())
+        out_paths[ext] = str(dst)
+
+    record = {
+        "schema": "yt_agent_v0",
+        "cid": transcript_cid,
+        "vid_id": vid_id,
+        "url": meta.get("webpage_url") or meta.get("original_url"),
+        "title": title,
+        "channel": meta.get("uploader") or meta.get("channel"),
+        "channel_slug": channel,
+        "upload_date": date_iso,
+        "duration_s": meta.get("duration"),
+        "tags_yt": (meta.get("tags") or [])[:12],
+        "description_head": (meta.get("description") or "")[:600],
+        "topic_bucket": bucket,
+        "classifier_tags": classification["tags"],
+        "one_liner": classification["one_liner"],
+        "audio_mp3": str(AUDIO_DIR / channel / f"{vid_id}.mp3"),
+        "transcript_txt": out_paths.get("txt"),
+        "transcript_srt": out_paths.get("srt"),
+        "transcript_raw_dir": str(RAW_DIR / vid_id),
+        "ingested_at": _ts(),
+    }
+    meta_p = dst_dir / f"{basename}.meta.json"
+    meta_p.write_text(json.dumps(record, indent=2))
+    record["meta_path"] = str(meta_p)
+    return record
+
+
+def ingest_one(url, *, whisper_model="medium", verbose=False):
+    t0 = time.time()
+    if verbose: print(f"  · fetch meta + audio …")
+    meta, mp3 = fetch_meta_and_audio(url)
+    if verbose: print(f"    ↳ {meta.get('uploader')} / {meta.get('title')}  ({meta.get('duration')}s)")
+    if verbose: print(f"  · transcribe (whisper {whisper_model}) …")
+    paths = transcribe(mp3, meta["id"], model=whisper_model)
+    if verbose: print(f"    ↳ {paths.get('txt')}")
+    head = (paths["txt"].read_text(errors="ignore")[:3000]
+            if paths.get("txt") and Path(paths["txt"]).is_file() else "")
+    if verbose: print(f"  · classify (qwen2.5:3b) …")
+    cls = classify(meta.get("title",""), meta.get("description",""), head)
+    if verbose: print(f"    ↳ {cls['topic']} · {cls['tags']}")
+    rec = file_record(meta, paths, cls)
+    dt = round(time.time() - t0, 1)
+    rec["elapsed_s"] = dt
+    _log("yt_agent_ingest", **{k: rec.get(k) for k in
+         ("cid","vid_id","url","channel","topic_bucket","classifier_tags",
+          "elapsed_s","transcript_txt","one_liner")})
+
+    # atlas_log + asset register
+    try:
+        subprocess.run([str(BIN / "atlas_log"), "emit",
+                        "--bin", "yt_agent",
+                        "--kind", "emit_transcript",
+                        "--path", rec.get("transcript_txt") or "",
+                        "--cid", rec["cid"]],
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass
+    try:
+        subprocess.run([str(BIN / "asset"), "register",
+                        rec.get("transcript_txt") or "",
+                        "--workflow", "yt_agent"],
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass
+    return rec
+
+
+def cmd_list(topic=None):
+    rows = []
+    root = TRANS_ROOT
+    if not root.exists(): return rows
+    for meta_p in sorted(root.glob("**/*.meta.json")):
+        try:
+            r = json.loads(meta_p.read_text())
+            if topic and r.get("topic_bucket") != topic: continue
+            rows.append(r)
+        except Exception: pass
+    return rows
+
+
+def cmd_show(vid_id):
+    for meta_p in TRANS_ROOT.glob(f"**/*__{vid_id}.meta.json"):
+        return json.loads(meta_p.read_text())
+    return None
+
+
+def cmd_rebucket(verbose=False):
+    """Re-classify every transcript already on disk; move file if bucket changes."""
+    moved = 0
+    for meta_p in list(TRANS_ROOT.glob("**/*.meta.json")):
+        r = json.loads(meta_p.read_text())
+        txt_p = Path(r.get("transcript_txt") or "")
+        if not txt_p.is_file(): continue
+        head = txt_p.read_text(errors="ignore")[:3000]
+        cls = classify(r.get("title",""), r.get("description_head",""), head)
+        if cls["topic"] == r.get("topic_bucket"):
+            r["classifier_tags"] = cls["tags"]; r["one_liner"] = cls["one_liner"]
+            meta_p.write_text(json.dumps(r, indent=2))
+            continue
+        # bucket changed → move
+        new_dir = TRANS_ROOT / cls["topic"] / r["channel_slug"]
+        new_dir.mkdir(parents=True, exist_ok=True)
+        for ext in ("txt","srt","meta.json"):
+            src = meta_p.with_suffix(f".{ext}") if ext != "meta.json" else meta_p
+            if src.is_file():
+                src.rename(new_dir / src.name)
+        # update meta in place
+        new_meta_p = new_dir / meta_p.name
+        r["topic_bucket"] = cls["topic"]
+        r["classifier_tags"] = cls["tags"]
+        r["one_liner"] = cls["one_liner"]
+        r["transcript_txt"] = str(new_dir / Path(r["transcript_txt"]).name) if r.get("transcript_txt") else None
+        r["transcript_srt"] = str(new_dir / Path(r["transcript_srt"]).name) if r.get("transcript_srt") else None
+        new_meta_p.write_text(json.dumps(r, indent=2))
+        moved += 1
+        if verbose:
+            print(f"  · {r['vid_id']}  {meta_p.parent.name}  →  {cls['topic']}")
+    return moved
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("--batch", help="file of URLs, one per line")
+    ap.add_argument("--model", default="medium",
+                    help="whisper model: tiny|base|small|medium|large (default medium)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--topic", help="filter --list by topic_bucket")
+    ap.add_argument("--show", help="show meta for vid_id")
+    ap.add_argument("--rebucket", action="store_true")
+    ap.add_argument("--verbose", "-v", action="store_true")
+    args = ap.parse_args()
+
+    if args.list:
+        rows = cmd_list(args.topic)
+        for r in rows:
+            print(f"  {r['topic_bucket']:11s}  {r['channel_slug'][:18]:18s}  "
+                  f"{r['upload_date']}  {r['title'][:60]}  ({r['vid_id']})")
+        print(f"\n  total: {len(rows)}")
+        return
+
+    if args.show:
+        rec = cmd_show(args.show)
+        if not rec: sys.exit(f"no record for {args.show}")
+        print(json.dumps(rec, indent=2)); return
+
+    if args.rebucket:
+        n = cmd_rebucket(verbose=args.verbose)
+        print(f"rebucketed {n} record(s)"); return
+
+    urls = []
+    if args.url: urls.append(args.url)
+    if args.batch:
+        urls += [ln.strip() for ln in Path(args.batch).read_text().splitlines()
+                 if ln.strip() and not ln.startswith("#")]
+    if not urls: ap.error("provide URL or --batch")
+
+    for i, url in enumerate(urls, 1):
+        print(f"\n[{i}/{len(urls)}] {url}")
+        try:
+            rec = ingest_one(url, whisper_model=args.model, verbose=args.verbose)
+            print(f"  ✓ filed → {rec['topic_bucket']}/{rec['channel_slug']}/  "
+                  f"({rec['elapsed_s']}s · cid {rec['cid']})")
+            print(f"    {rec['one_liner']}")
+        except Exception as e:
+            print(f"  ✗ {e}", file=sys.stderr)
+            _log("yt_agent_error", url=url, err=str(e))
+
+
+if __name__ == "__main__":
+    main()

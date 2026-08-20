@@ -1,0 +1,237 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""glean — model-driven page intelligence: label → harvest → follow → back into the loop.
+
+The gently annotation layer (browser verbs gently.annotate/harvest/links) is the model's
+hands in the page. glean is the ATLAS-side driver that closes the loop:
+
+  1. LABEL   a local model reads a compact DOM outline + a goal, and PROPOSES semantic marks
+             (which selectors are rows/features/junk/nav/links). It INJECTS them as <gently>
+             tags via claw → gently.annotate. Junk is dimmed out; signal is outlined + tagged.
+  2. HARVEST claw → gently.harvest pulls back only the collected rows/features (junk skipped),
+             lands them as nodes in a `canvas` DAG + pins each into CCU (scope rlp-browser).
+             This is the operation table, prepped.
+  3. FOLLOW  claw → gently.links yields the follow-worklist (anchors inside collected regions).
+             glean queues each as a future-action task (a chat companion / a fresh tab) so a
+             set of agents fan out, follow links, and feed intelligence back to the system loop.
+
+  glean label <url> --goal G [--dom FILE] [--model M]   propose + inject marks
+  glean harvest [--canvas NAME]                          collected rows → canvas + CCU
+  glean follow [--spawn N] [--kind K]                    links → follow-agent tasks
+  glean run <url> --goal G                               label → harvest → follow, one shot
+
+Degrades gracefully: if the browser bridge is down, label/harvest/follow report the fix.
+Model: local ollama (qwen2.5:3b) — free, offline, no API spend.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, subprocess, sys, time, urllib.request
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL = os.environ.get("GLEAN_MODEL", "qwen2.5:3b")
+ROLES = ["row", "feature", "collect", "junk", "nav", "link"]
+
+
+import atlaslib
+_cid, _load = atlaslib.cid, atlaslib.load_bin
+import sys as _sys; _sys.path.insert(0, str(ATLAS)); import ai_cache  # cache + CCU-label every model call
+
+
+def _claw(argv, timeout=40):
+    """Call the browser bridge via bin/claw. Returns (ok, parsed-json-or-text)."""
+    try:
+        p = subprocess.run([str(ATLAS / "bin" / "claw"), *argv],
+                           capture_output=True, text=True, timeout=timeout)
+        out = p.stdout.strip() or p.stderr.strip()
+        try:
+            j = json.loads(out)
+        except Exception:
+            return (p.returncode == 0, out)
+        if isinstance(j, dict) and j.get("error"):
+            return (False, j)
+        return (True, j)
+    except Exception as e:
+        return (False, {"error": str(e)})
+
+
+def _gen(prompt, fmt_json=True):
+    """One local-model generate call (ollama). Free, offline."""
+    body = {"model": MODEL, "prompt": prompt, "stream": False,
+            "options": {"temperature": 0.1, "num_ctx": 8192}}
+    if fmt_json:
+        body["format"] = "json"
+    def _infer():
+        req = urllib.request.Request(OLLAMA + "/api/generate",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=120).read())["response"]
+    try:
+        return ai_cache.cached(workflow="glean:" + MODEL, inputs=[prompt],
+                               params={"model": MODEL, "fmt_json": fmt_json}, infer=_infer,
+                               scope="rlp-browser", label="glean", kind="inference", model=MODEL)["output"]
+    except Exception as e:
+        return json.dumps({"_gen_error": str(e)})
+
+
+# ── 1. LABEL ──────────────────────────────────────────────────────────────
+def _outline(dom_html, cap=9000):
+    """Compact a DOM dump into a model-digestible outline (tags + class + sample text)."""
+    import re
+    dom_html = dom_html[:cap * 6]
+    tags = re.findall(r'<(\w+)([^>]*)>([^<]{0,60})', dom_html)
+    seen, lines = {}, []
+    for tag, attrs, text in tags:
+        if tag in ("script", "style", "meta", "link", "path", "svg", "br"):
+            continue
+        cls = re.search(r'class="([^"]{0,60})"', attrs)
+        cid = re.search(r'id="([^"]{0,40})"', attrs)
+        sel = tag + (("#" + cid.group(1)) if cid else "") + \
+              (("." + ".".join(cls.group(1).split()[:2])) if cls else "")
+        key = sel
+        seen[key] = seen.get(key, 0) + 1
+        if len(lines) < 160 and text.strip():
+            lines.append(f"{sel}  «{text.strip()[:50]}»")
+    freq = sorted(seen.items(), key=lambda x: -x[1])[:40]
+    return ("REPEATING SELECTORS (count):\n"
+            + "\n".join(f"  {s} ×{n}" for s, n in freq)
+            + "\n\nSAMPLE ELEMENTS:\n" + "\n".join("  " + l for l in lines))[:cap]
+
+
+def cmd_label(a):
+    # get the DOM: from a file (testable offline) or live via claw
+    if a.dom:
+        dom = Path(a.dom).read_text(errors="ignore")
+        live = False
+    else:
+        if a.url:
+            _claw(["goto", a.url])
+            time.sleep(1.2)
+        ok, r = _claw(["dom", "--tab", a.tab] if a.tab else ["dom"])
+        if not ok:
+            print(json.dumps({"error": "browser bridge down", "detail": r,
+                              "fix": "launch: cd ARENA/shell && npm start, "
+                                     "or pass --dom FILE to label offline"})); return
+        # claw dom returns {chars, head} for outer; grab full via a raw call
+        ok2, full = _claw(["call", "dom.snapshot", "--args", '{"mode":"outer"}'])
+        dom = ((full.get("result") or {}).get("dom", "") if ok2 and isinstance(full, dict) else "") or r.get("head", "")
+        live = True
+
+    outline = _outline(dom)
+    prompt = (
+        "You are a web-scraping annotator. Given a page outline and a GOAL, decide which "
+        "elements are SIGNAL vs JUNK. Output STRICT JSON: {\"marks\":[{\"selector\":str,"
+        "\"role\":one of " + str(ROLES) + ",\"label\":str,\"pattern\":str,\"collect\":bool}]}.\n"
+        "Roles: row=a repeating record; feature=a key datum; collect=a region to keep; "
+        "junk=ads/nav-chrome/cookie/footer to IGNORE; nav=pagination/next; link=follow targets.\n"
+        "Prefer the high-count repeating selectors for rows. Mark cookie banners, ads, and "
+        "footers as junk. Keep it under 12 marks.\n\n"
+        f"GOAL: {a.goal or 'extract the primary records on this page'}\n\n{outline}")
+    raw = _gen(prompt)
+    try:
+        marks = json.loads(raw).get("marks", [])
+    except Exception:
+        marks = []
+    marks = [m for m in marks if m.get("selector") and m.get("role") in ROLES][:14]
+
+    result = {"proposed": len(marks), "marks": marks, "goal": a.goal, "live": live}
+    if live and marks:
+        ok, r = _claw(["call", "gently.annotate", "--args", json.dumps({"marks": marks})])
+        result["injected"] = r if ok else {"error": "annotate failed", "detail": r}
+    elif not live:
+        result["note"] = "offline proposal (no browser) — re-run without --dom to inject live"
+    # cache the proposal so harvest/follow can proceed even if browser flaps
+    (ATLAS / "r0" / "glean").mkdir(parents=True, exist_ok=True)
+    (ATLAS / "r0" / "glean" / "last_marks.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
+# ── 2. HARVEST ───────────────────────────────────────────────────────────
+def cmd_harvest(a):
+    ok, r = _claw(["call", "gently.harvest", "--args", '{"only_collect":true}'])
+    if not ok:
+        print(json.dumps({"error": "browser bridge down", "detail": r,
+                          "fix": "launch the browser, run `glean label` first"})); return
+    rows = (r.get("result") or r).get("rows", []) if isinstance(r, dict) else []
+    if not rows and isinstance(r, dict):
+        rows = r.get("rows", [])
+    # land collected rows into a canvas DAG (the cached-until-confirm operation table)
+    canvas = ATLAS / "bin" / "canvas"
+    cv = None
+    if canvas.exists() and rows:
+        st = subprocess.run([str(canvas), "start", "--name", a.canvas or "glean-harvest"],
+                            capture_output=True, text=True)
+        try: cv = json.loads(st.stdout)["canvas"]
+        except Exception: cv = None
+        if cv:
+            for row in rows[:200]:
+                rect = row.get("rect", {})
+                region = f"{rect.get('x',0)},{rect.get('y',0)},{rect.get('w',0)},{rect.get('h',0)}"
+                subprocess.run([str(canvas), "add", cv, "--kind", row.get("role", "row"),
+                                "--region", region, "--elements", (row.get("label") or row.get("tag") or ""),
+                                "--action", "scrape", "--tab", "1"], capture_output=True)
+    # pin the intelligence into CCU
+    try:
+        for row in rows[:200]:
+            cid = "glean:" + _cid(row.get("node_id", ""), row.get("label", ""))
+            atlaslib.register_root(cid, "harvest_row",
+                                   f"{row.get('role')} '{row.get('label')}': {row.get('text','')[:160]}",
+                                   label=f"glean:{row.get('role')}", commit=False,
+                                   dims={"case_use": "scrape", "reasoning": row.get("pattern") or ""})
+        atlaslib.ccu_commit(); pinned = len(rows[:200])
+    except Exception as e:
+        pinned = 0; print(f"(ccu pin skipped: {e})", file=sys.stderr)
+    print(json.dumps({"harvested": len(rows), "canvas": cv, "pinned_to_ccu": pinned,
+                      "by_role": {k: len(v) for k, v in (r.get("result", r).get("by_role", {}) if isinstance(r, dict) else {}).items()},
+                      "next": f"canvas confirm {cv} --as scrape" if cv else "no rows"}, indent=2))
+
+
+# ── 3. FOLLOW ────────────────────────────────────────────────────────────
+def cmd_follow(a):
+    ok, r = _claw(["call", "gently.links", "--args", "{}"])
+    if not ok:
+        print(json.dumps({"error": "browser bridge down", "detail": r,
+                          "fix": "run `glean label` first to mark link regions"})); return
+    links = (r.get("result") or r).get("links", []) if isinstance(r, dict) else []
+    if not links and isinstance(r, dict):
+        links = r.get("links", [])
+    links = links[:a.spawn]
+    spawned = []
+    chat = ATLAS / "bin" / "chat"
+    for i, ln in enumerate(links):
+        goal = f"follow {ln['href']} ({ln.get('text','')[:40]}) and report intelligence back"
+        if chat.exists() and a.kind != "queue":
+            subprocess.run([str(chat), "companion", goal, "--parent",
+                            "atlas~glean~" + time.strftime("%Y%m%d", time.gmtime()),
+                            "--kind", a.kind or "recon"], capture_output=True)
+        spawned.append({"href": ln["href"], "from": ln.get("from_role"), "goal": goal})
+    (ATLAS / "r0" / "glean").mkdir(parents=True, exist_ok=True)
+    (ATLAS / "r0" / "glean" / "follow_worklist.json").write_text(json.dumps(spawned, indent=2))
+    print(json.dumps({"links_found": (r.get("result", r).get("count") if isinstance(r, dict) else 0),
+                      "follow_agents": len(spawned), "kind": a.kind or "recon",
+                      "worklist": "r0/glean/follow_worklist.json",
+                      "agents": [s["href"] for s in spawned]}, indent=2))
+
+
+def cmd_run(a):
+    cmd_label(a); print("──"); a2 = argparse.Namespace(canvas=None); cmd_harvest(a2)
+    print("──"); a3 = argparse.Namespace(spawn=a.spawn or 5, kind="recon"); cmd_follow(a3)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="glean")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    lb = sub.add_parser("label"); lb.add_argument("url", nargs="?"); lb.add_argument("--goal")
+    lb.add_argument("--dom"); lb.add_argument("--model"); lb.add_argument("--tab")
+    hv = sub.add_parser("harvest"); hv.add_argument("--canvas")
+    fl = sub.add_parser("follow"); fl.add_argument("--spawn", type=int, default=5); fl.add_argument("--kind")
+    rn = sub.add_parser("run"); rn.add_argument("url"); rn.add_argument("--goal")
+    rn.add_argument("--dom"); rn.add_argument("--model"); rn.add_argument("--tab"); rn.add_argument("--spawn", type=int)
+    a = ap.parse_args()
+    if a.cmd in ("label", "run") and getattr(a, "model", None):
+        globals()["MODEL"] = a.model
+    {"label": cmd_label, "harvest": cmd_harvest, "follow": cmd_follow, "run": cmd_run}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

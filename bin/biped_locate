@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""biped_locate — S027 — vision-assisted 3D joint anchors from 6 orbital views.
+
+Substeps (per build database steps/S027.json):
+  S027a: extract 2D COCO-17 keypoints per orbital view via bin/decompose --passes pose
+  S027b: triangulate 3D positions from N-view rays (orthographic projection,
+         closest-point-to-rays least-squares)
+  S027c: attach labels.joint_anchors_3d on every entity with full provenance
+         (step_id=S027, substep matches the producing sub-id)
+
+USAGE:
+  bin/biped_locate --scene <cid>                # all 6 views, default 0.30 confidence
+  bin/biped_locate --scene <cid> --confidence 0.20
+  bin/biped_locate --scene <cid> --min-views 2  # be lax about how many views vote
+  bin/biped_locate --scene <cid> --dry          # parse + show counts, don't write
+"""
+import os, sys
+
+if not os.environ.get("ATLAS_BIPED_LOC_BOOTSTRAPPED"):
+    try: import numpy
+    except ImportError:
+        os.environ["ATLAS_BIPED_LOC_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.pillow",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, hashlib, json, subprocess, time
+from pathlib import Path
+import numpy as np
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+DECOMPOSE_BIN = ATLAS / "bin" / "decompose"
+FORGE_OUT = ATLAS / "forge" / "decompose_out"
+
+# Same camera angle table as scene_to_orbit / hull_to_mesh — frozen by Phase 7.
+Z123_ANGLES = {
+    "front":  (0,    0),
+    "right":  (0,   90),
+    "back":   (0,  180),
+    "left":   (0,  -90),
+    "top":    (90,   0),
+    "bottom": (-90,  0),
+}
+
+# COCO 17 keypoint names (yolov8-pose convention, matches the pose runner).
+COCO_NAMES = [
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip",
+    "left_knee", "right_knee", "left_ankle", "right_ankle",
+]
+
+WORLD_RADIUS = 1.0  # same as hull_to_mesh — bounding cube extent
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── camera math (matches scene_to_orbit + hull_to_mesh conventions) ──────
+def camera_basis(elev_deg, azim_deg):
+    e, a = np.radians(elev_deg), np.radians(azim_deg)
+    cd = np.array([np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)])
+    forward = -cd
+    up_world = np.array([0,0,1]) if abs(e)>np.radians(89) else np.array([0,1,0])
+    right = np.cross(forward, up_world); right /= np.linalg.norm(right)
+    up    = np.cross(right, forward);    up    /= np.linalg.norm(up)
+    return right, up, forward
+
+def pixel_to_world_ray(px, py, W, H, elev, azim):
+    """For an orthographic camera at (elev, azim), a 2D pixel at (px, py)
+    corresponds to a 3D ray (origin + direction)."""
+    right, up, forward = camera_basis(elev, azim)
+    u = (px / W) * 2 - 1                 # [-1, 1]
+    v = -((py / H) * 2 - 1)              # image-Y is down, world-Y is up
+    origin = WORLD_RADIUS * (u * right + v * up)
+    direction = forward                  # ray points into the scene
+    return origin, direction
+
+# ── triangulation (closest point to N skew rays) ─────────────────────────
+def triangulate_rays(rays):
+    """rays: list of (origin (3,), direction (3,)). Returns 3D point + residual."""
+    A = np.zeros((3, 3)); b = np.zeros(3)
+    for o, d in rays:
+        d = d / (np.linalg.norm(d) + 1e-9)
+        P = np.eye(3) - np.outer(d, d)
+        A += P; b += P @ o
+    try:
+        P_world = np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        return None, float("inf")
+    # residual: average distance from result back to each ray
+    resid = 0.0
+    for o, d in rays:
+        d = d / (np.linalg.norm(d) + 1e-9)
+        v = P_world - o
+        proj = v - (v @ d) * d
+        resid += np.linalg.norm(proj)
+    return P_world, resid / len(rays)
+
+# ── decompose --passes pose dispatch ─────────────────────────────────────
+def run_pose_on(view_png):
+    """Invoke bin/decompose --passes pose on a single image. Returns the
+    parsed sidecar JSON dict (or None on no_subject / failure)."""
+    try:
+        r = subprocess.run([str(DECOMPOSE_BIN), str(view_png), "--passes", "pose"],
+                            capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        return None, f"decompose subprocess error: {e}"
+    out = r.stdout + r.stderr
+    # The runner prints a one-line JSON status; find it.
+    json_path = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{") and "\"status\"" in line:
+            try:
+                d = json.loads(line)
+                if d.get("status") == "no_subject":
+                    return None, "no_subject"
+                if d.get("status") == "ok":
+                    json_path = d.get("json_path")
+                    break
+            except Exception:
+                continue
+    if not json_path:
+        return None, f"no ok status in decompose output: {out[-300:]!r}"
+    p = Path(json_path)
+    if not p.exists():
+        return None, f"sidecar JSON missing: {json_path}"
+    try:
+        return json.loads(p.read_text()), None
+    except Exception as e:
+        return None, f"sidecar parse error: {e}"
+
+# ── per-view → per-joint ray collection ──────────────────────────────────
+def collect_view_keypoints(cid, confidence):
+    """For each of 6 orbital views, run pose detection and collect 2D
+    keypoints. Returns dict {view: {joint_name: (px, py, score, W, H)}}."""
+    out = {}
+    from PIL import Image
+    for view, (elev, azim) in Z123_ANGLES.items():
+        png = ATLAS / "previews" / f"{cid}_orbit_{view}.png"
+        if not png.exists():
+            print(f"  · {view:6s}  ✗ missing orbital view")
+            continue
+        sidecar, err = run_pose_on(png)
+        if err == "no_subject" or sidecar is None:
+            print(f"  · {view:6s}  no_subject ({err or 'none'})")
+            continue
+        # Image dimensions for pixel-normalization
+        try:
+            with Image.open(png) as im: W, H = im.size
+        except Exception: W = H = 256
+        persons = sidecar.get("persons") or []
+        if not persons:
+            print(f"  · {view:6s}  empty persons list")
+            continue
+        # Take the highest-confidence person (per-class single-subject assumption)
+        best = max(persons, key=lambda p: p.get("bbox_score", 0.0))
+        joints = {}
+        for kp in (best.get("keypoints") or []):
+            score = float(kp.get("score", 0.0))
+            if score < confidence: continue
+            joints[kp["name"]] = (float(kp["x"]), float(kp["y"]), score, W, H)
+        out[view] = joints
+        print(f"  · {view:6s}  detected {len(joints)} joints (≥{confidence:.2f} conf)")
+    return out
+
+# ── orchestration ───────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--confidence", type=float, default=0.30)
+    ap.add_argument("--min-views", type=int, default=2,
+                    help="number of distinct views needed to triangulate a joint")
+    ap.add_argument("--entity", help="override target entity (default: every entity in scene)")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    cid = args.scene
+    print(f"  ▶ S027a · extract 2D keypoints from 6 orbital views...")
+    t0 = time.time()
+    per_view = collect_view_keypoints(cid, args.confidence)
+    dt_extract = time.time() - t0
+
+    # Pivot: joint_name → [(view, px, py, score, W, H), ...]
+    by_joint = {n: [] for n in COCO_NAMES}
+    for view, joints in per_view.items():
+        for name, (px, py, score, W, H) in joints.items():
+            by_joint[name].append((view, px, py, score, W, H))
+
+    print(f"\n  ▶ S027b · triangulate 3D anchors (min {args.min_views} views per joint)")
+    t1 = time.time()
+    anchors = {}
+    for name in COCO_NAMES:
+        hits = by_joint[name]
+        if len(hits) < args.min_views:
+            continue
+        rays = []
+        for view, px, py, score, W, H in hits:
+            elev, azim = Z123_ANGLES[view]
+            o, d = pixel_to_world_ray(px, py, W, H, elev, azim)
+            rays.append((o, d))
+        P, resid = triangulate_rays(rays)
+        if P is None: continue
+        anchors[name] = {
+            "pos": [float(P[0]), float(P[1]), float(P[2])],
+            "confidence": float(min(h[3] for h in hits)),
+            "contributing_views": [h[0] for h in hits],
+            "n_views": len(hits),
+            "residual": round(float(resid), 4),
+        }
+    dt_tri = time.time() - t1
+
+    n_anchored = len(anchors)
+    print(f"  ✓ triangulated {n_anchored}/17 joints in {dt_tri:.2f}s "
+          f"(extract took {dt_extract:.1f}s)")
+
+    # Write per-entity joints.json
+    out_dir = TEXTURES_DIR / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sp = ATLAS / "scenes" / f"{cid}.json"
+    if not sp.exists(): sys.exit(f"  ✗ scene not found: {sp}")
+    scene = json.loads(sp.read_text())
+
+    print(f"\n  ▶ S027c · attach labels.joint_anchors_3d (provenance: step_id=S027)")
+    n_labeled = 0
+    for entity in (scene.get("entities") or []):
+        if args.entity and entity.get("name") != args.entity: continue
+        ent_name = entity.get("name", "unnamed")
+        if anchors:
+            joints_path = out_dir / f"{ent_name}_joints.json"
+            payload = {
+                "_schema": "joint_anchors_v0",
+                "source_cid": cid,
+                "entity": ent_name,
+                "n_views_total": len(per_view),
+                "n_joints_triangulated": n_anchored,
+                "world_radius": WORLD_RADIUS,
+                "confidence_threshold": args.confidence,
+                "min_views_threshold": args.min_views,
+                "anchors": anchors,
+            }
+            if not args.dry:
+                joints_path.write_text(json.dumps(payload, indent=2))
+            label_value = str(joints_path)
+        else:
+            label_value = None  # honest about no_subject case
+        entity.setdefault("labels", {})
+        entity["labels"]["joint_anchors_3d"] = {
+            "value": label_value,
+            "by": "biped_locate",
+            "step_id": "S027",
+            "substep": "S027c-label-attach",
+            "n_anchored": n_anchored,
+            "n_views_used": len(per_view),
+            "confidence_threshold": args.confidence,
+            "min_views_threshold": args.min_views,
+            "at": _now(),
+        }
+        entity["joint_anchors_3d"] = label_value
+        n_labeled += 1
+
+    if not args.dry:
+        tmp = sp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+
+    _log("biped_locate_run", scene_cid=cid, step_id="S027",
+         n_views_extracted=len(per_view), n_joints_anchored=n_anchored,
+         n_entities_labeled=n_labeled,
+         extract_s=round(dt_extract, 2), triangulate_s=round(dt_tri, 2),
+         dry=bool(args.dry))
+
+    print(f"\n  ✓ labeled {n_labeled} entit{'y' if n_labeled==1 else 'ies'}"
+          + (" (dry)" if args.dry else f" → {out_dir}/")
+          + f"\n    next: S028 biped_rig --scene {cid} --use-joints")
+
+if __name__ == "__main__":
+    main()

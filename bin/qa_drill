@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+/* qa_drill — robust end-to-end QA drill for the atlas-browser work-area + engine.
+ * Drills 5 layers and FLAGS everything by severity:
+ *   A engine-api   — every /api GET endpoint: status · JSON · empty-vs-data
+ *   B control-loop — /api/control allowlist accept/reject + since-filter (the chat-drive channel)
+ *   C scenes       — CDP-walk every tier live: console errors · empty/broken renders
+ *   D coherence    — scope-hue reserved arc · green-on-red ring regression · scope-color determinism
+ *   E known-issues — the scan's open findings, re-checked live where detectable
+ *
+ * Usage: bin/qa_drill [--scope rlp-x] [--json] [--engine PORT] [--cdp PORT] [--no-cdp]
+ * Read-only by default (no project/chat creation, no destructive POST).
+ */
+const args = process.argv.slice(2);
+const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? (args[i + 1] ?? true) : d; };
+const has = (k) => args.includes(k);
+const ENGINE = Number(opt('--engine', 7900));
+const CDP = Number(opt('--cdp', 9222));
+const JSON_OUT = has('--json');
+const NO_CDP = has('--no-cdp');
+const E = `http://127.0.0.1:${ENGINE}`;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+const flags = [];
+const SEV = { CRIT: 3, WARN: 2, INFO: 1 };
+function flag(sev, area, msg, where) { flags.push({ sev, area, msg, where: where || '' }); }
+const stats = { checks: 0, ok: 0 };
+function pass(area, msg) { stats.checks++; stats.ok++; if (!JSON_OUT) log(`  \x1b[32m✓\x1b[0m ${area} · ${msg}`); }
+function log(...a) { if (!JSON_OUT) console.log(...a); }
+function hdr(t) { if (!JSON_OUT) console.log(`\n\x1b[1m${t}\x1b[0m`); }
+
+async function getJSON(path) {
+  try {
+    const r = await fetch(E + path, { signal: AbortSignal.timeout(8000) });
+    const txt = await r.text();
+    let json = null, parseErr = null;
+    try { json = JSON.parse(txt); } catch (e) { parseErr = e.message; }
+    return { status: r.status, json, parseErr, raw: txt };
+  } catch (e) { return { status: 0, json: null, netErr: String(e.message || e) }; }
+}
+
+// ── A. engine API ───────────────────────────────────────────────────────────
+async function drillEngineAPI(scope) {
+  hdr('A · engine API (:' + ENGINE + ')');
+  const S = encodeURIComponent(scope);
+  // [path, expectData? , dataPath(json)->truthy-if-populated]
+  const eps = [
+    ['/api/projects', true, j => Array.isArray(j) ? j.length : (j?.projects?.length)],
+    ['/api/node-canon', true, j => (j?.kinds || j?.canon || (Array.isArray(j) ? j.length : 0))],
+    [`/api/nodes?scope=${S}`, false, j => (j?.nodes?.length ?? (Array.isArray(j) ? j.length : 0))],
+    ['/api/graph', false, j => (j?.nodes?.length)],
+    [`/api/nodegraph?scope=${S}`, false, j => (j?.graph?.nodes?.length ?? j?.nodes?.length)],
+    ['/api/chats', false, j => (Array.isArray(j) ? j.length : j?.chats?.length)],
+    [`/api/chat-summary?scope=${S}`, false, j => (j?.description !== undefined || j?.interactions !== undefined)],
+    [`/api/scoped-chats?scope=${S}`, false, j => (Array.isArray(j) ? j.length : j?.chats?.length)],
+    [`/api/history?scope=${S}`, false, j => (j?.events?.length)],
+    [`/api/context?scope=${S}`, false, j => (j?.has_context !== undefined)],
+    [`/api/pills?scope=${S}`, false, j => (j?.by_item !== undefined || j?.feed !== undefined)],
+    [`/api/focus?scope=${S}`, false, j => (j?.scope !== undefined)],
+    [`/api/control?scope=${S}`, false, j => (j?.commands !== undefined)],
+    [`/api/preplan?scope=${S}`, false, j => (j !== null)],
+    ['/api/assets', false, j => (Array.isArray(j) ? j.length : j?.assets?.length)],
+    ['/api/intake', false, j => (Array.isArray(j) ? j.length : j?.intake?.length)],
+    ['/api/asset-meta', false, j => (j !== null)],
+    ['/api/workflows', false, j => (j?.automations?.length ?? j?.workflows?.length ?? (Array.isArray(j) ? j.length : 0))],
+    [`/api/dock/feed?scope=${S}`, false, j => (j !== null)],
+    [`/api/sets?scope=${S}`, false, j => (j !== null)],
+  ];
+  for (const [path, expectData, dp] of eps) {
+    const r = await getJSON(path);
+    const label = path.split('?')[0];
+    if (r.status === 0) { flag('CRIT', 'engine-api', `${label} unreachable: ${r.netErr}`, path); continue; }
+    if (r.status >= 500) { flag('CRIT', 'engine-api', `${label} → HTTP ${r.status} (server error)`, path); continue; }
+    if (r.status >= 400) { flag('WARN', 'engine-api', `${label} → HTTP ${r.status}`, path); continue; }
+    if (r.parseErr) { flag('CRIT', 'engine-api', `${label} → invalid JSON: ${r.parseErr}`, path); continue; }
+    if (r.json && r.json.error) { flag('WARN', 'engine-api', `${label} → {error: ${JSON.stringify(r.json.error).slice(0,80)}}`, path); continue; }
+    let populated = 0; try { populated = dp(r.json) || 0; } catch {}
+    if (expectData && !populated) { flag('WARN', 'engine-api', `${label} → 200 but EMPTY (expected data)`, path); continue; }
+    const count = typeof populated === 'number' ? populated : (populated ? '✓' : 0);
+    pass('engine-api', `${label} → 200${(typeof count === 'number' && count > 0) ? ` · ${count} items` : (count === '✓' ? ' · populated' : '')}`);
+  }
+}
+
+// ── B. control loop (the chat-drive channel) ────────────────────────────────
+async function postJSON(path, body) {
+  try {
+    const r = await fetch(E + path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    return { status: r.status, json: await r.json().catch(() => null) };
+  } catch (e) { return { status: 0, netErr: String(e.message || e) }; }
+}
+async function drillControlLoop() {
+  hdr('B · control loop / drive channel');
+  const tScope = 'rlp-qa-drill-probe';
+  const base = await getJSON(`/api/control?scope=${tScope}`);
+  const base0 = base.json?.seq ?? 0;
+  const okc = await postJSON('/api/control', { scope: tScope, op: 'scene.switch', args: { tier: 'graph' }, actor: 'qa_drill' });
+  if (okc.json?.ok) pass('control-loop', `valid op accepted (seq ${okc.json.seq}, actor ${okc.json.actor})`);
+  else flag('CRIT', 'control-loop', `valid op REJECTED: ${JSON.stringify(okc.json)}`, '/api/control');
+  const badc = await postJSON('/api/control', { scope: tScope, op: 'rm.rf.everything', args: {} });
+  if (badc.json?.error && /unknown|reject/i.test(badc.json.error)) pass('control-loop', 'unknown op fail-closed rejected');
+  else flag('CRIT', 'control-loop', `unknown op NOT rejected (allowlist breach): ${JSON.stringify(badc.json)}`, '/api/control');
+  const after = await getJSON(`/api/control?scope=${tScope}&since=${base0}`);
+  const got = after.json?.commands?.map(c => c.op) || [];
+  if (got.includes('scene.switch') && !got.includes('rm.rf.everything')) pass('control-loop', 'since-filter returns only accepted op');
+  else flag('WARN', 'control-loop', `since-filter unexpected: ${JSON.stringify(got)}`, '/api/control');
+}
+
+// ── CDP plumbing ────────────────────────────────────────────────────────────
+async function cdpTarget(match) {
+  for (let i = 0; i < 12; i++) {
+    try { const ts = await (await fetch(`http://127.0.0.1:${CDP}/json`)).json();
+      const t = ts.find(x => (x.url || '').includes(match)); if (t) return t; } catch {}
+    await sleep(500);
+  }
+  return null;
+}
+function cdpConnect(id) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${CDP}/devtools/page/${id}`);
+    let mid = 0; const pend = new Map(); const errors = [];
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); return; }
+      if (m.method === 'Runtime.exceptionThrown') errors.push('exc: ' + (m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || '?').split('\n')[0]);
+      if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error')
+        errors.push('console.error: ' + (m.params.args || []).map(a => a.value ?? a.description ?? '').join(' ').slice(0, 120));
+    };
+    const send = (method, params = {}) => new Promise((res) => { const i = ++mid; pend.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); });
+    const evalJS = async (expr) => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+      if (r.result?.exceptionDetails) return { __err: r.result.exceptionDetails.exception?.description }; return r.result?.result?.value; };
+    ws.onopen = async () => { await send('Runtime.enable'); await send('Log.enable'); await send('Page.enable'); resolve({ send, evalJS, errors, ws }); };
+    ws.onerror = reject;
+  });
+}
+
+// ── C. scenes (walk every tier, capture console errors + emptiness) ─────────
+async function drillScenes(scope) {
+  hdr('C · scenes (CDP :' + CDP + ')');
+  const t = await cdpTarget('/explorer');
+  if (!t) { flag('CRIT', 'scenes', 'explorer BrowserView not found on CDP — is the app running?', 'cdp'); return null; }
+  const { send, evalJS, errors } = await cdpConnect(t.id);
+  await send('Page.reload', { ignoreCache: true });
+  await sleep(3500);
+  const live = await evalJS('SEL.scope');
+  if (!live) flag('WARN', 'scenes', 'explorer loaded with no SEL.scope (landed on launch overlay?)', 'atlas_explorer.html:boot');
+  const tiers = await evalJS('TIERS.map(t=>t.k)') || [];
+  const expect = { feed: ['ftab', 'feedsearch', 'igcard', 'ig-chatbar'], graph: ['gnode'] };
+  for (const k of tiers) {
+    const mark = errors.length;
+    await evalJS(`(function(){const t=TIERS.find(x=>x.k==='${k}');renderSegTabs(SEL.scope,'${k}');selectTier(SEL.scope,t);})()`);
+    await sleep(1300);
+    const info = await evalJS(`(function(){
+      const scenes=['#content','#main','#graphwrap','#roadmap'];
+      let host=null,n=0; for(const s of scenes){const el=document.querySelector(s); if(el){const c=el.querySelectorAll('*').length; if(c>n){n=c;host=s;}}}
+      const want=${JSON.stringify(expect[k] || [])};
+      const present=want.filter(c=>document.querySelector('.'+c));
+      return { curtier:(typeof CURTIER!=='undefined'?CURTIER:null), nodes:n, host, present, want };
+    })()`);
+    const newErr = errors.slice(mark);
+    if (info.__err) { flag('CRIT', 'scenes', `tier '${k}' threw on render: ${info.__err}`, `selectTier('${k}')`); continue; }
+    if (newErr.length) flag('CRIT', 'scenes', `tier '${k}' console errors: ${newErr.join(' | ')}`, `tier:${k}`);
+    if ((info.nodes || 0) < 3) flag('WARN', 'scenes', `tier '${k}' rendered near-empty (${info.nodes} nodes in ${info.host})`, `tier:${k}`);
+    if (info.want.length && info.present.length === 0)
+      flag('WARN', 'scenes', `tier '${k}' missing expected elements (${info.want.join(',')})`, `tier:${k}`);
+    if (k === 'graph' && info.curtier == null)
+      flag('WARN', 'scenes', `tier 'graph' does not set CURTIER (in-place _refresh can't target it)`, 'renderRoadmap');
+    if (!newErr.length && !info.__err && (info.nodes || 0) >= 3)
+      pass('scenes', `tier '${k}' rendered (${info.nodes} nodes${info.present.length ? ', ' + info.present.join('/') : ''})`);
+  }
+  return { evalJS, errors };
+}
+
+// ── D. coherence (scope-hue arc · ring regression) ──────────────────────────
+async function drillCoherence(cdp) {
+  hdr('D · coherence');
+  if (cdp) {
+    const arc = await cdp.evalJS(`(function(){
+      if(typeof scopeHue==='undefined') return {iife:true};
+      const ss=['rlp-atlas','rlp-genesis-chat','rlp-media','rlp-trade','rlp-a','rlp-zzz','rlp-lyv','rlp-gently'];
+      const hs=ss.map(scopeHue); return { hues:hs, outOfArc: hs.filter(h=>h<210||h>339) };
+    })()`);
+    if (arc?.iife) flag('INFO', 'coherence', 'scopeHue is IIFE-scoped (cannot sample live); source asserted byte-identical', 'atlas_explorer.html');
+    else if (arc?.outOfArc?.length) flag('CRIT', 'coherence', `scope hues escaped reserved arc [210,339]: ${arc.outOfArc}`, 'scopeHue');
+    else if (arc?.hues) pass('coherence', `scope hues all in reserved arc [210,339]: ${arc.hues.join(',')}`);
+    // ring regression: red nodes must NOT use --ok
+    await cdp.evalJS(`(function(){const t=TIERS.find(x=>x.k==='graph');renderSegTabs(SEL.scope,'graph');selectTier(SEL.scope,t);})()`);
+    await sleep(1200);
+    const ring = await cdp.evalJS(`(function(){
+      const reds=[...document.querySelectorAll('.gnode.red .ring')];
+      if(!reds.length) return {none:true};
+      const bad=reds.filter(r=>/var\\(--ok\\)/.test(r.getAttribute('style')||''));
+      return { reds:reds.length, greenOnRed:bad.length, sample:(reds[0].getAttribute('style')||'').slice(0,60) };
+    })()`);
+    if (ring?.none) flag('INFO', 'coherence', 'no red graph nodes present to check ring color', 'makeGNode');
+    else if (ring?.greenOnRed) flag('CRIT', 'coherence', `${ring.greenOnRed} red node(s) still show a GREEN (--ok) ring`, 'makeGNode:ring');
+    else if (ring?.reds) pass('coherence', `${ring.reds} red node ring(s) status-colored (not green-on-red)`);
+  } else flag('INFO', 'coherence', 'CDP unavailable — skipped live coherence checks', 'cdp');
+  // functional-token sanity via a fresh fetch of the served HTML
+  const html = await (await fetch(E + '/explorer').catch(() => ({ text: () => '' }))).text().catch(() => '');
+  if (html) {
+    if (/#06101d/.test(html)) flag('WARN', 'coherence', 'hardcoded #06101d still present (should be --on-acc)', 'atlas_explorer.html');
+    else pass('coherence', 'no hardcoded #06101d text-on-accent hexes remain');
+    if (/return 210\+\(h%130\)/.test(html)) pass('coherence', 'scopeHue reserved-arc source present in served HTML');
+    else flag('WARN', 'coherence', 'scopeHue reserved-arc NOT found in served HTML', 'atlas_explorer.html');
+  }
+}
+
+// ── E. known scan issues — EVIDENCE-BASED (detects fixed vs still-open) ──────
+async function drillKnownIssues() {
+  hdr('E · scan findings (fixed vs open · evidence-based)');
+  const fs = require('fs'), path = require('path');
+  const html = await (await fetch(E + '/explorer').catch(() => ({ text: () => '' }))).text().catch(() => '');
+  const read = (p) => { try { return fs.readFileSync(path.join(__dirname, '..', p), 'utf8'); } catch { return ''; } };
+  const home = read('bin/home');
+  const chrome = read('ARENA/shell/renderer/chrome.js');
+  // [id, fixedWhen(bool), fixedMsg, openSev, openMsg, where]
+  const checks = [
+    ['entry-landing', html.includes('renderCatRail(sc,c.k)') && !html.includes("PROJ[0])?PROJ[0].scope"),
+      'entry-landing unified via the category rail; no PROJ[0] hijack',
+      'WARN', 'split entry-landing across entry points', 'atlas_explorer.html:boot'],
+    ['category-rail', html.includes('function renderCatRail') && html.includes('function selectCat') && html.includes("{k:'app'"),
+      'Twitter-style left category rail live → App/Feed/Graph/Apps/Notifications/Profile swap the main area',
+      'WARN', 'no category rail yet', 'atlas_explorer.html:CATS'],
+    ['consolidated-feed', html.includes('async function renderFeed') && html.includes("{k:'feed'") && !html.includes("{k:'org'"),
+      'work area consolidated → TIERS=[Feed,Graph]; org/add scenes folded into the feed; builds route via chat',
+      'WARN', 'still multiple work-area tiers (chat/org/add not consolidated)', 'atlas_explorer.html:TIERS'],
+    ['breadcrumb-nav', html.includes('crumb-link'),
+      'breadcrumb is navigable (Projects → launcher, project → chat)',
+      'INFO', 'breadcrumb looks navigable but is inert', 'atlas_explorer.html:crumb'],
+    ['inplace-swap', html.includes('async function switchScope') && html.includes('history.replaceState'),
+      'in-explorer scope switch is in-place (no reload); shell-rail loadURL still reloads (tracked)',
+      'WARN', 'every scope switch is a full reload discarding state', 'atlas_explorer.html:switchScope'],
+    ['inert-tools', html.includes('function setFolderTools'),
+      'filter + view-toggle now hidden outside folder item-views (were inert in chat/org/graph/add)',
+      'INFO', 'search + view-toggle inert in default tiers', 'atlas_explorer.html:tb'],
+    ['hidden-subsystems', chrome.includes('honesty-pass · rlp-scene-refactor') && !/\brenderScopebar\(r\.projects/.test(chrome) && !/renderTools\('explorer'\)/.test(chrome),
+      'hidden 0px subsystems no longer populated by JS (defs inert; DOM/CSS removal tracked)',
+      'INFO', 'hidden 0px subsystems still populated by JS every render', 'chrome.js'],
+  ];
+  for (const [id, fixed, fmsg, osev, omsg, where] of checks) {
+    if (fixed) pass('scan-finding', `FIXED · ${id} — ${fmsg}`);
+    else flag(osev, id, omsg + '  [tracked: rlp-scene-refactor]', where);
+  }
+  // still-open (backend / not yet touched)
+  const stillOpen = [
+    ['WARN', 'creation', /def do_chat_new/.test(home) && /do_project_new\(/.test(home),
+      "chat.new re-runs full project.new → stray 'project start' chats; no dedupe/delete", 'home:do_chat_new'],
+    ['WARN', 'channel-race', /context_inject/.test(home),
+      'context_inject/<scope>.json written by BOTH Inject and Launch-scoped (last-write-wins)', 'home:do_context_inject/do_launch_scoped'],
+    ['WARN', 'dead-control', html.includes("$('#tbchips').style.display='none'"),
+      'kind-pill board hidden whenever scoped → SELK never set → dead machinery', 'atlas_explorer.html:renderKindPills'],
+    ['INFO', 'no-op', /def do_compile/.test(home),
+      'Compile writes r0/compiled/* that no UI reads back (honestly labeled "later phase")', 'home:do_compile'],
+  ];
+  for (const [sev, area, present, msg, where] of stillOpen) {
+    if (present) flag(sev, area, msg + '  [tracked: rlp-scene-refactor]', where);
+    else pass('scan-finding', `resolved · ${area}`);
+  }
+}
+
+// ── report ──────────────────────────────────────────────────────────────────
+function report() {
+  const order = { CRIT: 0, WARN: 1, INFO: 2 };
+  flags.sort((a, b) => order[a.sev] - order[b.sev]);
+  const n = { CRIT: 0, WARN: 0, INFO: 0 }; flags.forEach(f => n[f.sev]++);
+  if (JSON_OUT) { console.log(JSON.stringify({ summary: { checks: stats.checks, passed: stats.ok, flags: n }, flags }, null, 1)); return; }
+  console.log(`\n\x1b[1m━━ FLAGS ━━\x1b[0m`);
+  const col = { CRIT: '\x1b[41m\x1b[97m CRIT \x1b[0m', WARN: '\x1b[43m\x1b[30m WARN \x1b[0m', INFO: '\x1b[46m\x1b[30m INFO \x1b[0m' };
+  if (!flags.length) console.log('  (none)');
+  for (const f of flags) console.log(`${col[f.sev]} [${f.area}] ${f.msg}${f.where ? `\n        ↳ ${f.where}` : ''}`);
+  console.log(`\n\x1b[1mSUMMARY\x1b[0m  ${stats.ok}/${stats.checks} checks passed  ·  ` +
+    `\x1b[31m${n.CRIT} crit\x1b[0m · \x1b[33m${n.WARN} warn\x1b[0m · \x1b[36m${n.INFO} info\x1b[0m`);
+  process.exitCode = n.CRIT > 0 ? 2 : 0;
+}
+
+(async () => {
+  let scope = opt('--scope', null);
+  if (!scope) { const p = await getJSON('/api/projects'); const arr = Array.isArray(p.json) ? p.json : (p.json?.projects || []);
+    scope = arr[0]?.scope || 'rlp-atlas'; }
+  log(`\x1b[1mqa_drill\x1b[0m · engine :${ENGINE} · cdp :${CDP} · scope ${scope}\n`);
+  await drillEngineAPI(scope);
+  await drillControlLoop();
+  let cdp = null;
+  if (!NO_CDP) { try { cdp = await drillScenes(scope); } catch (e) { flag('WARN', 'scenes', 'CDP scene drill failed: ' + (e.message || e), 'cdp'); } }
+  await drillCoherence(cdp);
+  await drillKnownIssues();
+  report();
+  process.exit(process.exitCode || 0);
+})().catch(e => { console.error('qa_drill fatal:', e); process.exit(1); });

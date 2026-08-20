@@ -1,0 +1,369 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_graph · CALLIOPE's EVOLVING semantic + symbolic graph
+
+Companion to bin/wordgraph (FTS5 label graph · Tom's NON-NEGOTIABLE). This one
+focuses on continuously-growing semantic+gematria edges over paragraphs.
+
+Each NODE = one paragraph. Carries:
+  · BLAKE3 cid · source_kind / source_id · raw text
+  · nomic-embed-text:768d embedding (Ollama @ :11434)
+  · top-8 keywords (stopword-filtered FR+EN · length+freq scored)
+  · primary keyword's gematria_ordinal + gematria_reduction values
+
+Each EDGE relates two nodes by kind:
+  · semantic_cosine        · cosine >= threshold
+  · same_ordinal_value     · primary_keyword ordinal sums match
+  · same_reduction_value   · Pythagorean reduction matches (1-9 + 11/22/33)
+  · shared_keyword         · two nodes share a top-8 keyword
+
+DB: .shared/wordgraph/calliope_graph.sqlite (separate from stores/wordgraph.sqlite)
+
+Subcommands:
+  init                                          create schema
+  ingest --source dcode [--limit N]             paragraphs from scraped READMEs
+  ingest --source liber777                      one node per Tree-of-Life path
+  ingest --source stdin                         ad-hoc text from stdin
+  link [--top-k N] [--cosine-threshold X]       materialize edges across current nodes
+  query <text> [--limit N]                      embed query · top-k semantic
+  neighbors <cid> [--limit N]                   outbound edges for a node
+  stats                                         counts by kind · top keywords · ordinal clusters
+  evolve <text>                                 add as new node · auto-link · return top-8 neighbors
+                                                ← THE "keep adding to it" primitive
+"""
+import argparse, hashlib, json, math, re, sqlite3, struct, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+GRAPH_DIR = ATLAS / ".shared" / "wordgraph"
+GRAPH_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = GRAPH_DIR / "calliope_graph.sqlite"
+OLLAMA_URL = "http://localhost:11434/api/embeddings"
+NOMIC = "nomic-embed-text"
+
+STOPWORDS_FR = {"le","la","les","de","des","du","un","une","et","ou","est","sont","ce","cette","ces","il","elle","ils","elles","on","nous","vous","par","pour","dans","sur","avec","sans","aux","que","qui","quoi","comment","quand","ne","pas","plus","aussi","ainsi","alors","mais","car","donc","comme","tous","toutes","leur","leurs","cet","être","avoir","faire","peut","tres","ete","etre","etait","etaient","selon","entre","apres","avant","chez","peuvent","doivent","doit","veut","veulent","sait","savent","ces","cette","cest"}
+STOPWORDS_EN = {"the","an","of","and","or","is","are","be","been","being","for","in","on","at","by","with","from","as","it","its","this","that","these","those","you","we","they","he","she","my","your","our","their","not","no","yes","but","so","if","then","than","such","also","just","only","can","may","will","would","should","could","has","have","had","does","did","done","one","two","three","when","where","what","who","which","how","there","here","into","out","over","more","most","some","any","all","each","every","other","another","because"}
+STOPWORDS = STOPWORDS_FR | STOPWORDS_EN
+
+ORDINAL = {chr(ord("A") + i): i + 1 for i in range(26)}
+REDUCTION_RAW = [1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8]
+REDUCTION = {chr(ord("A") + i): REDUCTION_RAW[i] for i in range(26)}
+
+
+def _short(*parts, n=32):
+    try:
+        import blake3
+        h = blake3.blake3()
+    except ImportError:
+        h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+    return h.hexdigest()[:n]
+
+
+def _vec_to_blob(v): return struct.pack(f"{len(v)}f", *v)
+def _blob_to_vec(b): return list(struct.unpack(f"{len(b)//4}f", b))
+
+
+def _embed(text):
+    try:
+        r = requests.post(OLLAMA_URL, json={"model": NOMIC, "prompt": text}, timeout=60)
+        r.raise_for_status()
+        return r.json().get("embedding")
+    except Exception as e:
+        print(f"  embed fail: {e}", file=sys.stderr)
+        return None
+
+
+def _reduce(n):
+    while n > 9 and n not in (11, 22, 33):
+        n = sum(int(d) for d in str(n))
+    return n
+
+
+def _extract_keywords(text, k=8):
+    tokens = re.findall(r"[A-Za-zÀ-ÿ]{4,}", text.lower())
+    tokens = [t for t in tokens if t not in STOPWORDS]
+    from collections import Counter
+    c = Counter(tokens)
+    scored = sorted({t: c[t] * len(t) for t in set(tokens)}.items(), key=lambda x: -x[1])
+    return [t for t, _ in scored[:k]]
+
+
+def _gematria_values(word):
+    w = re.sub(r"[^A-Z]", "", word.upper())
+    if not w:
+        return {}
+    return {"ordinal": sum(ORDINAL.get(c, 0) for c in w),
+            "reduction": _reduce(sum(REDUCTION.get(c, 0) for c in w))}
+
+
+def db():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    return c
+
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §4 (calliope_graph).
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def init_schema(conn):
+    _apply_schema(conn, sections=["calliope_graph"])
+
+
+def _add_node(conn, source_kind, source_id, text):
+    cid = _short(source_kind, source_id, text[:200])
+    if conn.execute("SELECT 1 FROM nodes WHERE cid=?", (cid,)).fetchone():
+        return cid, False
+    kws = _extract_keywords(text)
+    primary = kws[0] if kws else ""
+    gv = _gematria_values(primary)
+    emb = _embed(text[:2000])
+    conn.execute(
+        "INSERT INTO nodes (cid,source_kind,source_id,text,text_len,embedding_768d,top_keywords,primary_keyword,gematria_ordinal,gematria_reduction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, source_kind, source_id, text[:5000], len(text),
+         _vec_to_blob(emb) if emb else None,
+         json.dumps(kws), primary,
+         gv.get("ordinal"), gv.get("reduction"),
+         datetime.now(timezone.utc).isoformat()))
+    for kw in kws:
+        conn.execute("INSERT OR IGNORE INTO keyword_index VALUES (?,?)", (kw, cid))
+    return cid, True
+
+
+def cmd_init(args):
+    init_schema(db())
+    print(f"  ✓ schema at {DB_PATH}")
+
+
+def cmd_ingest(args):
+    conn = db(); init_schema(conn)
+    added = skipped = 0
+    if args.source == "dcode":
+        manifest = ATLAS / "passes" / "dcode_tools" / "manifest.jsonl"
+        n_pages = 0
+        for line in manifest.read_text().splitlines():
+            if args.limit and n_pages >= args.limit:
+                break
+            e = json.loads(line)
+            td = ATLAS / e["tool_dir"]; readme = td / "README.md"
+            if not readme.exists():
+                continue
+            content = readme.read_text()
+            m = re.search(r"## Description\s*\n(.+?)(?=\n## |\Z)", content, re.S)
+            if not m:
+                continue
+            desc = m.group(1).strip()
+            paras = [p.strip() for p in re.split(r"\n\s*\n+|### [^\n]+\n", desc) if len(p.strip()) > 60]
+            for i, p in enumerate(paras[:5]):
+                cid, was_new = _add_node(conn, "dcode_paragraph", f"{e['slug_fr']}#{i}", p)
+                if was_new: added += 1
+                else: skipped += 1
+            n_pages += 1
+            if n_pages % 25 == 0:
+                conn.commit()
+                print(f"  ... {n_pages} pages · added={added} skipped={skipped}", file=sys.stderr)
+    elif args.source == "stdin":
+        text = sys.stdin.read().strip()
+        if text:
+            cid, was_new = _add_node(conn, "user_input", _short(text), text)
+            print(json.dumps({"cid": cid, "was_new": was_new}, indent=2))
+            return
+    elif args.source == "liber777":
+        liber = json.loads((ATLAS / "passes" / "liber777_v0.json").read_text())
+        for path_n, p in liber.get("paths", {}).items():
+            text = " · ".join(str(v) for v in p.values() if v)
+            cid, was_new = _add_node(conn, "liber_777_path", path_n, text)
+            if was_new: added += 1
+            else: skipped += 1
+    conn.commit()
+    print(json.dumps({"source": args.source, "added": added, "skipped_existing": skipped}))
+
+
+def _cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    return dot / (na * nb + 1e-12)
+
+
+def cmd_link(args):
+    conn = db(); init_schema(conn)
+    rows = conn.execute("SELECT cid, embedding_768d, gematria_ordinal, gematria_reduction FROM nodes WHERE embedding_768d IS NOT NULL").fetchall()
+    print(f"  loaded {len(rows)} nodes · linking…", file=sys.stderr)
+    now = datetime.now(timezone.utc).isoformat()
+    by_kind = {}
+
+    embs = {r["cid"]: _blob_to_vec(r["embedding_768d"]) for r in rows}
+    cids = list(embs.keys())
+    THRESH = args.cosine_threshold; K = args.top_k
+
+    for i, src in enumerate(cids):
+        sims = []
+        for tgt in cids:
+            if src == tgt:
+                continue
+            s = _cosine(embs[src], embs[tgt])
+            if s >= THRESH:
+                sims.append((s, tgt))
+        sims.sort(reverse=True)
+        for s, tgt in sims[:K]:
+            try:
+                conn.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?)",
+                    (src, tgt, "semantic_cosine", s, json.dumps({"cosine": round(s, 4)}), now))
+                by_kind["semantic_cosine"] = by_kind.get("semantic_cosine", 0) + 1
+            except sqlite3.Error:
+                pass
+        if (i + 1) % 100 == 0:
+            conn.commit()
+            print(f"  ... {i+1}/{len(cids)} semantic", file=sys.stderr)
+    conn.commit()
+
+    by_ord = {}; by_red = {}
+    for r in rows:
+        if r["gematria_ordinal"]:
+            by_ord.setdefault(r["gematria_ordinal"], []).append(r["cid"])
+        if r["gematria_reduction"]:
+            by_red.setdefault(r["gematria_reduction"], []).append(r["cid"])
+    for v, cs in by_ord.items():
+        if not (2 <= len(cs) <= 40):
+            continue
+        for s in cs:
+            for t in cs:
+                if s != t:
+                    try:
+                        conn.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?)",
+                            (s, t, "same_ordinal_value", 1.0, json.dumps({"ordinal": v}), now))
+                        by_kind["same_ordinal_value"] = by_kind.get("same_ordinal_value", 0) + 1
+                    except sqlite3.Error: pass
+    for v, cs in by_red.items():
+        sample = cs[:20]
+        if len(sample) < 2:
+            continue
+        for s in sample:
+            for t in sample:
+                if s != t:
+                    try:
+                        conn.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?)",
+                            (s, t, "same_reduction_value", 0.6, json.dumps({"reduction": v}), now))
+                        by_kind["same_reduction_value"] = by_kind.get("same_reduction_value", 0) + 1
+                    except sqlite3.Error: pass
+    conn.commit()
+
+    kw_rows = conn.execute("SELECT keyword, GROUP_CONCAT(cid) AS cids FROM keyword_index GROUP BY keyword HAVING COUNT(*) BETWEEN 2 AND 25").fetchall()
+    for k in kw_rows:
+        cs = k["cids"].split(",")
+        for s in cs:
+            for t in cs:
+                if s != t:
+                    try:
+                        conn.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?)",
+                            (s, t, "shared_keyword", 0.5, json.dumps({"keyword": k["keyword"]}), now))
+                        by_kind["shared_keyword"] = by_kind.get("shared_keyword", 0) + 1
+                    except sqlite3.Error: pass
+    conn.commit()
+    print(json.dumps({"by_kind": by_kind, "total": sum(by_kind.values())}, indent=2))
+
+
+def cmd_query(args):
+    conn = db()
+    qvec = _embed(args.text)
+    if qvec is None:
+        sys.exit("embed failed")
+    rows = conn.execute("SELECT cid, source_kind, source_id, primary_keyword, gematria_ordinal, embedding_768d, text FROM nodes WHERE embedding_768d IS NOT NULL").fetchall()
+    scored = sorted(((_cosine(qvec, _blob_to_vec(r["embedding_768d"])), r) for r in rows), key=lambda x: -x[0])
+    print(json.dumps([
+        {"cid": r["cid"], "source_kind": r["source_kind"], "source_id": r["source_id"],
+         "primary_keyword": r["primary_keyword"], "gematria_ordinal": r["gematria_ordinal"],
+         "cosine": round(sc, 4), "text_excerpt": r["text"][:160]}
+        for sc, r in scored[: args.limit]
+    ], indent=2, ensure_ascii=False))
+
+
+def cmd_neighbors(args):
+    conn = db()
+    rows = conn.execute("SELECT target_cid, edge_kind, weight, evidence FROM edges WHERE source_cid=? ORDER BY weight DESC LIMIT ?", (args.cid, args.limit)).fetchall()
+    if not rows:
+        print(f"  no neighbors for {args.cid}"); return
+    for r in rows:
+        t = conn.execute("SELECT source_id, primary_keyword FROM nodes WHERE cid=?", (r["target_cid"],)).fetchone()
+        sid = t["source_id"] if t else "?"
+        kw = t["primary_keyword"] if t else "?"
+        print(f"  [{r['edge_kind']:25s} w={r['weight']:.3f}]  {r['target_cid'][:16]}…  src={sid[:40]}  kw={kw[:20]}  evidence={r['evidence']}")
+
+
+def cmd_stats(args):
+    conn = db()
+    n_nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+    n_edges = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+    n_kw = conn.execute("SELECT COUNT(DISTINCT keyword) FROM keyword_index").fetchone()[0]
+    print(f"  nodes:    {n_nodes:,}")
+    print(f"  edges:    {n_edges:,}")
+    print(f"  keywords: {n_kw:,}\n")
+    print("  nodes by kind:")
+    for r in conn.execute("SELECT source_kind, COUNT(*) FROM nodes GROUP BY source_kind ORDER BY 2 DESC"):
+        print(f"    {r[0]:30s} {r[1]:>6,}")
+    print("\n  edges by kind:")
+    for r in conn.execute("SELECT edge_kind, COUNT(*) FROM edges GROUP BY edge_kind ORDER BY 2 DESC"):
+        print(f"    {r[0]:30s} {r[1]:>6,}")
+    print("\n  top 10 keywords (by node count):")
+    for r in conn.execute("SELECT keyword, COUNT(*) c FROM keyword_index GROUP BY keyword ORDER BY c DESC LIMIT 10"):
+        print(f"    {r[0]:30s} {r[1]:>6,}")
+    print("\n  top 10 ordinal-value clusters:")
+    for r in conn.execute("SELECT gematria_ordinal, COUNT(*) c FROM nodes WHERE gematria_ordinal IS NOT NULL GROUP BY gematria_ordinal ORDER BY c DESC LIMIT 10"):
+        print(f"    ord={r[0]:>4}  {r[1]:>5,} nodes")
+
+
+def cmd_evolve(args):
+    text = args.text or sys.stdin.read().strip()
+    if not text:
+        sys.exit("usage: bin/wordsmith_graph evolve <text>   OR pipe via stdin")
+    conn = db(); init_schema(conn)
+    cid, was_new = _add_node(conn, "user_input", _short(text), text)
+    conn.commit()
+    row = conn.execute("SELECT embedding_768d, top_keywords, primary_keyword, gematria_ordinal, gematria_reduction FROM nodes WHERE cid=?", (cid,)).fetchone()
+    qvec = _blob_to_vec(row["embedding_768d"]) if row["embedding_768d"] else None
+    neighbors = []
+    if qvec:
+        rows = conn.execute("SELECT cid, source_kind, source_id, primary_keyword, embedding_768d FROM nodes WHERE embedding_768d IS NOT NULL AND cid != ?", (cid,)).fetchall()
+        scored = sorted(((_cosine(qvec, _blob_to_vec(r["embedding_768d"])), r) for r in rows), key=lambda x: -x[0])
+        now = datetime.now(timezone.utc).isoformat()
+        for sc, r in scored[:8]:
+            neighbors.append({"cid": r["cid"][:16] + "…", "source_id": r["source_id"], "kw": r["primary_keyword"], "cosine": round(sc, 4)})
+            conn.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?)",
+                (cid, r["cid"], "semantic_cosine", sc, json.dumps({"cosine": round(sc, 4)}), now))
+        conn.commit()
+    print(json.dumps({
+        "cid": cid, "was_new": was_new,
+        "top_keywords": json.loads(row["top_keywords"]) if row["top_keywords"] else [],
+        "primary_keyword": row["primary_keyword"],
+        "gematria_ordinal": row["gematria_ordinal"],
+        "gematria_reduction": row["gematria_reduction"],
+        "top_8_neighbors": neighbors,
+    }, indent=2, ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    p = sub.add_parser("ingest"); p.add_argument("--source", required=True, choices=["dcode", "stdin", "liber777"]); p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("link"); p.add_argument("--top-k", type=int, default=8); p.add_argument("--cosine-threshold", type=float, default=0.55)
+    p = sub.add_parser("query"); p.add_argument("text"); p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("neighbors"); p.add_argument("cid"); p.add_argument("--limit", type=int, default=15)
+    sub.add_parser("stats")
+    p = sub.add_parser("evolve"); p.add_argument("text", nargs="?")
+    args = ap.parse_args()
+    {"init": cmd_init, "ingest": cmd_ingest, "link": cmd_link, "query": cmd_query, "neighbors": cmd_neighbors, "stats": cmd_stats, "evolve": cmd_evolve}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

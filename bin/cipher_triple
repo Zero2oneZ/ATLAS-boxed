@@ -1,0 +1,248 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_triple — triple_check head for CIPHER_SUPERMODEL.
+
+Spec: docs/CIPHER_SUPERMODEL.md §4.
+
+Anchors a (prompt, response, api_key_id) tuple so anyone with the same
+key can later verify the response was produced under that key in response
+to that prompt. Raw key material NEVER crosses the API boundary; it stays
+inside secrets_store (or a file ref for CLI use). What leaves: only
+`sig_prompt`, `sig_response`, `sig_triple` (each blake3[:32] or sha256[:16]
+bridge per CLAUDE.md hash convention).
+
+Algorithm (spec §4.1):
+
+    sig_prompt   = H(prompt)[:32]
+    sig_response = H(response)[:32]
+    sig_key      = HKDF(api_key_material, salt="cipher_triple_v1",
+                        info=api_key_id, length=32)
+    sig_triple   = HMAC(sig_key, sig_prompt || sig_response)[:32]
+
+Where H = blake3 if installed, else sha256 (compatible namespace per
+CLAUDE.md hash doctrine).
+
+CLI:
+
+    bin/cipher_triple sign   --prompt P --response R --key-id ID [--key-file PATH | --key-env VAR]
+    bin/cipher_triple verify --prompt P --response R --sig SIG --key-id ID [--key-* ...]
+    bin/cipher_triple audit  --sig SIG
+    bin/cipher_triple genkey                                  # mint a new key + id for local testing
+
+Ledger (append-only · spec §4.2): .shared/cipher_triple_ledger.jsonl
+Each row: {ts, sig_triple, sig_prompt, sig_response, api_key_id, tenant_cid?}
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LEDGER = ATLAS / ".shared" / "cipher_triple_ledger.jsonl"
+HKDF_SALT_LABEL = b"cipher_triple_v1"
+SIG_LEN_BYTES = 16   # 32 hex chars · matches blake3[:32] + sha256[:16] doctrine
+
+
+def _try_blake3():
+    try:
+        from blake3 import blake3 as _b3
+        return _b3
+    except ImportError:
+        return None
+
+
+_B3 = _try_blake3()
+
+
+def _h(data: bytes) -> bytes:
+    if _B3 is not None:
+        return _B3(data).digest()[:SIG_LEN_BYTES]
+    return hashlib.sha256(data).digest()[:SIG_LEN_BYTES]
+
+
+def _h_hex(data: bytes) -> str:
+    return _h(data).hex()
+
+
+def _hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
+    return hmac.new(salt, ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    out = b""
+    t = b""
+    counter = 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes([counter]), hashlib.sha256).digest()
+        out += t
+        counter += 1
+    return out[:length]
+
+
+def _derive_sig_key(api_key_material: bytes, api_key_id: str) -> bytes:
+    prk = _hkdf_extract(HKDF_SALT_LABEL, api_key_material)
+    return _hkdf_expand(prk, api_key_id.encode("utf-8"), SIG_LEN_BYTES)
+
+
+def _hmac_triple(sig_key: bytes, sig_prompt_hex: str, sig_response_hex: str) -> str:
+    msg = (sig_prompt_hex + sig_response_hex).encode("ascii")
+    return hmac.new(sig_key, msg, hashlib.sha256).hexdigest()[:SIG_LEN_BYTES * 2]
+
+
+def _load_key_material(args: argparse.Namespace) -> bytes:
+    if args.key_file:
+        return Path(args.key_file).read_bytes().strip()
+    if args.key_env:
+        v = os.environ.get(args.key_env, "")
+        if not v:
+            raise SystemExit(f"env var {args.key_env} empty or unset")
+        return v.encode("utf-8")
+    if args.key:
+        return args.key.encode("utf-8")
+    # try secrets_store.py lookup (best-effort · optional)
+    try:
+        sys.path.insert(0, str(ATLAS))
+        from secrets_store import secret_get  # type: ignore[import-not-found]
+        m = secret_get(args.key_id)
+        if m:
+            return m if isinstance(m, bytes) else m.encode("utf-8")
+    except Exception:
+        pass
+    raise SystemExit(
+        "no key material — pass one of --key-file PATH | --key-env VAR | --key VALUE\n"
+        f"(secrets_store lookup for id={args.key_id!r} returned empty too)"
+    )
+
+
+def _ledger_append(row: dict) -> None:
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER.open("a") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _ledger_lookup(sig_triple: str) -> dict | None:
+    if not LEDGER.exists():
+        return None
+    last = None
+    for line in LEDGER.open("r"):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("sig_triple") == sig_triple:
+            last = row
+    return last
+
+
+def cmd_sign(args: argparse.Namespace) -> int:
+    prompt = args.prompt.encode("utf-8")
+    response = args.response.encode("utf-8")
+    km = _load_key_material(args)
+    sig_p = _h_hex(prompt)
+    sig_r = _h_hex(response)
+    sig_k = _derive_sig_key(km, args.key_id)
+    sig_t = _hmac_triple(sig_k, sig_p, sig_r)
+    row = {
+        "ts":           dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sig_triple":   sig_t,
+        "sig_prompt":   sig_p,
+        "sig_response": sig_r,
+        "api_key_id":   args.key_id,
+        "tenant_cid":   args.tenant,
+        "hash_algo":    "blake3" if _B3 is not None else "sha256",
+    }
+    if not args.no_ledger:
+        _ledger_append(row)
+    print(json.dumps(row, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    prompt = args.prompt.encode("utf-8")
+    response = args.response.encode("utf-8")
+    km = _load_key_material(args)
+    sig_p = _h_hex(prompt)
+    sig_r = _h_hex(response)
+    sig_k = _derive_sig_key(km, args.key_id)
+    sig_t = _hmac_triple(sig_k, sig_p, sig_r)
+    valid = hmac.compare_digest(sig_t, args.sig)
+    ledger_row = _ledger_lookup(args.sig)
+    print(json.dumps({
+        "valid":         valid,
+        "sig_computed":  sig_t,
+        "sig_provided":  args.sig,
+        "sig_prompt":    sig_p,
+        "sig_response":  sig_r,
+        "api_key_id":    args.key_id,
+        "ledger_row":    ledger_row,
+    }, ensure_ascii=False, indent=2))
+    return 0 if valid else 1
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    row = _ledger_lookup(args.sig)
+    if row is None:
+        print(json.dumps({"found": False, "sig_triple": args.sig}, indent=2))
+        return 2
+    print(json.dumps({"found": True, **row}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_genkey(args: argparse.Namespace) -> int:
+    km = secrets.token_bytes(32)
+    kid = "atk_" + secrets.token_hex(8)
+    print(json.dumps({
+        "key_id":          kid,
+        "key_hex":         km.hex(),
+        "note":            "store key_hex securely · pass it via --key-file or --key-env in production",
+        "hint_key_file":   "echo -n '<key_hex>' > /path/to/secret && bin/cipher_triple sign --key-file /path/to/secret ...",
+    }, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_triple", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def _add_key_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--key-id", required=True, help="opaque id for the api key (referenced in ledger)")
+        kg = p.add_mutually_exclusive_group()
+        kg.add_argument("--key-file", help="path to file containing raw key material")
+        kg.add_argument("--key-env",  help="env var name holding the key material")
+        kg.add_argument("--key",      help="(LOCAL TESTING ONLY) raw key material as argv string")
+
+    ps = sub.add_parser("sign", help="emit sig_triple + write ledger row")
+    ps.add_argument("--prompt", required=True)
+    ps.add_argument("--response", required=True)
+    ps.add_argument("--tenant", default=None, help="optional tenant_cid recorded in ledger")
+    ps.add_argument("--no-ledger", action="store_true")
+    _add_key_flags(ps)
+    ps.set_defaults(func=cmd_sign)
+
+    pv = sub.add_parser("verify", help="check (prompt, response, sig) under key_id")
+    pv.add_argument("--prompt", required=True)
+    pv.add_argument("--response", required=True)
+    pv.add_argument("--sig", required=True, help="sig_triple to verify against")
+    _add_key_flags(pv)
+    pv.set_defaults(func=cmd_verify)
+
+    pa = sub.add_parser("audit", help="look up ledger row by sig_triple")
+    pa.add_argument("--sig", required=True)
+    pa.set_defaults(func=cmd_audit)
+
+    pk = sub.add_parser("genkey", help="mint a fresh key + id for local testing")
+    pk.set_defaults(func=cmd_genkey)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

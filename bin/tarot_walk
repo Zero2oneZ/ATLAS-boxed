@@ -1,0 +1,280 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/tarot_walk · 22 Major Arcana walkers traverse the 78-deck per their pathway rules
+
+Each major arcana has a characteristic motion (passes/tarot_pathways_v0.json):
+  Fool (0) walks backwards · Magician (1) up-down · Priestess (2) middle pillar ·
+  Empress (3) Venus spiral · Emperor (4) forward thrust · ... · World (21) 4-element wheel
+
+Each tick, all 22 walkers advance. Crossings (two walkers on same position) are
+flagged as meaningful events.
+
+Subcommands:
+  trace [--ticks N]                  show position of all walkers over N ticks
+  walker <N>                         show one walker's trajectory only
+  crossings [--ticks N] [--limit M]  find all walker-meetings · top M
+  at-tick <N>                        snapshot all walker positions at one tick
+  show-rules                         print each walker's motion rule
+"""
+import argparse, json, math, sys
+from collections import defaultdict
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PATH = json.loads((ATLAS / "passes" / "tarot_pathways_v0.json").read_text())
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+
+WALKERS_GD = PATH["WALKERS"]
+
+
+def walkers_for_variant(variant):
+    """Crowley variant swaps zodiac assignments of Emperor (4) and Star (17)
+    so their motion rules swap. Tree positions stay the same · the only thing
+    that changes is the elemental quality each card embodies.
+    """
+    w = json.loads(json.dumps(WALKERS_GD))  # deep copy
+    if variant.lower() == "crowley":
+        emp = w["4_Emperor"]; star = w["17_Star"]
+        # swap rule + motion_kind · explanation gets a swap-note
+        emp_rule, star_rule = dict(emp), dict(star)
+        for k in ("motion_kind", "rule", "delta", "sequence", "deltas", "initial_step",
+                  "step_delta", "period", "modulo", "center", "shock_position",
+                  "initial_delta", "delta_change"):
+            if k in emp: emp_rule[k] = star.get(k, emp.get(k))
+            if k in star: star_rule[k] = emp.get(k, star.get(k))
+        # cleaner: swap entire rule sections
+        emp_motion = star.get("motion_kind"); star_motion = emp.get("motion_kind")
+        emp_rule_old, star_rule_old = dict(emp), dict(star)
+        # take entire dict from the other (preserving name)
+        keys_to_swap = set(emp_rule_old.keys()) | set(star_rule_old.keys()) - {"explanation"}
+        for k in keys_to_swap:
+            v_emp = star_rule_old.get(k); v_star = emp_rule_old.get(k)
+            if v_emp is not None: emp_rule_old.update({k: v_emp})
+            elif k in emp_rule_old: del emp_rule_old[k]
+            if v_star is not None: star_rule_old.update({k: v_star})
+            elif k in star_rule_old: del star_rule_old[k]
+        emp_rule_old["explanation"] = "[CROWLEY VARIANT · Tzaddi swap] " + emp_rule_old.get("explanation", "") + " · now adopts Aquarius's gentle-ascent motion"
+        star_rule_old["explanation"] = "[CROWLEY VARIANT · Tzaddi swap] " + star_rule_old.get("explanation", "") + " · now adopts Aries's forward-thrust motion"
+        w["4_Emperor"] = emp_rule_old
+        w["17_Star"] = star_rule_old
+    return w
+
+
+_ACTIVE_WALKERS = WALKERS_GD
+WALKER_LIST = sorted(_ACTIVE_WALKERS.items(), key=lambda kv: int(kv[0].split("_")[0]))
+
+
+def _set_variant(variant):
+    global _ACTIVE_WALKERS, WALKER_LIST
+    _ACTIVE_WALKERS = walkers_for_variant(variant)
+    WALKER_LIST = sorted(_ACTIVE_WALKERS.items(), key=lambda kv: int(kv[0].split("_")[0]))
+
+
+def card_at(pos):
+    """Resolve deck position 0-77 to card name"""
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14
+    rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    rank = ranks[rank_idx]
+    card = TAROT["MINOR_ARCANA"][suit][rank]
+    return card["name"]
+
+
+def short_name(walker_id):
+    """'0_Fool' → 'Fool'"""
+    return walker_id.split("_", 1)[1].replace("_", " ")
+
+
+class WalkerState:
+    def __init__(self, walker_id, rule):
+        self.id = walker_id
+        self.rule = rule
+        self.history = [0]  # start every walker at 0
+        self.tick = 0
+        self.cycle_idx = 0
+
+    def step(self):
+        self.tick += 1
+        rule = self.rule
+        kind = rule.get("rule")
+        last = self.history[-1]
+        new_pos = last
+        if kind == "delta":
+            new_pos = (last + rule["delta"]) % 78
+        elif kind == "sequence_cycle":
+            seq = rule["sequence"]
+            new_pos = seq[self.tick % len(seq)]
+        elif kind == "step_increment":
+            step = rule["initial_step"] + (self.tick - 1) * rule.get("step_delta", 1)
+            new_pos = (last + step) % 78
+        elif kind == "delta_alternating":
+            deltas = rule["deltas"]
+            new_pos = (last + deltas[(self.tick - 1) % len(deltas)]) % 78
+        elif kind == "delta_periodic":
+            if self.tick % rule["period"] == 0:
+                new_pos = (last + rule["delta"]) % 78
+            else:
+                new_pos = last
+        elif kind == "modulo_majors":
+            new_pos = (last + rule["delta"]) % rule["modulo"]
+        elif kind == "reflect":
+            new_pos = int(round(2 * rule["center"] - last)) % 78
+        elif kind == "negate_modulo":
+            new_pos = (rule["modulo"] - last) % rule["modulo"]
+        elif kind == "average_of_neighbors":
+            if len(self.history) >= 2:
+                new_pos = (self.history[-1] + self.history[-2]) // 2
+            else:
+                new_pos = last
+        elif kind == "delta_increment":
+            cur_delta = rule["initial_delta"] + (self.tick - 1) * rule["delta_change"]
+            new_pos = (last + cur_delta) % 78
+        elif kind == "drop_then_climb":
+            if self.tick == 1:
+                new_pos = rule["shock_position"]
+            else:
+                new_pos = (last + 1) % 78
+        elif kind == "radial_from_center":
+            c = rule["center"]
+            sign = 1 if (self.tick % 2 == 0) else -1
+            mag = self.tick // 2 + 1
+            new_pos = (c + sign * mag) % 78
+        elif kind == "ascend_to_top":
+            new_pos = max(0, last // 2)
+        else:
+            new_pos = last
+        self.history.append(new_pos)
+        return new_pos
+
+
+def simulate(ticks):
+    walkers = [WalkerState(wid, rule) for wid, rule in WALKER_LIST]
+    for t in range(1, ticks + 1):
+        for w in walkers:
+            w.step()
+    return walkers
+
+
+def cmd_trace(args):
+    walkers = simulate(args.ticks)
+    print(f"  walkers (left) × ticks (right) · position numbers · 0-21=Major · 22-77=Minor")
+    print(f"  {'WALKER':22s} | " + " ".join(f"t{i:02d}" for i in range(min(args.ticks + 1, 16))))
+    print(f"  {'-'*22}-+-" + "-".join("-" * 3 for _ in range(min(args.ticks + 1, 16))))
+    for w in walkers:
+        cells = " ".join(f"{p:>3d}" for p in w.history[:16])
+        print(f"  {short_name(w.id):22s} | {cells}")
+
+
+def cmd_walker(args):
+    n = int(args.n)
+    target_id = next((wid for wid in _ACTIVE_WALKERS if int(wid.split("_")[0]) == n), None)
+    if not target_id:
+        sys.exit(f"  no walker with id {n}")
+    walkers = simulate(args.ticks)
+    w = next(w for w in walkers if w.id == target_id)
+    print(f"  walker: {short_name(w.id)}  · rule: {_ACTIVE_WALKERS[w.id]['motion_kind']}")
+    print(f"  explanation: {_ACTIVE_WALKERS[w.id]['explanation']}\n")
+    for i, p in enumerate(w.history):
+        print(f"    t{i:02d}  pos {p:>3}  ·  {card_at(p)}")
+
+
+def cmd_crossings(args):
+    walkers = simulate(args.ticks)
+    by_tick_pos = defaultdict(list)
+    for w in walkers:
+        for t, p in enumerate(w.history):
+            by_tick_pos[(t, p)].append(w.id)
+    crossings = []
+    for (t, p), wids in by_tick_pos.items():
+        if t == 0: continue  # skip start
+        if len(wids) >= 2:
+            crossings.append({"tick": t, "position": p, "card": card_at(p), "walkers": [short_name(w) for w in wids]})
+    crossings.sort(key=lambda c: (c["tick"], c["position"]))
+    print(f"  found {len(crossings)} crossings in {args.ticks} ticks · showing top {args.limit}")
+    for c in crossings[: args.limit]:
+        walker_list = " ∩ ".join(c["walkers"])
+        print(f"    tick {c['tick']:>3}  pos {c['position']:>3}  ({card_at(c['position'])[:30]:<30s})  {walker_list}")
+
+
+def cmd_at_tick(args):
+    t = int(args.n)
+    walkers = simulate(t)
+    print(f"  tick {t} · all walker positions:")
+    by_pos = defaultdict(list)
+    for w in walkers:
+        by_pos[w.history[t]].append(short_name(w.id))
+    for pos in sorted(by_pos):
+        clash = " ◇ " + " ∩ ".join(by_pos[pos]) if len(by_pos[pos]) > 1 else "    " + by_pos[pos][0]
+        print(f"    pos {pos:>3}  {card_at(pos)[:30]:<30s} {clash}")
+
+
+def cmd_show_rules(args):
+    for wid, w in WALKER_LIST:
+        print(f"  {short_name(wid):22s} · {w['motion_kind']:30s} · {w['explanation']}")
+
+
+def cmd_compare(args):
+    """Compare GD vs Crowley deck variants · same N ticks · which produces tighter substrate?"""
+    metrics = {}
+    for variant in ("gd", "crowley"):
+        _set_variant(variant)
+        walkers = simulate(args.ticks)
+        by_tick_pos = defaultdict(list)
+        for w in walkers:
+            for t, p in enumerate(w.history):
+                by_tick_pos[(t, p)].append(w.id)
+        crossings = [(t, p, wids) for (t, p), wids in by_tick_pos.items() if t > 0 and len(wids) >= 2]
+        # walker self-arrivals (a major lands on its OWN deck position)
+        self_arrivals = 0
+        for w in walkers:
+            home = int(w.id.split("_")[0])
+            for t, p in enumerate(w.history):
+                if t > 0 and p == home:
+                    self_arrivals += 1
+        # unique positions visited (lower = more cohesion · higher = more spread)
+        unique_positions = len({p for w in walkers for p in w.history})
+        # crossing of size ≥3
+        triples = sum(1 for _, _, wids in crossings if len(wids) >= 3)
+        # synchronicity: when walker N lands on position N at tick N (self-tick-pos resonance)
+        triple_resonance = 0
+        for w in walkers:
+            n = int(w.id.split("_")[0])
+            if n < args.ticks + 1 and w.history[n] == n:
+                triple_resonance += 1
+        metrics[variant] = {
+            "total_crossings": len(crossings),
+            "triple_or_more": triples,
+            "self_arrivals": self_arrivals,
+            "unique_positions_visited": unique_positions,
+            "triple_self_resonance_walker_eq_tick_eq_pos": triple_resonance,
+        }
+    print(json.dumps({"ticks": args.ticks, "metrics": metrics}, indent=2))
+    print("\n  INTERPRETATION:")
+    g, c = metrics["gd"], metrics["crowley"]
+    for k in g:
+        better = "GD" if g[k] > c[k] else "CROWLEY" if c[k] > g[k] else "TIE"
+        d = abs(g[k] - c[k])
+        print(f"    {k:48s}  GD={g[k]:>4}  CROWLEY={c[k]:>4}  Δ={d:>3}  → {better}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", choices=["gd", "crowley"], default="gd", help="deck variant (Tzaddi swap affects Emperor + Star)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("trace"); p.add_argument("--ticks", type=int, default=15)
+    p = sub.add_parser("walker"); p.add_argument("n", type=int); p.add_argument("--ticks", type=int, default=22)
+    p = sub.add_parser("crossings"); p.add_argument("--ticks", type=int, default=22); p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("at-tick"); p.add_argument("n", type=int)
+    sub.add_parser("show-rules")
+    p = sub.add_parser("compare"); p.add_argument("--ticks", type=int, default=22)
+    args = ap.parse_args()
+    _set_variant(args.variant)
+    {"trace": cmd_trace, "walker": cmd_walker, "crossings": cmd_crossings, "at-tick": cmd_at_tick, "show-rules": cmd_show_rules, "compare": cmd_compare}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

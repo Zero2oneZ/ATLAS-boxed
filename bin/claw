@@ -1,0 +1,143 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""claw — drive the ATLAS browser from ATLAS bins via its verb bridge (127.0.0.1:7799).
+
+The browser (EXPERIMENTAL_WEBBROSWSER) now exposes a localhost verb server. This is the
+ATLAS-side client: any bin, the swarm, a companion, or the reasoning model can navigate tabs,
+read/modify the DOM, click, screenshot, and intercept — the same ~28 live verbs the in-app
+Claude dock has. Results are JSON; screenshots come back base64.
+
+USAGE:
+  claw health                          is the browser + bridge up?
+  claw verbs                           list the available verbs
+  claw call <verb> [--args '{...}'] [--tab ID]     raw verb call
+  claw goto <url> [--tab ID]           navigate
+  claw tabs                            list tabs   ·   claw newtab <url>
+  claw dom [--text] [--tab ID]         DOM snapshot (outer|text)
+  claw click <selector> [--tab ID]     input.click
+  claw shot [--full] [--out FILE]      screenshot → PNG file
+Env: CLAW_URL (default http://127.0.0.1:7799) · CLAW_TOKEN (optional shared secret).
+Bridge lives in ARENA/shell/src/main.js (startVerbBridge).
+"""
+from __future__ import annotations
+import argparse, base64, json, os, sys, urllib.request, urllib.error
+from pathlib import Path
+
+URL = os.environ.get("CLAW_URL", "http://127.0.0.1:7799")
+TOKEN = os.environ.get("CLAW_TOKEN", "")
+
+
+def _req(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json",
+                                          **({"X-Claw-Token": TOKEN} if TOKEN else {})})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=30).read())
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ConnectionRefusedError) or "refused" in str(e).lower():
+            sys.exit(json.dumps({"error": "browser bridge not up",
+                                 "fix": "launch the browser: cd ARENA/shell && npm start"}))
+        sys.exit(json.dumps({"error": str(e)}))
+
+
+def _verb(verb, args):
+    r = _req("POST", "/verb", {"verb": verb, "args": args})
+    return r
+
+
+def cmd_health(a): print(json.dumps(_req("GET", "/health"), indent=2))
+def cmd_verbs(a): print(json.dumps(_req("GET", "/verbs"), indent=2))
+
+
+def cmd_events(a):
+    """Browser → ATLAS: the action/highlight stream (the reverse direction)."""
+    r = _req("GET", f"/events?since={a.since}")
+    for e in r.get("events", [])[-a.limit:]:
+        print(f"  [{e['seq']}] {e['kind']}  {json.dumps(e.get('payload', {}))[:80]}")
+    print(f"  last_seq={r.get('last_seq')}")
+
+
+def cmd_watch(a):
+    """Consume the browser's action stream into the CCU multidimensional array (bidirectional).
+    Each browser action becomes a pin, so tab operations join the same graph as code/chats."""
+    import importlib.util, time
+    from importlib.machinery import SourceFileLoader
+    _l = SourceFileLoader("ccu", str(Path("/data/Projects/ATLAS/bin/ccu")))
+    ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+    since, n = a.since, 0
+    c = ccu.db()
+    r = _req("GET", f"/events?since={since}")
+    for e in r.get("events", []):
+        cid = "browser:" + ccu._cid(e["kind"], str(e["seq"]))
+        ccu.note(c, cid, "browser_action", f"{e['kind']} {json.dumps(e.get('payload', {}))[:200]}",
+                 scope="rlp-browser", label=f"browser:{e['kind']}")
+        ccu.pin(c, cid, "r0:global", "part_of_idea", from_kind="browser_action", to_kind="r0_root",
+                scope="rlp-browser", dims={"case_use": "browser_action", "reasoning": e["kind"]})
+        n += 1
+    c.commit()
+    print(json.dumps({"pinned_browser_actions": n, "last_seq": r.get("last_seq"),
+                      "note": "browser actions now in the CCU graph (recall/dig can surface them)"}))
+
+
+def cmd_call(a):
+    args = json.loads(a.args) if a.args else {}
+    if a.tab: args["tab_id"] = a.tab
+    print(json.dumps(_verb(a.verb, args), indent=2))
+
+
+def cmd_goto(a):
+    args = {"url": a.url}
+    if a.tab: args["tab_id"] = a.tab
+    print(json.dumps(_verb("nav.goto", args), indent=2))
+
+
+def cmd_tabs(a): print(json.dumps(_verb("tabs.list", {}), indent=2))
+def cmd_newtab(a): print(json.dumps(_verb("tabs.new", {"url": a.url}), indent=2))
+
+
+def cmd_dom(a):
+    args = {"mode": "text" if a.text else "outer"}
+    if a.tab: args["tab_id"] = a.tab
+    r = _verb("dom.snapshot", args)
+    dom = (r.get("result") or {}).get("dom", "") if isinstance(r.get("result"), dict) else ""
+    print(dom[:4000] if a.text else json.dumps({"chars": len(dom), "head": dom[:400]}, indent=2))
+
+
+def cmd_click(a):
+    args = {"selector": a.selector}
+    if a.tab: args["tab_id"] = a.tab
+    print(json.dumps(_verb("input.click", args), indent=2))
+
+
+def cmd_shot(a):
+    args = {"full_page": bool(a.full)}
+    if a.tab: args["tab_id"] = a.tab
+    r = _verb("capture.screenshot", args)
+    b64 = (r.get("result") or {}).get("png_base64") if isinstance(r.get("result"), dict) else None
+    if not b64:
+        print(json.dumps(r, indent=2)); return
+    out = a.out or "/tmp/claw_shot.png"
+    Path(out).write_bytes(base64.b64decode(b64))
+    print(json.dumps({"screenshot": out, "bytes": len(base64.b64decode(b64))}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claw")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("health"); sub.add_parser("verbs")
+    ev = sub.add_parser("events"); ev.add_argument("--since", type=int, default=0); ev.add_argument("--limit", type=int, default=20)
+    wa = sub.add_parser("watch"); wa.add_argument("--since", type=int, default=0)
+    c = sub.add_parser("call"); c.add_argument("verb"); c.add_argument("--args"); c.add_argument("--tab")
+    g = sub.add_parser("goto"); g.add_argument("url"); g.add_argument("--tab")
+    sub.add_parser("tabs"); nt = sub.add_parser("newtab"); nt.add_argument("url")
+    d = sub.add_parser("dom"); d.add_argument("--text", action="store_true"); d.add_argument("--tab")
+    ck = sub.add_parser("click"); ck.add_argument("selector"); ck.add_argument("--tab")
+    sh = sub.add_parser("shot"); sh.add_argument("--full", action="store_true"); sh.add_argument("--out"); sh.add_argument("--tab")
+    a = ap.parse_args()
+    {"health": cmd_health, "verbs": cmd_verbs, "events": cmd_events, "watch": cmd_watch,
+     "call": cmd_call, "goto": cmd_goto, "tabs": cmd_tabs, "newtab": cmd_newtab,
+     "dom": cmd_dom, "click": cmd_click, "shot": cmd_shot}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

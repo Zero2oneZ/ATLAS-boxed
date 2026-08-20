@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# bin/recover_from_words · 12-word BIP39 → entropy + seed + optional BIP32 master
+#
+# Reverse direction of bin/mine_recovery_words.
+# Validates the BIP39 checksum · recovers the original 16-byte entropy · derives
+# the 64-byte BIP39 seed via PBKDF2-HMAC-SHA512 (2048 iter) · optionally produces
+# the BIP32 master key.
+#
+# Usage:
+#   bin/recover_from_words -p "twelve words here separated by spaces"
+#   bin/recover_from_words -p "..." --passphrase "optional 13th word"
+#   bin/recover_from_words -p "..." --bip32         # also emit BIP32 master xprv-style key
+#   bin/recover_from_words -p "..." --verify        # checksum check only · no derive
+#   echo "twelve words ..." | bin/recover_from_words --stdin
+#   bin/recover_from_words                          # reads from $PHRASE env var
+#
+# Default output: entropy hex + 64-byte BIP39 seed hex.
+
+set -euo pipefail
+
+ATLAS=/data/Projects/ATLAS
+PY=$ATLAS/.venv/bin/python3
+NIX_GCC=/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib
+export LD_LIBRARY_PATH="$NIX_GCC:${LD_LIBRARY_PATH:-}"
+
+PHRASE_IN=""
+PASSPHRASE=""
+EMIT_BIP32=0
+VERIFY_ONLY=0
+STDIN=0
+QUIET=0
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") -p "<12 words>" [options]
+
+Recover BIP39 entropy + seed from a 12-word phrase.
+
+Sources for the phrase (in priority order):
+  -p, --phrase "..."   quoted phrase (12 words)
+  --stdin              read phrase from stdin
+  \$PHRASE env var      fallback if -p / --stdin not given
+
+Options:
+      --passphrase X   BIP39 25th-word passphrase (default empty string)
+      --bip32          also emit BIP32 master extended key
+      --verify         checksum-only · no derivation
+      --quiet          emit only the 64-byte BIP39 seed (one line)
+  -h, --help           show this help
+
+Examples:
+  $(basename "$0") -p "height whip monster cash fun latin when behave mask spice attract ship"
+  $(basename "$0") -p "..." --passphrase "my secret"
+  $(basename "$0") -p "..." --bip32
+  PHRASE="height whip monster ..." $(basename "$0")
+  echo "height whip monster ..." | $(basename "$0") --stdin
+
+Round-trip test (mine then recover):
+  PHRASE=\$(bin/mine_recovery_words -k "my project")
+  echo "Mined : \$PHRASE"
+  bin/recover_from_words -p "\$PHRASE" --verify
+EOF
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -p|--phrase)        PHRASE_IN="$2"; shift 2 ;;
+        --stdin)            STDIN=1; shift ;;
+        --passphrase)       PASSPHRASE="$2"; shift 2 ;;
+        --bip32)            EMIT_BIP32=1; shift ;;
+        --verify)           VERIFY_ONLY=1; shift ;;
+        --quiet)            QUIET=1; shift ;;
+        -h|--help)          usage ;;
+        *)                  echo "✗ unknown arg: $1" >&2; usage ;;
+    esac
+done
+
+# Resolve phrase source
+if [[ -z "$PHRASE_IN" ]]; then
+    if [[ $STDIN -eq 1 ]]; then
+        PHRASE_IN="$(cat)"
+    elif [[ -n "${PHRASE:-}" ]]; then
+        PHRASE_IN="$PHRASE"
+    else
+        echo "✗ no phrase provided · use -p / --stdin / \$PHRASE env" >&2
+        usage
+    fi
+fi
+
+# Normalize whitespace (collapse multiple spaces · trim)
+PHRASE_IN=$(echo "$PHRASE_IN" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+
+# Hand off to Python via env vars (avoids shell-quoting hell)
+export _PHRASE="$PHRASE_IN"
+export _PASSPHRASE="$PASSPHRASE"
+export _EMIT_BIP32="$EMIT_BIP32"
+export _VERIFY_ONLY="$VERIFY_ONLY"
+export _QUIET="$QUIET"
+
+"$PY" <<'PY_EOF'
+import os, sys, hmac, hashlib
+from mnemonic import Mnemonic
+
+phrase     = os.environ["_PHRASE"]
+passphrase = os.environ["_PASSPHRASE"]
+emit_bip32 = os.environ["_EMIT_BIP32"] == "1"
+verify_only= os.environ["_VERIFY_ONLY"] == "1"
+quiet      = os.environ["_QUIET"] == "1"
+
+m = Mnemonic("english")
+words = phrase.split()
+
+if len(words) not in (12, 15, 18, 21, 24):
+    print(f"  ✗ invalid word count: {len(words)} (must be 12/15/18/21/24)", file=sys.stderr)
+    sys.exit(1)
+
+valid = m.check(phrase)
+if not valid:
+    print(f"  ✗ BIP39 checksum FAILED · phrase invalid", file=sys.stderr)
+    sys.exit(2)
+
+if verify_only:
+    if quiet:
+        print("ok")
+    else:
+        print(f"  ✓ BIP39 checksum valid ({len(words)} words)")
+    sys.exit(0)
+
+entropy = m.to_entropy(phrase)
+seed    = m.to_seed(phrase, passphrase=passphrase)
+
+if quiet:
+    print(seed.hex())
+    sys.exit(0)
+
+print(f"  ═══ RECOVER FROM WORDS ═══")
+print()
+print(f"  phrase ({len(words)} words):")
+for i, w in enumerate(words, 1):
+    print(f"    {i:>2}. {w}")
+print()
+print(f"  checksum valid: ✓")
+print(f"  entropy bytes : {len(entropy)}  ({len(entropy)*8} bits)")
+print(f"  entropy hex   : {entropy.hex()}")
+print(f"  entropy binary: {bin(int.from_bytes(entropy,'big'))[2:].zfill(len(entropy)*8)}")
+print()
+print(f"  passphrase    : {'(empty)' if passphrase == '' else '(set · ' + str(len(passphrase)) + ' chars)'}")
+print(f"  bip39 seed    : 64 bytes  (PBKDF2-HMAC-SHA512 · 2048 iter · salt='mnemonic'+passphrase)")
+print(f"    {seed[:32].hex()}")
+print(f"    {seed[32:].hex()}")
+
+if emit_bip32:
+    # Derive BIP32 master key per spec: HMAC-SHA512(key="Bitcoin seed", data=bip39_seed)
+    I = hmac.new(b"Bitcoin seed", seed, hashlib.sha512).digest()
+    master_privkey   = I[:32]
+    master_chaincode = I[32:]
+    print()
+    print(f"  ─── BIP32 MASTER ───  (HMAC-SHA512('Bitcoin seed', bip39_seed))")
+    print(f"    master_privkey  : {master_privkey.hex()}")
+    print(f"    master_chaincode: {master_chaincode.hex()}")
+    print()
+    print(f"    next step: derive m/84'/0'/0'/0/0 (BIP84 native segwit) for receive addresses")
+    print(f"               or  m/44'/0'/0'/0/0 (BIP44 legacy P2PKH 1xxx)")
+    print(f"               via standard CKD (child key derivation)")
+PY_EOF

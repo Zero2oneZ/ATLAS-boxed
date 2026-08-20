@@ -1,0 +1,341 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_ingest · CALLIOPE's modular word-substrate ETL
+
+Subcommands:
+  init                          create sqlite schema if missing
+  parse-dcode-tools [--html PATH | --fetch]
+                                parse dCode tools-list (HTML on disk OR fetch live ONCE) →
+                                tool_catalog table (~700 rows · no per-tool scraping yet)
+  pull-dwyl [--limit N]         fetch dwyl/english-words wordlist · INSERT OR IGNORE into words
+  pull-cmu [--limit N]          fetch CMU pronouncing dict · adds phonemes
+  pull-twl06 [--limit N]        fetch tournament Scrabble wordlist
+  embed-words [--source S] [--limit N]
+                                run nomic-embed-text on rows missing embeddings (definitions)
+  embed-tools [--limit N]       embed tool_catalog rows
+  status                        show row counts per source + embedding coverage
+
+Storage: /data/Projects/ATLAS/.shared/rag/word_substrate/calliope.sqlite
+Embeddings: nomic-embed-text @ http://localhost:11434/api/embeddings (768d)
+"""
+import argparse, hashlib, json, os, re, sqlite3, struct, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_DIR = ATLAS / ".shared" / "rag" / "word_substrate"
+DB_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DB_DIR / "calliope.sqlite"
+CACHE_DIR = Path("/data/Projects/claudius-maximus/.orcx/agents/grub-518c3f5c/scrape_cache")
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR = Path("/data/Projects/claudius-maximus/.orcx/agents/grub-518c3f5c/ingest_logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+OLLAMA_EMBED_URL = "http://localhost:11434/api/embeddings"
+NOMIC_MODEL = "nomic-embed-text"
+USER_AGENT = "ATLAS-calliope/1.0 (word substrate ingestion · contact: tomlee3ddesign@gmail.com)"
+
+
+def _blake3_short(*parts: str, n: int = 32) -> str:
+    try:
+        import blake3
+        h = blake3.blake3()
+    except ImportError:
+        h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+    return h.hexdigest()[:n]
+
+
+def _vec_to_blob(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def _blob_to_vec(blob: bytes) -> list[float]:
+    n = len(blob) // 4
+    return list(struct.unpack(f"{n}f", blob))
+
+
+def db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §5 (calliope_ingest).
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def db_init(conn: sqlite3.Connection):
+    _apply_schema(conn, sections=["calliope_ingest"])
+
+
+def embed(text: str) -> list[float] | None:
+    try:
+        r = requests.post(OLLAMA_EMBED_URL, json={"model": NOMIC_MODEL, "prompt": text}, timeout=30)
+        r.raise_for_status()
+        return r.json().get("embedding")
+    except Exception as e:
+        print(f"  embed failed for {text!r}: {e}", file=sys.stderr)
+        return None
+
+
+def cmd_init(args):
+    conn = db_connect()
+    db_init(conn)
+    conn.close()
+    print(f"  ✓ schema ready at {DB_PATH}")
+
+
+def cmd_parse_dcode_tools(args):
+    conn = db_connect()
+    db_init(conn)
+    html_path = None
+    if args.html:
+        html_path = Path(args.html)
+    elif args.fetch:
+        url = "https://www.dcode.fr/tools-list"
+        cache = CACHE_DIR / "dcode_tools_list.html"
+        if cache.exists() and (time.time() - cache.stat().st_mtime) < 30 * 86400:
+            html_path = cache
+            print(f"  using cached HTML at {cache}", file=sys.stderr)
+        else:
+            print(f"  fetching {url} (one-time index page · BeautifulSoup will parse)", file=sys.stderr)
+            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
+            r.raise_for_status()
+            cache.write_text(r.text)
+            html_path = cache
+            time.sleep(3)
+    if html_path is None or not html_path.exists():
+        print("  need --html <path> OR --fetch", file=sys.stderr)
+        sys.exit(2)
+
+    soup = BeautifulSoup(html_path.read_text(), "html.parser")
+    parent_category = None
+    inserted = 0
+    skipped = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for details in soup.select("#forms details"):
+        h_node = details.find(["h3", "h4"], recursive=False) or (details.find("summary") and details.find("summary").find(["h3", "h4"]))
+        cat_name = h_node.get_text(strip=True) if h_node else None
+        if not cat_name:
+            continue
+        subcat = None
+        if details.find("summary") and details.find("summary").find("h3"):
+            parent_category = cat_name
+            subcat = None
+        else:
+            subcat = cat_name
+
+        for a in details.select("ul > li > a.arrow"):
+            slug = a.get("href", "").strip().lstrip("/")
+            title = a.get_text(strip=True).lstrip("★ ").strip()
+            if not slug or not title:
+                continue
+            source_url = f"https://www.dcode.fr/{slug}"
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO tool_catalog (tool_slug, title, category, subcategory, source_url, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (slug, title, parent_category or "uncategorized", subcat, source_url, now_iso),
+                )
+                if conn.total_changes:
+                    inserted += 1
+                else:
+                    skipped += 1
+            except sqlite3.IntegrityError:
+                skipped += 1
+    conn.commit()
+    conn.close()
+    log = {"source": "dcode_tools_catalog", "inserted": inserted, "skipped_existing": skipped, "at": now_iso}
+    (LOG_DIR / f"dcode_tools_{now_iso.replace(':', '_')}.json").write_text(json.dumps(log, indent=2))
+    print(f"  ✓ dcode tools parsed · inserted={inserted} · skipped_existing={skipped}", file=sys.stderr)
+    print(json.dumps(log))
+
+
+def _fetch_lines(url: str, cache_name: str, limit: int | None) -> list[str]:
+    cache = CACHE_DIR / cache_name
+    if cache.exists() and (time.time() - cache.stat().st_mtime) < 30 * 86400:
+        text = cache.read_text()
+    else:
+        print(f"  fetching {url}", file=sys.stderr)
+        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=120)
+        r.raise_for_status()
+        text = r.text
+        cache.write_text(text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if limit:
+        lines = lines[:limit]
+    return lines
+
+
+def cmd_pull_dwyl(args):
+    conn = db_connect()
+    db_init(conn)
+    url = "https://raw.githubusercontent.com/dwyl/english-words/master/words_alpha.txt"
+    lines = _fetch_lines(url, "dwyl_words_alpha.txt", args.limit)
+    source = "dwyl_english_words"
+    license_tag = "Unlicense_public_domain"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    skipped = 0
+    for word in lines:
+        if not re.match(r"^[A-Za-z'-]+$", word):
+            continue
+        cid = _blake3_short(word.lower(), source)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO words (word, word_lower, row_cid, source, license, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (word, word.lower(), cid, source, license_tag, now_iso),
+            )
+            inserted += 1 if conn.total_changes else 0
+            skipped += 0 if conn.total_changes else 1
+        except sqlite3.IntegrityError:
+            skipped += 1
+    conn.commit()
+    conn.close()
+    log = {"source": source, "input_lines": len(lines), "inserted": inserted, "skipped": skipped, "at": now_iso}
+    (LOG_DIR / f"dwyl_{now_iso.replace(':', '_')}.json").write_text(json.dumps(log, indent=2))
+    print(json.dumps(log))
+
+
+def cmd_pull_cmu(args):
+    conn = db_connect()
+    db_init(conn)
+    url = "https://raw.githubusercontent.com/cmusphinx/cmudict/master/cmudict.dict"
+    lines = _fetch_lines(url, "cmudict.dict", args.limit)
+    source = "cmu_pronouncing_dict"
+    license_tag = "BSD_free"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    skipped = 0
+    for ln in lines:
+        if ln.startswith(";;;"):
+            continue
+        parts = ln.split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        word_raw, phonemes = parts
+        word = re.sub(r"\(\d+\)$", "", word_raw)
+        cid = _blake3_short(word.lower(), source, phonemes)
+        extra = json.dumps({"phonemes": phonemes})
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO words (word, word_lower, row_cid, source, license, ingested_at, extra_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (word, word.lower(), cid, source, license_tag, now_iso, extra),
+            )
+            inserted += 1 if conn.total_changes else 0
+            skipped += 0 if conn.total_changes else 1
+        except sqlite3.IntegrityError:
+            skipped += 1
+    conn.commit()
+    conn.close()
+    log = {"source": source, "input_lines": len(lines), "inserted": inserted, "skipped": skipped, "at": now_iso}
+    (LOG_DIR / f"cmu_{now_iso.replace(':', '_')}.json").write_text(json.dumps(log, indent=2))
+    print(json.dumps(log))
+
+
+def cmd_pull_twl06(args):
+    conn = db_connect()
+    db_init(conn)
+    url = "https://raw.githubusercontent.com/scrabblewords/scrabblewords/master/words/North-American/TWL06.txt"
+    lines = _fetch_lines(url, "twl06.txt", args.limit)
+    source = "twl06_collins_scrabble"
+    license_tag = "varies_TWL06_widely_distributed"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    for word in lines:
+        word = word.strip()
+        if not re.match(r"^[A-Za-z]+$", word):
+            continue
+        cid = _blake3_short(word.lower(), source)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO words (word, word_lower, row_cid, source, license, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (word, word.lower(), cid, source, license_tag, now_iso),
+            )
+            inserted += 1 if conn.total_changes else 0
+        except sqlite3.IntegrityError:
+            pass
+    conn.commit()
+    conn.close()
+    print(json.dumps({"source": source, "input_lines": len(lines), "inserted": inserted, "at": now_iso}))
+
+
+def cmd_embed_tools(args):
+    conn = db_connect()
+    db_init(conn)
+    rows = conn.execute(
+        "SELECT row_id, title, category, subcategory, rules_text FROM tool_catalog WHERE embedding_768d IS NULL LIMIT ?",
+        (args.limit,),
+    ).fetchall()
+    done = 0
+    for r in rows:
+        text = " · ".join(filter(None, [r["title"], r["category"], r["subcategory"], r["rules_text"]]))
+        vec = embed(text)
+        if vec is None:
+            continue
+        conn.execute("UPDATE tool_catalog SET embedding_768d = ? WHERE row_id = ?", (_vec_to_blob(vec), r["row_id"]))
+        done += 1
+        if done % 10 == 0:
+            conn.commit()
+            print(f"  embedded {done}/{len(rows)} tools", file=sys.stderr)
+    conn.commit()
+    conn.close()
+    print(json.dumps({"embedded": done, "target": len(rows)}))
+
+
+def cmd_status(args):
+    conn = db_connect()
+    db_init(conn)
+    print(f"  DB: {DB_PATH}  ({DB_PATH.stat().st_size / 1024:.1f} KB)\n")
+    by_source = conn.execute("SELECT source, COUNT(*) AS n FROM words GROUP BY source ORDER BY n DESC").fetchall()
+    print("  words by source:")
+    if not by_source:
+        print("    (none yet)")
+    for r in by_source:
+        print(f"    {r['source']:30s} {r['n']:>9,}")
+    print()
+    total_tools = conn.execute("SELECT COUNT(*) FROM tool_catalog").fetchone()[0]
+    by_cat = conn.execute("SELECT category, COUNT(*) AS n FROM tool_catalog GROUP BY category ORDER BY n DESC").fetchall()
+    print(f"  tool_catalog: {total_tools:,} tools across {len(by_cat)} categories")
+    for r in by_cat:
+        print(f"    {r['category']:35s} {r['n']:>5}")
+    print()
+    embedded_tools = conn.execute("SELECT COUNT(*) FROM tool_catalog WHERE embedding_768d IS NOT NULL").fetchone()[0]
+    embedded_defs  = conn.execute("SELECT COUNT(*) FROM definitions WHERE embedding_768d IS NOT NULL").fetchone()[0]
+    total_defs     = conn.execute("SELECT COUNT(*) FROM definitions").fetchone()[0]
+    print(f"  embedding coverage:")
+    print(f"    tools:       {embedded_tools:>6,} / {total_tools:>6,}")
+    print(f"    definitions: {embedded_defs:>6,} / {total_defs:>6,}")
+    conn.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    p = sub.add_parser("parse-dcode-tools"); p.add_argument("--html"); p.add_argument("--fetch", action="store_true")
+    p = sub.add_parser("pull-dwyl"); p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("pull-cmu"); p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("pull-twl06"); p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("embed-tools"); p.add_argument("--limit", type=int, default=1000)
+    sub.add_parser("status")
+    args = ap.parse_args()
+    {
+        "init": cmd_init, "parse-dcode-tools": cmd_parse_dcode_tools,
+        "pull-dwyl": cmd_pull_dwyl, "pull-cmu": cmd_pull_cmu, "pull-twl06": cmd_pull_twl06,
+        "embed-tools": cmd_embed_tools, "status": cmd_status,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

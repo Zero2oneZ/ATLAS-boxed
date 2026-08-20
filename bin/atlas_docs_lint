@@ -1,0 +1,398 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_docs_lint — docs hygiene checker for ATLAS.
+
+Walks docs/ + every CLAUDE.md and flags:
+  - Broken markdown links (target file does not exist)
+  - References to bins (`bin/X`) that no longer exist
+  - References to deprecated paths (e.g. passes/*_canon_v0.json → canon/*_canon_v0.json)
+  - Docs claiming "current/active/live" with a YYYY-MM-DD older than 30 days
+  - Plan docs whose decisions table is ALL CLOSED but doc is not marked SUPERSEDED
+
+USAGE:
+  bin/atlas_docs_lint check [--path P] [--quiet] [--no-emit]
+  bin/atlas_docs_lint list-violations [--severity HIGH|MEDIUM|LOW]
+  bin/atlas_docs_lint stalest [--limit N]
+
+Output report:
+  /data/Projects/ATLAS/docs/state_of_drive/DOCS_LINT_REPORT.md
+
+HIGH-severity findings auto-emit a cleanly event via atlas_log (kind=state_change · bin=atlas_docs_lint).
+
+Doctrine: NON-NEGOTIABLE #3 — every folder has its own CLAUDE.md. This linter is
+the watchdog that catches when docs drift from substrate truth.
+"""
+from __future__ import annotations
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from collections import Counter, defaultdict
+
+ATLAS = Path("/data/Projects/ATLAS")
+DOCS = ATLAS / "docs"
+BIN = ATLAS / "bin"
+REPORT_PATH = DOCS / "state_of_drive" / "DOCS_LINT_REPORT.md"
+
+# Deprecated path mappings: <bad-glob-regex> -> <canonical-prefix>
+DEPRECATED_PATH_RULES = [
+    # canon files moved out of passes/
+    (re.compile(r"passes/([a-z_]+_canon_v0\.json)"), r"canon/\1"),
+    # gently-telos was removed 2026-05-23 (per PLAN_DECISIONS_PENDING.md #5)
+    (re.compile(r"gently-telos/"), "gently/ (telos lifted 2026-05-23)"),
+    # /home/tom/Projects (symlink to .bak) shouldn't be written to (Decision #2)
+    (re.compile(r"/home/tom/Projects/(?!\.)"), "/data/Projects/ (canonical root)"),
+]
+
+# Date older than 30d marked as current
+STALE_THRESHOLD_DAYS = 30
+CURRENT_KEYWORDS = re.compile(
+    r"\b(current|active|live|today|in[- ]progress|present|ongoing|in[- ]flight)\b",
+    re.IGNORECASE,
+)
+DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
+
+# Markdown link: [text](target)
+MD_LINK_RE = re.compile(r"\[([^\]]*?)\]\(([^)]+?)\)")
+# bin/X reference (word, not in a sentence-fragment like 'binary')
+BIN_REF_RE = re.compile(r"(?<![a-zA-Z0-9_])bin/([a-zA-Z0-9_][a-zA-Z0-9_\-]*)")
+# Plan-decision table row: starts with "| <num> |"
+DECISION_ROW_RE = re.compile(r"^\|\s*\d+\s*\|")
+ALL_CLOSED_PHRASE = re.compile(r"ALL\s+CLOSED|All\s+\d+\s+closed", re.IGNORECASE)
+SUPERSEDED_PHRASE = re.compile(r"SUPERSEDED|ARCHIVED|DEPRECATED", re.IGNORECASE)
+
+
+def now_utc() -> dt.date:
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
+def collect_bin_set() -> set[str]:
+    """All current executables under bin/."""
+    if not BIN.exists():
+        return set()
+    return {p.name for p in BIN.iterdir() if p.is_file() and not p.name.endswith(".md")}
+
+
+def collect_target_files(root: Path | None = None) -> list[Path]:
+    """All .md files we care about: docs/**/*.md + every CLAUDE*.md across the tree."""
+    root = root or ATLAS
+    files: list[Path] = []
+    # docs/
+    if (ATLAS / "docs").exists():
+        files.extend((ATLAS / "docs").rglob("*.md"))
+    # CLAUDE.md / CLAUDE_*.md everywhere in repo (capped to reasonable depth)
+    for pat in ("CLAUDE.md", "CLAUDE_*.md"):
+        for p in ATLAS.rglob(pat):
+            # skip vendored/cached trees
+            parts = set(p.parts)
+            if parts & {"node_modules", ".venv", ".nerfstudio.venv", ".git", "ephe"}:
+                continue
+            files.append(p)
+    # dedup + skip the report itself (self-reference loop)
+    seen = set()
+    out = []
+    for p in files:
+        if p in seen or p.resolve() == REPORT_PATH.resolve():
+            continue
+        seen.add(p)
+        out.append(p)
+    return sorted(out)
+
+
+def resolve_link(target: str, doc_dir: Path) -> Path | None:
+    """Resolve a markdown-link target to an absolute Path (file or dir)."""
+    # strip fragment / query
+    target = target.split("#", 1)[0].split("?", 1)[0].strip()
+    if not target:
+        return None
+    # external link
+    if target.startswith(("http://", "https://", "mailto:", "tel:")):
+        return None
+    # absolute on disk
+    if target.startswith("/"):
+        return Path(target)
+    # relative
+    return (doc_dir / target).resolve()
+
+
+def lint_file(path: Path, bin_set: set[str], today: dt.date) -> list[dict]:
+    violations: list[dict] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return [{"file": str(path), "line": 0, "severity": "HIGH",
+                 "kind": "unreadable", "msg": f"cannot read: {exc}"}]
+    lines = text.splitlines()
+    doc_dir = path.parent
+
+    # --- 1. broken markdown links ----
+    for match in MD_LINK_RE.finditer(text):
+        target = match.group(2)
+        if target.startswith(("http", "mailto", "tel", "#")):
+            continue
+        resolved = resolve_link(target, doc_dir)
+        if resolved is None:
+            continue
+        if not resolved.exists():
+            # try as glob-ish (link may have wildcards we treat as literal)
+            if "*" in target:
+                continue
+            line_no = text[:match.start()].count("\n") + 1
+            violations.append({
+                "file": str(path), "line": line_no, "severity": "HIGH",
+                "kind": "broken_link",
+                "msg": f"markdown link target missing: {target}",
+            })
+
+    # --- 2. bin/X references ----
+    for match in BIN_REF_RE.finditer(text):
+        name = match.group(1)
+        if name in bin_set:
+            continue
+        # ignore obvious sub-paths like bin/sh or bin/bash (system bins) — only flag if looks like our naming
+        if name in {"sh", "bash", "env", "zsh", "fish", "python", "python3", "true", "false"}:
+            continue
+        # skip glob/wildcard families: `bin/i2i_*` captures as `bin/i2i_` then `*`
+        # heuristic: trailing `_` and next char is `*` → it's a glob, not a missing bin
+        tail = text[match.end():match.end() + 1]
+        if name.endswith("_") and tail == "*":
+            continue
+        # skip when prefix matches an existing bin (e.g. `bin/atlas_` is a family alias)
+        if name.endswith("_") and any(b.startswith(name) for b in bin_set):
+            continue
+        line_no = text[:match.start()].count("\n") + 1
+        violations.append({
+            "file": str(path), "line": line_no, "severity": "MEDIUM",
+            "kind": "missing_bin",
+            "msg": f"references bin/{name} which does not exist",
+        })
+
+    # --- 3. deprecated paths ----
+    for rx, replacement in DEPRECATED_PATH_RULES:
+        for match in rx.finditer(text):
+            line_no = text[:match.start()].count("\n") + 1
+            violations.append({
+                "file": str(path), "line": line_no, "severity": "MEDIUM",
+                "kind": "deprecated_path",
+                "msg": f"{match.group(0)} → should be {replacement}",
+            })
+
+    # --- 4. stale "current/active" + old date ----
+    # find oldest date in doc
+    dates_found = []
+    for m in DATE_RE.finditer(text):
+        try:
+            d = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            dates_found.append(d)
+        except ValueError:
+            continue
+    if dates_found:
+        oldest = min(dates_found)
+        newest = max(dates_found)
+        age_days = (today - newest).days
+        if age_days > STALE_THRESHOLD_DAYS:
+            # is doc marked current/active/live anywhere?
+            if CURRENT_KEYWORDS.search(text) and not SUPERSEDED_PHRASE.search(text):
+                violations.append({
+                    "file": str(path), "line": 1, "severity": "MEDIUM",
+                    "kind": "stale_current",
+                    "msg": f"doc marked current/active but newest date {newest} is {age_days}d old",
+                })
+
+    # --- 5. decision-table ALL CLOSED but no SUPERSEDED marker ----
+    decision_rows = [ln for ln in lines if DECISION_ROW_RE.match(ln)]
+    if decision_rows and ALL_CLOSED_PHRASE.search(text) and not SUPERSEDED_PHRASE.search(text):
+        # only flag plan docs (PLAN_ prefix or "decision" in filename)
+        fname = path.name.lower()
+        if "plan" in fname or "decision" in fname:
+            violations.append({
+                "file": str(path), "line": 1, "severity": "HIGH",
+                "kind": "plan_all_closed_unmarked",
+                "msg": f"plan has {len(decision_rows)} decision rows · all CLOSED · doc not marked SUPERSEDED",
+            })
+
+    return violations
+
+
+def severity_rank(s: str) -> int:
+    return {"HIGH": 0, "MEDIUM": 1, "LOW": 2}.get(s, 3)
+
+
+def write_report(violations: list[dict], scanned: list[Path], bin_set: set[str],
+                 stalest_refs: list[tuple[str, int]]) -> Path:
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    by_kind = Counter(v["kind"] for v in violations)
+    by_sev = Counter(v["severity"] for v in violations)
+    by_file = Counter(v["file"] for v in violations)
+
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = []
+    out.append("# DOCS_LINT_REPORT")
+    out.append("")
+    out.append(f"Generated: {now}")
+    out.append(f"Generator: `bin/atlas_docs_lint`")
+    out.append("")
+    out.append("## Summary")
+    out.append("")
+    out.append(f"- Docs scanned: **{len(scanned)}**")
+    out.append(f"- Bins indexed: **{len(bin_set)}**")
+    out.append(f"- Total violations: **{len(violations)}**")
+    out.append("")
+    out.append("### By severity")
+    out.append("")
+    out.append("| Severity | Count |")
+    out.append("|---|---|")
+    for sev in ("HIGH", "MEDIUM", "LOW"):
+        out.append(f"| {sev} | {by_sev.get(sev, 0)} |")
+    out.append("")
+    out.append("### By kind")
+    out.append("")
+    out.append("| Kind | Count |")
+    out.append("|---|---|")
+    for k, n in by_kind.most_common():
+        out.append(f"| {k} | {n} |")
+    out.append("")
+    out.append("### Top 10 noisiest files")
+    out.append("")
+    out.append("| File | Violations |")
+    out.append("|---|---|")
+    for f, n in by_file.most_common(10):
+        out.append(f"| `{f}` | {n} |")
+    out.append("")
+    out.append("### Top 10 stalest bin references")
+    out.append("")
+    out.append("| Reference | Occurrences |")
+    out.append("|---|---|")
+    for ref, n in stalest_refs[:10]:
+        out.append(f"| `{ref}` | {n} |")
+    out.append("")
+    out.append("## Violations (HIGH first)")
+    out.append("")
+    sorted_v = sorted(violations, key=lambda v: (severity_rank(v["severity"]), v["file"], v["line"]))
+    out.append("| Severity | Kind | File | Line | Message |")
+    out.append("|---|---|---|---|---|")
+    for v in sorted_v:
+        msg = v["msg"].replace("|", "\\|")
+        f = v["file"].replace(str(ATLAS) + "/", "")
+        out.append(f"| {v['severity']} | {v['kind']} | `{f}` | {v['line']} | {msg} |")
+    out.append("")
+    REPORT_PATH.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return REPORT_PATH
+
+
+def emit_event_if_possible(*, kind: str, path: str, meta: dict) -> None:
+    """Best-effort atlas_log emit; never raise.
+
+    bin/atlas_log is extensionless — use SourceFileLoader explicitly (per
+    the CIPHER chain-expand gotcha from 2026-06-23).
+    """
+    try:
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("atlas_log", str(BIN / "atlas_log"))
+        mod = loader.load_module()
+        mod.log_event(bin="atlas_docs_lint", kind=kind, path=path, meta=meta)
+    except Exception as exc:
+        if os.environ.get("ATLAS_DOCS_LINT_DEBUG"):
+            sys.stderr.write(f"emit_event_if_possible failed: {exc}\n")
+
+
+def cmd_check(args) -> int:
+    today = now_utc()
+    bin_set = collect_bin_set()
+    target_root = Path(args.path).resolve() if args.path else None
+    if target_root:
+        files = [p for p in collect_target_files() if str(p).startswith(str(target_root))]
+    else:
+        files = collect_target_files()
+
+    all_violations: list[dict] = []
+    bin_ref_counter: Counter = Counter()
+    for f in files:
+        vs = lint_file(f, bin_set, today)
+        all_violations.extend(vs)
+        for v in vs:
+            if v["kind"] == "missing_bin":
+                # extract bin name from msg "references bin/<name>..."
+                m = re.search(r"bin/([a-zA-Z0-9_\-]+)", v["msg"])
+                if m:
+                    bin_ref_counter[f"bin/{m.group(1)}"] += 1
+
+    stalest = bin_ref_counter.most_common()
+    report = write_report(all_violations, files, bin_set, stalest)
+
+    high = [v for v in all_violations if v["severity"] == "HIGH"]
+    if not args.no_emit and high:
+        emit_event_if_possible(
+            kind="state_change",
+            path=str(report),
+            meta={
+                "scanned": len(files),
+                "violations_total": len(all_violations),
+                "violations_high": len(high),
+                "report": str(report),
+            },
+        )
+
+    if not args.quiet:
+        print(f"scanned={len(files)} bins={len(bin_set)} violations={len(all_violations)} "
+              f"high={len(high)} report={report}")
+    return 0 if not high else 2
+
+
+def cmd_list_violations(args) -> int:
+    today = now_utc()
+    bin_set = collect_bin_set()
+    files = collect_target_files()
+    seen: list[dict] = []
+    for f in files:
+        seen.extend(lint_file(f, bin_set, today))
+    if args.severity:
+        seen = [v for v in seen if v["severity"] == args.severity.upper()]
+    for v in sorted(seen, key=lambda v: (severity_rank(v["severity"]), v["file"], v["line"])):
+        print(json.dumps(v, ensure_ascii=False))
+    return 0
+
+
+def cmd_stalest(args) -> int:
+    today = now_utc()
+    bin_set = collect_bin_set()
+    files = collect_target_files()
+    counter: Counter = Counter()
+    for f in files:
+        for v in lint_file(f, bin_set, today):
+            if v["kind"] == "missing_bin":
+                m = re.search(r"bin/([a-zA-Z0-9_\-]+)", v["msg"])
+                if m:
+                    counter[f"bin/{m.group(1)}"] += 1
+    for ref, n in counter.most_common(args.limit):
+        print(f"{n:>5}  {ref}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="atlas_docs_lint", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_check = sub.add_parser("check", help="run full lint + write report")
+    p_check.add_argument("--path", help="restrict to a subtree")
+    p_check.add_argument("--quiet", action="store_true")
+    p_check.add_argument("--no-emit", action="store_true", help="skip atlas_log emit on HIGH findings")
+    p_check.set_defaults(func=cmd_check)
+
+    p_list = sub.add_parser("list-violations", help="dump all violations as JSONL")
+    p_list.add_argument("--severity", choices=["HIGH", "MEDIUM", "LOW", "high", "medium", "low"])
+    p_list.set_defaults(func=cmd_list_violations)
+
+    p_stale = sub.add_parser("stalest", help="top N stalest bin references")
+    p_stale.add_argument("--limit", type=int, default=10)
+    p_stale.set_defaults(func=cmd_stalest)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

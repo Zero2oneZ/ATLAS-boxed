@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""rig_template — S031 — per-class rig dispatch + quadruped builder.
+
+Reads entity.labels.behaviors.value.rig (from cellbehavior) and routes to
+the appropriate Blender rig template. Replaces S028's hardcoded human
+meta-rig with class-aware dispatch.
+
+Routes:
+  biped_meta_25 / biped_meta_20 / biped_meta_10  → S028 biped_rig (delegate)
+  quadruped_small / quadruped_large              → custom quadruped (S031c, this file)
+  winged_large (e.g. dragon)                     → quadruped + 2 wing chains (S031d)
+  null / non-articulated                         → skip cleanly, label rig_type='none' (S031e)
+
+Output labels (all carry step_id=S031):
+  entity.labels.skinned_glb        — the rigged GLB (or null if skipped)
+  entity.labels.rig_type           — 'rigify_humanoid' | 'custom_quadruped' | 'none'
+  entity.labels.S031_n_bones       — total bone count
+  entity.labels.S031_routing       — which dispatch branch fired
+
+USAGE:
+  bin/rig_template --scene <cid>                     # auto-route every entity
+  bin/rig_template --scene <cid> --entity rabbit     # one entity
+  bin/rig_template --scene <cid> --force-class quadruped_small  # override dispatch
+  bin/rig_template --scene <cid> --target-tri 8000 --target-quad 6000
+"""
+import argparse, datetime, json, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+BLENDER_BIN = Path("/data/Projects/MySpace++/studio/bin/blender")
+BIPED_RIG_BIN = ATLAS / "bin" / "biped_rig"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _label(value, substep, **extra):
+    return {"value": value, "by": "rig_template", "step_id": "S031",
+            "substep": substep, "at": _now(), **extra}
+
+# ── classify entity → rig route ──────────────────────────────────────────
+def classify_rig(entity, force_class=None):
+    if force_class: return force_class
+    # cellbehavior wrote rig into labels.behaviors.value.rig
+    beh = ((entity.get("labels") or {}).get("behaviors") or {}).get("value") or {}
+    rig = beh.get("rig") or entity.get("rig")
+    if rig: return str(rig)
+    # fall back on class
+    cls = entity.get("class") or ""
+    if cls == "humanoid": return "biped_meta_25"
+    if cls.startswith("creature_small"): return "quadruped_small"
+    if cls.startswith("creature_large"): return "quadruped_large"
+    return "none"
+
+ROUTE = {
+    "biped_meta_25": "humanoid", "biped_meta_20": "humanoid", "biped_meta_10": "humanoid",
+    "quadruped_small": "quadruped", "quadruped_large": "quadruped",
+    "winged_large":    "winged", "winged_small": "winged",
+    "none": "none", None: "none",
+}
+
+# ── humanoid path — delegate to bin/biped_rig (S028) ─────────────────────
+def run_humanoid(scene_cid, entity_name, target_tri, target_quad, use_joints, quiet):
+    cmd = [str(BIPED_RIG_BIN), "--scene", scene_cid, "--entity", entity_name,
+           "--target-tri", str(target_tri), "--target-quad", str(target_quad)]
+    if use_joints: cmd.append("--use-joints")
+    if quiet: cmd.append("--quiet")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    return r.returncode == 0, r.stdout + r.stderr
+
+# ── quadruped Blender script template (S031c) ────────────────────────────
+QUAD_RIG_SCRIPT = r'''
+import bpy, json, sys, os
+from mathutils import Vector
+
+INPUT_GLB   = {input_glb!r}
+OUTPUT_GLB  = {output_glb!r}
+TARGET_TRI  = {target_tri}
+TARGET_QUAD = {target_quad}
+
+def log(stage, **kw):
+    print(f"S031c-{{stage}}: " + json.dumps(kw, default=str))
+
+# clear
+bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.delete()
+
+# import + decimate (S028a-equivalent) ──────────────────────────────────
+before = set(o.name for o in bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=INPUT_GLB)
+meshes = [o for o in bpy.data.objects if o.name not in before and o.type == 'MESH']
+if not meshes:
+    log("import", status="failed"); sys.exit(1)
+mesh = meshes[0]; mesh.name = "QuadSubject"
+bpy.context.view_layer.objects.active = mesh
+bpy.ops.object.select_all(action='DESELECT'); mesh.select_set(True)
+initial_tris = sum(max(len(p.vertices) - 2, 0) for p in mesh.data.polygons)
+ratio = max(0.01, min(1.0, TARGET_TRI / max(initial_tris, 1)))
+dec = mesh.modifiers.new("Dec", "DECIMATE"); dec.ratio = ratio
+bpy.ops.object.modifier_apply(modifier=dec.name)
+bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='SELECT')
+bpy.ops.mesh.remove_doubles(threshold=0.001); bpy.ops.mesh.fill_holes(sides=8)
+bpy.ops.object.mode_set(mode='OBJECT')
+log("decimate", initial_tris=initial_tris, decimated=sum(max(len(p.vertices)-2,0) for p in mesh.data.polygons))
+
+# quadflow (S028b-equivalent) ───────────────────────────────────────────
+try:
+    bpy.ops.object.quadriflow_remesh(target_faces=TARGET_QUAD, use_preserve_sharp=True)
+except Exception as e:
+    log("quadflow", status="warn", note=str(e))
+log("quadflow", total_faces=len(mesh.data.polygons))
+
+# compute bbox in world coords for bone placement ──────────────────────
+verts = [mesh.matrix_world @ v.co for v in mesh.data.vertices]
+xs, ys, zs = [v.x for v in verts], [v.y for v in verts], [v.z for v in verts]
+bbmin = Vector((min(xs), min(ys), min(zs)))
+bbmax = Vector((max(xs), max(ys), max(zs)))
+ctr = (bbmin + bbmax) / 2
+size = bbmax - bbmin
+
+# Decide axes: use longest XY axis as body forward direction. For a roughly
+# cubic hull (e.g. our cyber-rabbit scene capture), default to +Y forward.
+if size.y >= size.x: front_axis = Vector((0, 1, 0)); side_axis = Vector((1, 0, 0))
+else:                front_axis = Vector((1, 0, 0)); side_axis = Vector((0, 1, 0))
+up_axis = Vector((0, 0, 1))
+body_len = max(abs(size.x), abs(size.y)) or 1.0
+body_height = abs(size.z) or 1.0
+
+# Anchor positions (world space) ───────────────────────────────────────
+pelvis = ctr - front_axis * (body_len * 0.25)
+shoulder = ctr + front_axis * (body_len * 0.25)
+neck_base = shoulder + up_axis * (body_height * 0.10)
+head = neck_base + front_axis * (body_len * 0.20) + up_axis * (body_height * 0.10)
+tail_base = pelvis - front_axis * (body_len * 0.05)
+tail_mid  = tail_base - front_axis * (body_len * 0.15)
+tail_tip  = tail_mid  - front_axis * (body_len * 0.15)
+# leg corners: hip = back legs at pelvis, shoulder = front legs at shoulder
+def leg_chain(hip_pos, foot_pos):
+    upper_end = hip_pos.copy(); upper_end.z = (hip_pos.z + foot_pos.z) * 0.6
+    lower_end = foot_pos.copy(); lower_end.z = foot_pos.z + body_height * 0.05
+    return hip_pos, upper_end, lower_end, foot_pos
+def hip_at(side_sign):
+    return pelvis   + side_axis * (body_len * 0.18 * side_sign) - up_axis * (body_height * 0.05)
+def shldr_at(side_sign):
+    return shoulder + side_axis * (body_len * 0.18 * side_sign) - up_axis * (body_height * 0.05)
+def foot_at(hip_pos):
+    fp = hip_pos.copy(); fp.z = bbmin.z + body_height * 0.05
+    return fp
+
+# Create armature ──────────────────────────────────────────────────────
+arm_data = bpy.data.armatures.new("QuadrupedArm")
+rig = bpy.data.objects.new("QuadrupedRig", arm_data)
+bpy.context.scene.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+EB = arm_data.edit_bones
+
+def addbone(name, head, tail, parent=None):
+    b = EB.new(name); b.head = head; b.tail = tail
+    if parent is not None: b.parent = parent; b.use_connect = True
+    return b
+
+root = addbone("root", pelvis - up_axis * (body_height*0.1), pelvis)
+spine1 = addbone("spine_01", pelvis, (pelvis + shoulder) * 0.5, parent=root); spine1.use_connect = False
+spine2 = addbone("spine_02", (pelvis + shoulder) * 0.5, shoulder, parent=spine1)
+neck = addbone("neck", shoulder, neck_base, parent=spine2)
+head_b = addbone("head", neck_base, head, parent=neck)
+
+tail1 = addbone("tail_01", pelvis, tail_base, parent=root); tail1.use_connect = False
+tail2 = addbone("tail_02", tail_base, tail_mid, parent=tail1)
+tail3 = addbone("tail_03", tail_mid, tail_tip, parent=tail2)
+
+def leg(name, hip_pos, parent):
+    foot_pos = foot_at(hip_pos)
+    upper_end = hip_pos.lerp(foot_pos, 0.5); upper_end.x = (hip_pos.x + foot_pos.x) * 0.5
+    lower_end = foot_pos.copy(); lower_end.z = foot_pos.z + body_height * 0.05
+    upper = addbone(f"leg_{{name}}_upper", hip_pos, upper_end, parent=parent); upper.use_connect = False
+    lower = addbone(f"leg_{{name}}_lower", upper_end, lower_end, parent=upper)
+    foot  = addbone(f"leg_{{name}}_foot",  lower_end, foot_pos, parent=lower)
+    return upper, lower, foot
+
+leg("fl", shldr_at(-1), spine2)
+leg("fr", shldr_at(+1), spine2)
+leg("bl", hip_at(-1),   spine1)
+leg("br", hip_at(+1),   spine1)
+
+bpy.ops.object.mode_set(mode='OBJECT')
+n_bones = len(rig.data.bones)
+log("armature", n_bones=n_bones)
+
+# Bind via ARMATURE_AUTO ─────────────────────────────────────────────────
+bpy.ops.object.select_all(action='DESELECT')
+mesh.select_set(True); rig.select_set(True)
+bpy.context.view_layer.objects.active = rig
+try:
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+except Exception as e:
+    log("skin", status="failed", error=str(e)); sys.exit(1)
+log("skin", method="bone_heat", parent=rig.name)
+
+# Pre-export: NaN cleanup on vertex weights (bone-heat can produce NaN
+# when bones are degenerate or collapse onto each other; the GLB exporter
+# crashes on float→int conversion of NaN).
+n_fixed = 0
+for v in mesh.data.vertices:
+    for ge in v.groups:
+        if ge.weight != ge.weight:        # NaN
+            ge.weight = 0.0; n_fixed += 1
+        elif ge.weight < 0:                # negative weights → 0
+            ge.weight = 0.0; n_fixed += 1
+log("weight_clean", n_fixed=n_fixed)
+
+# Export ───────────────────────────────────────────────────────────────
+bpy.ops.object.select_all(action='DESELECT')
+mesh.select_set(True); rig.select_set(True)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.export_scene.gltf(
+    filepath=OUTPUT_GLB, use_selection=True,
+    export_skins=True, export_animations=False, export_materials='NONE',
+)
+log("export", glb=OUTPUT_GLB, bytes=os.path.getsize(OUTPUT_GLB),
+    n_bones=n_bones)
+print("S031c_COMPLETE")
+'''
+
+def run_quadruped(scene_cid, entity, hull_glb, target_tri, target_quad, quiet):
+    ent_name = entity.get("name", "unnamed")
+    out_dir = TEXTURES_DIR / scene_cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_glb = out_dir / f"{ent_name}_rigged.glb"
+    script = Path(f"/tmp/rig_quad_{scene_cid}_{ent_name}.py")
+    script.write_text(QUAD_RIG_SCRIPT.format(
+        input_glb=str(hull_glb), output_glb=str(output_glb),
+        target_tri=target_tri, target_quad=target_quad,
+    ))
+    t0 = time.time()
+    r = subprocess.run([str(BLENDER_BIN), "-b", "-P", str(script)],
+                       capture_output=True, text=True, timeout=600)
+    dt = time.time() - t0
+    logs = {}
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        if line.startswith("S031c-"):
+            try:
+                stage, payload = line.split(":", 1)
+                logs[stage.replace("S031c-", "").strip()] = json.loads(payload.strip())
+            except Exception: continue
+    success = ("S031c_COMPLETE" in r.stdout) and output_glb.exists()
+    if not quiet:
+        for stage in ("import", "decimate", "quadflow", "armature", "skin", "export"):
+            if stage in logs:
+                print(f"      S031c-{stage:8s}  {json.dumps(logs[stage])[:120]}")
+    return success, dt, logs, output_glb, r.stderr
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--entity")
+    ap.add_argument("--force-class", help="override the dispatch (humanoid|quadruped|winged|none)")
+    ap.add_argument("--target-tri", type=int, default=8000)
+    ap.add_argument("--target-quad", type=int, default=6000)
+    ap.add_argument("--use-joints", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    sp = ATLAS / "scenes" / f"{args.scene}.json"
+    if not sp.exists(): sys.exit(f"scene not found: {sp}")
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: sys.exit("scene has no entities")
+
+    targets = [e for e in entities if (not args.entity or e.get("name") == args.entity)]
+    if not targets: sys.exit(f"entity {args.entity!r} not in scene")
+
+    n_rigged = 0
+    for entity in targets:
+        ent_name = entity.get("name", "unnamed")
+        rig_class = classify_rig(entity, args.force_class)
+        route = ROUTE.get(rig_class, "none")
+        if not args.quiet:
+            print(f"\n  ▶ S031 entity={ent_name!r}  rig={rig_class}  → {route}")
+
+        if route == "none":
+            entity.setdefault("labels", {})
+            entity["labels"]["skinned_glb"] = _label(None, "S031e-skip",
+                                                     reason=f"class {rig_class}: non-articulated")
+            entity["labels"]["rig_type"] = _label("none", "S031e-skip")
+            entity["labels"]["S031_routing"] = _label(route, "S031a-dispatch")
+            if not args.quiet:
+                print(f"    · skipped (non-articulated)")
+            continue
+
+        # locate input hull
+        hull = ((entity.get("labels") or {}).get("mesh_glb") or {}).get("value")
+        if not hull:
+            hull = str(ATLAS / "scenes" / f"{args.scene}.hull.glb")
+        if not Path(hull).exists():
+            print(f"    ✗ hull GLB not found: {hull} (skipping)")
+            continue
+
+        if route == "humanoid":
+            t0 = time.time()
+            ok, out = run_humanoid(args.scene, ent_name, args.target_tri,
+                                    args.target_quad, args.use_joints, args.quiet)
+            dt = time.time() - t0
+            if not args.quiet:
+                print(f"    {'✓' if ok else '✗'} S031b humanoid (via biped_rig) {dt:.1f}s")
+            # biped_rig already wrote labels.skinned_glb; we add the S031 routing label
+            entity.setdefault("labels", {})
+            entity["labels"]["S031_routing"] = _label("humanoid", "S031b-humanoid",
+                                                       delegated_to="biped_rig")
+            entity["labels"]["rig_type"] = _label("rigify_humanoid", "S031b-humanoid")
+            if ok: n_rigged += 1
+            continue
+
+        if route == "quadruped":
+            if not args.quiet:
+                print(f"    ▶ S031c custom quadruped builder (Blender headless)...")
+            ok, dt, logs, output_glb, stderr = run_quadruped(
+                args.scene, entity, hull, args.target_tri, args.target_quad, args.quiet)
+            if not args.quiet:
+                print(f"    {'✓' if ok else '✗'} {dt:.1f}s")
+            if not ok:
+                print("\n  blender stderr tail:")
+                for line in (stderr or "").splitlines()[-10:]:
+                    print(f"    {line}")
+                continue
+            entity.setdefault("labels", {})
+            n_bones = logs.get("export", {}).get("n_bones", 0)
+            entity["labels"]["skinned_glb"] = _label(str(output_glb), "S031c-quadruped",
+                                                      n_bones=n_bones, rig_type="custom_quadruped")
+            entity["labels"]["rig_type"] = _label("custom_quadruped", "S031c-quadruped")
+            entity["labels"]["S031_routing"] = _label("quadruped", "S031a-dispatch")
+            entity["labels"]["S031_n_bones"] = _label(n_bones, "S031c-quadruped")
+            n_rigged += 1
+            continue
+
+        if route == "winged":
+            # deferred — falls back to quadruped for now
+            if not args.quiet:
+                print(f"    · winged route not built in v0 — falling back to quadruped")
+            entity["labels"]["S031_routing"] = _label("winged_fallback_quadruped",
+                                                       "S031a-dispatch")
+            continue
+
+    # save scene
+    tmp = sp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(sp)
+
+    _log("rig_template_run", scene_cid=args.scene, step_id="S031",
+         n_entities_processed=len(targets), n_rigged=n_rigged,
+         force_class=args.force_class)
+
+    if not args.quiet:
+        print(f"\n  ✓ S031 done. rigged {n_rigged}/{len(targets)} entit"
+              f"{'y' if len(targets)==1 else 'ies'}")
+
+if __name__ == "__main__":
+    main()

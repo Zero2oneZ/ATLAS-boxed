@@ -1,0 +1,108 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""gate — the money router. Triage every prompt BEFORE it hits a paid model.
+
+The real product isn't compression, it's routing:
+  JUNK/TRIVIAL  (greetings, tiny arithmetic, test strings, empty)  -> free local model  ($0)
+  SIMPLE        (short classify / extract / factual)               -> free local model  ($0)
+  REAL          (reasoning, long context, coding, nuanced)         -> FRONTIER, compressed
+
+Gating saves ~100% on the junk (you never pay frontier for "hi").
+Compression saves ~35% on the real work you do send.
+Blend the two and you get the headline: same answers, far cheaper.
+
+The triage itself must be cheap — it's deterministic heuristics first, a tiny
+local model only when uncertain. This file is the decision engine; it prints the
+route + the honest cost math, it does not itself call the frontier.
+
+USAGE:
+  gate route "<prompt>"                 # -> tier, target, compression, est tokens
+  gate sim   <workload.jsonl>           # -> blended cost vs all-frontier-raw
+"""
+import json, re, sys, importlib.util, statistics
+from importlib.machinery import SourceFileLoader
+import tiktoken
+ROOT="/data/Projects/ATLAS"
+_enc=tiktoken.get_encoding("cl100k_base"); T=lambda s:len(_enc.encode(s))
+_ld=SourceFileLoader("cb",f"{ROOT}/bin/codie_bench"); _sp=importlib.util.spec_from_loader("cb",_ld)
+cb=importlib.util.module_from_spec(_sp); _ld.exec_module(cb)
+stopword=lambda t:cb.compress(t,"MID")
+
+# real public input prices, $/1M input tokens (Jan 2026)
+PRICE={"frontier":3.00,   # Claude Sonnet class
+       "frontier_out":15.00,
+       "local":0.0}        # on-box llama3/qwen — electricity only
+
+JUNK = [
+    r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|ok|okay|cool|nice|lol|test+)\s*[!.?]*\s*$",
+    r"^\s*$",
+    r"^\s*(gm|good morning|good night|bye)\s*[!.?]*\s*$",
+]
+TRIVIAL_MATH = re.compile(r"^\s*what('s| is)?\s*\d+\s*[\+\-\*x×/]\s*\d+\s*\??\s*$", re.I)
+CODE_MATH_REASON = re.compile(r"```|def |function |SELECT |import |=>|calculat|prove|step by step|reason", re.I)
+LONG_CTX = 400   # tokens — long enough that compression matters
+
+def triage(prompt: str) -> dict:
+    p = prompt.strip(); tok = T(p)
+    low = p.lower()
+    # 1) junk -> free
+    if any(re.match(j, low) for j in JUNK) or tok <= 2:
+        return {"tier":"JUNK","target":"local","compress":"NONE","reason":"greeting/empty/noise"}
+    if TRIVIAL_MATH.match(low):
+        return {"tier":"TRIVIAL","target":"local","compress":"NONE","reason":"trivial arithmetic"}
+    # 2) short + simple -> free local
+    if tok < 40 and not CODE_MATH_REASON.search(p):
+        return {"tier":"SIMPLE","target":"local","compress":"NONE","reason":"short factual/classify"}
+    # 3) real work -> frontier, choose compression by content
+    if CODE_MATH_REASON.search(p):
+        comp = "NONE"   # never compress code/math/reasoning (proven to break)
+        reason = "code/math/reasoning — send verbatim"
+    elif tok >= LONG_CTX:
+        comp = "MID"    # long prose context — safe stopword compression
+        reason = "long context — compress"
+    else:
+        comp = "MID"
+        reason = "standard real prompt"
+    return {"tier":"REAL","target":"frontier","compress":comp,"reason":reason}
+
+def cost_of(prompt, route, out_tokens=150):
+    """Honest per-request cost in $ (input+output)."""
+    if route["target"]=="local":
+        return 0.0, T(prompt)  # free (on-box)
+    text = stopword(prompt) if route["compress"]=="MID" else prompt
+    itok = T(text)
+    c = itok/1e6*PRICE["frontier"] + out_tokens/1e6*PRICE["frontier_out"]
+    return c, itok
+
+def cmd_route(a):
+    r = triage(a.prompt)
+    c, itok = cost_of(a.prompt, r)
+    print(json.dumps({**r, "in_tokens":itok, "est_cost_usd":round(c,6)}, indent=2))
+
+def cmd_sim(a):
+    rows=[json.loads(l) for l in open(a.workload) if l.strip()]
+    base=routed=0.0; tiers={}
+    for row in rows:
+        p=row["prompt"]
+        # baseline: everything raw to frontier
+        base += T(p)/1e6*PRICE["frontier"] + 150/1e6*PRICE["frontier_out"]
+        r=triage(p); c,_=cost_of(p,r); routed+=c
+        tiers[r["tier"]]=tiers.get(r["tier"],0)+1
+    n=len(rows)
+    print(f"workload: {n} prompts")
+    print(f"tier distribution: {tiers}")
+    print(f"\nbaseline (all raw -> frontier):  ${base:.4f}   (${base/n*1e6:.2f}/1M reqs-equiv)")
+    print(f"routed (gate + compress):        ${routed:.4f}")
+    print(f"SAVINGS: {100*(1-routed/base):.1f}%   (${base-routed:.4f} on {n} reqs)")
+    print(f"\nprojected at 1,000,000 requests of this mix:")
+    print(f"  baseline ${base/n*1e6:,.0f}   ->   routed ${routed/n*1e6:,.0f}   "
+          f"saved ${ (base-routed)/n*1e6:,.0f}")
+
+def main():
+    import argparse
+    ap=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    s=ap.add_subparsers(dest="cmd",required=True)
+    r=s.add_parser("route"); r.add_argument("prompt"); r.set_defaults(func=cmd_route)
+    m=s.add_parser("sim"); m.add_argument("workload"); m.set_defaults(func=cmd_sim)
+    a=ap.parse_args(); a.func(a)
+
+if __name__=="__main__": main()

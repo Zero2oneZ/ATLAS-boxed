@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""atlas_reconcile — bridge the gap between layout fantasy and filesystem reality.
+
+Scans the actual ATLAS root, maps orphaned dirs/files into the 15 canonical buckets,
+and generates a migration plan. Nothing moves until you confirm.
+
+Usage:
+    atlas_reconcile --scan               # Show orphaned items + proposed buckets
+    atlas_reconcile --apply              # Create symlinks under view/ to map orphans
+    atlas_reconcile --materialize        # Full materialization: create bucket dirs + ln -s
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+VIEW = ATLAS / "view"
+LAYOUT = ATLAS / "layout_proposal_v3.json"
+
+# Heuristic bucket map: orphaned name / keyword → canonical bucket
+BUCKET_RULES = [
+    # ARENA — visualization + brain shell
+    ("EXPERIMENTAL_WEBBROSWSER", "ARENA/shell"),
+    ("MASTERMIND", "ARENA/mastermind"),
+    ("SCREEN_AGENT", "ARENA/arena"),
+    ("mastermind", "ARENA/mastermind"),
+    ("arena", "ARENA/arena"),
+    ("shell", "ARENA/shell"),
+    ("proxy", "ARENA/proxy"),
+    ("concierge", "ARENA/shell"),
+    ("chrome", "ARENA/shell"),
+    ("renderer", "ARENA/shell"),
+
+    # BACKEND — logic + db + API
+    ("bin", "BACKEND/logic"),           # bin/ IS the logic surface
+    ("codedag", "BACKEND/logic"),
+    ("operations", "BACKEND/logic"),
+    ("registry", "BACKEND/registry"),
+    ("db", "BACKEND/db"),
+    ("api", "BACKEND/api"),
+    ("logic", "BACKEND/logic"),
+    ("streams", "BACKEND/logic"),
+    ("embeddings", "BACKEND/logic/embeddings"),
+    ("mcp_tools", "BACKEND/logic/mcp_tools"),
+
+    # MEDIA — unified file-I/O
+    ("media", "MEDIA/pool"),
+    ("media_pool", "MEDIA/pool"),
+    ("raw", "MEDIA/raw"),
+    ("import", "MEDIA/import"),
+    ("export", "MEDIA/export"),
+    ("generated", "MEDIA/generated"),
+    ("comfyui_dags", "MEDIA/comfyui_dags"),
+    ("uploads", "MEDIA/import"),
+    ("videos", "MEDIA/pool"),
+    ("textures", "MEDIA/pool"),
+    ("previews", "MEDIA/pool"),
+
+    # MODELS — AI artifacts
+    ("models", "MODELS/diffusion"),
+    ("modelfiles", "MODELS/llms"),
+    ("loras", "MODELS/loras"),
+    ("sdxl", "MODELS/diffusion"),
+    ("FLUX", "MODELS/diffusion"),
+    ("Llama-3.1-8B", "MODELS/llms"),
+    ("TinyDeepThink", "MODELS/llms"),
+    ("TRANSFORMER", "MODELS/llms"),
+    ("huggingface", "MODELS/huggingface"),
+    ("screen_embeddings", "MODELS/embeddings"),
+
+    # BRAIN — agent orchestration
+    ("intelligence", "BRAIN/agents"),
+    ("r0", "BRAIN/agents"),
+    ("agents", "BRAIN/agents"),
+    ("prompts", "BRAIN/prompts"),
+    ("planning", "BRAIN/planning"),
+    ("focus_plans", "BRAIN/planning"),
+    ("plans", "BRAIN/planning"),
+    ("codie", "BRAIN/codie"),
+    ("lasso", "BRAIN/lasso"),
+    ("claude_plugins", "BRAIN/claude_plugins"),
+    ("claude_inst", "BRAIN/claude_plugins"),
+    ("claude-plugins-official", "BRAIN/claude_plugins"),
+
+    # FRONTEND — what users see
+    ("apps", "FRONTEND/apps"),
+    ("web", "FRONTEND/web"),
+    ("templates", "FRONTEND/templates"),
+    ("components", "FRONTEND/components"),
+    ("slugs", "FRONTEND/components"),
+    ("cards", "FRONTEND/components"),
+    ("BusterBrowser", "FRONTEND/BusterBrowser"),
+    ("Frontend", "FRONTEND/Frontend"),
+    ("MySpace++", "FRONTEND/MySpace++"),
+    ("zero2onez_web", "FRONTEND/zero2onez_web"),
+
+    # INFRA — build, deploy, OS
+    ("build", "INFRA/build"),
+    ("builds", "INFRA/build"),
+    ("bundles", "INFRA/build"),
+    ("docker", "INFRA/deploy"),
+    ("droplet", "INFRA/deploy"),
+    ("nix", "INFRA/nix"),
+    ("node_modules", "INFRA/build"),   # build artifact
+    ("gently", "INFRA/gently"),
+    ("gently_os", "INFRA/gently_os"),
+    ("scope_explorer", "INFRA/scope_explorer"),
+    ("z21", "INFRA/z21"),
+    ("LOCALENV", "INFRA/build"),
+    ("Makefile", "INFRA/build"),
+    ("rust", "INFRA/build"),
+
+    # GAMES — engines + 3D
+    ("godot", "GAMES/godot"),
+    ("forge", "GAMES/content"),
+    ("game_briefs", "GAMES/content"),
+    ("launches", "GAMES/content"),
+    ("assets_3d", "GAMES/assets_3d"),
+    ("rigged", "GAMES/assets_3d"),
+    ("fixtures", "GAMES/assets_3d"),
+    ("ephe", "GAMES/assets_3d"),
+    ("hulls", "GAMES/assets_3d"),
+    ("halos", "GAMES/assets_3d"),
+    ("Doom", "GAMES/Doom"),
+    ("Defold", "GAMES/Defold"),
+    ("HIVECATCH", "GAMES/HIVECATCH"),
+    ("REEF", "GAMES/REEF"),
+    ("scenes", "GAMES/content"),
+    ("cold_scenes", "GAMES/content"),
+    ("scene_assets", "GAMES/content"),
+
+    # DEV — developer tooling
+    ("bench", "DEV/tests"),
+    ("tests", "DEV/tests"),
+    ("tools", "DEV/tools"),
+    ("code", "DEV/code"),
+    ("ide", "DEV/ide"),
+    ("git", "DEV/git"),
+    ("branches", "DEV/git"),
+    ("by-hash", "DEV/git"),
+    ("by-name", "DEV/git"),
+    ("GitNexus", "DEV/git"),
+
+    # CRYPTO — finance + tokens
+    ("wallet-gen", "CRYPTO/wallets"),
+    ("wallets", "CRYPTO/wallets"),
+    ("governance", "CRYPTO/governance"),
+    ("trade", "CRYPTO/trade"),
+    ("stripe", "CRYPTO/stripe"),
+    ("Trollz", "CRYPTO/Trollz"),
+    ("BitwizeX", "CRYPTO/BitwizeX"),
+    ("zero2onez", "CRYPTO/zero2onez"),
+
+    # DOCS — knowledge base
+    ("docs", "DOCS/atlas"),
+    ("reference", "DOCS/reference"),
+    ("research", "DOCS/research"),
+    ("canon", "DOCS/canon"),
+    ("specs", "DOCS/reference"),
+    ("integration_notes", "DOCS/atlas"),
+    ("Stirling-PDF", "DOCS/reference"),
+
+    # VAULT — secrets + hashes
+    ("hashes", "VAULT/secrets"),
+    ("secrets", "VAULT/secrets"),
+    (".security", "VAULT/security"),
+    ("security", "VAULT/security"),
+
+    # ARCHIVE — temp + experiments
+    ("archive", "ARCHIVE/old_platforms"),
+    ("experiments", "ARCHIVE/experiments"),
+    ("tmp", "ARCHIVE/tmp"),
+    ("trash", "ARCHIVE/trash"),
+    ("old_platforms", "ARCHIVE/old_platforms"),
+
+    # PRODUCTS — tenant outputs
+    ("lyv", "PRODUCTS/lyv"),
+    ("lennox", "PRODUCTS/lennox"),
+    ("homerender3d", "PRODUCTS/homerender3d"),
+    ("MediaLab", "PRODUCTS/MediaLab"),
+    ("xonnel", "PRODUCTS/xonnel"),
+    ("satellites", "PRODUCTS/satellites"),
+
+    # HUBS — tenant apps
+    ("nixstring", "HUBS/nixstring"),
+    ("nixstring-mcp", "HUBS/nixstring/mcp"),
+    ("hubs", "HUBS/satellites"),
+
+    # WORKFLOWS — functional clusters
+    ("workflows", "WORKFLOWS"),
+    ("routers", "WORKFLOWS/routers"),
+    ("templates", "WORKFLOWS/templates"),
+    ("passes", "WORKFLOWS/passes"),
+    ("chains", "WORKFLOWS/routers"),
+    ("cascade_sessions", "WORKFLOWS"),
+    ("cascade_signals.jsonl", "WORKFLOWS"),
+    ("ledger", "WORKFLOWS"),
+    ("ledgers", "WORKFLOWS"),
+
+    # ATTRIBUTES that don't fit cleanly but need homes
+    ("bb", "ARCHIVE/tmp"),           # .bb programs are ephemeral
+    ("data", "ARCHIVE/tmp"),           # generic data dumps
+    ("dataset", "ARCHIVE/tmp"),
+    ("logs", "ARCHIVE/tmp"),
+    ("sessions", "ARCHIVE/tmp"),
+    ("presence", "ARCHIVE/tmp"),
+    ("particles", "ARCHIVE/tmp"),
+    ("entities", "ARCHIVE/tmp"),
+    ("inflow", "ARCHIVE/tmp"),
+    ("outflow", "ARCHIVE/tmp"),
+    ("stores", "ARCHIVE/tmp"),
+    ("studio", "ARCHIVE/tmp"),
+    ("i2i", "ARCHIVE/tmp"),
+    ("kit_outputs", "ARCHIVE/tmp"),
+    ("nft-sets", "ARCHIVE/tmp"),
+    ("tour", "ARCHIVE/tmp"),
+    ("app", "ARCHIVE/tmp"),            # legacy single-app
+    ("artifacts", "ARCHIVE/tmp"),       # build artifacts
+    ("atoms", "ARCHIVE/tmp"),           # tiny fragments
+    ("blocks", "ARCHIVE/tmp"),
+    ("layers", "ARCHIVE/tmp"),
+    ("folders", "ARCHIVE/tmp"),
+]
+
+# Files that belong at root (never move)
+ROOT_KEEPERS = {
+    "CLAUDE.md", "launch", "layout_proposal_v3.json", "canary_reorg.md",
+    "README.md", "accounts.json", "accounts_v2.json",
+    ".atlas_master.key", ".atlas_layout_history",
+}
+
+# File patterns by extension → bucket
+EXT_RULES = {
+    ".svg": "ARENA/mastermind",
+    ".md": "DOCS/atlas",           # loose .md files
+    ".jsonl": "ARCHIVE/tmp",
+    ".py": "BACKEND/logic",         # loose .py scripts
+    ".sh": "BACKEND/logic",
+    ".sql": "BACKEND/db",
+}
+
+
+def load_layout():
+    with open(LAYOUT, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def collect_actual():
+    """Return (dirs, files) sets from actual ATLAS root."""
+    dirs, files = set(), set()
+    for item in ATLAS.iterdir():
+        if item.name.startswith(".") or item.name == "view":
+            continue
+        if item.is_dir():
+            dirs.add(item.name)
+        else:
+            files.add(item.name)
+    return dirs, files
+
+
+def collect_expected(layout):
+    """Return set of names expected by layout tree."""
+    expected = set()
+    def walk(node):
+        expected.add(node["name"])
+        for c in node.get("children", []):
+            walk(c)
+    walk(layout["tree"])
+    return expected
+
+
+def propose_bucket(name, is_dir=True):
+    """Propose a canonical bucket for an orphaned item."""
+    # Direct match
+    for key, bucket in BUCKET_RULES:
+        if key == name:
+            return bucket
+    # Substring match (lower priority)
+    for key, bucket in BUCKET_RULES:
+        if key in name.lower():
+            return bucket
+    # Extension match for files
+    if not is_dir:
+        ext = Path(name).suffix.lower()
+        if ext in EXT_RULES:
+            return EXT_RULES[ext]
+    return None
+
+
+def scan():
+    layout = load_layout()
+    expected = collect_expected(layout)
+    actual_dirs, actual_files = collect_actual()
+
+    all_items = actual_dirs | actual_files
+    orphaned = {x for x in all_items if x not in expected and x not in ROOT_KEEPERS}
+
+    # Categorize
+    categorized = {}  # bucket → [(name, is_dir, confidence), ...]
+    uncategorized = []
+
+    for name in sorted(orphaned):
+        is_dir = name in actual_dirs
+        bucket = propose_bucket(name, is_dir)
+        if bucket:
+            categorized.setdefault(bucket, []).append((name, is_dir, "rule"))
+        else:
+            uncategorized.append((name, is_dir))
+
+    return categorized, uncategorized, expected, actual_dirs, actual_files
+
+
+def print_scan():
+    categorized, uncategorized, expected, actual_dirs, actual_files = scan()
+
+    print("=" * 70)
+    print("ATLAS RECONCILIATION — orphaned items → proposed buckets")
+    print("=" * 70)
+    print(f"\nTotal orphaned items: {sum(len(v) for v in categorized.values()) + len(uncategorized)}")
+    print(f"  Categorized:   {sum(len(v) for v in categorized.values())}")
+    print(f"  Uncategorized: {len(uncategorized)}")
+    print()
+
+    for bucket in sorted(categorized.keys()):
+        items = categorized[bucket]
+        print(f"📁 {bucket}/  ({len(items)} items)")
+        for name, is_dir, conf in sorted(items):
+            icon = "📁" if is_dir else "📄"
+            print(f"   {icon} {name}")
+        print()
+
+    if uncategorized:
+        print("─" * 70)
+        print("❓ UNCATEGORIZED — need manual decision:")
+        print("─" * 70)
+        for name, is_dir in sorted(uncategorized):
+            icon = "📁" if is_dir else "📄"
+            print(f"   {icon} {name}")
+        print()
+
+    # Summary stats
+    print("─" * 70)
+    print("BUCKET LOAD:")
+    print("─" * 70)
+    for bucket in sorted(categorized.keys()):
+        print(f"  {bucket:40s} {len(categorized[bucket]):4d} items")
+    if uncategorized:
+        print(f"  {'(uncategorized)':40s} {len(uncategorized):4d} items")
+    print()
+
+
+def apply_materialization():
+    """Create the canonical bucket dirs under view/ and symlink orphaned items."""
+    categorized, uncategorized, _, actual_dirs, actual_files = scan()
+
+    if not VIEW.exists():
+        VIEW.mkdir(parents=True, exist_ok=True)
+
+    ops = []
+    for bucket, items in categorized.items():
+        bucket_dir = VIEW / bucket
+        bucket_dir.mkdir(parents=True, exist_ok=True)
+        for name, is_dir, _ in items:
+            src = ATLAS / name
+            dst = bucket_dir / name
+            if dst.exists() or dst.is_symlink():
+                continue
+            dst.symlink_to(src, target_is_directory=is_dir)
+            ops.append(f"ln -s {src} {dst}")
+
+    # Root keepers → symlink at view root
+    for name in ROOT_KEEPERS:
+        src = ATLAS / name
+        if not src.exists():
+            continue
+        dst = VIEW / name
+        if dst.exists() or dst.is_symlink():
+            continue
+        dst.symlink_to(src, target_is_directory=src.is_dir())
+        ops.append(f"ln -s {src} {dst}")
+
+    # Also symlink expected items that DO exist
+    expected = collect_expected(load_layout())
+    for name in expected:
+        if name in ROOT_KEEPERS:
+            continue
+        src = ATLAS / name
+        if src.exists():
+            # Find which bucket this belongs to in layout
+            # For simplicity, symlink directly at view root if it's already in expected
+            dst = VIEW / name
+            if not (dst.exists() or dst.is_symlink()):
+                dst.symlink_to(src, target_is_directory=src.is_dir())
+                ops.append(f"ln -s {src} {dst}")
+
+    print(f"Applied {len(ops)} symlinks under {VIEW}/")
+    print("Run `ls -la view/` to inspect.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reconcile ATLAS filesystem with layout")
+    parser.add_argument("--scan", action="store_true", help="Show orphaned items + proposed buckets")
+    parser.add_argument("--apply", action="store_true", help="Materialize symlinks under view/")
+    args = parser.parse_args()
+
+    if args.apply:
+        apply_materialization()
+    else:
+        print_scan()
+
+
+if __name__ == "__main__":
+    main()

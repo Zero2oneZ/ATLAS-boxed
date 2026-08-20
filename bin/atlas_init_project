@@ -1,0 +1,476 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_init_project — 3-step hub onboarding per HUB_DOCTRINE §7 / §8.2.
+
+ATLAS is the bridge of the ship · projects are the body.  This bin is the
+one-shot onboarder that wires a (new or existing) project into the hub:
+
+  1. mkdir /data/Projects/<name>/   (if missing)
+  2. write top-level CLAUDE.md pointing at ATLAS doctrine
+  3. propagate CLEANLY_CLAUDE.md across the project tree
+  4. subscribe to canon updates
+  5. register the project in intelligence/projects/INDEX.json
+  6. emit a dir_add change so the cleanly wire reflects the onboard
+
+SUBCOMMANDS
+  init <project_name>            run the 3-step onboarding
+  audit <project_path>           cleanly audit on the project root
+  status                         show counts: projects · missing CLEANLY · broken canon refs
+
+DEFAULTS
+  projects root   = /data/Projects/
+  atlas root      = /data/Projects/ATLAS/
+  index path      = /data/Projects/ATLAS/intelligence/projects/INDEX.json
+  canon path      = /data/Projects/ATLAS/canon/
+  hub doctrine    = /data/Projects/ATLAS/docs/HUB_DOCTRINE_2026-06-23.md
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path("/data/Projects/ATLAS")
+PROJECTS_ROOT = Path("/data/Projects")
+INDEX_PATH = ATLAS / "intelligence" / "projects" / "INDEX.json"
+CANON_PATH = ATLAS / "canon"
+HUB_DOCTRINE = ATLAS / "docs" / "HUB_DOCTRINE_2026-06-23.md"
+ATLAS_DOCTRINE = ATLAS / "docs" / "ATLAS_OS_DOCTRINE_2026-06-21.md"
+
+BIN_CLAUDE_CLEANER = ATLAS / "bin" / "claude_cleaner"
+BIN_ATLAS_CLEANLY = ATLAS / "bin" / "atlas_cleanly"
+
+# Folders that are NOT projects (skip when counting / scanning)
+NON_PROJECT_DIRS = {
+    ".claude", ".git", ".cache", ".vscode", ".idea",
+    "node_modules", "__pycache__", ".venv",
+}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# helpers
+# ──────────────────────────────────────────────────────────────────────────
+
+def _iso_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="microseconds"
+    ).replace("+00:00", "Z")
+
+
+def _sha16(*parts: str) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(str(p).encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+def _print(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, sort_keys=False, default=str))
+
+
+def _run(cmd: list[str], *, check: bool = False, env: dict | None = None) -> tuple[int, str, str]:
+    """Run a subcommand · return (rc, stdout, stderr).  Non-fatal by default."""
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, env=env or os.environ.copy(),
+            timeout=120,
+        )
+        if check and r.returncode != 0:
+            raise RuntimeError(f"{cmd[0]} failed rc={r.returncode}: {r.stderr.strip()}")
+        return r.returncode, r.stdout, r.stderr
+    except FileNotFoundError as e:
+        return 127, "", str(e)
+    except subprocess.TimeoutExpired as e:
+        return 124, "", f"timeout after {e.timeout}s"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# top-level CLAUDE.md template
+# ──────────────────────────────────────────────────────────────────────────
+
+CLAUDE_MD_TEMPLATE = """# {name} · project-root CLAUDE.md (auto-generated · hub-attached)
+
+This project is attached to the **ATLAS hub** per HUB_DOCTRINE §7 / §8.2.
+ATLAS is the bridge of the ship · this project is part of the body.
+
+## Hub reach-in (read-only)
+- canon       → /data/Projects/ATLAS/canon/ (symlink to passes/)
+- doctrine    → /data/Projects/ATLAS/docs/ATLAS_OS_DOCTRINE_2026-06-21.md
+- hub spec    → /data/Projects/ATLAS/docs/HUB_DOCTRINE_2026-06-23.md
+- intelligence→ /data/Projects/ATLAS/intelligence/
+- assets      → /data/Projects/ATLAS/assets/ + events.sqlite:assets
+- cleanly wire→ /data/Projects/ATLAS/.shared/cleanly/
+
+## 7 NON-NEGOTIABLES inherited from ATLAS
+1. ATLAS IS THE OS-operator.
+2. NIXSTRING IS THE FACE.
+3. EVERY FOLDER HAS ITS OWN CLAUDE.md (auto-gen · `bin/claude_md folder <path>`).
+4. EVERY SESSION/TERMINAL/TASK HAS CLAUDE_<session_cid>.md.
+5. THE PLAN + STEPS DB IS ALWAYS USED (eval $(bin/atlas_session env)).
+6. CROSS-TERMINAL NOTIFY via bin/notify.
+7. HASHES ARE THE CODE.
+
+## Hub bins to know
+- /data/Projects/ATLAS/bin/atlas_cleanly emit|subscribe|watch
+- /data/Projects/ATLAS/bin/claude_cleaner audit --path <folder>
+- /data/Projects/ATLAS/bin/atlas_where {{path|cid|asset|recipe|lineage}}
+- /data/Projects/ATLAS/bin/asset register <path> --workflow <kind>
+- /data/Projects/ATLAS/bin/wordgraph search|expand|neighbors
+
+## Onboarding metadata
+- project_cid    : {project_cid}
+- onboarded_at   : {ts}
+- onboarded_by   : atlas_init_project v0
+- canon_subscribe: /data/Projects/ATLAS/canon → {project_path}
+
+## CLEANLY_CLAUDE.md
+Every folder under this root carries its own `CLEANLY_CLAUDE.md` declaring
+hub dependencies / emissions / subscriptions.  Auto-generated · hash-chained
+· NOT written by LLM at inference.  Regenerate via:
+
+    /data/Projects/ATLAS/bin/claude_cleaner propagate --root {project_path}
+
+## Recovery
+Context collapsed?  Re-bootstrap the chain:
+
+    cat /data/Projects/CLAUDE.md
+    cat /data/Projects/ATLAS/CLAUDE.md
+    cat {project_path}/CLAUDE.md
+
+*Generated by /data/Projects/ATLAS/bin/atlas_init_project · do not hand-edit ·
+re-run `atlas_init_project init {name}` to refresh.*
+"""
+
+
+def _render_claude_md(name: str, project_path: Path, project_cid: str) -> str:
+    return CLAUDE_MD_TEMPLATE.format(
+        name=name,
+        project_path=str(project_path),
+        project_cid=project_cid,
+        ts=_iso_now(),
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# INDEX.json read/write
+# ──────────────────────────────────────────────────────────────────────────
+
+def _load_index() -> dict[str, Any]:
+    if not INDEX_PATH.exists():
+        return {
+            "ok": True,
+            "version": "v0",
+            "created_at": _iso_now(),
+            "last_updated": _iso_now(),
+            "projects": {},
+        }
+    try:
+        return json.loads(INDEX_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {
+            "ok": True,
+            "version": "v0",
+            "created_at": _iso_now(),
+            "last_updated": _iso_now(),
+            "projects": {},
+            "_recovered_from_corrupt": True,
+        }
+
+
+def _save_index(index: dict[str, Any]) -> None:
+    INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    index["last_updated"] = _iso_now()
+    INDEX_PATH.write_text(
+        json.dumps(index, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+    )
+
+
+def _register_project(name: str, project_path: Path, project_cid: str,
+                      propagate_summary: dict[str, Any],
+                      subscribe_summary: dict[str, Any]) -> dict[str, Any]:
+    index = _load_index()
+    existed = name in index["projects"]
+    index["projects"][name] = {
+        "project_cid": project_cid,
+        "path": str(project_path),
+        "onboarded_at": index["projects"].get(name, {}).get("onboarded_at") or _iso_now(),
+        "last_refreshed_at": _iso_now(),
+        "claude_md": str(project_path / "CLAUDE.md"),
+        "canon_subscribed": True,
+        "propagate": propagate_summary,
+        "subscribe": subscribe_summary,
+    }
+    _save_index(index)
+    return {"existed": existed, "name": name}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# subcommand: init
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_init(args: argparse.Namespace) -> int:
+    name = args.project_name.strip()
+    if not name or "/" in name or name.startswith("."):
+        _print({"ok": False, "error": f"invalid project name: {name!r}"})
+        return 2
+
+    project_path = PROJECTS_ROOT / name
+    created = False
+    if not project_path.exists():
+        project_path.mkdir(parents=True, exist_ok=True)
+        created = True
+
+    project_cid = _sha16("project", name, str(project_path))
+
+    # Step 1 — top-level CLAUDE.md (refresh every run; safe + deterministic)
+    claude_md = project_path / "CLAUDE.md"
+    claude_md.write_text(
+        _render_claude_md(name, project_path, project_cid), encoding="utf-8"
+    )
+
+    # Step 2 — propagate CLEANLY_CLAUDE.md across the project tree
+    propagate_rc, propagate_out, propagate_err = _run(
+        [str(BIN_CLAUDE_CLEANER), "propagate", "--root", str(project_path)]
+    )
+    try:
+        propagate_summary = json.loads(propagate_out) if propagate_out.strip() else {}
+    except json.JSONDecodeError:
+        propagate_summary = {"raw": propagate_out[-500:]}
+    propagate_summary["_rc"] = propagate_rc
+    if propagate_err.strip():
+        propagate_summary["_stderr_tail"] = propagate_err.strip()[-300:]
+
+    # Step 3 — subscribe to canon updates (subscriber_path = the new project)
+    canon_path = str(CANON_PATH)
+    subscribe_rc, subscribe_out, subscribe_err = _run(
+        [
+            str(BIN_ATLAS_CLEANLY), "subscribe",
+            "--path", canon_path,
+            "--from_folder", str(project_path),
+        ]
+    )
+    try:
+        subscribe_summary = json.loads(subscribe_out) if subscribe_out.strip() else {}
+    except json.JSONDecodeError:
+        subscribe_summary = {"raw": subscribe_out[-500:]}
+    subscribe_summary["_rc"] = subscribe_rc
+    if subscribe_err.strip():
+        subscribe_summary["_stderr_tail"] = subscribe_err.strip()[-300:]
+
+    # Step 4 — register in intelligence/projects/INDEX.json
+    reg = _register_project(
+        name, project_path, project_cid, propagate_summary, subscribe_summary
+    )
+
+    # Step 5 — emit dir_add so the cleanly wire sees the onboard
+    emit_rc, emit_out, emit_err = _run(
+        [
+            str(BIN_ATLAS_CLEANLY), "emit",
+            "--path", str(project_path),
+            "--kind", "dir_add",
+            "--summary", f"new project onboarded: {name}",
+        ]
+    )
+    try:
+        emit_summary = json.loads(emit_out) if emit_out.strip() else {}
+    except json.JSONDecodeError:
+        emit_summary = {"raw": emit_out[-500:]}
+    emit_summary["_rc"] = emit_rc
+    if emit_err.strip():
+        emit_summary["_stderr_tail"] = emit_err.strip()[-300:]
+
+    _print({
+        "ok": True,
+        "action": "init",
+        "project": name,
+        "project_cid": project_cid,
+        "path": str(project_path),
+        "created_directory": created,
+        "claude_md": str(claude_md),
+        "already_registered": reg["existed"],
+        "steps": {
+            "propagate": propagate_summary,
+            "subscribe": subscribe_summary,
+            "emit": emit_summary,
+        },
+    })
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# subcommand: audit
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    project_path = Path(args.project_path).resolve()
+    if not project_path.is_dir():
+        _print({"ok": False, "error": f"not a directory: {project_path}"})
+        return 2
+
+    rc, out, err = _run(
+        [str(BIN_CLAUDE_CLEANER), "audit", "--path", str(project_path)]
+    )
+    try:
+        report = json.loads(out) if out.strip() else {}
+    except json.JSONDecodeError:
+        report = {"raw": out[-1000:]}
+
+    violations = report.get("violations", []) if isinstance(report, dict) else []
+    summary = {
+        "ok": True,
+        "action": "audit",
+        "project_path": str(project_path),
+        "violation_count": len(violations),
+        "violations_by_kind": {},
+        "clean": report.get("clean", len(violations) == 0)
+                 if isinstance(report, dict) else (len(violations) == 0),
+        "audit_rc": rc,
+        "report": report,
+    }
+    for v in violations:
+        k = v.get("kind", "unknown") if isinstance(v, dict) else "unknown"
+        summary["violations_by_kind"][k] = summary["violations_by_kind"].get(k, 0) + 1
+    if err.strip():
+        summary["_stderr_tail"] = err.strip()[-300:]
+
+    _print(summary)
+    return 0 if not violations else 1
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# subcommand: status
+# ──────────────────────────────────────────────────────────────────────────
+
+def _iter_project_paths(index: dict[str, Any]) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    for name, meta in index.get("projects", {}).items():
+        p = Path(meta.get("path", PROJECTS_ROOT / name))
+        out.append((name, p))
+    return out
+
+
+def _count_missing_cleanly(project_path: Path, *, max_walk: int = 5000) -> int:
+    """Walk project · count immediate-and-deep folders without CLEANLY_CLAUDE.md.
+
+    Cheap-ish: caps the walk, skips canonical non-project dirs.
+    """
+    if not project_path.is_dir():
+        return 0
+    missing = 0
+    walked = 0
+    for cur, dirs, _files in os.walk(project_path):
+        dirs[:] = [d for d in dirs if d not in NON_PROJECT_DIRS and not d.startswith(".")]
+        if not (Path(cur) / "CLEANLY_CLAUDE.md").exists():
+            missing += 1
+        walked += 1
+        if walked >= max_walk:
+            break
+    return missing
+
+
+def _count_broken_canon_refs(project_path: Path, *, max_files: int = 200) -> int:
+    """Look in the project-root CLAUDE.md (cheap) for /data/Projects/ATLAS/<...>
+    paths and count any that don't resolve on disk.  Bounded by max_files.
+    """
+    claude_md = project_path / "CLAUDE.md"
+    if not claude_md.exists():
+        return 0
+    try:
+        txt = claude_md.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0
+    import re as _re
+    refs = _re.findall(r"/data/Projects/ATLAS/[A-Za-z0-9_./\\-]+", txt)
+    broken = 0
+    seen: set[str] = set()
+    for r in refs:
+        r = r.rstrip(".,)`'\"")
+        if r in seen:
+            continue
+        seen.add(r)
+        if len(seen) > max_files:
+            break
+        if not Path(r).exists():
+            broken += 1
+    return broken
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    index = _load_index()
+    projects = _iter_project_paths(index)
+    onboarded = len(projects)
+
+    per_project: list[dict[str, Any]] = []
+    total_missing_cleanly = 0
+    total_broken_canon = 0
+
+    for name, path in projects:
+        m = _count_missing_cleanly(path)
+        b = _count_broken_canon_refs(path)
+        total_missing_cleanly += m
+        total_broken_canon += b
+        per_project.append({
+            "name": name,
+            "path": str(path),
+            "exists": path.is_dir(),
+            "missing_cleanly_claude_md": m,
+            "broken_canon_refs": b,
+        })
+
+    _print({
+        "ok": True,
+        "action": "status",
+        "index_path": str(INDEX_PATH),
+        "index_present": INDEX_PATH.exists(),
+        "projects_onboarded": onboarded,
+        "totals": {
+            "missing_cleanly_claude_md": total_missing_cleanly,
+            "broken_canon_refs": total_broken_canon,
+        },
+        "per_project": per_project,
+    })
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# main
+# ──────────────────────────────────────────────────────────────────────────
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="atlas_init_project",
+        description="3-step hub onboarder per HUB_DOCTRINE §7 / §8.2",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("init", help="onboard a new project (mkdir + claude.md + propagate + subscribe + emit)")
+    pi.add_argument("project_name", help="bare project name, e.g. 'lyv-realty-ai'")
+
+    pa = sub.add_parser("audit", help="cleanly audit a project · returns violation summary")
+    pa.add_argument("project_path", help="absolute path to the project root")
+
+    sub.add_parser("status", help="counts: projects onboarded · missing CLEANLY_CLAUDE.md · broken canon refs")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.cmd == "init":
+        return cmd_init(args)
+    if args.cmd == "audit":
+        return cmd_audit(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    _print({"ok": False, "error": f"unknown cmd: {args.cmd}"})
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

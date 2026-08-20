@@ -1,0 +1,224 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""fib_proportion — Fibonacci / golden ratio as the universal proportion primitive.
+
+phi = 1.6180339887. One anchor measurement → all expected proportional measurements
+for face, hair, body, hands, particle spawn radius. Per atlas-face-makeup-particles-
+kits + new fibonacci_proportions_v0 doctrine.
+
+Subcommands:
+  face <head_width_px>            face landmark distances (eye width, mouth, jaw, etc)
+  hair <head_height_cm>           hair length tiers in cm (buzz → knee)
+  body <head_height_cm> [--kind <adult_heroic|adult_natural|teen|child>]
+                                  body proportions in head units
+  particles <source_diameter_px>  spawn radius + density + lifetime per recipe
+  hand <palm_width_cm>            phalanx + palm lengths
+  harmonize <anchor> <values...>  check which measurements are phi-related to anchor
+  serve [--port 9086]             HTTP /face/<n> /hair/<cm> /body/<cm> /...
+"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+
+PHI = 1.6180339887
+INV_PHI = 0.6180339887
+F_PATH = Path("/data/Projects/ATLAS/passes/fibonacci_proportions_v0.json")
+
+_F = None
+def fdb():
+    global _F
+    if _F is None:
+        _F = json.loads(F_PATH.read_text())
+    return _F
+
+
+def cmd_face(args):
+    f = fdb()
+    w = float(args.head_width_px)
+    eye_w = w * 0.146   # phi-derived
+    h = w / INV_PHI     # head_height ~ width / 0.618
+    out = {
+        "head_width_px": w,
+        "head_height_px_est": round(h, 1),
+        "forehead_height_px": round(h * 0.382, 1),
+        "eyes_to_nose_tip_px": round(h * 0.236, 1),
+        "nose_to_chin_px": round(h * 0.382, 1),
+        "eye_width_one_px": round(eye_w, 1),
+        "inter_pupillary_px": round(eye_w, 1),
+        "ear_to_ear_px": round(h * INV_PHI, 1),
+        "nose_width_at_base_px": round(eye_w, 1),
+        "mouth_width_px": round(eye_w * PHI, 1),
+        "jaw_width_at_widest_px": round(w * INV_PHI, 1),
+        "chin_width_at_base_px": round(w * INV_PHI * INV_PHI, 1)
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_hair(args):
+    f = fdb()
+    h_cm = float(args.head_height_cm)
+    hair = f["hair_proportions_phi"]
+    tiers = {k: {"units": v["length_units"], "cm": round(h_cm * v["length_units"], 1), "label": v["label"]}
+             for k, v in hair.items() if not k.startswith("_")}
+    print(json.dumps({"head_height_cm": h_cm, "tiers": tiers}, indent=2))
+
+
+def cmd_body(args):
+    f = fdb()
+    h_cm = float(args.head_height_cm)
+    kind = args.kind or "adult_natural"
+    bp = f["body_proportions_head_units"].get(kind)
+    if not bp:
+        print(json.dumps({"error": "kind not found", "known": list(f["body_proportions_head_units"].keys())[1:]}, indent=2))
+        sys.exit(2)
+    out = {
+        "head_height_cm": h_cm, "kind": kind,
+        "total_height_cm": round(h_cm * bp["total_height_heads"], 1),
+        "shoulder_width_cm": round(h_cm * bp["shoulder_width_heads"], 1),
+        "torso_height_cm": round(h_cm * bp["torso_heads"], 1),
+        "leg_height_cm": round(h_cm * bp["leg_heads"], 1)
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_particles(args):
+    f = fdb()
+    d = float(args.source_diameter_px)
+    psp = f["particle_spawn_proportions"]
+    if d < 50: tier = "small_region_lt_50px"
+    elif d < 120: tier = "medium_region_50_120px"
+    elif d < 300: tier = "large_region_120_300px"
+    else: tier = "huge_region_gt_300px"
+    rec = psp[tier]
+    out = {
+        "source_diameter_px": d, "tier": tier,
+        "spawn_radius_px": round(d * rec["spawn_radius_mult"], 1),
+        "density_factor": rec["density_mult"],
+        "lifetime_factor": rec["lifetime_mult"],
+        "examples_for_tier": rec["examples"]
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_hand(args):
+    f = fdb()
+    pw = float(args.palm_width_cm)
+    out = {
+        "palm_width_cm": pw,
+        "thumb_length_cm": round(pw * 1.0, 1),
+        "index_distal_cm": round(pw * INV_PHI, 2),
+        "index_middle_cm": round(pw * 1.0, 2),
+        "index_proximal_cm": round(pw * PHI, 2),
+        "palm_to_wrist_cm": round(pw * PHI, 2)
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_harmonize(args):
+    f = fdb()
+    anchor = float(args.anchor)
+    tol_pct = f["harmonization_rules"]["phi_tolerance_pct"]
+    multipliers = f["harmonization_rules"]["phi_multipliers_to_check"]
+    out = []
+    for v_str in args.values:
+        v = float(v_str)
+        ratio = v / anchor
+        closest_mult = min(multipliers, key=lambda m: abs(m - ratio))
+        error_pct = abs(ratio - closest_mult) / closest_mult * 100
+        out.append({
+            "value": v, "ratio_vs_anchor": round(ratio, 3),
+            "closest_phi_multiplier": closest_mult,
+            "error_pct": round(error_pct, 2),
+            "harmonic": error_pct <= tol_pct
+        })
+    print(json.dumps({"anchor": anchor, "phi_tolerance_pct": tol_pct, "results": out}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver, time
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/face/<head_width_px>",
+                            "/hair/<head_height_cm>", "/body/<head_height_cm>?kind=adult_natural",
+                            "/particles/<source_diameter_px>", "/hand/<palm_width_cm>",
+                            "/harmonize?anchor=&values=v1,v2,v3"]})
+                if parts[0] == "face" and len(parts) == 2:
+                    class A: head_width_px = parts[1]
+                    return self._json(200, _capture(cmd_face, A))
+                if parts[0] == "hair" and len(parts) == 2:
+                    class A: head_height_cm = parts[1]
+                    return self._json(200, _capture(cmd_hair, A))
+                if parts[0] == "body" and len(parts) == 2:
+                    class A:
+                        head_height_cm = parts[1]
+                        kind = (q.get("kind") or ["adult_natural"])[0]
+                    return self._json(200, _capture(cmd_body, A))
+                if parts[0] == "particles" and len(parts) == 2:
+                    class A: source_diameter_px = parts[1]
+                    return self._json(200, _capture(cmd_particles, A))
+                if parts[0] == "hand" and len(parts) == 2:
+                    class A: palm_width_cm = parts[1]
+                    return self._json(200, _capture(cmd_hand, A))
+                if parts[0] == "harmonize":
+                    anchor = (q.get("anchor") or ["1"])[0]
+                    vals = (q.get("values") or [""])[0].split(",")
+                    class A:
+                        pass
+                    A.anchor = anchor; A.values = vals
+                    return self._json(200, _capture(cmd_harmonize, A))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    fdb()  # warm
+    print(f"📐 fib_proportion serve · http://{args.host}:{args.port} · phi={PHI}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def _capture(fn, args):
+    """Run a cmd_* and return its JSON dict (intercept stdout)."""
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try: fn(args)
+        except SystemExit: pass
+    return json.loads(buf.getvalue())
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("face"); p.add_argument("head_width_px"); p.set_defaults(func=cmd_face)
+    p = sub.add_parser("hair"); p.add_argument("head_height_cm"); p.set_defaults(func=cmd_hair)
+    p = sub.add_parser("body"); p.add_argument("head_height_cm"); p.add_argument("--kind", default="adult_natural"); p.set_defaults(func=cmd_body)
+    p = sub.add_parser("particles"); p.add_argument("source_diameter_px"); p.set_defaults(func=cmd_particles)
+    p = sub.add_parser("hand"); p.add_argument("palm_width_cm"); p.set_defaults(func=cmd_hand)
+    p = sub.add_parser("harmonize"); p.add_argument("anchor"); p.add_argument("values", nargs="+"); p.set_defaults(func=cmd_harmonize)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9086); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

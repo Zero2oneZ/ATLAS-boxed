@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""relaunch — re-box the substrate as a vertical app in seconds.
+
+ONE substrate, FIVE branches (each is a git-style branch in a merkle tree
+that merges back into ATLAS by-cid). Pick a branch, answer the per-vertical
+questions, the CLI bakes a themed launch dir and a slug URL that runs through
+the existing bin/vidplay + bin/factory pipes — pass-through FLUX-schnell,
+finegrain matting, font-to-logo, ATLAS cid'd outputs.
+
+Branches and their UNIQUE break-points vs the shared substrate:
+
+  realestate-tour    MLS schema · dashboard · walkthrough recorder · Stripe billing
+  nft-mint           Metaplex/Sui contract · wallet auth · trait roll · access-grant
+  snap-filter        WebAR face mesh · 2D foreground overlay · Lens/Spark export
+  clothing-store     Garment catalogue · Kolors try-on · Stripe/Shopify checkout
+  game-launch        Godot HTML5 export · scene picker · FB Instant Games packaging
+
+Each launch:
+  · computes branch_merkle = sha256(branch definition, sort_keys=True)
+  · computes launch_merkle = sha256(branch_merkle + user inputs + timestamp)
+  · writes launches/<slug>/ with: LAUNCH.json + recipes/ + theme.css + logo.png + index.html
+  · prints the slug URL to serve via `bin/vidplay --launch <slug>`
+
+CLI:
+  relaunch list                          show the 5 branches + their break-points
+  relaunch tree                          print the merkle tree of branches + launches
+  relaunch box <vertical>                interactive launch (asks questions)
+  relaunch <vertical> --brand X --tagline Y --color #hex ...     scripted launch
+"""
+import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, time, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+BRANCHES = ATLAS / "branches"; BRANCHES.mkdir(parents=True, exist_ok=True)
+LAUNCHES = ATLAS / "launches"; LAUNCHES.mkdir(parents=True, exist_ok=True)
+TPLDIR   = ATLAS / "templates"; TPLDIR.mkdir(parents=True, exist_ok=True)
+FACTORY  = ATLAS / "bin" / "factory"
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def slug(s): return re.sub(r"[^a-z0-9]+","-",s.lower()).strip("-")[:40] or "unnamed"
+def merkle(o): return hashlib.sha256(json.dumps(o, sort_keys=True).encode()).hexdigest()[:16]
+
+# ── BRANCH DEFINITIONS (the merkle leaves) ───────────────────────────────────
+BRANCH_DEFS = {
+    "realestate-tour": {
+        "title": "Real estate virtual tour",
+        "pitch": "Per-listing walkthrough + AI realtor avatar (the substrate of REALTOR_VIRTUAL_TOUR_PIPELINE.md)",
+        "questions": [
+            ("brand",        "Brokerage / realtor name",                                None),
+            ("tagline",      "Tagline (1 line)",                                        ""),
+            ("color",        "Primary color (hex)",                                     "#d4a017"),
+            ("listing_name", "First listing name (e.g. '123 Main St')",                 ""),
+            ("style",        "Visual style (clean / warm / luxury)",                    "clean"),
+        ],
+        "recipes": [                                                                  # vertical-specific FLUX prompts
+            {"name":"room-portrait","recipe":"quick",
+             "style_suffix":"interior architecture photography, warm soft daylight, no people, clean composition, 35mm lens, ready for archviz import"},
+            {"name":"listing-hero","recipe":"quick",
+             "style_suffix":"exterior architecture photography, golden hour, hero shot, real estate brochure quality"},
+        ],
+        "carry_templates": ["render-ready-asset","clean-product"],
+        "target_surfaces": ["lyv-realty-ai slug URL","Facebook listing post"],
+        "break_points": [
+            "MLS metadata ingestion (address, price, beds, baths)",
+            "listing-photo gallery upload UI",
+            "agent dashboard + Stripe billing",
+            "depth + walkthrough recorder (VGGT + cotracker3)",
+        ],
+        "primary_pipeline": "factory → room-portrait + listing-hero, then VGGT walkthrough bake",
+    },
+    "nft-mint": {
+        "title": "NFT collection",
+        "pitch": "Character / asset NFTs on Solana + Sui (BOX 4+5 in BUSINESS_BUILD_PLAN.md)",
+        "questions": [
+            ("brand",            "Collection name",                                    None),
+            ("tagline",          "One-line pitch",                                     ""),
+            ("supply",           "Total mint supply",                                  "1000"),
+            ("price_usd",        "Mint price USD",                                     "10"),
+            ("chain",            "Chain (solana / sui / both)",                        "solana"),
+            ("color",            "Primary color (hex)",                                "#9945ff"),
+            ("character_theme",  "Character art theme (e.g. 'cyber wolves')",          None),
+        ],
+        "recipes": [
+            {"name":"nft-character","recipe":"quick",
+             "style_suffix":"trading card art, centered subject, white background, dramatic lighting, collectible aesthetic, ultra detailed, no text"},
+            {"name":"nft-trait","recipe":"quick",
+             "style_suffix":"isolated game-asset icon, white background, 1:1 aspect, sharp focus, no text"},
+        ],
+        "carry_templates": ["render-ready-asset","moody-portrait"],
+        "target_surfaces": ["Solana Candy Machine v3","Sui Move Display Object","Magic Eden / Tensor / BlueMove"],
+        "break_points": [
+            "Metaplex Candy Machine OR Sui Move module deployment",
+            "wallet auth (Phantom, Backpack, Sui Wallet, Suiet)",
+            "mint event → ATLAS access-grant glue (cross-product unlock)",
+            "trait-roll metadata + reveal flow",
+        ],
+        "primary_pipeline": "factory → nft-character (bulk N=supply) → Metaplex/Sui mint manifest",
+    },
+    "snap-filter": {
+        "title": "AR face filter",
+        "pitch": "WebAR foreground filter (Snap-style) — no 3D, just smart 2D",
+        "questions": [
+            ("brand",        "Filter brand name",                                      None),
+            ("tagline",      "Filter description",                                     ""),
+            ("color",        "Primary color (hex)",                                    "#ff66cc"),
+            ("filter_idea",  "Filter concept (e.g. 'glittery cat ears + sparkle hearts')", None),
+        ],
+        "recipes": [
+            {"name":"filter-overlay","recipe":"quick",
+             "style_suffix":"sticker art, white background, transparent-ready, 1:1 aspect, isolated subject, no shadow, cartoon clean lines, vivid color"},
+        ],
+        "carry_templates": ["clean-product"],
+        "target_surfaces": ["WebAR (MediaPipe FaceMesh)","Snap Lens Studio handoff","Meta Spark Studio handoff"],
+        "break_points": [
+            "WebAR face tracking (MediaPipe face mesh in browser, no 3D needed)",
+            "alpha compositing on the camera feed",
+            "no Mixamo rigging — overlay is 2D",
+            "export as .png + .json anchor metadata for Lens Studio / Spark Studio",
+        ],
+        "primary_pipeline": "factory → filter-overlay → finegrain matte → anchor metadata JSON",
+    },
+    "clothing-store": {
+        "title": "Digital clothing store",
+        "pitch": "AI-generated garments + virtual try-on (Kolors-Virtual-Try-On already on disk)",
+        "questions": [
+            ("brand",   "Store / brand name",                                          None),
+            ("tagline", "Brand voice (1 line)",                                        ""),
+            ("color",   "Primary color (hex)",                                         "#000000"),
+            ("vibe",    "Garment vibe (streetwear / bridal / techwear / vintage)",     "streetwear"),
+        ],
+        "recipes": [
+            {"name":"garment-flat","recipe":"quick",
+             "style_suffix":"flat-lay garment product photo, soft daylight, white background, isolated subject, ready for try-on overlay"},
+            {"name":"garment-modeled","recipe":"quick",
+             "style_suffix":"model wearing garment, neutral studio, full body, three-quarter view, ready for Kolors try-on input"},
+        ],
+        "carry_templates": ["clean-product","render-ready-asset"],
+        "target_surfaces": ["Shopify storefront","Instagram Shop","Kolors-Virtual-Try-On endpoint","ATLAS by-type/clothing catalogue"],
+        "break_points": [
+            "garment catalogue schema (SKU, sizing, materials)",
+            "Kolors-Virtual-Try-On wrapper (5.4 GB model already at /home/tom/models)",
+            "Stripe / Shopify checkout integration",
+            "user avatar upload + try-on render",
+        ],
+        "primary_pipeline": "factory → garment-flat THEN Kolors try-on on user upload",
+    },
+    "game-launch": {
+        "title": "Launch a custom game",
+        "pitch": "Pick a Godot scene template (14 already authored), brand it, ship it (BOX 3+6+7)",
+        "questions": [
+            ("brand",   "Game title",                                                  None),
+            ("tagline", "One-line pitch",                                              ""),
+            ("color",   "Primary HUD color (hex)",                                     "#39ff14"),
+            ("scene",   "Base scene (pump_surf / morphing_game / planet_map / 2d_pixel_platformer / stylized_2d_topdown / forest_clearing_dawn / chain_render_wall / asset_3d_gallery)", "morphing_game"),
+        ],
+        "recipes": [
+            {"name":"game-asset","recipe":"quick",
+             "style_suffix":"isolated game asset, centered, three-quarter view, white background, ready for stable-fast-3d lifting, lo-poly compatible"},
+            {"name":"game-bg","recipe":"quick",
+             "style_suffix":"game environment art, parallax-ready layered, atmospheric, no central subject"},
+        ],
+        "carry_templates": ["render-ready-asset"],
+        "target_surfaces": ["Godot HTML5 slug URL (lyv-realty-ai shell)","Facebook Instant Games","Steam F2P (later)"],
+        "break_points": [
+            "Godot HTML5 export with the picked scene as main_scene",
+            "FB Instant Games packaging script (playbook in studio/docs/FACEBOOK_INSTANT_GAMES_PLAYBOOK.md)",
+            "asset cid → drop into engine/godot/<slug>/ via bin/assets engine godot",
+            "Steamworks SDK for Steam target (later)",
+        ],
+        "primary_pipeline": "factory → game-asset (bulk) + scene_to_godot.py transpile",
+    },
+}
+
+# ── On-disk branch state: write each branch def to branches/<name>/BRANCH.json
+def persist_branches():
+    for name, defn in BRANCH_DEFS.items():
+        bdir = BRANCHES / name; bdir.mkdir(parents=True, exist_ok=True)
+        leaf = {"_schema":"branch_def_v0", "name":name, **defn, "merkle": merkle(defn)}
+        (bdir / "BRANCH.json").write_text(json.dumps(leaf, indent=2))
+
+def load_branch(name):
+    persist_branches()
+    p = BRANCHES / name / "BRANCH.json"
+    if not p.exists(): raise SystemExit(f"branch '{name}' not found. try: relaunch list")
+    return json.loads(p.read_text())
+
+# ── Font→logo (PIL) and FLUX→logo (factory) ─────────────────────────────────
+def render_text_logo(text, color="#ffffff", bg="#0e0f12", outpath=None, w=512, h=200):
+    """Cheap font→logo via PIL. Falls back to a generated SVG if PIL is missing."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        img = Image.new("RGBA", (w, h), bg if bg else (0,0,0,0))
+        draw = ImageDraw.Draw(img)
+        # Pick a sensible font
+        for candidate in ["/run/current-system/sw/share/fonts/dejavu/DejaVu-Sans-Bold.ttf",
+                          "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                          "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]:
+            if Path(candidate).exists():
+                font = ImageFont.truetype(candidate, 96); break
+        else:
+            font = ImageFont.load_default()
+        bbox = draw.textbbox((0,0), text, font=font); tw, th = bbox[2]-bbox[0], bbox[3]-bbox[1]
+        draw.text(((w-tw)//2, (h-th)//2 - bbox[1]), text, fill=color, font=font)
+        img.save(outpath); return outpath
+    except ImportError:
+        # No PIL? Drop an SVG; browsers render it fine in <img src>.
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">
+<rect width="100%" height="100%" fill="{bg}"/>
+<text x="50%" y="50%" font-family="DejaVu Sans,Arial,sans-serif" font-weight="700"
+      font-size="72" fill="{color}" text-anchor="middle" dominant-baseline="central">{text}</text></svg>'''
+        outpath = Path(str(outpath).rsplit(".",1)[0] + ".svg")
+        outpath.write_text(svg); return outpath
+
+# ── Theme CSS (per-launch) ──────────────────────────────────────────────────
+def write_theme(launch_dir, color, brand):
+    css = f"""/* {brand} theme — auto-generated */
+:root {{ --brand:{color}; --brand-bg:#0e0f12; --brand-fg:#e8ecf1; --brand-card:#171a1f; --brand-bord:#262a31; }}
+*{{box-sizing:border-box}}
+html,body{{margin:0;background:var(--brand-bg);color:var(--brand-fg);font:14px/1.5 -apple-system,Segoe UI,sans-serif}}
+a{{color:var(--brand);text-decoration:none}}
+.wrap{{max-width:980px;margin:0 auto;padding:24px}}
+.h{{display:flex;align-items:center;gap:14px;margin-bottom:24px}}
+.h img{{height:40px}} .h h1{{margin:0;font-size:22px}}
+.h .tag{{color:#7b8794;font-size:13px;margin-left:8px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}}
+.card{{background:var(--brand-card);border:1px solid var(--brand-bord);border-radius:10px;padding:16px}}
+.card:hover{{border-color:var(--brand);transform:translateY(-1px);transition:.15s}}
+.card h3{{margin:0 0 6px;font-size:15px}}
+.card p{{margin:0 0 12px;color:#7b8794;font-size:12px}}
+.btn{{display:inline-block;background:var(--brand);color:#0e0f12;padding:8px 14px;border-radius:6px;font-weight:600;border:0;cursor:pointer;font-size:13px}}
+.btn:hover{{filter:brightness(1.1)}}
+input,select,textarea{{background:#0a0b0d;border:1px solid var(--brand-bord);color:var(--brand-fg);padding:8px 10px;border-radius:6px;width:100%;font:inherit}}
+input:focus,select:focus{{outline:0;border-color:var(--brand)}}
+.row{{display:flex;gap:10px}} .row>*{{flex:1}}
+label{{display:block;font-size:11px;color:#7b8794;margin:10px 0 4px;text-transform:uppercase;letter-spacing:.6px}}
+.bp{{padding:8px 12px;background:#0a0b0d;border-left:3px solid var(--brand);border-radius:0 6px 6px 0;font-family:monospace;font-size:12px;margin:4px 0}}
+"""
+    (launch_dir / "theme.css").write_text(css)
+
+# ── Launch index.html (per-launch landing page) ─────────────────────────────
+def write_index(launch_dir, branch_def, inputs, slug_str, logo_name):
+    recipes_html = "".join(
+        f'''<div class=card><h3>{r["name"]}</h3><p>{r["style_suffix"][:120]}…</p>
+<form action="/play/factory" method=get>
+  <input type=hidden name=template value="{r.get('use_template','')}">
+  <input name=prompt placeholder="your subject" required>
+  <button class=btn type=submit>generate</button></form></div>''' for r in branch_def["recipes"])
+    bp_html = "".join(f'<div class=bp>{bp}</div>' for bp in branch_def["break_points"])
+    surfaces = ", ".join(branch_def["target_surfaces"])
+    html = f'''<!doctype html><meta charset=utf-8><title>{inputs["brand"]} · {branch_def["title"]}</title>
+<link rel=stylesheet href="theme.css"><div class=wrap>
+<div class=h><img src="{logo_name}"><h1>{inputs["brand"]}</h1><span class=tag>{inputs.get("tagline","")} · {branch_def["title"]}</span></div>
+<p>{branch_def["pitch"]}</p>
+<h2 style="font-size:14px;color:#7b8794;text-transform:uppercase;letter-spacing:.6px">pipelines</h2>
+<div class=grid>{recipes_html}</div>
+<h2 style="font-size:14px;color:#7b8794;text-transform:uppercase;letter-spacing:.6px;margin-top:24px">unique break-points (what differs from the shared substrate)</h2>
+{bp_html}
+<p style="margin-top:24px;color:#7b8794;font-size:12px">surfaces: {surfaces}</p>
+<p style="color:#7b8794;font-size:11px;font-family:monospace">slug={slug_str} · primary pipeline: {branch_def["primary_pipeline"]}</p>
+</div>'''
+    (launch_dir / "index.html").write_text(html)
+
+# ── Question loop (interactive) ─────────────────────────────────────────────
+def ask_questions(branch_def, scripted):
+    inputs = {}
+    for key, label, default in branch_def["questions"]:
+        if key in scripted:
+            inputs[key] = scripted[key]; continue
+        prompt = f"{label}"
+        if default is not None: prompt += f" [{default}]"
+        prompt += ": "
+        try: v = input(prompt).strip()
+        except EOFError: v = ""
+        if not v and default is None: raise SystemExit(f"required: {label}")
+        inputs[key] = v or default
+    return inputs
+
+# ── Seed vertical-specific templates into ATLAS templates/ ──────────────────
+def seed_branch_templates(branch_def, brand_slug):
+    seeded = []
+    for r in branch_def["recipes"]:
+        name = f"{brand_slug}-{r['name']}"
+        tpl = {"_schema":"factory_template_v0","name":name,"recipe":r["recipe"],
+               "fixed_inputs":{"negative":"","width":768,"height":768,"guidance":3.5,
+                               "style_suffix":r["style_suffix"]},
+               "example_cids":[],"created_at":now(),
+               "branch":branch_def["name"], "brand":brand_slug}
+        (TPLDIR / f"{name}.json").write_text(json.dumps(tpl, indent=2))
+        seeded.append(name); r["use_template"] = name
+    return seeded
+
+# ── The core launch operation ───────────────────────────────────────────────
+def do_launch(vertical, scripted=None, interactive=True):
+    persist_branches()
+    if vertical not in BRANCH_DEFS: raise SystemExit(f"unknown vertical '{vertical}' (try: relaunch list)")
+    branch = load_branch(vertical)
+    branch_def = dict(branch)
+    if interactive and not (scripted and "brand" in scripted):
+        print(f"\n=== {branch['title']} ===\n  {branch['pitch']}\n")
+        for bp in branch["break_points"]: print(f"  ⨯ break-point: {bp}")
+        print()
+    inputs = ask_questions(branch, scripted or {})
+    brand_slug = slug(inputs["brand"])
+
+    # Compute merkle hashes — branch hash is stable across launches; launch hash is per-launch
+    branch_merkle = branch["merkle"]
+    launch_payload = {"branch_merkle":branch_merkle, "inputs":inputs, "ts":now()}
+    launch_merkle = merkle(launch_payload)
+    slug_str = f"{vertical}-{brand_slug}-{launch_merkle[:6]}"
+    ldir = LAUNCHES / slug_str
+    if ldir.exists():
+        print(f"relaunch: slug already exists, suffixing with random tag")
+        slug_str = f"{slug_str}-{secrets.token_urlsafe(3)}"; ldir = LAUNCHES / slug_str
+    ldir.mkdir(parents=True, exist_ok=True)
+
+    # Seed templates into the shared templates/ dir
+    branch_def["name"] = vertical
+    seeded = seed_branch_templates(branch_def, brand_slug)
+
+    # Generate logo (font→logo via PIL; SVG fallback)
+    color = inputs.get("color","#ff66cc")
+    logo_out = ldir / "logo.png"
+    actual_logo = render_text_logo(inputs["brand"], color=color, bg="#0e0f12", outpath=logo_out)
+    logo_name = Path(actual_logo).name
+
+    # Theme + index
+    write_theme(ldir, color, inputs["brand"])
+    write_index(ldir, branch_def, inputs, slug_str, logo_name)
+
+    # Per-launch recipes/ copy + LAUNCH.json
+    rdir = ldir / "recipes"; rdir.mkdir(exist_ok=True)
+    for r in branch_def["recipes"]:
+        (rdir / f"{r['name']}.json").write_text(json.dumps(r, indent=2))
+    launch_state = {
+        "_schema":"launch_v0", "slug": slug_str, "vertical": vertical,
+        "branch_merkle": branch_merkle, "launch_merkle": launch_merkle,
+        "inputs": inputs, "seeded_templates": seeded,
+        "created_at": now(), "logo": logo_name,
+        "target_surfaces": branch_def["target_surfaces"],
+        "break_points": branch_def["break_points"],
+        "primary_pipeline": branch_def["primary_pipeline"],
+    }
+    (ldir / "LAUNCH.json").write_text(json.dumps(launch_state, indent=2))
+
+    print(f"\nrelaunch: ✓ boxed {slug_str}")
+    print(f"  branch_merkle  = {branch_merkle}")
+    print(f"  launch_merkle  = {launch_merkle}")
+    print(f"  dir            = {ldir}")
+    print(f"  logo           = {ldir / logo_name}")
+    print(f"  templates      = {len(seeded)} seeded → {', '.join(seeded)}")
+    print(f"  surfaces       = {', '.join(branch_def['target_surfaces'])}")
+    print(f"\n  serve via:  bin/vidplay --port 9111 --password <p>")
+    print(f"  open:       http://<host>:9111/launch/{slug_str}/")
+    return launch_state
+
+# ── tree (the merkle visual) ────────────────────────────────────────────────
+def show_tree():
+    persist_branches()
+    print(f"root (system substrate): 106b80ac5878c463…  (per SYSTEM_MERKLE_ROOT, shared)\n│")
+    bs = sorted(BRANCH_DEFS.keys())
+    for i, name in enumerate(bs):
+        bdef = BRANCH_DEFS[name]; bm = merkle(bdef)
+        tip = "└──" if i == len(bs)-1 else "├──"
+        print(f"{tip} branch:{name:18s} merkle={bm}   ({bdef['title']})")
+        # show recent launches for this branch
+        launches = sorted([p for p in LAUNCHES.iterdir() if p.is_dir() and p.name.startswith(f"{name}-")],
+                          key=lambda p: -p.stat().st_mtime)[:3]
+        for j, lp in enumerate(launches):
+            try: ls = json.loads((lp / "LAUNCH.json").read_text())
+            except Exception: continue
+            stem = "    " if i == len(bs)-1 else "│   "
+            ltip = "└──" if j == len(launches)-1 else "├──"
+            print(f"{stem}{ltip} launch:{ls['slug']:40s}  launch_merkle={ls['launch_merkle']}")
+    print(f"\n(launched outputs cid-merge back into ATLAS by-pass/ — that's the 'merge' step)")
+
+def show_list():
+    persist_branches()
+    print("BRANCHES (the five boxes the substrate re-skins as):\n")
+    for name, b in BRANCH_DEFS.items():
+        bm = merkle(b)
+        print(f"  ▸ {name}  [{bm}]")
+        print(f"      {b['title']}  ·  {b['pitch']}")
+        print(f"      surfaces: {', '.join(b['target_surfaces'])}")
+        print(f"      break-points:")
+        for bp in b["break_points"]: print(f"          ⨯ {bp}")
+        print()
+
+def main():
+    ap = argparse.ArgumentParser(description="relaunch — re-box the substrate as a vertical app")
+    ap.add_argument("verb", nargs="?", default="list",
+                    help="list | tree | box <vertical> | <vertical>")
+    ap.add_argument("vertical", nargs="?", help="branch name (if verb is 'box' or shortened form)")
+    ap.add_argument("--brand")
+    ap.add_argument("--tagline")
+    ap.add_argument("--color")
+    ap.add_argument("--listing-name")
+    ap.add_argument("--style")
+    ap.add_argument("--supply")
+    ap.add_argument("--price-usd")
+    ap.add_argument("--chain")
+    ap.add_argument("--character-theme")
+    ap.add_argument("--filter-idea")
+    ap.add_argument("--vibe")
+    ap.add_argument("--scene")
+    ap.add_argument("--scripted", action="store_true", help="non-interactive (require all flags)")
+    args = ap.parse_args()
+
+    if args.verb == "list": return show_list()
+    if args.verb == "tree": return show_tree()
+
+    # Two CLI shapes:  `relaunch box <vertical>`  OR  `relaunch <vertical> --brand ...`
+    if args.verb == "box":
+        vertical = args.vertical
+        if not vertical: raise SystemExit("usage: relaunch box <vertical>")
+    elif args.verb in BRANCH_DEFS:
+        vertical = args.verb
+    else:
+        raise SystemExit(f"unknown verb '{args.verb}' (try: relaunch list)")
+
+    scripted = {}
+    for k in ("brand","tagline","color","listing_name","style","supply","price_usd",
+              "chain","character_theme","filter_idea","vibe","scene"):
+        v = getattr(args, k, None) or getattr(args, k.replace("_","-"), None)
+        if v is not None: scripted[k] = v
+    interactive = not args.scripted
+    do_launch(vertical, scripted=scripted, interactive=interactive)
+
+if __name__ == "__main__":
+    main()

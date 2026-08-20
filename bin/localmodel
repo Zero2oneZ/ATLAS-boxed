@@ -1,0 +1,130 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""localmodel — client-side inference FOOTPRINT + backend picker (Tier 1).
+
+Cleanest+cheapest UX = do the work on the CLIENT. This footprints the machine (cores · RAM · GPU)
+and the available LOCAL inference backends, then picks the best local model + quant. On the dev box
+that backend is ollama; the PRODUCT Electron app bundles node-llama-cpp (native GGUF, auto GPU/CPU/RAM)
+or WebLLM (WebGPU in the renderer). The droplet is escalation-only. recipe_cid cache means most passes
+never call a model at all.
+
+  localmodel footprint [--json]   detect machine + backends → best local model recommendation
+  localmodel backends [--json]    which local inference backends are available right now
+"""
+from __future__ import annotations
+import argparse, json, os, shutil, subprocess
+
+
+def _ram_gb():
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemTotal"):
+                    return round(int(ln.split()[1]) / 1024 / 1024, 1)
+    except Exception:
+        pass
+    return None
+
+
+def _gpu():
+    """NVIDIA GPU name + VRAM via nvidia-smi (dev box); product probes WebGPU adapter in the renderer."""
+    if not shutil.which("nvidia-smi"):
+        return {"kind": "none/integrated", "vram_gb": None, "name": None}
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=8).stdout.strip().splitlines()
+        gpus = []
+        for ln in out:
+            if "," in ln:
+                name, mem = ln.split(",", 1)
+                gpus.append({"name": name.strip(), "vram_gb": round(int(mem.strip()) / 1024, 1)})
+        if gpus:
+            return {"kind": "nvidia", "count": len(gpus), "name": gpus[0]["name"],
+                    "vram_gb": gpus[0]["vram_gb"], "gpus": gpus}
+    except Exception:
+        pass
+    return {"kind": "none/integrated", "vram_gb": None, "name": None}
+
+
+def _backends():
+    b = {}
+    # ollama (dev box / power users) — serving or installed
+    b["ollama"] = bool(shutil.which("ollama"))
+    ollama_up = False
+    try:
+        import urllib.request
+        urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.5)
+        ollama_up = True
+    except Exception:
+        pass
+    b["ollama_serving"] = ollama_up
+    # node-llama-cpp (the PRODUCT path — native GGUF bundled in the Electron app)
+    shell = "/data/Projects/ATLAS/ARENA/shell/node_modules/node-llama-cpp"
+    b["node_llama_cpp"] = os.path.isdir(shell)
+    # python llama.cpp / torch cuda (dev)
+    b["python_llama_cpp"] = _importable("llama_cpp")
+    b["torch_cuda"] = _torch_cuda()
+    # webgpu is renderer-only — cannot probe from python; the shell reports it
+    b["webgpu"] = "renderer-probe"   # WebLLM / transformers.js path (Electron Chromium)
+    return b
+
+
+def _importable(mod):
+    try:
+        __import__(mod); return True
+    except Exception:
+        return False
+
+
+def _torch_cuda():
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _pick(cores, ram, gpu, backends):
+    """Pick the biggest tiny model that fits — the machine footprint decides."""
+    vram = gpu.get("vram_gb") or 0
+    if vram >= 20:
+        model, quant, tier = "qwen2.5:7b", "q4_K_M", "workstation-gpu"
+    elif vram >= 8:
+        model, quant, tier = "qwen2.5:3b", "q4_K_M", "consumer-gpu"
+    elif vram >= 4 or (ram or 0) >= 16:
+        model, quant, tier = "qwen2.5:1.5b", "q4_K_M", "light-gpu / big-ram"
+    elif (ram or 0) >= 8:
+        model, quant, tier = "qwen2.5:0.5b", "q4_K_M", "cpu / small-ram"
+    else:
+        model, quant, tier = "qwen2.5:0.5b", "q4_0", "minimal (droplet-escalation heavier)"
+    # backend preference: native (fast, uses system RAM/GPU) → ollama → webgpu
+    if backends.get("node_llama_cpp"):
+        backend = "node-llama-cpp"
+    elif backends.get("ollama_serving") or backends.get("ollama"):
+        backend = "ollama"
+    else:
+        backend = "webgpu (WebLLM) — bundle node-llama-cpp for best UX"
+    return {"model": model, "quant": quant, "tier": tier, "backend": backend,
+            "note": "Tier 0 cold ops + recipe_cid cache run with NO model; this fires only on cache-miss reasoning."}
+
+
+def footprint():
+    cores = os.cpu_count()
+    ram = _ram_gb()
+    gpu = _gpu()
+    backends = _backends()
+    return {"cores": cores, "ram_gb": ram, "gpu": gpu, "backends": backends,
+            "recommended": _pick(cores, ram, gpu, backends),
+            "policy": "client-first · droplet escalation-only · no k8s until escalation volume demands it"}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="localmodel")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("footprint", "backends"):
+        p = sub.add_parser(c); p.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    print(json.dumps(footprint() if a.cmd == "footprint" else _backends(), indent=1))
+
+
+if __name__ == "__main__":
+    main()

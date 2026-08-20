@@ -1,0 +1,105 @@
+{
+  "verifications": [
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/mcp/registry.json",
+      "line": 4,
+      "fn_name": "registry.command",
+      "claim": "Every registered tool's command points to WORKFLOWS/mcp_tools/browser_core_mcp/server.py instead of canonical _NIXSTRING_BROWSER/mcp/server.py; all 6 tools launch a stale/wrong copy.",
+      "verdict": "confirmed",
+      "evidence": "Line 4: \"command\": \"python3 /data/Projects/ATLAS/WORKFLOWS/mcp_tools/browser_core_mcp/server.py\". `ls /data/Projects/ATLAS/WORKFLOWS/mcp_tools/browser_core_mcp/server.py` -> 'No such file or directory'. Canonical server exists at /data/Projects/ATLAS/_NIXSTRING_BROWSER/mcp/server.py. The command field is registry-level (single string at line 4), not per-tool — the tools array (lines 5-12) only lists names. So the single launch command points at a NONEXISTENT path; every MCP launch fails outright (worse than 'stale copy' — there is no copy).",
+      "real_severity": "HIGH"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/mcp/tools.py",
+      "line": 89,
+      "fn_name": "inject_script",
+      "claim": "JSONL append not locked; seq=int(time.time()*1000) collides under concurrent same-ms calls; unbounded queue growth; no script/target validation.",
+      "verdict": "confirmed",
+      "evidence": "Line 94: `seq = int(time.time() * 1000)` — ms-granularity, collides under concurrent same-ms calls. Lines 102-103: `with open(queue, \"a\") as f: f.write(json.dumps(entry) + \"\\n\")` — append without fcntl/flock; interleaved writes under concurrency can corrupt JSONL lines. No validation of `script` (could be empty or arbitrary JS) or `target` (any string accepted). No rotation/size cap — queue file grows unbounded.",
+      "real_severity": "MED"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/._gateway/gateway.py",
+      "line": 31,
+      "fn_name": "route",
+      "claim": "Computes a downstream ._ gate path but never dispatches the payload; pure logging stub; unknown source/kind falls through to ._chrome despite LAW-0 requiring rejection of undeclared sources.",
+      "verdict": "confirmed",
+      "evidence": "Lines 33-42 compute `downstream` (a Path). Lines 44-46: `result = {\"source\": source, \"kind\": kind, \"downstream\": str(downstream)}; _log(result); return result`. The `payload` parameter is accepted but NEVER referenced after the signature — no forwarding, no IPC, no queue push. The function is a pure logger. Line 42 `else: downstream = ROOT / \"._chrome\"` catches every unknown source/kind and routes to `._chrome` instead of rejecting/quarantining, violating the gate's own CLAUDE.md rule 4 ('Reject or quarantine anything that does not declare a source'). No caller imports route() either — grep found zero references in _NIXSTRING_BROWSER outside the file itself.",
+      "real_severity": "MED"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/._gateway/gateway.py",
+      "line": 20,
+      "fn_name": "_log",
+      "claim": "_log writes to _BACKEND/ (leading underscore) instead of canonical BACKEND/.",
+      "verdict": "confirmed",
+      "evidence": "Line 20: `STREAM = Path(\"/data/Projects/ATLAS/_BACKEND/._streams/streams/live\")`. ATLAS canonical backend dir is `BACKEND/` (per CLAUDE.md root layout). The path `_BACKEND/` (leading underscore) is a separate pinned folder, not the canonical backend. `ls /data/Projects/ATLAS/BACKEND/._streams` -> 'No such file or directory', confirming the canonical BACKEND has no `._streams` subtree — logs are silently routed into the wrong tree.",
+      "real_severity": "LOW"
+    }
+  ],
+  "new_bugs": [
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 975,
+      "fn_name": "_handle_mcp_proxy",
+      "bug": "The HTTP /gui/mcp JSON-RPC proxy only handles 4 of the 6 documented MCP methods: gui.render_page, gui.update_theme, gui.list_components, gui.serve_chrome. It is missing gui_inject_script and gui_capture_dom — both fall through to the 'method not found' -32601 error at line 991. The MCP server (mcp/server.py) and registry.json both expose all 6 tools, but HTTP clients using /gui/mcp silently cannot inject scripts or capture DOM. Asymmetric API surface.",
+      "severity": "MED"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 1066,
+      "fn_name": "serve_forever",
+      "bug": "Uses single-threaded http.server.HTTPServer, not ThreadingHTTPServer. The backend serves chrome HTML, inject polls (GET /gui/inject?since=N), theme CSS, and component fetches from the same port. A single slow request (e.g. large inject_queue read at line 856) blocks every other request — including the Electron shell's chrome load and the 16ms SVG dev tick polling :7810-adjacent endpoints. Concurrent browser + MCP traffic will serialize and stall the UI.",
+      "severity": "HIGH"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 947,
+      "fn_name": "_handle_inject",
+      "bug": "Same defect as mcp/tools.py:inject_script — `seq = int(time.time() * 1000)` (line 949) collides under concurrent same-ms POSTs; append write at line 957 is not locked; no script/target validation; no queue rotation. The HTTP path and MCP path share the bug but are implemented twice (divergent code paths, not shared via tools.inject_script), so a fix in one will not fix the other.",
+      "severity": "MED"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 851,
+      "fn_name": "do_GET /gui/inject",
+      "bug": "Every poll reads the ENTIRE inject_queue.jsonl into memory (line 856: INJECT_QUEUE.read_text().splitlines()) and parses every line with json.loads, then filters by seq in Python. With no rotation cap (see _handle_inject), polling cost is O(n) per request and total memory is O(n). Under heavy injection traffic this degrades to multi-MB reads per poll and eventual OOM.",
+      "severity": "MED"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 936,
+      "fn_name": "_handle_render",
+      "bug": "CID at line 936 is `_cid(full_html, theme.get('name', 'default'), time.time())` — includes the wall-clock float, so the cache key is non-deterministic across identical render calls. The MCP path (tools.py:79) computes cid WITHOUT time.time(), so the same render via /gui/render vs /gui/mcp yields different CIDs for identical input. Cache identity is inconsistent across the two entry points.",
+      "severity": "LOW"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 884,
+      "fn_name": "do_POST /gui/theme",
+      "bug": "POST /gui/theme passes the raw body straight to update_theme(body) with no key whitelist or type validation. The theme_engine merges arbitrary spec keys into the persisted theme vars (theme_engine.update_theme: `updated = {**(theme.get('vars') or {}), **spec}`). A client can inject arbitrary keys (e.g. {\"__proto__\":\"x\"} or huge strings) that later get interpolated into CSS via theme_css f-strings — CSS injection / bloat vector.",
+      "severity": "LOW"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/backend/server.py",
+      "line": 455,
+      "fn_name": "_svg_dev_document",
+      "bug": "setInterval(tick, 16) is created but never cleared — no clearInterval on page unload or visibilitychange. If the dev popup is closed or hidden, the 60fps fetch loop to :7810 keeps firing in the destroyed context, leaking network and CPU. Same pattern in _svg_dev_fluid_document (line 578) and _svg_dev_feed_document.",
+      "severity": "LOW"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/._gateway/gateway.py",
+      "line": 33,
+      "fn_name": "route",
+      "bug": "The source check short-circuits the kind check. `if source == 'droplet': downstream = ROOT / '._droplet'` runs BEFORE any `kind` check, so route('droplet', 'mcp', {...}) and route('droplet', 'ws', {...}) both route to ._droplet instead of ._mcp / ._backend. The kind-based dispatch is unreachable for droplet-sourced traffic, contradicting the gate's own routing table.",
+      "severity": "LOW"
+    },
+    {
+      "file": "/data/Projects/ATLAS/_NIXSTRING_BROWSER/._gateway/portal.js",
+      "line": 21,
+      "fn_name": "resolve",
+      "bug": "Default parameter `slug = this.defaultSlug` relies on `this` being the portalGateway object. The method is called as `g.resolve(g.defaultSlug)` in router.js:42 and tabs.js:54 — the default is never actually exercised — but if any caller invokes `window.portalGateway.resolve()` without args, `this` is the object so it works. Latent fragility only, not a live bug. Documented for completeness.",
+      "severity": "LOW"
+    }
+  ]
+}

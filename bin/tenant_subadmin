@@ -1,0 +1,296 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""tenant_subadmin — scoped admin roles inside a dogfood tenant.
+
+Roles (least to most power):
+  realtor        — can view leads + manage own listings
+  listing_editor — can edit any listing in the tenant
+  office_manager — can grant/revoke realtor roles + view all regions
+
+USAGE (CLI):
+  tenant_subadmin grant --tenant homerender3d --ident tom@lyv.com --role realtor --region MA --granted-by nixstring
+  tenant_subadmin list --tenant homerender3d [--region MA]
+  tenant_subadmin revoke --tenant homerender3d --ident tom@lyv.com
+  tenant_subadmin check --tenant homerender3d --ident tom@lyv.com --action listing.edit
+
+USAGE (HTTP server on 7805):
+  tenant_subadmin serve --port 7805
+  GET  /api/tenant_subadmin?tenant=homerender3d&region=MA
+  POST /api/tenant_subadmin/grant  {tenant, ident, role, region?, office_id?, granted_by?}
+  POST /api/tenant_subadmin/revoke {tenant, ident}
+  POST /api/tenant_subadmin/check  {tenant, ident, action}
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, sqlite3, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+PORT = int(os.environ.get("TENANT_SUBADMIN_PORT", "7805"))
+
+ROLES = {"realtor", "listing_editor", "office_manager"}
+# action -> minimum role required
+ACTION_ROLES = {
+    "listing.view": "realtor",
+    "listing.edit": "realtor",
+    "listing.delete": "listing_editor",
+    "lead.view": "realtor",
+    "subadmin.grant": "office_manager",
+    "subadmin.revoke": "office_manager",
+    "region.view": "realtor",
+    "tenant.view": "office_manager",
+}
+ROLE_ORDER = {"realtor": 1, "listing_editor": 2, "office_manager": 3}
+
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "tenant_subadmin",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", json.dumps(meta, default=str)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _id(tenant: str, ident: str) -> str:
+    return "tsa_" + hashlib.sha256(f"{tenant}|{ident}".encode()).hexdigest()[:16]
+
+
+def _role_sufficient(have: str | None, need: str) -> bool:
+    return ROLE_ORDER.get(have or "", 0) >= ROLE_ORDER.get(need, 99)
+
+
+def list_subadmins(*, tenant: str | None = None, region: str | None = None, role: str | None = None) -> dict:
+    c = _conn()
+    q = "SELECT * FROM tenant_subadmins WHERE revoked_at IS NULL"
+    vals = []
+    if tenant:
+        q += " AND tenant = ?"; vals.append(tenant)
+    if region:
+        q += " AND (region = ? OR region IS NULL)"; vals.append(region)
+    if role:
+        q += " AND role = ?"; vals.append(role)
+    q += " ORDER BY tenant, region, role, ident"
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    _log_event("tenant_subadmin.list", {"tenant": tenant, "region": region, "role": role, "count": len(rows)})
+    return {"ok": True, "tenant": tenant, "region": region, "role": role, "count": len(rows), "subadmins": rows}
+
+
+def grant(*, tenant: str, ident: str, role: str, region: str | None = None,
+          office_id: str | None = None, granted_by: str | None = None,
+          meta: dict | None = None) -> dict:
+    if not tenant or not ident:
+        return {"ok": False, "error": "tenant and ident required"}
+    role = (role or "realtor").lower()
+    if role not in ROLES:
+        return {"ok": False, "error": f"invalid role: {role!r}. valid: {sorted(ROLES)}"}
+    c = _conn()
+    sid = _id(tenant, ident)
+    c.execute(
+        """INSERT INTO tenant_subadmins (subadmin_id, tenant, ident, role, region, office_id, granted_by, granted_at, revoked_at, meta_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(tenant, ident) DO UPDATE SET
+             role=excluded.role,
+             region=excluded.region,
+             office_id=excluded.office_id,
+             granted_by=excluded.granted_by,
+             granted_at=excluded.granted_at,
+             revoked_at=NULL,
+             meta_json=excluded.meta_json""",
+        (sid, tenant, ident, role, region, office_id, granted_by, _now(), None,
+         json.dumps(meta) if meta else None)
+    )
+    c.commit(); c.close()
+    _log_event("tenant_subadmin.grant", {"tenant": tenant, "ident": ident, "role": role, "region": region, "granted_by": granted_by})
+    return {"ok": True, "subadmin_id": sid, "tenant": tenant, "ident": ident, "role": role, "region": region}
+
+
+def revoke(*, tenant: str, ident: str, revoked_by: str | None = None) -> dict:
+    if not tenant or not ident:
+        return {"ok": False, "error": "tenant and ident required"}
+    c = _conn()
+    cur = c.execute(
+        "UPDATE tenant_subadmins SET revoked_at = ?, meta_json = json_insert(coalesce(meta_json,'{}'), '$.revoked_by', ?) WHERE tenant = ? AND ident = ?",
+        (_now(), json.dumps(revoked_by), tenant, ident)
+    )
+    c.commit(); c.close()
+    _log_event("tenant_subadmin.revoke", {"tenant": tenant, "ident": ident, "revoked_by": revoked_by, "rows_affected": cur.rowcount})
+    if cur.rowcount == 0:
+        return {"ok": False, "error": "no active sub-admin found for that tenant/ident"}
+    return {"ok": True, "tenant": tenant, "ident": ident, "revoked": True}
+
+
+def check(*, tenant: str, ident: str, action: str) -> dict:
+    if not tenant or not ident or not action:
+        return {"ok": False, "error": "tenant, ident, and action required"}
+    action = action.lower()
+    needed = ACTION_ROLES.get(action)
+    if needed is None:
+        return {"ok": False, "error": f"unknown action: {action!r}"}
+    c = _conn()
+    row = c.execute(
+        "SELECT * FROM tenant_subadmins WHERE tenant=? AND ident=? AND revoked_at IS NULL",
+        (tenant, ident)
+    ).fetchone()
+    c.close()
+    if not row:
+        _log_event("tenant_subadmin.check", {"tenant": tenant, "ident": ident, "action": action, "allowed": False, "reason": "no_active_role"})
+        return {"ok": True, "tenant": tenant, "ident": ident, "action": action, "allowed": False, "reason": "no active role"}
+    have = row["role"]
+    allowed = _role_sufficient(have, needed)
+    _log_event("tenant_subadmin.check", {"tenant": tenant, "ident": ident, "action": action, "role": have, "required": needed, "allowed": allowed})
+    return {"ok": True, "tenant": tenant, "ident": ident, "action": action,
+            "role": have, "required_role": needed, "allowed": allowed,
+            "region": row["region"], "office_id": row["office_id"]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code: int, body: bytes, ct: str = "application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, indent=2).encode())
+
+    def do_GET(self):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(self.path).query)
+        self._json(list_subadmins(
+            tenant=q.get("tenant", [None])[0],
+            region=q.get("region", [None])[0],
+            role=q.get("role", [None])[0],
+        ))
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            return self._json({"ok": False, "error": "invalid JSON"}, 400)
+        path = self.path.split("?", 1)[0]
+        if path == "/api/tenant_subadmin/grant":
+            out = grant(
+                tenant=payload.get("tenant", ""),
+                ident=payload.get("ident", ""),
+                role=payload.get("role", "realtor"),
+                region=payload.get("region"),
+                office_id=payload.get("office_id"),
+                granted_by=payload.get("granted_by"),
+                meta=payload.get("meta"),
+            )
+            return self._json(out, 200 if out["ok"] else 400)
+        if path == "/api/tenant_subadmin/revoke":
+            out = revoke(
+                tenant=payload.get("tenant", ""),
+                ident=payload.get("ident", ""),
+                revoked_by=payload.get("revoked_by"),
+            )
+            return self._json(out, 200 if out["ok"] else 400)
+        if path == "/api/tenant_subadmin/check":
+            out = check(
+                tenant=payload.get("tenant", ""),
+                ident=payload.get("ident", ""),
+                action=payload.get("action", ""),
+            )
+            return self._json(out)
+        self._json({"ok": False, "error": "no such endpoint"}, 404)
+
+
+def cmd_list(args):
+    print(json.dumps(list_subadmins(tenant=args.tenant, region=args.region, role=args.role), indent=2))
+
+
+def cmd_grant(args):
+    print(json.dumps(grant(
+        tenant=args.tenant, ident=args.ident, role=args.role,
+        region=args.region, office_id=args.office_id, granted_by=args.granted_by,
+        meta=json.loads(args.meta) if args.meta else None,
+    ), indent=2))
+
+
+def cmd_revoke(args):
+    print(json.dumps(revoke(
+        tenant=args.tenant, ident=args.ident, revoked_by=args.revoked_by,
+    ), indent=2))
+
+
+def cmd_check(args):
+    print(json.dumps(check(
+        tenant=args.tenant, ident=args.ident, action=args.action,
+    ), indent=2))
+
+
+def cmd_serve(args):
+    port = args.port
+    print(f"tenant_subadmin · http://127.0.0.1:{port}/api/tenant_subadmin", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.allow_reuse_address = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="tenant_subadmin — scoped admin roles inside a dogfood tenant")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="list sub-admins")
+    p.add_argument("--tenant"); p.add_argument("--region"); p.add_argument("--role")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("grant", help="grant or update a sub-admin role")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--ident", required=True)
+    p.add_argument("--role", default="realtor")
+    p.add_argument("--region")
+    p.add_argument("--office-id")
+    p.add_argument("--granted-by")
+    p.add_argument("--meta")
+    p.set_defaults(func=cmd_grant)
+    p = sub.add_parser("revoke", help="revoke a sub-admin role")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--ident", required=True)
+    p.add_argument("--revoked-by")
+    p.set_defaults(func=cmd_revoke)
+    p = sub.add_parser("check", help="check whether a sub-admin can perform an action")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--ident", required=True)
+    p.add_argument("--action", required=True)
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser("serve", help="run HTTP server")
+    p.add_argument("--port", type=int, default=PORT)
+    p.set_defaults(func=cmd_serve)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

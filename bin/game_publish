@@ -1,0 +1,79 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""game_publish — record a publish to a marketplace (itch · Steam · App Store · Epic).
+
+Real submission requires marketplace API keys via JANUS rotation. Until those
+are wired this bin writes a publish RECORD (listing manifest) so HEPHAESTUS
+can track which builds were intended for which marketplaces, and AURELIA can
+render a status card.
+
+Usage:
+  bin/game_publish <build_cid_or_path>  --marketplace itch|steam|appstore|epic|playstore
+                   [--listing-name TXT] [--price-usd N] [--dry]
+"""
+import argparse, json, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, LISTINGS, cid_from, write_manifest,
+                         emit_log, atlas_log_emit, now_iso)
+
+
+MARKETS = {
+    "itch":      {"upload": "butler", "api": "https://api.itch.io/wharf/", "key_via_janus": "itch.api_token"},
+    "steam":     {"upload": "steamcmd", "api": "Steamworks SDK",            "key_via_janus": "steam.app_token"},
+    "appstore":  {"upload": "altool / Transporter", "api": "App Store Connect", "key_via_janus": "apple.appstore_api_key"},
+    "epic":      {"upload": "BuildPatchTool", "api": "Epic Online Services", "key_via_janus": "epic.publisher_key"},
+    "playstore": {"upload": "bundletool", "api": "Google Play Developer API", "key_via_janus": "google.play_console_key"},
+}
+
+
+def load_build(arg):
+    p = Path(arg)
+    if p.is_file(): return json.loads(p.read_text())
+    # search builds/<engine>/<cid>/build.json
+    for cand in BUILDS.glob(f"*/{arg}/build.json"):
+        return json.loads(cand.read_text())
+    sys.exit(f"✗ build not found: {arg}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("build", help="build_cid OR path to build.json")
+    ap.add_argument("--marketplace", required=True, choices=list(MARKETS))
+    ap.add_argument("--listing-name", default="")
+    ap.add_argument("--price-usd", type=float, default=0.0)
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    build = load_build(args.build)
+    mkt = MARKETS[args.marketplace]
+
+    listing_cid = cid_from(f"{build['build_cid']}|{args.marketplace}|{int(time.time())}", 16)
+    record = {
+        "schema": "game_publish_v0",
+        "listing_cid": listing_cid,
+        "build_cid":   build["build_cid"],
+        "engine":      build.get("engine"),
+        "marketplace": args.marketplace,
+        "upload_tool": mkt["upload"],
+        "api":         mkt["api"],
+        "key_via_janus": mkt["key_via_janus"],
+        "listing_name": args.listing_name or f"build_{build['build_cid'][:8]}",
+        "price_usd": args.price_usd,
+        "status": "pending_janus_key",
+        "created_at": now_iso(),
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    out_p = LISTINGS / args.marketplace / f"{listing_cid}.json"
+    write_manifest(out_p, record)
+    record["manifest_path"] = str(out_p)
+    emit_log("game_publish.jsonl", "listing_planned", **{k: record[k] for k in
+             ("listing_cid","build_cid","marketplace","status")})
+    atlas_log_emit("game_publish", "listing_planned", path=str(out_p), cid_=listing_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

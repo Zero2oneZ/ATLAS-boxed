@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""AEGIS · credential + secret audit daemon tick
+   Enumerates secrets_store slots · checks age · scans for stale/leaked keys ·
+   emits aegis.audit events + writes at-risk table for AlertBot to surface.
+   Read-only against secrets_store (never emits plaintext).
+   Hourly via systemd timer.
+"""
+import os, sys, time, json, sqlite3
+ATLAS = "/data/Projects/ATLAS"
+sys.path.insert(0, ATLAS)
+
+NOW = time.time()
+DB = f"{ATLAS}/stores/bot_memory.sqlite"
+STALE_TTL = 90 * 86400        # keys older than 90d flagged for rotation
+DANGER_TTL = 180 * 86400      # older than 180d marked at-risk
+
+stats = {"total": 0, "stale": 0, "at_risk": 0, "leaked": 0,
+         "provider_stats": {}, "started_at": NOW}
+
+# 1. Ensure aegis audit table
+c = sqlite3.connect(DB, isolation_level=None)
+c.executescript("""
+CREATE TABLE IF NOT EXISTS aegis_audit (
+  audit_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  secret_slot    TEXT NOT NULL,
+  tenant         TEXT NOT NULL,
+  first_seen_at  REAL,
+  last_rotated   REAL,
+  status         TEXT NOT NULL,       -- ok · stale · at_risk · missing · leaked
+  provider       TEXT,
+  ts             REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_aegis_status ON aegis_audit(status, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_aegis_slot ON aegis_audit(secret_slot, ts DESC);
+""")
+
+# 2. Enumerate secrets via accounts_v2.json metadata (no plaintext read)
+try:
+    accounts_path = f"{ATLAS}/accounts_v2.json"
+    if os.path.isfile(accounts_path):
+        j = json.load(open(accounts_path))
+        # Structure: {tenants: {tenant: {secrets: {slot: {created_at, updated_at, provider}}}}}
+        for tenant, td in (j.get("tenants") or {}).items():
+            for slot, meta in (td.get("secrets") or {}).items():
+                if not isinstance(meta, dict): continue
+                first_seen = meta.get("created_at") or meta.get("first_seen_at")
+                last_rot = meta.get("updated_at") or meta.get("last_rotated") or first_seen
+                provider = meta.get("provider") or slot.split("_")[0].lower()
+                stats["total"] += 1
+                stats["provider_stats"][provider] = stats["provider_stats"].get(provider, 0) + 1
+                age = NOW - float(last_rot or NOW)
+                if age > DANGER_TTL:
+                    status = "at_risk"; stats["at_risk"] += 1
+                elif age > STALE_TTL:
+                    status = "stale"; stats["stale"] += 1
+                else:
+                    status = "ok"
+                c.execute("""INSERT INTO aegis_audit(secret_slot, tenant, first_seen_at, last_rotated,
+                                                     status, provider, ts)
+                             VALUES(?,?,?,?,?,?,?)""",
+                          (slot, tenant, first_seen, last_rot, status, provider, NOW))
+except Exception as _e: sys.stderr.write(f"secrets enum: {_e}\n")
+
+# 3. Grep sample check for accidentally-committed keys in recent commits
+try:
+    import subprocess as _sp
+    r = _sp.run(["git", "-C", ATLAS, "log", "--since=24 hours ago", "-p", "--", "*.py", "*.js", "*.jsx", "*.md"],
+                capture_output=True, text=True, timeout=8)
+    KEYWORDS = ["sk_live_", "sk_test_", "AKIA", "AIza", "ghp_", "ghs_", "xoxb-", "-----BEGIN"]
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("+") and any(k in line for k in KEYWORDS):
+            stats["leaked"] += 1
+            c.execute("""INSERT INTO aegis_audit(secret_slot, tenant, status, provider, ts)
+                          VALUES(?,?,?,?,?)""",
+                      (f"leaked:{line[:60]}", "main", "leaked", "git-scan", NOW))
+except Exception: pass
+
+# 4. If any at_risk or leaked · emit fan-out event so AlertBot surfaces it
+if stats["at_risk"] > 0 or stats["leaked"] > 0:
+    try:
+        import subprocess as _sp
+        _sp.run([f"{ATLAS}/bin/atlas_log", "emit", "aegis.alert", DB,
+                 "--kv", f"at_risk={stats['at_risk']}",
+                 "--kv", f"leaked={stats['leaked']}"],
+                capture_output=True, timeout=3)
+    except Exception: pass
+
+c.close()
+
+stats["duration_ms"] = int((time.time() - NOW) * 1000)
+try:
+    import subprocess as _sp
+    _sp.run([f"{ATLAS}/bin/atlas_log", "emit", "aegis.audit", DB,
+             "--kv", f"total={stats['total']}",
+             "--kv", f"stale={stats['stale']}",
+             "--kv", f"at_risk={stats['at_risk']}",
+             "--kv", f"leaked={stats['leaked']}",
+             "--kv", f"ms={stats['duration_ms']}"],
+            capture_output=True, timeout=3)
+except Exception: pass
+
+print(json.dumps(stats))

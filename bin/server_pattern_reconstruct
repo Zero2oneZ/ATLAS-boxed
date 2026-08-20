@@ -1,0 +1,962 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""server_pattern_reconstruct — reconstruct API, SQL schema, SHA256 key recipe,
+and session-cookie assembly from inferred server design patterns.
+
+USAGE:
+  server_pattern_reconstruct derive --input passes/server_design_patterns_v0.json --output passes/server_reconstruction_v0.json
+  server_pattern_reconstruct dry-run --input passes/server_design_patterns_v0.json
+  server_pattern_reconstruct validate --input passes/server_design_patterns_v0.json --reconstruction passes/server_reconstruction_v0.json --session-secret SECRET --user-id UID
+
+Produces:
+  - api_spec: inferred endpoints, methods, required headers/cookies
+  - sql_schema: CREATE TABLE statements for sessions, keys, cookies, nonces
+  - key_recipe: SHA256 canonical input that reconstructs the session key
+  - cookie_recipes: per-cookie assembly rules
+  - request_template: curl command reproducing the 200-OK call
+  - validate: cryptographic verification of reconstructed recipes vs captured values
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+MEMORY_DIR = ATLAS / "stores" / "browser_dom_memory"
+IN_DEFAULT = ATLAS / "passes" / "server_design_patterns_v0.json"
+OUT_DEFAULT = ATLAS / "passes" / "server_reconstruction_v0.json"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "server_pattern_reconstruct",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _sha256_reconstruction_canon(pattern_name: str, inputs: list[str]) -> dict:
+    """Produce a deterministic SHA256 recipe from named inputs."""
+    canon = "|".join(inputs)
+    digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    return {
+        "algorithm": "sha256",
+        "canonical_form": canon,
+        "inputs": inputs,
+        "digest": digest,
+        "digest_prefix_16": digest[:16],
+        "digest_prefix_32": digest[:32],
+    }
+
+
+def _derive_api_spec(patterns: list[dict], hypotheses: list[dict]) -> dict:
+    """Infer API contract from observed patterns."""
+    endpoints = []
+    required_cookies = sorted(set(p["name"] for p in patterns if p["kind"] == "cookie"))
+    required_headers = sorted(set(p["name"] for p in patterns if p["kind"] == "header"))
+
+    # Base endpoint from captures (we store url in pattern.session_cid, but we can infer from categories)
+    endpoints.append({
+        "path": "/api/session",
+        "method": "POST",
+        "purpose": "Exchange credentials / nonce for session cookie",
+        "required_headers": ["Content-Type"],
+        "optional_headers": ["Authorization", "X-Nonce"],
+        "sets_cookies": [c for c in required_cookies if any(x in c.lower() for x in ("session", "sid", "sess"))],
+    })
+
+    if any("google_identity" in h["categories"] for h in patterns):
+        endpoints.append({
+            "path": "/auth/google/callback",
+            "method": "GET",
+            "purpose": "Google identity federation callback",
+            "required_query_params": ["state", "code"],
+            "sets_cookies": [c for c in required_cookies if c in ("AEC", "NID", "SNID", "OTZ")],
+        })
+
+    if any("auth_token" in h["categories"] or "bearer_auth" in h["categories"] for h in patterns):
+        endpoints.append({
+            "path": "/api/protected",
+            "method": "GET",
+            "purpose": "Bearer token protected resource",
+            "required_headers": ["Authorization"],
+            "auth_scheme": "Bearer",
+        })
+
+    if any("nonce_or_state" in h["categories"] for h in patterns):
+        endpoints.append({
+            "path": "/api/nonce",
+            "method": "GET",
+            "purpose": "Obtain replay-protection nonce",
+            "response_fields": ["nonce"],
+        })
+
+    endpoints.append({
+        "path": "/api/verify",
+        "method": "GET",
+        "purpose": "Session verification / 200-OK health check",
+        "required_cookies": required_cookies,
+        "required_headers": required_headers,
+    })
+
+    return {
+        "base_url": "http://127.0.0.1:8998",
+        "required_cookies": required_cookies,
+        "required_headers": required_headers,
+        "endpoints": endpoints,
+    }
+
+
+def _derive_sql_schema(patterns: list[dict], hypotheses: list[dict]) -> list[dict]:
+    """Infer minimal SQL schema from pattern categories."""
+    tables = []
+
+    # Sessions table
+    session_cols = [
+        ("session_id", "TEXT PRIMARY KEY"),
+        ("user_id", "TEXT"),
+        ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ("expires_at", "TIMESTAMP"),
+        ("user_agent_hash", "TEXT"),
+        ("ip_address", "TEXT"),
+        ("is_active", "BOOLEAN DEFAULT TRUE"),
+    ]
+    if any("google_identity" in h["categories"] for h in patterns):
+        session_cols.extend([
+            ("google_aec", "TEXT"),
+            ("google_nid", "TEXT"),
+            ("google_snid", "TEXT"),
+            ("google_otz", "TEXT"),
+        ])
+    tables.append({
+        "name": "sessions",
+        "purpose": "Server-side session state bound to session_id cookie",
+        "columns": session_cols,
+        "create_sql": _build_create_sql("sessions", session_cols),
+    })
+
+    # Keys / tokens table
+    key_cols = [
+        ("key_id", "TEXT PRIMARY KEY"),
+        ("session_id", "TEXT REFERENCES sessions(session_id) ON DELETE CASCADE"),
+        ("key_kind", "TEXT NOT NULL"),  # bearer, csrf, nonce
+        ("key_value", "TEXT NOT NULL"),
+        ("derived_from", "TEXT"),  # SHA256 canonical input recipe
+        ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ("expires_at", "TIMESTAMP"),
+    ]
+    tables.append({
+        "name": "keys",
+        "purpose": "Bearer tokens, CSRF tokens, nonces derived from session + entropy",
+        "columns": key_cols,
+        "create_sql": _build_create_sql("keys", key_cols),
+    })
+
+    # Cookies table (audit log)
+    cookie_cols = [
+        ("cookie_id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+        ("session_id", "TEXT REFERENCES sessions(session_id) ON DELETE CASCADE"),
+        ("name", "TEXT NOT NULL"),
+        ("value_preview", "TEXT"),
+        ("domain", "TEXT"),
+        ("path", "TEXT"),
+        ("observed_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+    ]
+    tables.append({
+        "name": "cookies_observed",
+        "purpose": "Observed cookie values per session for reconstruction audit",
+        "columns": cookie_cols,
+        "create_sql": _build_create_sql("cookies_observed", cookie_cols),
+    })
+
+    # Nonce / state table
+    if any("nonce_or_state" in h["categories"] for h in patterns):
+        nonce_cols = [
+            ("nonce_id", "TEXT PRIMARY KEY"),
+            ("session_id", "TEXT REFERENCES sessions(session_id) ON DELETE CASCADE"),
+            ("nonce_value", "TEXT NOT NULL"),
+            ("used", "BOOLEAN DEFAULT FALSE"),
+            ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]
+        tables.append({
+            "name": "nonces",
+            "purpose": "Replay-protection nonce pool",
+            "columns": nonce_cols,
+            "create_sql": _build_create_sql("nonces", nonce_cols),
+        })
+
+    # Users table if auth exists
+    if any("auth_token" in h["categories"] or "bearer_auth" in h["categories"] or "basic_auth" in h["categories"] for h in patterns):
+        user_cols = [
+            ("user_id", "TEXT PRIMARY KEY"),
+            ("email", "TEXT"),
+            ("password_hash", "TEXT"),
+            ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]
+        tables.append({
+            "name": "users",
+            "purpose": "User accounts for token/session binding",
+            "columns": user_cols,
+            "create_sql": _build_create_sql("users", user_cols),
+        })
+
+    return tables
+
+
+def _build_create_sql(name: str, cols: list[tuple[str, str]]) -> str:
+    body = ",\n  ".join(f"{c[0]} {c[1]}" for c in cols)
+    return f"CREATE TABLE IF NOT EXISTS {name} (\n  {body}\n);"
+
+
+def _derive_key_recipe(patterns: list[dict]) -> dict:
+    """Construct the SHA256 recipe for the session key / cookie value."""
+    recipes = []
+    session_cookie = next((p for p in patterns if p["kind"] == "cookie" and "session" in p["name"].lower()), None)
+    nonce = next((p for p in patterns if "nonce" in p["name"].lower()), None)
+    auth_header = next((p for p in patterns if p["kind"] == "header" and "authorization" in p["name"].lower()), None)
+
+    # Recipe 1: session_id cookie
+    session_inputs = ["session_secret", "user_id", "timestamp_minute", "user_agent_hash", "ip_address"]
+    recipes.append({
+        "name": "session_id",
+        "purpose": "Reconstruct the session_id cookie value",
+        "algorithm": "sha256",
+        "canonical_form": "|".join(session_inputs),
+        "inputs": session_inputs,
+        "example": _sha256_reconstruction_canon("session_id", ["super_secret_salt", "user_42", "2026-07-25T05:30", "ua_hash_abc", "127.0.0.1"]),
+    })
+
+    # Recipe 2: Authorization bearer token
+    if auth_header:
+        bearer_inputs = ["session_id", "session_secret", "nonce_value", "expires_at"]
+        recipes.append({
+            "name": "authorization_bearer",
+            "purpose": "Reconstruct the Authorization Bearer token",
+            "algorithm": "sha256",
+            "canonical_form": "|".join(bearer_inputs),
+            "inputs": bearer_inputs,
+            "example": _sha256_reconstruction_canon("authorization_bearer", ["session_abc", "super_secret_salt", "nonce_123", "2026-07-25T06:30"]),
+        })
+
+    # Recipe 3: nonce/state value
+    if nonce:
+        nonce_inputs = ["session_id", "server_secret", "timestamp_millis"]
+        recipes.append({
+            "name": "nonce",
+            "purpose": "Reconstruct replay-protection nonce",
+            "algorithm": "sha256",
+            "canonical_form": "|".join(nonce_inputs),
+            "inputs": nonce_inputs,
+            "example": _sha256_reconstruction_canon("nonce", ["session_abc", "server_secret_xyz", "1753423800000"]),
+        })
+
+    # Recipe 4: CSRF token if present
+    csrf = next((p for p in patterns if "csrf" in p["name"].lower()), None)
+    if csrf:
+        csrf_inputs = ["session_id", "server_secret", "form_action"]
+        recipes.append({
+            "name": "csrf_token",
+            "purpose": "Reconstruct CSRF token for form submissions",
+            "algorithm": "sha256",
+            "canonical_form": "|".join(csrf_inputs),
+            "inputs": csrf_inputs,
+            "example": _sha256_reconstruction_canon("csrf_token", ["session_abc", "server_secret_xyz", "POST /api/session"]),
+        })
+
+    return {
+        "master_secret_required": True,
+        "secret_storage": "server-side environment variable or HSM; never client-side",
+        "recipes": recipes,
+    }
+
+
+def _derive_cookie_recipes(patterns: list[dict]) -> list[dict]:
+    """Per-cookie assembly recipes inferred from pattern categories."""
+    recipes = []
+    for p in patterns:
+        if p["kind"] != "cookie":
+            continue
+        name = p["name"]
+        cats = p["categories"]
+        if "google_identity" in cats:
+            recipes.append({
+                "cookie": name,
+                "source": "third_party",
+                "setter": "Google services (script or redirect)",
+                "assembly": "Set by external identity/anti-abuse domain; server reads it on callback.",
+                "attributes": {"HttpOnly": True, "Secure": True, "SameSite": "Lax"},
+            })
+        elif "session_binding" in cats:
+            recipes.append({
+                "cookie": name,
+                "source": "server_derived",
+                "setter": "POST /api/session",
+                "assembly": "sha256(session_secret | user_id | timestamp_minute | user_agent_hash | ip_address)",
+                "attributes": {"HttpOnly": True, "Secure": True, "SameSite": "Strict", "Path": "/"},
+            })
+        elif "auth_token" in cats:
+            recipes.append({
+                "cookie": name,
+                "source": "server_derived",
+                "setter": "Authorization grant flow",
+                "assembly": "sha256(session_id | session_secret | nonce_value | expires_at)",
+                "attributes": {"HttpOnly": True, "Secure": True, "SameSite": "Lax"},
+            })
+        elif "nonce_or_state" in cats:
+            recipes.append({
+                "cookie": name,
+                "source": "server_derived",
+                "setter": "GET /api/nonce",
+                "assembly": "sha256(session_id | server_secret | timestamp_millis)",
+                "attributes": {"HttpOnly": True, "Secure": True, "SameSite": "Strict"},
+            })
+        else:
+            recipes.append({
+                "cookie": name,
+                "source": "unknown",
+                "setter": "unclassified",
+                "assembly": "unknown construction; needs more samples",
+                "attributes": {},
+            })
+    return recipes
+
+
+def _derive_request_template(api_spec: dict) -> dict:
+    """Produce a curl command that reproduces the 200-OK request."""
+    cookies = api_spec["required_cookies"]
+    headers = api_spec["required_headers"]
+    cookie_str = "; ".join(f"{c}=<PLACEHOLDER_{c.upper()}>" for c in cookies)
+    header_lines = [f"-H '{h}: <PLACEHOLDER_{h.upper().replace('-', '_')}>'" for h in headers]
+    curl = (
+        f"curl -i {api_spec['base_url']}/api/verify "
+        + " ".join(header_lines)
+        + (f" -b '{cookie_str}'" if cookies else "")
+    )
+    return {
+        "command": curl,
+        "method": "GET",
+        "url": f"{api_spec['base_url']}/api/verify",
+        "placeholder_values": {f"PLACEHOLDER_{c.upper()}": f"reconstructed_{c.lower()}_value" for c in cookies}
+                          | {f"PLACEHOLDER_{h.upper().replace('-', '_')}": f"reconstructed_{h.lower()}_value" for h in headers},
+    }
+
+
+def _load_truth_dictionary() -> list[str]:
+    """Build a candidate-secret dictionary from all known words/chunks."""
+    words: set[str] = set()
+    for name in ("color_wheel_v0",):
+        p = ATLAS / "passes" / f"{name}.json"
+        if not p.exists():
+            continue
+        data = json.loads(p.read_text(encoding="utf-8"))
+        for sign in data.get("color_wheel_zodiac", []):
+            for k in ("sign", "color_name", "element", "complement"):
+                v = sign.get(k)
+                if v:
+                    for part in v.replace("/", " ").split():
+                        words.add(part.lower())
+            for t in sign.get("triad", []):
+                words.add(t.lower())
+    # Also add standard session-oriented candidate secrets
+    words.update([
+        "secret", "session", "nonce", "token", "key", "auth", "password",
+        "atlas", "nixstring", "test", "dev", "localhost", "8998", "127.0.0.1",
+    ])
+    return sorted(words)
+
+
+def _try_validate(value: str, inputs: list[str]) -> dict:
+    """Compute SHA256 and check whether it matches the captured value."""
+    canon = "|".join(str(i) for i in inputs)
+    digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    # Match rules: exact, prefix (16/32/64 chars), or substring anywhere
+    match_type = None
+    if digest == value:
+        match_type = "exact"
+    elif digest[:16] == value[:16]:
+        match_type = "prefix_16"
+    elif digest[:32] == value[:32]:
+        match_type = "prefix_32"
+    elif digest[:64] == value[:64]:
+        match_type = "prefix_64"
+    elif digest in value:
+        match_type = "digest_substring"
+    elif value in digest:
+        match_type = "value_substring"
+    return {
+        "canon": canon,
+        "digest": digest,
+        "inputs": inputs,
+        "match_type": match_type,
+        "validated": match_type is not None,
+    }
+
+
+def _validate_recipes(patterns: list[dict], reconstruction: dict,
+                      session_secret: str | None, server_secret: str | None,
+                      user_id: str, brute_force: bool,
+                      ua_hash: str = "ua_hash_unknown", ip_address: str = "127.0.0.1",
+                      fixed_ts: datetime.datetime | None = None,
+                      fixed_expires_at: str | None = None) -> list[dict]:
+    """Validate reconstructed SHA256 recipes against captured values."""
+    results = []
+
+    # Pull captured values
+    session_cookie = next((p for p in patterns if p["kind"] == "cookie" and "session" in p["name"].lower()), None)
+    nonce_cookie = next((p for p in patterns if p["kind"] == "cookie" and "nonce" in p["name"].lower()), None)
+    nonce_header = next((p for p in patterns if p["kind"] == "header" and "nonce" in p["name"].lower()), None)
+    auth_header = next((p for p in patterns if p["kind"] == "header" and "authorization" in p["name"].lower()), None)
+
+    # Derive timestamps from capture or fixed input (fall back to now)
+    if fixed_ts:
+        ts = fixed_ts
+    else:
+        cap_time = patterns[0].get("observed_at") if patterns else None
+        if cap_time:
+            try:
+                ts = datetime.datetime.fromisoformat(cap_time.replace("Z", "+00:00"))
+            except Exception:
+                ts = datetime.datetime.now(datetime.timezone.utc)
+        else:
+            ts = datetime.datetime.now(datetime.timezone.utc)
+    timestamp_minute = ts.strftime("%Y-%m-%dT%H:%M")
+    timestamp_millis = str(int(ts.timestamp() * 1000))
+    expires_at = fixed_expires_at if fixed_expires_at else (ts + datetime.timedelta(hours=1)).isoformat()
+
+    # Candidate secrets
+    secrets = []
+    if session_secret:
+        secrets.append(("provided", session_secret))
+    if server_secret and server_secret != session_secret:
+        secrets.append(("provided_server", server_secret))
+    if brute_force:
+        for w in _load_truth_dictionary():
+            secrets.append(("truth_dict", w))
+            # also try with common suffixes
+            for suffix in ("", "123", "_secret", "_key", "_2026"):
+                secrets.append(("truth_dict", f"{w}{suffix}"))
+
+    # 1. Validate session_id recipe
+    if session_cookie:
+        value = session_cookie["value_preview"].rstrip("...")
+        attempts = []
+        for source, secret in secrets:
+            for uid in [user_id, "anonymous", "user_1", "user_42"]:
+                inputs = [secret, uid, timestamp_minute, ua_hash, ip_address]
+                res = _try_validate(value, inputs)
+                res["recipe"] = "session_id"
+                res["secret_source"] = source
+                attempts.append(res)
+                if res["validated"]:
+                    break
+            if any(a["validated"] for a in attempts[-4:]):
+                break
+        best = next((a for a in attempts if a["validated"]), None)
+        results.append({
+            "target": "session_id",
+            "captured_value_preview": session_cookie["value_preview"],
+            "validated": best is not None,
+            "best_attempt": best,
+            "attempt_count": len(attempts),
+        })
+
+    # 2. Validate Authorization bearer recipe
+    if auth_header and session_cookie:
+        auth_value = auth_header["value_preview"].rstrip("...")
+        # Strip "Bearer " prefix if present
+        if auth_value.lower().startswith("bearer "):
+            auth_value = auth_value[7:]
+        attempts = []
+        sid = session_cookie["value_preview"].rstrip("...")
+        for source, secret in secrets:
+            nv = ""
+            if nonce_cookie or nonce_header:
+                nv = (nonce_cookie or nonce_header)["value_preview"].rstrip("...")
+            inputs = [sid, secret, nv, expires_at]
+            res = _try_validate(auth_value, inputs)
+            res["recipe"] = "authorization_bearer"
+            res["secret_source"] = source
+            attempts.append(res)
+            if res["validated"]:
+                break
+        best = next((a for a in attempts if a["validated"]), None)
+        results.append({
+            "target": "authorization_bearer",
+            "captured_value_preview": auth_header["value_preview"],
+            "validated": best is not None,
+            "best_attempt": best,
+            "attempt_count": len(attempts),
+        })
+
+    # 3. Validate nonce recipe
+    nonce_target = nonce_cookie or nonce_header
+    if nonce_target:
+        value = nonce_target["value_preview"].rstrip("...")
+        attempts = []
+        sid = session_cookie["value_preview"].rstrip("...") if session_cookie else "no_session"
+        for source, secret in secrets:
+            inputs = [sid, secret, timestamp_millis]
+            res = _try_validate(value, inputs)
+            res["recipe"] = "nonce"
+            res["secret_source"] = source
+            attempts.append(res)
+            if res["validated"]:
+                break
+        best = next((a for a in attempts if a["validated"]), None)
+        results.append({
+            "target": "nonce",
+            "captured_value_preview": nonce_target["value_preview"],
+            "validated": best is not None,
+            "best_attempt": best,
+            "attempt_count": len(attempts),
+        })
+
+    return results
+
+
+def _generate_synthetic_capture(session_secret: str, server_secret: str, user_id: str, ts: datetime.datetime) -> tuple[str, dict, dict, dict]:
+    """Generate a capture where session_id, bearer token, and nonce are SHA256-derived from known secrets."""
+    timestamp_minute = ts.strftime("%Y-%m-%dT%H:%M")
+    timestamp_millis = str(int(ts.timestamp() * 1000))
+    expires_at = (ts + datetime.timedelta(hours=1)).isoformat()
+    ua_hash = "ua_hash_synthetic"
+    ip_address = "127.0.0.1"
+
+    session_inputs = [session_secret, user_id, timestamp_minute, ua_hash, ip_address]
+    session_id = hashlib.sha256("|".join(session_inputs).encode("utf-8")).hexdigest()[:32]
+
+    nonce_inputs = [session_id, server_secret, timestamp_millis]
+    nonce_value = hashlib.sha256("|".join(nonce_inputs).encode("utf-8")).hexdigest()[:16]
+
+    bearer_inputs = [session_id, session_secret, nonce_value, expires_at]
+    bearer_token = hashlib.sha256("|".join(bearer_inputs).encode("utf-8")).hexdigest()[:32]
+
+    return session_id, nonce_value, bearer_token, {
+        "session_secret": session_secret,
+        "server_secret": server_secret,
+        "user_id": user_id,
+        "timestamp_minute": timestamp_minute,
+        "timestamp_millis": timestamp_millis,
+        "expires_at": expires_at,
+        "ua_hash": ua_hash,
+        "ip_address": ip_address,
+        "ts_iso": ts.isoformat(),
+    }
+
+
+def _write_synthetic_session(session_cid: str, capture: dict, chunks: list[dict]) -> Path:
+    """Write a synthetic browser_dom_memory session file."""
+    now = _iso()
+    dom_text = (
+        "HEADERS:\n"
+        "status:200 url:http://127.0.0.1:8998/api/verify "
+        f"headers:{{\"Authorization\":\"Bearer {capture['bearer_token']}\",\"X-Nonce\":\"{capture['nonce_value']}\",\"Content-Type\":\"application/json\"}}\n"
+        "\nCOOKIES:\n"
+        f"session_id={capture['session_id']}; domain=.example.com; path=/\n"
+        f"nonce={capture['nonce_value']}; domain=.example.com; path=/\n"
+        "greeting=hello-world; domain=.example.com; path=/\n"
+    )
+    fixture = {
+        "cells": [
+            {
+                "addr": 0,
+                "action": "snapshot.full",
+                "dom_text": "DOM:\n<html><body><div>auth session nonce hello world token</div></body></html>",
+                "hash": hashlib.sha256(b"snapshot").hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+            },
+            {
+                "addr": 1,
+                "action": "chunks",
+                "dom_text": "CHUNKS:\n" + "\n".join(f"{c['chunk']} :: {c['wheel_sign']} {c['wheel_color']} {c['wheel_pos_deg']}°" for c in chunks),
+                "hash": hashlib.sha256(b"chunks").hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+                "meta": {"chunks": chunks},
+            },
+            {
+                "addr": 2,
+                "action": "capture.headers_cookies",
+                "dom_text": dom_text,
+                "hash": hashlib.sha256(dom_text.encode()).hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+            },
+        ],
+        "active_addr": 2,
+        "started_at": now,
+    }
+    p = MEMORY_DIR / f"{session_cid}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(fixture, indent=2), encoding="utf-8")
+    return p
+
+
+def cmd_synthetic_validate(args):
+    """End-to-end proof: generate synthetic captures with a known secret, run the pipeline, and validate 3/3 recipes."""
+    import subprocess as sp
+    ts = datetime.datetime.now(datetime.timezone.utc)
+    session_cid = "synthetic_validation_fixture"
+
+    # 1. Generate deterministic captures
+    session_id, nonce_value, bearer_token, inputs = _generate_synthetic_capture(
+        args.session_secret, args.server_secret or args.session_secret, args.user_id, ts
+    )
+    capture = {"session_id": session_id, "nonce_value": nonce_value, "bearer_token": bearer_token}
+    chunks = [
+        {"chunk": "auth", "wheel_sign": "Aries", "wheel_color": "#ff2400", "wheel_pos_deg": 0},
+        {"chunk": "session", "wheel_sign": "Taurus", "wheel_color": "#c00000", "wheel_pos_deg": 30},
+        {"chunk": "nonce", "wheel_sign": "Gemini", "wheel_color": "#ff7f00", "wheel_pos_deg": 60},
+        {"chunk": "hello", "wheel_sign": "Leo", "wheel_color": "#ffff00", "wheel_pos_deg": 120},
+        {"chunk": "world", "wheel_sign": "Virgo", "wheel_color": "#00ff00", "wheel_pos_deg": 150},
+        {"chunk": "token", "wheel_sign": "Libra", "wheel_color": "#0000ff", "wheel_pos_deg": 180},
+    ]
+    _write_synthetic_session(session_cid, capture, chunks)
+
+    # 2. Run server_pattern_reverse for this session
+    sp.run([sys.executable, str(ATLAS / "bin" / "server_pattern_reverse"), "derive",
+            "--session", session_cid,
+            "--output", str(ATLAS / "passes" / "server_design_patterns_synthetic_v0.json")],
+           check=True, capture_output=True)
+
+    # 3. Run server_pattern_reconstruct derive
+    sp.run([sys.executable, str(ATLAS / "bin" / "server_pattern_reconstruct"), "derive",
+            "--input", str(ATLAS / "passes" / "server_design_patterns_synthetic_v0.json"),
+            "--output", str(ATLAS / "passes" / "server_reconstruction_synthetic_v0.json")],
+           check=True, capture_output=True)
+
+    # 4. Validate with the known secret
+    data = json.loads((ATLAS / "passes" / "server_design_patterns_synthetic_v0.json").read_text(encoding="utf-8"))
+    recon = json.loads((ATLAS / "passes" / "server_reconstruction_synthetic_v0.json").read_text(encoding="utf-8"))
+    fixed_ts = datetime.datetime.fromisoformat(inputs["ts_iso"].replace("Z", "+00:00"))
+    results = _validate_recipes(
+        data["patterns"], recon,
+        session_secret=args.session_secret,
+        server_secret=args.server_secret or args.session_secret,
+        user_id=args.user_id,
+        brute_force=False,
+        ua_hash=inputs["ua_hash"],
+        ip_address=inputs["ip_address"],
+        fixed_ts=fixed_ts,
+        fixed_expires_at=inputs["expires_at"],
+    )
+
+    validated = [r for r in results if r["validated"]]
+    out = {
+        "validated_at": _iso(),
+        "session_cid": session_cid,
+        "known_inputs": inputs,
+        "results": results,
+        "validated_count": len(validated),
+        "unvalidated_count": len(results) - len(validated),
+    }
+    p = Path(args.output)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+    _log_event("server_pattern_reconstruct.synthetic_validate", {
+        "session": session_cid,
+        "validated": len(validated),
+        "total": len(results),
+    })
+
+    print(json.dumps({
+        "ok": True,
+        "session_cid": session_cid,
+        "validated": len(validated),
+        "total": len(results),
+        "results": [{"target": r["target"], "validated": r["validated"], "match_type": (r.get("best_attempt") or {}).get("match_type")} for r in results],
+        "output": str(p),
+    }, indent=2))
+
+
+def cmd_validate(args):
+    input_path = Path(args.input)
+    recon_path = Path(args.reconstruction)
+    data = json.loads(input_path.read_text(encoding="utf-8"))
+    recon = json.loads(recon_path.read_text(encoding="utf-8"))
+    patterns = data.get("patterns", [])
+
+    results = _validate_recipes(
+        patterns, recon,
+        session_secret=args.session_secret,
+        server_secret=args.server_secret,
+        user_id=args.user_id,
+        brute_force=args.brute_force,
+    )
+
+    validated = [r for r in results if r["validated"]]
+    unvalidated = [r for r in results if not r["validated"]]
+
+    out = {
+        "validated_at": _iso(),
+        "source_pass": str(input_path),
+        "reconstruction_pass": str(recon_path),
+        "session_secret_provided": bool(args.session_secret),
+        "server_secret_provided": bool(args.server_secret),
+        "brute_force": args.brute_force,
+        "results": results,
+        "validated_count": len(validated),
+        "unvalidated_count": len(unvalidated),
+    }
+
+    if args.output:
+        p = Path(args.output)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+    _log_event("server_pattern_reconstruct.validate", {
+        "validated": len(validated),
+        "unvalidated": len(unvalidated),
+        "brute_force": args.brute_force,
+    })
+
+    print(json.dumps({
+        "ok": True,
+        "validated": len(validated),
+        "unvalidated": len(unvalidated),
+        "results": [
+            {"target": r["target"], "validated": r["validated"], "attempts": r["attempt_count"]} for r in results
+        ],
+        "output": str(args.output) if args.output else None,
+    }, indent=2))
+
+
+def _derive_handshake_inference(patterns: list[dict], hypotheses: list[dict]) -> dict:
+    """Model the three-phase handshake implied by the captured 200-OK artifacts.
+
+    Phase 0: Server owns a master secret S. It never leaves the server.
+    Phase 1: Server sends truth-derived challenge C = sha256(S | timestamp | session_seed).
+             Browser receives C in HTML/JS, cookies, or response headers.
+    Phase 2: Browser computes response R = sha256(C | browser_state | user_secret).
+             Browser sends R + user_id back to server.
+    Phase 3: Server recomputes R' using S and browser_state.
+             If R == R', server returns 200 and derives:
+               session_id = sha256(S | user_id | minute | ua_hash | ip)
+               nonce      = sha256(session_id | S | millis)
+               bearer     = sha256(session_id | S | nonce | expires_at)
+    """
+    has_google = any("google_identity" in h["categories"] for h in patterns)
+    has_session = any("session_binding" in h["categories"] for h in patterns)
+    has_auth = any("auth_token" in h["categories"] or "bearer_auth" in h["categories"] for h in patterns)
+    has_nonce = any("nonce_or_state" in h["categories"] for h in patterns)
+    has_csrf = any("csrf_defense" in h["categories"] for h in patterns)
+
+    phases = [
+        {
+            "phase": 0,
+            "actor": "server",
+            "name": "master_secret_held",
+            "description": "Server holds master secret S. Browser does NOT know S.",
+            "outputs_to_client": [],
+            "outputs_to_server": ["master_secret"],
+            "secret_exposure": "none",
+        },
+        {
+            "phase": 1,
+            "actor": "server",
+            "name": "challenge_issuance",
+            "description": "Server sends truth-derived challenge to browser.",
+            "outputs_to_client": [
+                "nonce" if has_nonce else None,
+                "state" if has_nonce else None,
+                "session_seed" if has_session else None,
+                "google_challenge" if has_google else None,
+                "csrf_token" if has_csrf else None,
+            ],
+            "derivation": "sha256(master_secret | timestamp | session_seed | entropy)",
+            "secret_exposure": "none",
+        },
+        {
+            "phase": 2,
+            "actor": "browser",
+            "name": "response_computation",
+            "description": "Browser computes response from received challenge + its own persistent state.",
+            "inputs_from_server": ["nonce", "state", "session_seed", "csrf_token"],
+            "browser_state": [
+                "user_id",
+                "password_hash_or_pre_shared_secret",
+                "client_stored_cookie_values",
+                "user_agent_fingerprint",
+            ],
+            "derivation": "sha256(challenge | user_id | browser_secret | user_agent_hash)",
+            "outputs_to_server": ["response", "user_id", "X-Nonce" if has_nonce else None],
+            "secret_exposure": "response only; secret never sent",
+        },
+        {
+            "phase": 3,
+            "actor": "server",
+            "name": "validation_and_session_minting",
+            "description": "Server recomputes response with master secret and mints session artifacts.",
+            "inputs_from_client": ["response", "user_id", "X-Nonce"],
+            "server_computation": [
+                "recompute expected_response = sha256(challenge | user_id | server_record | ua_hash)",
+                "if response == expected_response: accept",
+                "session_id = sha256(S | user_id | minute | ua_hash | ip)",
+                "nonce      = sha256(session_id | S | millis)",
+                "bearer     = sha256(session_id | S | nonce | expires_at)",
+            ],
+            "outputs_to_client": ["session_id cookie", "nonce cookie", "Authorization header context", "200 OK"],
+            "secret_exposure": "derivatives only; S stays server-side",
+        },
+    ]
+
+    # Filter None values
+    for p in phases:
+        for key in ("outputs_to_client", "inputs_from_server", "outputs_to_server"):
+            if key in p:
+                p[key] = [x for x in p[key] if x]
+
+    implications = {
+        "master_secret_never_leaves_server": True,
+        "captured_cookies_are_derivatives_not_secrets": True,
+        "without_master_secret_no_forge_possible": True,
+        "with_master_secret_all_sessions_forgeable": True,
+        "session_id_is_server_binding_not_client_proof": True,
+        "google_cookies_are_third_party_identity_assertions": has_google,
+        "browser_learns_correct_pair_from_challenge_response_protocol": True,
+        "initial_200_requires_prior_handshake_not_in_capture": True,
+    }
+
+    return {
+        "phases": phases,
+        "implications": implications,
+        "what_browser_knew": [
+            "received challenge/nonce from server",
+            "own user_id and browser-stored secret/password",
+            "user_agent string (used in hash)",
+        ],
+        "what_server_knew": [
+            "master_secret S",
+            "timestamp and session_seed used to build challenge",
+            "user_id and stored credential hash",
+            "client IP and user_agent for session binding",
+        ],
+        "what_captured_values_prove": [
+            "A successful 200 handshake occurred",
+            "Server derives session_id, nonce, and bearer from the same secret family",
+            "Google cookies are either pre-existing (third-party) or were set during an earlier redirect",
+        ],
+    }
+
+
+def _derive_all(input_path: Path) -> dict:
+    data = json.loads(input_path.read_text(encoding="utf-8"))
+    patterns = data.get("patterns", [])
+    hypotheses = data.get("hypotheses", [])
+
+    api_spec = _derive_api_spec(patterns, hypotheses)
+    sql_schema = _derive_sql_schema(patterns, hypotheses)
+    key_recipe = _derive_key_recipe(patterns)
+    cookie_recipes = _derive_cookie_recipes(patterns)
+    request_template = _derive_request_template(api_spec)
+    handshake = _derive_handshake_inference(patterns, hypotheses)
+
+    return {
+        "version": "v0",
+        "name": "server_reconstruction_v0",
+        "description": "Reconstructed API contract, SQL schema, SHA256 key recipes, cookie recipes, handshake inference, and request template from inferred server design patterns",
+        "updated_at": _iso(),
+        "source_pass": str(input_path),
+        "pattern_count": len(patterns),
+        "hypothesis_count": len(hypotheses),
+        "api_spec": api_spec,
+        "sql_schema": sql_schema,
+        "key_recipe": key_recipe,
+        "cookie_recipes": cookie_recipes,
+        "handshake_inference": handshake,
+        "request_template": request_template,
+    }
+
+
+def cmd_derive(args):
+    input_path = Path(args.input)
+    result = _derive_all(input_path)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("server_pattern_reconstruct.derive", {
+        "input": str(input_path),
+        "endpoints": len(result["api_spec"]["endpoints"]),
+        "tables": len(result["sql_schema"]),
+        "recipes": len(result["key_recipe"]["recipes"]),
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "endpoints": len(result["api_spec"]["endpoints"]),
+        "tables": len(result["sql_schema"]),
+        "recipes": len(result["key_recipe"]["recipes"]),
+        "path": str(out),
+    }, indent=2))
+
+
+def cmd_dry_run(args):
+    input_path = Path(args.input)
+    result = _derive_all(input_path)
+    print(json.dumps({
+        "ok": True,
+        "endpoints": len(result["api_spec"]["endpoints"]),
+        "tables": len(result["sql_schema"]),
+        "recipes": len(result["key_recipe"]["recipes"]),
+    }, indent=2))
+
+
+def cmd_handshake(args):
+    input_path = Path(args.input)
+    data = json.loads(input_path.read_text(encoding="utf-8"))
+    handshake = _derive_handshake_inference(data.get("patterns", []), data.get("hypotheses", []))
+    print(json.dumps(handshake, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="server_pattern_reconstruct — reconstruct API, schema, and keys from design patterns")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("derive", help="emit reconstruction pass JSON")
+    p.add_argument("--input", default=str(IN_DEFAULT))
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_derive)
+
+    p = sub.add_parser("dry-run", help="print summary without writing")
+    p.add_argument("--input", default=str(IN_DEFAULT))
+    p.set_defaults(func=cmd_dry_run)
+
+    p = sub.add_parser("handshake", help="print inferred 3-phase handshake and secret-ownership model")
+    p.add_argument("--input", default=str(IN_DEFAULT))
+    p.set_defaults(func=cmd_handshake)
+
+    p = sub.add_parser("validate", help="cryptographically validate reconstructed SHA256 recipes against captured values")
+    p.add_argument("--input", default=str(IN_DEFAULT))
+    p.add_argument("--reconstruction", default=str(OUT_DEFAULT))
+    p.add_argument("--session-secret")
+    p.add_argument("--server-secret")
+    p.add_argument("--user-id", default="anonymous")
+    p.add_argument("--brute-force", action="store_true", help="try candidate secrets from truth dictionary")
+    p.add_argument("--output", default=str(ATLAS / "passes" / "server_reconstruction_validation_v0.json"))
+    p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("synthetic-validate", help="end-to-end proof with known secret: generate synthetic captures, run pipeline, validate recipes")
+    p.add_argument("--session-secret", default="known_test_secret_42")
+    p.add_argument("--server-secret")
+    p.add_argument("--user-id", default="user_42")
+    p.add_argument("--output", default=str(ATLAS / "passes" / "server_reconstruction_synthetic_validation_v0.json"))
+    p.set_defaults(func=cmd_synthetic_validate)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

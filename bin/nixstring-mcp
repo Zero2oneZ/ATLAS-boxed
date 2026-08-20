@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""nixstring-mcp — Claude-native MCP connector: Claude EDITS the SVG super-file, the ORCHESTRATOR executes.
+
+Exposes the frontier↔SVG↔orchestrator loop (proven in bin/home /api/svg/*) as MCP tools over the
+engine at :7900. Claude (cloud / desktop) becomes the reasoning frontier: it reads the super-file,
+injects action edits (call/drive verbs) + theme CSS, and the orchestrator tick turns edits into real
+changes — the same verbs the web-automation used. The super-file is the shared program; the whole
+conversation is edits to one file, so context never blows.
+
+Register via ~/.claude/mcp.json:
+  "nixstring": {"command": "/data/Projects/ATLAS/bin/nixstring-mcp"}
+Transport: line-delimited JSON-RPC 2.0 over stdio (MCP 2024-11-05).
+"""
+import json, sys, sqlite3, urllib.request
+
+ENGINE = "http://127.0.0.1:7900"
+CONSOLIDATION = "/data/Projects/ATLAS/stores/consolidation.sqlite"
+MCP_PROTO = "2024-11-05"
+SERVER_INFO = {"name": "nixstring-superfile", "version": "0.1.0"}
+
+
+def _post(path, body):
+    req = urllib.request.Request(ENGINE + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=90).read())
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def _scope_search(a):
+    """Query the 22,677-unit consolidation master-map for scope — without loading it into chat context."""
+    q = (a.get("query") or "").strip()
+    try:
+        c = sqlite3.connect(CONSOLIDATION); c.row_factory = sqlite3.Row
+        cols = [r[1] for r in c.execute("PRAGMA table_info(units)").fetchall()]
+        like = "%" + q + "%"
+        where = " OR ".join("%s LIKE ?" % col for col in cols if col in ("path", "project", "level", "kind"))
+        order = "rating DESC" if "rating" in cols else "rowid DESC"
+        rows = c.execute("SELECT * FROM units WHERE %s ORDER BY %s LIMIT 30" % (where, order),
+                         tuple(like for col in cols if col in ("path", "project", "level", "kind"))).fetchall()
+        c.close()
+        return {"ok": True, "query": q, "count": len(rows), "hits": [dict(r) for r in rows]}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+
+TOOLS = {}
+def tool(name, desc, schema, fn): TOOLS[name] = (desc, schema, fn)
+
+tool("svg_new",
+     "Create a new SVG super-file — the shared program Claude edits + the orchestrator runs. Returns id + doc.",
+     {"type": "object", "properties": {"doc": {"type": "string", "description": "optional initial SVG·.bb doc"}}},
+     lambda a: _post("/api/svg/new", {"doc": a.get("doc")}))
+
+tool("svg_get",
+     "Read a super-file's current SVG XML by id.",
+     {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     lambda a: _post("/api/svg/get", {"id": a.get("id")}))
+
+tool("svg_inject",
+     "Frontier edit: inject an ACTION layer into the super-file. action is a verb string, e.g. "
+     "'call GET /api/agents/registry', 'call POST /api/buckets/new', or 'drive nav <url>'. status=pending "
+     "until svg_tick runs it. This is how Claude reasons: by editing the SVG program.",
+     {"type": "object", "properties": {"id": {"type": "string"},
+      "action": {"type": "string", "description": "verb string e.g. 'call GET /api/buckets'"}},
+      "required": ["id", "action"]},
+     lambda a: _post("/api/svg/inject", {"id": a.get("id"), "action": a.get("action")}))
+
+tool("svg_tick",
+     "Run the ORCHESTRATOR LOOP: execute every pending action layer (call/drive) and write the results "
+     "back into the SVG (status=done result=...). The edit becomes a real change.",
+     {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     lambda a: _post("/api/svg/tick", {"id": a.get("id")}))
+
+tool("svg_theme",
+     "Re-skin the whole app: replace the super-file's style layer with new CSS. The theme IS CSS inside "
+     "the SVG — change --accent, glass, edges, glow, etc. and the whole look shifts.",
+     {"type": "object", "properties": {"id": {"type": "string"}, "css": {"type": "string"}},
+      "required": ["id", "css"]},
+     lambda a: _post("/api/svg/theme", {"id": a.get("id"), "css": a.get("css")}))
+
+tool("scope_search",
+     "Search the consolidation master-map (22,677 units across all projects) for scope — keeps the planning "
+     "chat lean by fetching only what's needed instead of dumping the whole map into context.",
+     {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+     _scope_search)
+
+
+def call_tool(name, args):
+    if name not in TOOLS:
+        return {"isError": True, "content": [{"type": "text", "text": "unknown tool: %s (known: %s)" % (name, list(TOOLS))}]}
+    _, _, fn = TOOLS[name]
+    try:
+        res = fn(args or {})
+        ok = res.get("ok", True) if isinstance(res, dict) else True
+        return {"isError": not ok, "content": [{"type": "text", "text": json.dumps(res, indent=2)[:50000]}]}
+    except Exception as e:  # noqa: BLE001
+        return {"isError": True, "content": [{"type": "text", "text": "%s: %s" % (type(e).__name__, e)}]}
+
+
+def handle(req):
+    rid = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params", {}) or {}
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": MCP_PROTO, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO}}
+    if method == "notifications/initialized":
+        return None
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+            {"name": n, "description": d, "inputSchema": s} for n, (d, s, _) in TOOLS.items()]}}
+    if method == "tools/call":
+        return {"jsonrpc": "2.0", "id": rid,
+                "result": call_tool(params.get("name", ""), params.get("arguments", {}))}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found: %s" % method}}
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        resp = handle(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

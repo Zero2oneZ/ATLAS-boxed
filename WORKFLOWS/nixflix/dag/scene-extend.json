@@ -1,0 +1,196 @@
+{
+  "__comment": "NIxFlix SCENE-EXTEND — outpaint chain: extend a scene TWO hops in one job (hop A -> hop B), then re-submit the output as the next input for hops 3+ (chained jobs joined by parent_id lineage). Built on the live-verified outpaint sibling (job d5292715, 2026-08-16): same FLUX-schnell loader spine, same ImagePadForOutpaint -> VAEEncodeForInpaint -> DifferentialDiffusion recipe per hop — node 12 wraps the model once and feeds BOTH samplers, so the feathered mask gradient drives per-pixel denoise on every hop and the surviving pixels stay bit-identical outside each new ring. Default direction extends RIGHT twice (1024 -> 1280 -> 1536 wide): a pan plate for img2video-ltx — this is the 'keep going' verb the video lane points at, because a >10 s single LTX gen drifts; a wide plate + short clips does not. SUBMIT CONTRACT: POST http://127.0.0.1:7830/api/jobs/render {job_type:'comfyui', model_id:'scene-extend', payload:<this object>} — comfyui_worker strips every top-level '__' key before posting to ComfyUI /prompt (raw posts must strip too or validation 400s/500s). PATCH POINTS: 6.inputs.image = staged parent filename (ComfyUI input/ dir; dag_runner stages from MEDIA/ and sweeps every LoadImage to it), 4.inputs.text = __PROMPT__ describing the WHOLE final scene (node 14 defaults to the same token — patch 14.inputs.text directly if the far ring needs divergent content), 10/20.inputs.{left,top,right,bottom,feathering} = pad per edge per hop (step 8, node-enforced), 11/21.inputs.grow_mask_by = seam softening, 7/17.inputs.seed = __SEED__ (same seed both hops = coherent rings; patch 17.inputs.seed to an int to diverge hop B), 1.inputs.unet_name = quality swap to flux-dev/flux1-dev.safetensors (steps 20 on BOTH samplers, insert FluxGuidance 3.5 on both positives). VRAM: never co-schedule with the LTX 22B video model resident (index.json convention). All 11 distinct class_types re-probed registered on :8188 and all 5 model file names verified loadable on :8188 (2026-08-18).",
+  "__id": "scene-extend",
+  "__name": "Extend the Scene",
+  "__stage": "image",
+  "__kind": "outpaint-chain",
+  "__version": "1.0.0",
+  "__lane_position": "idea -> image -> [THIS: extend the scene, 2 hops per job, chainable] -> character sheet -> lipsync -> 3D/video scene (extended plate feeds img2video-ltx as a pan/crawl source)",
+  "__sibling": "outpaint (single-pass Extend Canvas) — scene-extend is the chained form: two passes per job, output re-enters as parent for the next two",
+  "__pass_chips": {
+    "6":  { "label": "Source image",      "hint": "staged parent filename — dag_runner stages MEDIA/ assets into ComfyUI input/ and points every LoadImage at the staged name" },
+    "4":  { "label": "Scene prompt",      "hint": "__PROMPT__ — describe the WHOLE final scene, not just the new border; hop 1 prompt" },
+    "14": { "label": "Hop-2 prompt",      "hint": "defaults to __PROMPT__ (same scene text as hop 1) — patch this node's text directly when the far ring needs divergent content ('…and the street fades into mountains')" },
+    "10": { "label": "Hop 1 · edges",     "hint": "left/top/right/bottom pad px (step 8) + feathering — default grows right 256" },
+    "20": { "label": "Hop 2 · edges",     "hint": "same pads, applied to hop 1's output — default grows right another 256" },
+    "11": { "label": "Hop 1 seam blend",  "hint": "grow_mask_by 0-64; raise if a hard seam shows on ring 1" },
+    "21": { "label": "Hop 2 seam blend",  "hint": "grow_mask_by for ring 2" },
+    "7":  { "label": "Hop 1 sampler",     "hint": "seed __SEED__, steps 4 (schnell) / 20 (dev mode); keep denoise 1.0 — lower leaves noise in the ring" },
+    "17": { "label": "Hop 2 sampler",     "hint": "shares __SEED__ with hop 1 — patch to a literal int to re-roll only ring 2" },
+    "1":  { "label": "Quality",           "hint": "schnell 4-step default | swap flux-dev/flux1-dev.safetensors + steps 20 both samplers + FluxGuidance 3.5 on both positives for the final quality pass" }
+  },
+
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": { "title": "MODEL · flux-schnell (quality chip: swap flux-dev, steps 20, FluxGuidance 3.5)" },
+    "inputs": {
+      "unet_name": "flux-schnell/flux1-schnell.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "_meta": { "title": "TEXT ENCODERS · t5xxl_fp8 + clip_l (flux)" },
+    "inputs": {
+      "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+      "clip_name2": "flux-dev/clip_l.safetensors",
+      "type": "flux"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": { "title": "VAE · flux ae (the only loadable FLUX VAE)" },
+    "inputs": {
+      "vae_name": "flux-schnell/ae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "PROMPT · token-patched — the WHOLE final scene, both rings consistent with it" },
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "NEGATIVE · token-patched — empty (schnell distilled, cfg 1)" },
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["2", 0]
+    }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "_meta": { "title": "PARENT IMAGE · token-patched — staged into ComfyUI input/ (lineage parent_id asset)" },
+    "inputs": {
+      "image": "__INPUT_IMAGE__"
+    }
+  },
+
+  "10": {
+    "class_type": "ImagePadForOutpaint",
+    "_meta": { "title": "HOP 1 PAD · grow each edge (step 8) + feather — default right 256" },
+    "inputs": {
+      "image": ["6", 0],
+      "left": 0,
+      "top": 0,
+      "right": 256,
+      "bottom": 0,
+      "feathering": 40
+    }
+  },
+  "11": {
+    "class_type": "VAEEncodeForInpaint",
+    "_meta": { "title": "HOP 1 MASK BLEND · encode padded canvas, noise only ring 1" },
+    "inputs": {
+      "pixels": ["10", 0],
+      "vae": ["3", 0],
+      "mask": ["10", 1],
+      "grow_mask_by": 8
+    }
+  },
+  "12": {
+    "class_type": "DifferentialDiffusion",
+    "_meta": { "title": "SEAM · per-pixel denoise from feathered mask — wraps the model ONCE, feeds both samplers" },
+    "inputs": {
+      "model": ["1", 0],
+      "strength": 1.0
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "_meta": { "title": "HOP 1 SAMPLER · 4-step schnell, denoise 1.0 inside mask only" },
+    "inputs": {
+      "model": ["12", 0],
+      "positive": ["4", 0],
+      "negative": ["5", 0],
+      "latent_image": ["11", 0],
+      "seed": "__SEED__",
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "_meta": { "title": "HOP 1 DECODE · feeds hop 2 pad + intermediate save" },
+    "inputs": {
+      "samples": ["7", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "13": {
+    "class_type": "SaveImage",
+    "_meta": { "title": "SAVE · hop 1 intermediate (worker collects into MEDIA/generated/{job_id}/)" },
+    "inputs": {
+      "images": ["8", 0],
+      "filename_prefix": "nixflix/scene-extend/hop_a"
+    }
+  },
+
+  "14": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "HOP 2 PROMPT · defaults to the shared scene token — patch directly for divergent far-ring content" },
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
+  "20": {
+    "class_type": "ImagePadForOutpaint",
+    "_meta": { "title": "HOP 2 PAD · same edges applied to hop 1 output — default right +256 again" },
+    "inputs": {
+      "image": ["8", 0],
+      "left": 0,
+      "top": 0,
+      "right": 256,
+      "bottom": 0,
+      "feathering": 40
+    }
+  },
+  "21": {
+    "class_type": "VAEEncodeForInpaint",
+    "_meta": { "title": "HOP 2 MASK BLEND · encode padded canvas, noise only ring 2" },
+    "inputs": {
+      "pixels": ["20", 0],
+      "vae": ["3", 0],
+      "mask": ["20", 1],
+      "grow_mask_by": 8
+    }
+  },
+  "17": {
+    "class_type": "KSampler",
+    "_meta": { "title": "HOP 2 SAMPLER · shares the hop-1 seed — patch seed literal to re-roll ring 2 alone" },
+    "inputs": {
+      "model": ["12", 0],
+      "positive": ["14", 0],
+      "negative": ["5", 0],
+      "latent_image": ["21", 0],
+      "seed": "__SEED__",
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "18": {
+    "class_type": "VAEDecode",
+    "_meta": { "title": "HOP 2 DECODE" },
+    "inputs": {
+      "samples": ["17", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "_meta": { "title": "SAVE · final extended plate — re-submit as __INPUT_IMAGE__ for hops 3-4" },
+    "inputs": {
+      "images": ["18", 0],
+      "filename_prefix": "nixflix/scene-extend/extended"
+    }
+  }
+}

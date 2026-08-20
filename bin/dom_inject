@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""dom_inject — ATLAS DOM injection tool.
+
+Injects the CL (control layer) into captured HTML pages: every matched element
+gets data-cl-* attributes (semantic role, depth, z, OKLCH color, content id),
+plus a runtime profile script. Idempotent — re-running strips the prior layer
+first. Generalizes bin/atlas_manifest_html.
+
+USAGE
+  bin/dom_inject inject <page.html>... [--profile P] [--tags T] [--out DIR]
+  bin/dom_inject strip  <page.html>... [--out DIR]
+  bin/dom_inject inventory <page.html>... [--tags T] [--json]
+  bin/dom_inject profiles
+
+OPTIONS
+  --profile   manifest | probe | bare          (default: manifest)
+  --tags      div | block | interactive | all | comma-list   (default: block)
+  --out DIR   write outputs into DIR instead of beside the source
+  --suffix S  output filename suffix           (default: _dominject)
+  --no-sidecar  skip the .dominject.json report
+  --json      machine-readable output
+
+EXAMPLES
+  bin/dom_inject inventory '/data/Projects/gym/The Grove - West Palm Beach.html'
+  bin/dom_inject inject /data/Projects/gym/*.html --profile probe --tags all
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ATLAS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ATLAS))
+
+from BACKEND.logic.dom_inject import (  # noqa: E402
+    PROFILE_HELP, PROFILES, TAG_SETS, inject_file, inventory, strip_file,
+)
+from BACKEND.logic import dom_inject as _mod  # noqa: E402
+
+
+def _dest(src: Path, outdir: str | None, suffix: str) -> Path | None:
+    if not outdir:
+        if suffix == _mod.SUFFIX:
+            return None  # let the library pick
+        return src.with_name(src.stem + suffix + ".html")
+    d = Path(outdir)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / (src.stem + suffix + ".html")
+
+
+def _files(paths: list[str]) -> list[Path]:
+    out = []
+    for p in paths:
+        path = Path(p)
+        if not path.is_file():
+            print(f"[dom_inject] skip (not a file): {p}", file=sys.stderr)
+            continue
+        out.append(path)
+    return out
+
+
+def cmd_inject(a) -> int:
+    reports = []
+    for src in _files(a.files):
+        try:
+            rep = inject_file(src, _dest(src, a.out, a.suffix),
+                              profile=a.profile, tag_set=a.tags,
+                              sidecar=not a.no_sidecar)
+        except Exception as e:
+            print(f"[dom_inject] FAIL {src.name}: {e}", file=sys.stderr)
+            continue
+        reports.append(rep)
+        if not a.json:
+            top = ", ".join(f"{k}:{v}" for k, v in list(rep["roles"].items())[:5])
+            print(f"[dom_inject] {src.name}")
+            print(f"    -> {Path(rep['output']).name}")
+            print(f"    profile={rep['profile']} tags={rep['tag_set']} "
+                  f"nodes={rep['nodes_injected']} depth={rep['max_depth']}"
+                  + (f" stripped={rep['prior_layer_stripped']}"
+                     if rep["prior_layer_stripped"] else ""))
+            print(f"    roles: {top}")
+    if a.json:
+        print(json.dumps(reports, indent=2))
+    return 0 if reports else 1
+
+
+def cmd_strip(a) -> int:
+    reports = []
+    for src in _files(a.files):
+        try:
+            rep = strip_file(src, _dest(src, a.out, "_stripped"))
+        except Exception as e:
+            print(f"[dom_inject] FAIL {src.name}: {e}", file=sys.stderr)
+            continue
+        reports.append(rep)
+        if not a.json:
+            print(f"[dom_inject] {src.name} -> {Path(rep['output']).name} "
+                  f"(removed {rep['removed']})")
+    if a.json:
+        print(json.dumps(reports, indent=2))
+    return 0 if reports else 1
+
+
+def cmd_inventory(a) -> int:
+    reports = []
+    for src in _files(a.files):
+        try:
+            rep = inventory(src, tag_set=a.tags)
+        except Exception as e:
+            print(f"[dom_inject] FAIL {src.name}: {e}", file=sys.stderr)
+            continue
+        if not a.json:
+            rep.pop("nodes", None)
+        reports.append(rep)
+        if not a.json:
+            flag = "  [already injected]" if rep["already_injected"] else ""
+            print(f"[dom_inject] {src.name}{flag}")
+            print(f"    candidates={rep['nodes_injected']} max_depth={rep['max_depth']} "
+                  f"tag_set={rep['tag_set']}")
+            print("    roles: " + ", ".join(f"{k}={v}" for k, v in rep["roles"].items()))
+            print("    tags:  " + ", ".join(f"{k}={v}" for k, v in
+                                            list(rep["tags"].items())[:10]))
+    if a.json:
+        print(json.dumps(reports, indent=2))
+    return 0 if reports else 1
+
+
+def cmd_profiles(a) -> int:
+    print("profiles:")
+    for p in PROFILES:
+        print(f"  {p:10s} {PROFILE_HELP[p]}")
+    print("\ntag sets:")
+    for k, v in TAG_SETS.items():
+        print(f"  {k:12s} {'every element' if v is None else ', '.join(sorted(v))}")
+    print("\n  (or pass a comma list, e.g. --tags div,form,a)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="dom_inject", add_help=True,
+                                 description="ATLAS DOM injection tool")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, files=True):
+        if files:
+            p.add_argument("files", nargs="+")
+        p.add_argument("--out", default=None, help="output directory")
+        p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("inject", help="inject the CL layer + runtime profile")
+    common(p)
+    p.add_argument("--profile", default="manifest", choices=list(PROFILES))
+    p.add_argument("--tags", default="block")
+    p.add_argument("--suffix", default=_mod.SUFFIX)
+    p.add_argument("--no-sidecar", action="store_true")
+    p.set_defaults(fn=cmd_inject)
+
+    p = sub.add_parser("strip", help="remove the CL layer + injected runtime")
+    common(p)
+    p.set_defaults(fn=cmd_strip)
+
+    p = sub.add_parser("inventory", help="analyse without writing")
+    common(p)
+    p.add_argument("--tags", default="block")
+    p.set_defaults(fn=cmd_inventory)
+
+    p = sub.add_parser("profiles", help="list profiles and tag sets")
+    p.set_defaults(fn=cmd_profiles)
+
+    a = ap.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

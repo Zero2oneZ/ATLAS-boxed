@@ -1,0 +1,427 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""screen_pixel_mapper — pixel → cell → embedding mapper for ATLAS screens.
+
+A cascade (per CLAUDE.md): input = (screen image, grid) → BLAKE-style sha256[:16]
+recipe_cid → ordered walk over a cols×rows grid of cells → per-cell DETERMINISTIC
+embedding (no model · pure pixel math) → output = a screen_map record consumers
+read directly. Same image + same grid → same map_cid (transposition cache).
+
+This is the read/write surface for the screen_embeddings/ store. It answers the
+two questions an OS-operator needs about a rendered screen:
+  1. "what does the region at pixel (x,y) look like?"      -> `at`
+  2. "where on screen is the cell most like THIS one?"     -> `nearest`
+
+Embedding per cell (pure-Python, PIL only — venv numpy is broken on purpose):
+  [ mean_r, mean_g, mean_b, luma, contrast, edge ]  all normalised 0..1
+    luma     = perceptual brightness (Rec.601)
+    contrast = stddev of cell luminance (flat vs busy)
+    edge     = mean abs horizontal+vertical luma gradient (structure density)
+
+Store layout (screen_embeddings/):
+  maps/<map_cid>.json     one screen map (grid + per-cell embeddings + bbox)
+  captures/               raw source images registered by `map --capture`
+  index.sqlite            map_cid -> source / grid / recipe_cid lookup
+
+USAGE:
+  screen_pixel_mapper init                                  create store + sqlite
+  screen_pixel_mapper map IMAGE [--grid 32x18] [--capture] [--label L]
+                                                            build + store a screen map (prints map_cid)
+  screen_pixel_mapper at MAP_CID --x N --y N                resolve a pixel -> cell + embedding
+  screen_pixel_mapper cell MAP_CID --col N --row N          resolve a grid cell -> embedding
+  screen_pixel_mapper nearest MAP_CID --vec r,g,b,l,c,e     find cells closest to a 6-vec
+  screen_pixel_mapper show MAP_CID [--ascii]                summary (+ optional ascii luma preview)
+  screen_pixel_mapper list                                  registered maps
+  screen_pixel_mapper recipe IMAGE [--grid 32x18]           compute recipe_cid only (no run)
+
+Hash convention: cid = sha256[:16] (matches bin/asset · media_pool).
+Companion: bin/asset register (CID identity) · bin/atlas_log emit (event).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+try:
+    from PIL import Image
+except Exception as e:  # pragma: no cover
+    sys.stderr.write(f"screen_pixel_mapper: Pillow required ({e})\n")
+    sys.exit(2)
+
+ROOT = Path("/data/Projects/ATLAS/screen_embeddings")
+MAPS = ROOT / "maps"
+CAPTURES = ROOT / "captures"
+DB = ROOT / "index.sqlite"
+WORKFLOW = "screen_pixel_map_v0"
+EMB_KEYS = ["mean_r", "mean_g", "mean_b", "luma", "contrast", "edge"]
+
+
+def _cid(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:16]
+
+
+def file_cid(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def parse_grid(s: str) -> tuple[int, int]:
+    try:
+        c, r = s.lower().split("x")
+        c, r = int(c), int(r)
+        if c < 1 or r < 1:
+            raise ValueError
+        return c, r
+    except Exception:
+        raise SystemExit(f"bad --grid {s!r}; want COLSxROWS e.g. 32x18")
+
+
+def recipe_cid(src_cid: str, cols: int, rows: int) -> str:
+    # parsable back to (workflow + sorted inputs + canonical params) per doctrine
+    payload = json.dumps(
+        {"workflow": WORKFLOW, "inputs": [src_cid], "params": {"cols": cols, "rows": rows}},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return _cid(payload.encode())
+
+
+def db_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# ---------------------------------------------------------------- embeddings
+def cell_embedding(px, x0: int, y0: int, x1: int, y1: int) -> list[float]:
+    """Deterministic 6-vec for the cell [x0,x1) x [y0,y1) of an RGB pixel access.
+
+    Pure Python — samples the cell on a stride so big screens stay fast.
+    """
+    w = x1 - x0
+    h = y1 - y0
+    stride_x = max(1, w // 24)
+    stride_y = max(1, h // 24)
+
+    sr = sg = sb = 0.0
+    n = 0
+    lumas: list[float] = []
+    # store luma on a small sampled grid for gradient (edge) calc
+    grid_l: list[list[float]] = []
+    for yy in range(y0, y1, stride_y):
+        row_l: list[float] = []
+        for xx in range(x0, x1, stride_x):
+            r, g, b = px[xx, yy][:3]
+            sr += r
+            sg += g
+            sb += b
+            l = 0.299 * r + 0.587 * g + 0.114 * b
+            lumas.append(l)
+            row_l.append(l)
+            n += 1
+        if row_l:
+            grid_l.append(row_l)
+
+    if n == 0:
+        return [0.0] * 6
+
+    mean_r = sr / n / 255.0
+    mean_g = sg / n / 255.0
+    mean_b = sb / n / 255.0
+    mean_l = sum(lumas) / n
+    luma = mean_l / 255.0
+
+    var = sum((l - mean_l) ** 2 for l in lumas) / n
+    contrast = min(1.0, (var ** 0.5) / 128.0)
+
+    # edge = mean abs gradient (horizontal + vertical) over sampled luma grid
+    gsum = 0.0
+    gcnt = 0
+    for yi, row in enumerate(grid_l):
+        for xi, l in enumerate(row):
+            if xi + 1 < len(row):
+                gsum += abs(l - row[xi + 1])
+                gcnt += 1
+            if yi + 1 < len(grid_l) and xi < len(grid_l[yi + 1]):
+                gsum += abs(l - grid_l[yi + 1][xi])
+                gcnt += 1
+    edge = min(1.0, (gsum / gcnt) / 128.0) if gcnt else 0.0
+
+    return [round(v, 5) for v in (mean_r, mean_g, mean_b, luma, contrast, edge)]
+
+
+def build_map(path: Path, cols: int, rows: int, label: str | None) -> dict:
+    img = Image.open(path).convert("RGB")
+    W, H = img.size
+    px = img.load()
+    src_cid = file_cid(path)
+    rcid = recipe_cid(src_cid, cols, rows)
+
+    cells = []
+    for ry in range(rows):
+        y0 = ry * H // rows
+        y1 = (ry + 1) * H // rows
+        for cx in range(cols):
+            x0 = cx * W // cols
+            x1 = (cx + 1) * W // cols
+            emb = cell_embedding(px, x0, y0, x1, y1)
+            cells.append(
+                {
+                    "col": cx,
+                    "row": ry,
+                    "bbox": [x0, y0, x1, y1],
+                    "emb": emb,
+                    "cid": _cid((rcid + f"|{cx},{ry}").encode()),
+                }
+            )
+
+    rec = {
+        "workflow": WORKFLOW,
+        "recipe_cid": rcid,
+        "source_cid": src_cid,
+        "source_path": str(path),
+        "label": label,
+        "width": W,
+        "height": H,
+        "cols": cols,
+        "rows": rows,
+        "emb_keys": EMB_KEYS,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cells": cells,
+    }
+    rec_bytes = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()
+    rec["map_cid"] = _cid(rec_bytes)
+    return rec
+
+
+# --------------------------------------------------------------------- cmds
+def cmd_init(_a):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    MAPS.mkdir(exist_ok=True)
+    CAPTURES.mkdir(exist_ok=True)
+    conn = db_conn()
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS screen_maps(
+            map_cid TEXT PRIMARY KEY,
+            recipe_cid TEXT,
+            source_cid TEXT,
+            source_path TEXT,
+            label TEXT,
+            width INTEGER, height INTEGER,
+            cols INTEGER, rows INTEGER,
+            created TEXT
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipe ON screen_maps(recipe_cid)")
+    conn.commit()
+    conn.close()
+    print(f"init {ROOT}  db={DB}")
+
+
+def _load_map(map_cid: str) -> dict:
+    p = MAPS / f"{map_cid}.json"
+    if not p.exists():
+        raise SystemExit(f"no map {map_cid} (looked at {p})")
+    return json.loads(p.read_text())
+
+
+def cmd_map(a):
+    path = Path(a.image)
+    if not path.exists():
+        raise SystemExit(f"no such image: {path}")
+    cols, rows = parse_grid(a.grid)
+    rcid = recipe_cid(file_cid(path), cols, rows)
+
+    # transposition cache: same recipe -> same map
+    if DB.exists():
+        conn = db_conn()
+        hit = conn.execute(
+            "SELECT map_cid FROM screen_maps WHERE recipe_cid=?", (rcid,)
+        ).fetchone()
+        conn.close()
+        if hit and (MAPS / f"{hit['map_cid']}.json").exists():
+            print(hit["map_cid"])
+            sys.stderr.write(f"cache hit recipe={rcid}\n")
+            return
+
+    rec = build_map(path, cols, rows, a.label)
+    src = path
+    if a.capture:
+        dst = CAPTURES / f"{rec['source_cid']}{path.suffix.lower()}"
+        if not dst.exists():
+            dst.write_bytes(path.read_bytes())
+        rec["source_path"] = str(dst)
+        src = dst
+
+    (MAPS / f"{rec['map_cid']}.json").write_text(
+        json.dumps(rec, separators=(",", ":"))
+    )
+    conn = db_conn()
+    conn.execute(
+        """INSERT OR REPLACE INTO screen_maps
+           (map_cid,recipe_cid,source_cid,source_path,label,width,height,cols,rows,created)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (
+            rec["map_cid"], rec["recipe_cid"], rec["source_cid"], str(src),
+            rec["label"], rec["width"], rec["height"], rec["cols"], rec["rows"],
+            rec["created"],
+        ),
+    )
+    conn.commit()
+    conn.close()
+    print(rec["map_cid"])
+    sys.stderr.write(
+        f"map {rec['cols']}x{rec['rows']} = {len(rec['cells'])} cells "
+        f"from {rec['width']}x{rec['height']}  recipe={rec['recipe_cid']}\n"
+    )
+
+
+def _cell_at_pixel(rec: dict, x: int, y: int) -> dict:
+    if not (0 <= x < rec["width"] and 0 <= y < rec["height"]):
+        raise SystemExit(f"pixel ({x},{y}) outside {rec['width']}x{rec['height']}")
+    cx = min(rec["cols"] - 1, x * rec["cols"] // rec["width"])
+    ry = min(rec["rows"] - 1, y * rec["rows"] // rec["height"])
+    return rec["cells"][ry * rec["cols"] + cx]
+
+
+def cmd_at(a):
+    rec = _load_map(a.map_cid)
+    cell = _cell_at_pixel(rec, a.x, a.y)
+    out = {"pixel": [a.x, a.y], "cell": [cell["col"], cell["row"]],
+           "bbox": cell["bbox"], "cid": cell["cid"],
+           "emb": dict(zip(rec["emb_keys"], cell["emb"]))}
+    print(json.dumps(out, indent=2))
+
+
+def cmd_cell(a):
+    rec = _load_map(a.map_cid)
+    if not (0 <= a.col < rec["cols"] and 0 <= a.row < rec["rows"]):
+        raise SystemExit(f"cell ({a.col},{a.row}) outside {rec['cols']}x{rec['rows']}")
+    cell = rec["cells"][a.row * rec["cols"] + a.col]
+    out = {"cell": [cell["col"], cell["row"]], "bbox": cell["bbox"],
+           "cid": cell["cid"], "emb": dict(zip(rec["emb_keys"], cell["emb"]))}
+    print(json.dumps(out, indent=2))
+
+
+def cmd_nearest(a):
+    rec = _load_map(a.map_cid)
+    try:
+        target = [float(v) for v in a.vec.split(",")]
+    except Exception:
+        raise SystemExit("--vec wants 6 comma floats: r,g,b,luma,contrast,edge")
+    if len(target) != 6:
+        raise SystemExit(f"--vec needs 6 values, got {len(target)}")
+    scored = []
+    for cell in rec["cells"]:
+        d = sum((c - t) ** 2 for c, t in zip(cell["emb"], target)) ** 0.5
+        scored.append((d, cell))
+    scored.sort(key=lambda x: x[0])
+    out = [
+        {"dist": round(d, 5), "cell": [c["col"], c["row"]],
+         "bbox": c["bbox"], "emb": dict(zip(rec["emb_keys"], c["emb"]))}
+        for d, c in scored[: a.top]
+    ]
+    print(json.dumps(out, indent=2))
+
+
+def cmd_show(a):
+    rec = _load_map(a.map_cid)
+    print(f"map_cid    {rec['map_cid']}")
+    print(f"recipe_cid {rec['recipe_cid']}")
+    print(f"source     {rec['source_path']}  ({rec['source_cid']})")
+    print(f"label      {rec.get('label')}")
+    print(f"size       {rec['width']}x{rec['height']}  grid {rec['cols']}x{rec['rows']}  "
+          f"= {len(rec['cells'])} cells")
+    print(f"emb_keys   {rec['emb_keys']}")
+    if a.ascii:
+        ramp = " .:-=+*#%@"
+        print("luma preview:")
+        for ry in range(rec["rows"]):
+            line = []
+            for cx in range(rec["cols"]):
+                l = rec["cells"][ry * rec["cols"] + cx]["emb"][3]
+                line.append(ramp[min(len(ramp) - 1, int(l * len(ramp)))])
+            print("  " + "".join(line))
+
+
+def cmd_list(_a):
+    if not DB.exists():
+        raise SystemExit("not initialised — run: screen_pixel_mapper init")
+    conn = db_conn()
+    rows = conn.execute(
+        "SELECT map_cid,cols,rows,width,height,label,created FROM screen_maps ORDER BY created DESC"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        print("(no maps)")
+        return
+    for r in rows:
+        print(f"{r['map_cid']}  {r['cols']}x{r['rows']}  {r['width']}x{r['height']}  "
+              f"{r['label'] or '-'}  {r['created']}")
+
+
+def cmd_recipe(a):
+    path = Path(a.image)
+    if not path.exists():
+        raise SystemExit(f"no such image: {path}")
+    cols, rows = parse_grid(a.grid)
+    print(recipe_cid(file_cid(path), cols, rows))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="screen_pixel_mapper", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+
+    m = sub.add_parser("map")
+    m.add_argument("image")
+    m.add_argument("--grid", default="32x18")
+    m.add_argument("--capture", action="store_true", help="copy source into captures/")
+    m.add_argument("--label", default=None)
+    m.set_defaults(fn=cmd_map)
+
+    at = sub.add_parser("at")
+    at.add_argument("map_cid")
+    at.add_argument("--x", type=int, required=True)
+    at.add_argument("--y", type=int, required=True)
+    at.set_defaults(fn=cmd_at)
+
+    ce = sub.add_parser("cell")
+    ce.add_argument("map_cid")
+    ce.add_argument("--col", type=int, required=True)
+    ce.add_argument("--row", type=int, required=True)
+    ce.set_defaults(fn=cmd_cell)
+
+    ne = sub.add_parser("nearest")
+    ne.add_argument("map_cid")
+    ne.add_argument("--vec", required=True)
+    ne.add_argument("--top", type=int, default=5)
+    ne.set_defaults(fn=cmd_nearest)
+
+    sh = sub.add_parser("show")
+    sh.add_argument("map_cid")
+    sh.add_argument("--ascii", action="store_true")
+    sh.set_defaults(fn=cmd_show)
+
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+
+    rc = sub.add_parser("recipe")
+    rc.add_argument("image")
+    rc.add_argument("--grid", default="32x18")
+    rc.set_defaults(fn=cmd_recipe)
+
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

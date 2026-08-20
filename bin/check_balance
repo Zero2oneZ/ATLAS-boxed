@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# bin/check_balance · query Bitcoin address balance via blockstream.info public API
+#
+# Usage:
+#   bin/check_balance <address>
+#   bin/check_balance bc1q5wxu57jqx8d9w2c6j6e6wtrgmqzu4wrjgz68qs
+#   echo "1MVFSn..." | bin/check_balance --stdin
+#   ADDRESS="bc1q..." bin/check_balance
+#   bin/check_balance --multi addr1 addr2 addr3        # check several at once
+
+set -euo pipefail
+
+API="https://blockstream.info/api"
+ATLAS=/data/Projects/ATLAS
+PY=$ATLAS/.venv/bin/python3
+NIX_GCC=/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib
+export LD_LIBRARY_PATH="$NIX_GCC:${LD_LIBRARY_PATH:-}"
+
+MULTI=0
+QUIET=0
+ADDRS=()
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [options] <address> [address ...]
+
+Query Bitcoin address balance via blockstream.info public API (free · no auth).
+Reports confirmed + unconfirmed balance · lifetime received + spent · tx count.
+
+Options:
+  --multi          treat all positional args as addresses (default behavior)
+  --stdin          read addresses from stdin (one per line)
+  --quiet          one-line per address: "<addr> <sats> <btc> <txcount>"
+  -h, --help
+
+Examples:
+  $(basename "$0") bc1q5wxu57jqx8d9w2c6j6e6wtrgmqzu4wrjgz68qs
+  $(basename "$0") 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa     # Satoshi's genesis coinbase
+  bin/derive_tx_key -p "..." --count 5 --quiet | awk '{print \$3}' | $(basename "$0") --stdin
+EOF
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --multi)       MULTI=1; shift ;;
+        --quiet)       QUIET=1; shift ;;
+        --stdin)       while IFS= read -r line; do
+                          line=$(echo "$line" | awk '{print $NF}')  # last field on the line
+                          [[ -n "$line" ]] && ADDRS+=("$line")
+                       done; shift ;;
+        -h|--help)     usage ;;
+        -*)            echo "✗ unknown flag: $1" >&2; usage ;;
+        *)             ADDRS+=("$1"); shift ;;
+    esac
+done
+
+# Fall back to $ADDRESS env if no positional given
+if [[ ${#ADDRS[@]} -eq 0 && -n "${ADDRESS:-}" ]]; then
+    ADDRS+=("$ADDRESS")
+fi
+
+if [[ ${#ADDRS[@]} -eq 0 ]]; then
+    echo "✗ no addresses given" >&2; usage
+fi
+
+for addr in "${ADDRS[@]}"; do
+    if ! resp=$(curl -sSfL --max-time 10 "$API/address/$addr" 2>/dev/null); then
+        echo "✗ $addr  · API fetch failed (network? rate-limit? invalid address?)" >&2
+        continue
+    fi
+    export _ADDR="$addr"
+    export _RESP="$resp"
+    export _QUIET="$QUIET"
+    "$PY" <<'PY_EOF'
+import os, json
+addr  = os.environ["_ADDR"]
+resp  = os.environ["_RESP"]
+quiet = os.environ["_QUIET"] == "1"
+try:
+    d = json.loads(resp)
+except Exception as e:
+    print(f"  ✗ JSON parse error for {addr}: {e}"); raise SystemExit(1)
+cs = d.get("chain_stats", {}); ms = d.get("mempool_stats", {})
+funded   = cs.get("funded_txo_sum", 0)
+spent    = cs.get("spent_txo_sum", 0)
+m_funded = ms.get("funded_txo_sum", 0)
+m_spent  = ms.get("spent_txo_sum", 0)
+chain_bal   = funded - spent
+mempool_bal = m_funded - m_spent
+total       = chain_bal + mempool_bal
+tx_count    = cs.get("tx_count", 0) + ms.get("tx_count", 0)
+if quiet:
+    print(f"{addr}\t{total}\t{total/1e8:.8f}\t{tx_count}")
+else:
+    print(f"  ─── {addr} ───")
+    print(f"    confirmed     : {chain_bal:>15,} sats  =  {chain_bal/1e8:>15.8f} BTC")
+    if mempool_bal:
+        print(f"    unconfirmed   : {mempool_bal:>15,} sats  =  {mempool_bal/1e8:>15.8f} BTC")
+    print(f"    TOTAL         : {total:>15,} sats  =  {total/1e8:>15.8f} BTC")
+    print(f"    lifetime recv : {funded:>15,} sats  =  {funded/1e8:>15.8f} BTC")
+    print(f"    lifetime sent : {spent:>15,} sats  =  {spent/1e8:>15.8f} BTC")
+    print(f"    tx count      : {tx_count}")
+    print()
+PY_EOF
+done

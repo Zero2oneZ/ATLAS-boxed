@@ -1,0 +1,166 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_router_eval — score `cipher_native detect` against val.jsonl.
+
+Spec: docs/CIPHER_SUPERMODEL.md §1 head=classify · docs/ML_PLAN.md §3 ML4
+(hard accuracy floors).
+
+THE BASELINE the trained M2 LoRA must beat. Runs the deterministic
+heuristic detector (no model) over the sealed val split and writes:
+
+    models/cipher_router/v1/baseline_native_detect.json
+
+Contents:
+
+    {
+      "n_val":         <int>,
+      "top1_acc":      <float>,
+      "top3_acc":      <float>,
+      "per_slug":      {<slug>: {n, top1_hits, top3_hits, top1_acc, top3_acc}},
+      "confusion":     {<gold_slug>: {<predicted_slug>: count}},
+      "method":        "cipher_native.detect",
+      "floor_top1":    0.85,
+      "floor_top3":    0.95,
+      "beats_floor":   <bool>
+    }
+
+The LoRA passes M2 if its eval.json top-1 ≥ this baseline AND meets the
+floor. If it underperforms the deterministic baseline, training failed
+or the corpus is too small.
+
+CLI:
+
+    bin/cipher_router_eval                       # full val split
+    bin/cipher_router_eval --limit 200           # quick smoke
+    bin/cipher_router_eval --slugs rot13,base64  # filtered
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CIPHER_NATIVE = ATLAS / "bin" / "cipher_native"
+VAL = ATLAS / "dataset" / "cipher_ai" / "curated" / "val.jsonl"
+OUT_DIR = ATLAS / "models" / "cipher_router" / "v1"
+
+
+def _native_detect(text: str, top_k: int = 5) -> list[dict]:
+    r = subprocess.run(
+        [str(CIPHER_NATIVE), "detect", text, "--top-k", str(top_k)],
+        capture_output=True, text=True, timeout=10,
+    )
+    if not r.stdout:
+        return []
+    try:
+        return json.loads(r.stdout).get("candidates", [])
+    except json.JSONDecodeError:
+        return []
+
+
+def _load_val(slugs_filter: set[str] | None, limit: int | None) -> list[dict]:
+    if not VAL.exists():
+        print(f"no val file at {VAL} · run calliope_curate first", file=sys.stderr)
+        return []
+    rows = []
+    for line in VAL.open():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if slugs_filter and row.get("label_slug") not in slugs_filter:
+            continue
+        rows.append(row)
+        if limit and len(rows) >= limit:
+            break
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_router_eval", description=__doc__)
+    ap.add_argument("--limit", type=int, default=0,
+                    help="cap row count for quick smoke (0 = full val)")
+    ap.add_argument("--slugs", help="comma-sep filter · e.g. rot13,base64")
+    ap.add_argument("--top-k", type=int, default=5)
+    args = ap.parse_args(argv)
+
+    slugs_filter = set(s.strip() for s in args.slugs.split(",")) if args.slugs else None
+    rows = _load_val(slugs_filter, args.limit or None)
+    if not rows:
+        print(json.dumps({"error": "no val rows"}, indent=2))
+        return 2
+
+    per_slug = defaultdict(lambda: {"n": 0, "top1_hits": 0, "top3_hits": 0})
+    confusion: dict[str, dict[str, int]] = {}
+    top1 = 0
+    top3 = 0
+    misses_sample: list[dict] = []
+
+    for i, row in enumerate(rows, 1):
+        gold = row["label_slug"]
+        cands = _native_detect(row["input"], top_k=args.top_k)
+        guess = (cands[0]["slug"] if cands else "_none_")
+        top3_set = {c["slug"] for c in cands[:3]}
+        per_slug[gold]["n"] += 1
+        if guess == gold:
+            per_slug[gold]["top1_hits"] += 1
+            top1 += 1
+        elif len(misses_sample) < 8:
+            misses_sample.append({
+                "gold":   gold,
+                "guess":  guess,
+                "input":  row["input"][:80],
+                "ranked": [c["slug"] for c in cands[:3]],
+            })
+        if gold in top3_set:
+            per_slug[gold]["top3_hits"] += 1
+            top3 += 1
+        confusion.setdefault(gold, {}).setdefault(guess, 0)
+        confusion[gold][guess] += 1
+        if i % 100 == 0:
+            print(f"  scored {i}/{len(rows)}  top1={top1/i:.3f}  top3={top3/i:.3f}",
+                  file=sys.stderr)
+
+    n = len(rows)
+    for slug, stats in per_slug.items():
+        stats["top1_acc"] = round(stats["top1_hits"] / max(1, stats["n"]), 4)
+        stats["top3_acc"] = round(stats["top3_hits"] / max(1, stats["n"]), 4)
+
+    out = {
+        "method":        "cipher_native.detect",
+        "n_val":         n,
+        "top1_acc":      round(top1 / n, 4),
+        "top3_acc":      round(top3 / n, 4),
+        "per_slug":      dict(per_slug),
+        "confusion":     confusion,
+        "misses_sample": misses_sample,
+        "floor_top1":    0.85,
+        "floor_top3":    0.95,
+        "beats_floor":   (top1 / n >= 0.85) and (top3 / n >= 0.95),
+    }
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / "baseline_native_detect.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2)
+    )
+    # Compact summary on stdout · full report on disk
+    print(json.dumps({
+        "method":     out["method"],
+        "n_val":      out["n_val"],
+        "top1_acc":   out["top1_acc"],
+        "top3_acc":   out["top3_acc"],
+        "beats_floor": out["beats_floor"],
+        "per_slug_summary": {
+            s: {"n": v["n"], "top1": v["top1_acc"], "top3": v["top3_acc"]}
+            for s, v in sorted(per_slug.items(), key=lambda kv: -kv[1]["n"])[:10]
+        },
+        "report_path": str(OUT_DIR / "baseline_native_detect.json"),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

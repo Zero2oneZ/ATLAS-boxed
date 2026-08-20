@@ -1,0 +1,212 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""stack — the history-based modifier stack (the companion scratch-pad).
+
+Like a CAD modeling timeline: loose artifacts (chat responses, boxed page segments, annotations,
+links, notes) are COLLECTED into an ordered stack, then PIN/CLEAR/REORDER/GROUP them, and finally
+BAKE the whole stack into something useful — a shareable micro-app. Every new chat gets an auto
+scratch-pad stack (its companion buffer). Groups are the bracket-tabs `[a x b]` — visual arrays the
+tween buffer can assemble. Items pin into CCU so the collected pieces join the unison graph.
+
+  stack scratchpad <chat_cid>              get-or-create a chat's companion scratch-pad
+  stack new <name> [--scope S]             a build stack
+  stack add <stack> --kind K --text T [--ref R]   drop an artifact (K: chat|segment|annotation|link|note)
+  stack show <stack>                       the ordered modifier stack
+  stack pin|unpin|rm <stack> <seq>         · stack clear <stack> · stack move <stack> <seq> <to>
+  stack group <stack> <seq>...  --as NAME  bracket-group items → a tween-tab `[..x..]`
+  stack bake <stack> --as microapp|webapp  final pass → a shareable artifact (+ CCU pin)
+
+Store: stores/stacks.sqlite. Reuses atlaslib (cid/now/connect/register_root).
+"""
+from __future__ import annotations
+import argparse, html as H, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+import atlaslib
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "stacks.sqlite"
+KINDS = ["chat", "segment", "annotation", "link", "note", "set", "canvas"]
+EMOJI = {"chat": "💬", "segment": "▣", "annotation": "📌", "link": "🔗", "note": "📝", "set": "📦", "canvas": "▦"}
+
+
+def db():
+    return atlaslib.connect(DB, """
+    CREATE TABLE IF NOT EXISTS stacks(stack_cid TEXT PRIMARY KEY, name TEXT, scope TEXT, baked TEXT, created TEXT);
+    CREATE TABLE IF NOT EXISTS items(item_cid TEXT PRIMARY KEY, stack TEXT, seq INTEGER, kind TEXT, ref TEXT,
+        text TEXT, pinned INTEGER DEFAULT 0, grp TEXT, added TEXT);
+    """)
+
+
+def _resolve(c, ref):
+    return c.execute("SELECT * FROM stacks WHERE stack_cid=? OR name=? OR scope=? ORDER BY created DESC LIMIT 1",
+                     (ref, ref, ref)).fetchone()
+
+
+def cmd_new(a):
+    c = db(); sc = atlaslib.cid(a.name, a.scope or "", atlaslib.now())
+    c.execute("INSERT OR REPLACE INTO stacks(stack_cid,name,scope,created) VALUES(?,?,?,?)",
+              (sc, a.name, a.scope or "", atlaslib.now())); c.commit()
+    print(json.dumps({"stack": sc, "name": a.name, "scope": a.scope}))
+
+
+def cmd_scratchpad(a):
+    """A chat's always-there companion scratch-pad (auto-created, idempotent)."""
+    c = db(); scope = "scratch:" + a.chat
+    s = c.execute("SELECT * FROM stacks WHERE scope=?", (scope,)).fetchone()
+    if not s:
+        sc = atlaslib.cid("scratchpad", a.chat)
+        c.execute("INSERT INTO stacks(stack_cid,name,scope,created) VALUES(?,?,?,?)",
+                  (sc, f"scratchpad · {a.chat.split('~')[1] if '~' in a.chat else a.chat}", scope, atlaslib.now())); c.commit()
+        s = c.execute("SELECT * FROM stacks WHERE stack_cid=?", (sc,)).fetchone()
+    print(json.dumps({"scratchpad": s["stack_cid"], "name": s["name"], "for_chat": a.chat, "created": s["created"]}))
+
+
+def _seq(c, sc): return c.execute("SELECT COALESCE(MAX(seq),-1)+1 FROM items WHERE stack=?", (sc,)).fetchone()[0]
+
+
+def cmd_add(a):
+    c = db(); s = _resolve(c, a.stack)
+    if not s: print(json.dumps({"error": "no such stack"})); return
+    seq = _seq(c, s["stack_cid"]); ic = atlaslib.cid(s["stack_cid"], seq, a.kind, a.ref or "", (a.text or "")[:80])
+    c.execute("INSERT OR REPLACE INTO items(item_cid,stack,seq,kind,ref,text,added) VALUES(?,?,?,?,?,?,?)",
+              (ic, s["stack_cid"], seq, a.kind, a.ref, (a.text or "")[:2000], atlaslib.now())); c.commit()
+    atlaslib.register_root("stackitem:" + ic, "stack_item", f"{EMOJI.get(a.kind,'•')} {(a.text or a.ref or a.kind)[:120]}",
+                           label=f"stack:{a.kind}", dims={"case_use": "collect", "stack": s["stack_cid"]})
+    print(json.dumps({"added": ic, "seq": seq, "kind": a.kind}))
+
+
+def _items(c, sc): return c.execute("SELECT * FROM items WHERE stack=? ORDER BY seq", (sc,)).fetchall()
+
+
+def cmd_show(a):
+    c = db(); s = _resolve(c, a.stack)
+    if not s: print(json.dumps({"error": "no such stack"})); return
+    its = _items(c, s["stack_cid"])
+    print(f"── stack {s['name']} · {s['stack_cid']} · {len(its)} items{' · baked '+s['baked'] if s['baked'] else ''} ──")
+    print("  (the modifier stack — collect · pin · group · bake)")
+    for it in its:
+        p = "📌" if it["pinned"] else "  "; g = f" [{it['grp']}]" if it["grp"] else ""
+        print(f"  {p} [{it['seq']:2}] {EMOJI.get(it['kind'],'•')} {it['kind']:10}{g} {(it['text'] or it['ref'] or '')[:56]}")
+
+
+def _mut(a, fn):
+    c = db(); s = _resolve(c, a.stack)
+    if not s: print(json.dumps({"error": "no such stack"})); return None, None
+    return c, s
+
+
+def cmd_pin(a):
+    c, s = _mut(a, None)
+    if not c: return
+    c.execute("UPDATE items SET pinned=? WHERE stack=? AND seq=?", (0 if a.unpin else 1, s["stack_cid"], a.seq)); c.commit()
+    print(json.dumps({"seq": a.seq, "pinned": not a.unpin}))
+
+
+def cmd_rm(a):
+    c, s = _mut(a, None)
+    if not c: return
+    c.execute("DELETE FROM items WHERE stack=? AND seq=?", (s["stack_cid"], a.seq)); c.commit()
+    print(json.dumps({"removed": a.seq}))
+
+
+def cmd_clear(a):
+    c, s = _mut(a, None)
+    if not c: return
+    c.execute("DELETE FROM items WHERE stack=? AND pinned=0", (s["stack_cid"],)); c.commit()   # clear keeps pinned
+    print(json.dumps({"cleared": "unpinned items", "stack": s["name"]}))
+
+
+def cmd_move(a):
+    c, s = _mut(a, None)
+    if not c: return
+    its = _items(c, s["stack_cid"]); order = [i["item_cid"] for i in its]
+    if a.seq < 0 or a.seq >= len(order): print(json.dumps({"error": "bad seq"})); return
+    cid = order.pop(a.seq); order.insert(max(0, min(a.to, len(order))), cid)
+    for newseq, ic in enumerate(order):
+        c.execute("UPDATE items SET seq=? WHERE item_cid=?", (newseq, ic))
+    c.commit(); print(json.dumps({"moved": a.seq, "to": a.to}))
+
+
+def cmd_group(a):
+    """Bracket-group items → a tween-tab `[a x b]` — a visual array the user can reorder/nest."""
+    c, s = _mut(a, None)
+    if not c: return
+    for sq in a.seqs:
+        c.execute("UPDATE items SET grp=? WHERE stack=? AND seq=?", (a.as_, s["stack_cid"], sq))
+    c.commit()
+    members = [i["seq"] for i in _items(c, s["stack_cid"]) if i["grp"] == a.as_]
+    bracket = " x ".join(f"{{{m}}}" for m in members)
+    print(json.dumps({"group": a.as_, "tween_tab": f"[{bracket}]", "members": members}))
+
+
+def cmd_bake(a):
+    """Final pass — compose the collected stack into a shareable micro-app."""
+    c, s = _mut(a, None)
+    if not c: return
+    its = _items(c, s["stack_cid"])
+    if not its: print(json.dumps({"error": "empty stack"})); return
+    # group items by their bracket-group (ungrouped = their own singleton)
+    groups = {}
+    for it in its:
+        g = it["grp"] or f"·{it['seq']}"
+        groups.setdefault(g, []).append(it)
+    esc = H.escape
+    secs = []
+    for g, gi in groups.items():
+        cards = "".join(f'<div class=card><div class=h>{EMOJI.get(i["kind"],"•")} <span class=k>{esc(i["kind"])}</span>'
+                        f'{" 📌" if i["pinned"] else ""}</div><div class=t>{esc((i["text"] or i["ref"] or "")[:400])}</div></div>'
+                        for i in gi)
+        label = g if not g.startswith("·") else ""
+        secs.append(f'<section class=grp>{f"<h2>[ {esc(label)} ]</h2>" if label else ""}<div class=grid>{cards}</div></section>')
+    doc = f"""<!doctype html><meta charset=utf-8><title>{esc(s['name'])}</title><style>
+:root{{--bg:oklch(15% .02 265);--bg2:oklch(20% .025 265);--ln:oklch(31% .03 265);--fg:oklch(94% .02 265);--fg2:oklch(65% .03 265);--acc:oklch(72% .19 296);--acc2:oklch(80% .13 190)}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 ui-sans-serif,system-ui}}
+header{{padding:22px 22px;border-bottom:1px solid var(--ln)}}header h1{{margin:0;font-size:20px}}header .k{{color:var(--acc2);font-size:12px;letter-spacing:.14em;text-transform:uppercase}}
+main{{max-width:1000px;margin:0 auto;padding:18px 22px}}
+.grp{{margin-bottom:20px}}.grp h2{{font-size:12px;color:var(--acc2);letter-spacing:.1em;margin:4px 0 8px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}}
+.card{{background:var(--bg2);border:1px solid var(--ln);border-radius:13px;padding:13px 15px}}
+.card .h{{font-weight:700;display:flex;gap:6px;align-items:center}}.k{{color:var(--acc2);font-size:11px;text-transform:uppercase}}
+.card .t{{color:var(--fg2);font-size:13px;margin-top:6px;white-space:pre-wrap}}
+footer{{color:var(--fg2);font-size:11px;text-align:center;padding:24px}}
+</style><header><div class=k>micro-app · baked from {len(its)} collected pieces</div><h1>{esc(s['name'])}</h1></header>
+<main>{''.join(secs)}</main><footer>ATLAS · modifier stack → micro-app · {s['stack_cid']}</footer>"""
+    out = ATLAS / "r0" / "stacks"; out.mkdir(parents=True, exist_ok=True)
+    fp = out / f"{s['name'].replace('/', '_').replace(' ', '_')}.html"; fp.write_text(doc)
+    baked = atlaslib.cid(s["stack_cid"], "bake", len(its))
+    c.execute("UPDATE stacks SET baked=? WHERE stack_cid=?", (baked, s["stack_cid"])); c.commit()
+    atlaslib.register_root("baked:" + baked, "microapp", f"baked '{s['name']}' ({len(its)} pieces, {len(groups)} groups)",
+                           label=f"microapp:{s['name']}", dims={"case_use": a.as_, "stack": s["stack_cid"]})
+    print(json.dumps({"baked": baked, "as": a.as_, "artifact": str(fp.relative_to(ATLAS)),
+                      "pieces": len(its), "groups": len(groups)}, indent=2))
+
+
+def cmd_list(a):
+    c = db()
+    for s in c.execute("SELECT s.*,(SELECT COUNT(*) FROM items i WHERE i.stack=s.stack_cid) n FROM stacks s ORDER BY created DESC"):
+        tag = "scratchpad" if (s["scope"] or "").startswith("scratch:") else "stack"
+        print(f"  {s['stack_cid']} · {s['name']:34} · {tag:10} · {s['n']} items{' · baked' if s['baked'] else ''}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="stack")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("name"); n.add_argument("--scope")
+    sp = sub.add_parser("scratchpad"); sp.add_argument("chat")
+    ad = sub.add_parser("add"); ad.add_argument("stack"); ad.add_argument("--kind", default="note", choices=KINDS)
+    ad.add_argument("--text"); ad.add_argument("--ref")
+    for cmd in ("show",): sub.add_parser(cmd).add_argument("stack")
+    pn = sub.add_parser("pin"); pn.add_argument("stack"); pn.add_argument("seq", type=int); pn.add_argument("--unpin", action="store_true")
+    rm = sub.add_parser("rm"); rm.add_argument("stack"); rm.add_argument("seq", type=int)
+    sub.add_parser("clear").add_argument("stack")
+    mv = sub.add_parser("move"); mv.add_argument("stack"); mv.add_argument("seq", type=int); mv.add_argument("to", type=int)
+    gr = sub.add_parser("group"); gr.add_argument("stack"); gr.add_argument("seqs", type=int, nargs="+"); gr.add_argument("--as", dest="as_", required=True)
+    bk = sub.add_parser("bake"); bk.add_argument("stack"); bk.add_argument("--as", dest="as_", default="microapp")
+    sub.add_parser("list")
+    a = ap.parse_args()
+    {"new": cmd_new, "scratchpad": cmd_scratchpad, "add": cmd_add, "show": cmd_show, "pin": cmd_pin,
+     "rm": cmd_rm, "clear": cmd_clear, "move": cmd_move, "group": cmd_group, "bake": cmd_bake, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

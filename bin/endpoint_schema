@@ -1,0 +1,233 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""endpoint_schema — API endpoint → secret slot schema registry.
+
+Every public or internal ATLAS endpoint that requires a secret can be mapped
+to a vault slot. Nixi, proxy_matrix, and region-gated hub loops use this to
+know whether a call can be made before issuing it.
+
+USAGE (CLI):
+  endpoint_schema list [--scope main] [--region MA]
+  endpoint_schema upsert --path /api/proxy/subnet --secret-slot TELEGRAM_BOT_TOKEN --scope main [--region MA] [--backend subnet_calc]
+  endpoint_schema check --path /api/proxy/subnet --scope main [--region MA]
+
+USAGE (HTTP server on 7804):
+  endpoint_schema serve --port 7804
+  GET  /api/endpoint_schema?scope=main&region=MA
+  POST /api/endpoint_schema/upsert  {path, secret_slot, scope?, region?, backend_name?, required?}
+  POST /api/endpoint_schema/check   {path, scope, region?}
+"""
+from __future__ import annotations
+import argparse, datetime, json, os, sqlite3, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+PORT = int(os.environ.get("ENDPOINT_SCHEMA_PORT", "7804"))
+
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+_sys.path.insert(0, str(ATLAS))
+import secrets_store
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tenant(profile: str | None) -> str:
+    p = profile or "main"
+    return p.replace("rlp-", "") if p.startswith("rlp-") else p
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "endpoint_schema",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", json.dumps(meta, default=str)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def list_mappings(*, scope: str | None = None, region: str | None = None, backend_name: str | None = None) -> dict:
+    c = _conn()
+    q = "SELECT * FROM endpoint_secrets WHERE 1=1"
+    vals = []
+    if scope:
+        q += " AND scope = ?"; vals.append(scope)
+    if region:
+        q += " AND (region = ? OR region IS NULL)"; vals.append(region)
+    if backend_name:
+        q += " AND backend_name = ?"; vals.append(backend_name)
+    q += " ORDER BY scope, region, path"
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    _log_event("endpoint_schema.list", {"scope": scope, "region": region, "backend_name": backend_name, "count": len(rows)})
+    return {"ok": True, "scope": scope, "region": region, "count": len(rows), "mappings": rows}
+
+
+def upsert_mapping(path: str, secret_slot: str, *, scope: str = "main", region: str | None = None,
+                   backend_name: str | None = None, required: bool = True, meta: dict | None = None) -> dict:
+    if not path or not secret_slot:
+        return {"ok": False, "error": "path and secret_slot required"}
+    c = _conn()
+    c.execute(
+        """INSERT INTO endpoint_secrets (path, backend_name, secret_slot, scope, region, required, added_at, meta_json)
+           VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(path) DO UPDATE SET
+             backend_name=excluded.backend_name,
+             secret_slot=excluded.secret_slot,
+             scope=excluded.scope,
+             region=excluded.region,
+             required=excluded.required,
+             added_at=excluded.added_at,
+             meta_json=excluded.meta_json""",
+        (path, backend_name, secret_slot, scope, region, 1 if required else 0, _now(),
+         json.dumps(meta) if meta else None)
+    )
+    c.commit(); c.close()
+    _log_event("endpoint_schema.upsert", {"path": path, "secret_slot": secret_slot, "scope": scope, "region": region})
+    return {"ok": True, "path": path, "secret_slot": secret_slot, "scope": scope, "region": region}
+
+
+def check_mapping(path: str, scope: str = "main", region: str | None = None) -> dict:
+    c = _conn()
+    row = c.execute(
+        "SELECT * FROM endpoint_secrets WHERE path=? AND scope=? AND (region=? OR region IS NULL)",
+        (path, scope, region)
+    ).fetchone()
+    c.close()
+    if not row:
+        return {"ok": True, "path": path, "scope": scope, "region": region, "mapped": False, "secret_present": False}
+    mapping = dict(row)
+    tenant = _tenant(scope)
+    present = mapping["secret_slot"] in secrets_store.secret_list(tenant)
+    _log_event("endpoint_schema.check", {"path": path, "scope": scope, "region": region,
+                                          "secret_slot": mapping["secret_slot"], "present": present})
+    return {"ok": True, "path": path, "scope": scope, "region": region,
+            "mapped": True, "required": bool(mapping["required"]),
+            "secret_slot": mapping["secret_slot"], "secret_present": present,
+            "backend_name": mapping["backend_name"]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code: int, body: bytes, ct: str = "application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, indent=2).encode())
+
+    def do_GET(self):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(self.path).query)
+        self._json(list_mappings(
+            scope=q.get("scope", [None])[0],
+            region=q.get("region", [None])[0],
+            backend_name=q.get("backend", [None])[0],
+        ))
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            return self._json({"ok": False, "error": "invalid JSON"}, 400)
+        path = self.path.split("?", 1)[0]
+        if path == "/api/endpoint_schema/upsert":
+            out = upsert_mapping(
+                path=payload.get("path", ""),
+                secret_slot=payload.get("secret_slot", ""),
+                scope=payload.get("scope") or "main",
+                region=payload.get("region"),
+                backend_name=payload.get("backend_name"),
+                required=payload.get("required", True),
+                meta=payload.get("meta"),
+            )
+            return self._json(out, 200 if out["ok"] else 400)
+        if path == "/api/endpoint_schema/check":
+            return self._json(check_mapping(
+                path=payload.get("path", ""),
+                scope=payload.get("scope") or "main",
+                region=payload.get("region"),
+            ))
+        self._json({"ok": False, "error": "no such endpoint"}, 404)
+
+
+def cmd_list(args):
+    print(json.dumps(list_mappings(scope=args.scope, region=args.region, backend_name=args.backend), indent=2))
+
+
+def cmd_upsert(args):
+    print(json.dumps(upsert_mapping(
+        path=args.path, secret_slot=args.secret_slot, scope=args.scope or "main",
+        region=args.region, backend_name=args.backend_name, required=not args.optional,
+        meta=json.loads(args.meta) if args.meta else None,
+    ), indent=2))
+
+
+def cmd_check(args):
+    print(json.dumps(check_mapping(path=args.path, scope=args.scope or "main", region=args.region), indent=2))
+
+
+def cmd_serve(args):
+    port = args.port
+    print(f"endpoint_schema · http://127.0.0.1:{port}/api/endpoint_schema", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.allow_reuse_address = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="endpoint_schema — API endpoint → secret slot registry")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="list endpoint secret mappings")
+    p.add_argument("--scope"); p.add_argument("--region"); p.add_argument("--backend")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("upsert", help="add or update a mapping")
+    p.add_argument("--path", required=True)
+    p.add_argument("--secret-slot", required=True)
+    p.add_argument("--scope", default="main")
+    p.add_argument("--region")
+    p.add_argument("--backend-name")
+    p.add_argument("--optional", action="store_true", help="mark secret optional")
+    p.add_argument("--meta")
+    p.set_defaults(func=cmd_upsert)
+    p = sub.add_parser("check", help="check whether required secret is present")
+    p.add_argument("--path", required=True)
+    p.add_argument("--scope", default="main")
+    p.add_argument("--region")
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser("serve", help="run HTTP server")
+    p.add_argument("--port", type=int, default=PORT)
+    p.set_defaults(func=cmd_serve)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

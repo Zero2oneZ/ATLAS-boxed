@@ -1,0 +1,184 @@
+{
+  "__comment": "NIxFlix face-detailer — ADetailer-style auto face pass: DWPose face detection (bbox yolox_l.onnx + dw-ll torchscript pose estimator, both on disk) -> SDPoseFaceBBoxes (scale 1.6, force_square) -> ImageCrop the face -> FLUX.1-dev fp8 re-render of ONLY that crop at 1024^2 with PuLID identity locked from the same input photo -> scale back to bbox size -> feathered paste-back onto the untouched frame, so pixels outside the face stay bit-identical. Impact Pack's FaceDetailer/UltralyticsDetectorProvider are NOT installed on this box (probed live :8188 /object_info 2026-08-18, 1197 node classes, zero FaceDetailer/Ultralytics hits) — this graph is the hand-built equivalent from live core + controlnet_aux nodes, nothing to download. Lane position: image-stage refinement — input is any image asset by parent_id, output re-enters the lane as a child (sibling of inpaint = hand-painted mask, upscale-4x = whole-frame resolution; this is the AUTO-mask middle). Payload for POST :7830/api/jobs/render {job_type:'comfyui', model_id:'face-detailer', payload:<this file with __INPUT_IMAGE__/__PROMPT__/__NEGATIVE__/__SEED__/__DENOISE__ substituted>}. Consumer MUST strip top-level keys starting with '__' before posting to ComfyUI /prompt (comfyui_worker.py does this as of 2026-08-15); per-node _meta keys are safe.",
+  "__stage": "image",
+  "__kind": "img2img.face_detail",
+  "__id": "face-detailer",
+  "__lane_position": "image stage refinement — runs on any existing image asset (txt2img output, upload, character tile); the detailed result re-enters the lane (character sheet / lipsync / 3D-video) as a child of the input",
+  "__sibling": "inpaint (user paints the mask by hand — face-detailer finds the face itself) and upscale-4x (whole-frame resolution, needs an upscale model download this DAG does NOT need)",
+  "__pass_chips": {
+    "1": { "label": "Engine", "hint": "flux-dev fp8 quality default | FAST MODE: unet_name -> 'flux-schnell/flux1-schnell.safetensors', node 19 steps=4, node 17 guidance=1.0" },
+    "4": { "label": "Input photo", "hint": "__INPUT_IMAGE__ — any image with at least one detectable face; staged via MEDIA/comfyui_inputs -> ComfyUI input dir, filename patched at submit" },
+    "5": { "label": "Normalize", "hint": "megapixels 1.0 — puts every upload in FLUX's native band and makes VRAM + detection predictable" },
+    "6": { "label": "Face detect", "hint": "DWPose: yolox_l.onnx bbox + dw-ll torchscript pose (both verified on disk). detect_hand disabled (irrelevant, saves time)" },
+    "7": { "label": "Face box", "hint": "scale 1.6 = tight face + hair/jaw context (1.0 skin-only … 2.0 hair and neck); force_square keeps the render canvas aspect-stable" },
+    "8": { "label": "Face index", "hint": "which face when several are detected: 0 = first; group shots need one re-run per index (cheap — everything upstream of node 18 is cached)" },
+    "10": { "label": "Face render size", "hint": "1024x1024 crop canvas = FLUX native band; 768 for a VRAM squeeze" },
+    "14": { "label": "Identity lock", "hint": "PuLID weight 0.9, computed from the input photo's own face — the detailed face stays the same person; node 12 provider CPU<->CUDA (CPU = VRAM headroom)" },
+    "15": { "label": "Detail prompt", "hint": "__PROMPT__ — what 'detailed' means: skin pores, iris detail, brow hairs… keep it about texture, never about identity" },
+    "16": { "label": "Negative", "hint": "__NEGATIVE__ — defaults guard identity + block plastic skin" },
+    "17": { "label": "Guidance", "hint": "3.5 dev default" },
+    "19": { "label": "Detail pass", "hint": "__SEED__ re-rolls, __DENOISE__ is the strength knob: 0.3 subtle polish … 0.45 default … 0.7 heavy rebuild (PuLID holds identity)" },
+    "23": { "label": "Edge blend", "hint": "expand -4 / blur 16 — feather of the paste-back seam; raise blur_radius if a hard edge shows" }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "flux-dev/flux1-dev.safetensors", "weight_dtype": "fp8_e4m3fn" },
+    "_meta": { "title": "ENGINE — FLUX.1-dev fp8 (schnell = fast mode)" }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": { "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux" },
+    "_meta": { "title": "text encoders (T5 fp8 + CLIP-L)" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "flux-schnell/ae.safetensors" },
+    "_meta": { "title": "FLUX VAE (the only loadable one — shared family file)" }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "__INPUT_IMAGE__" },
+    "_meta": { "title": "INPUT — any image with a face (runner stages + patches filename; job fails without it)" }
+  },
+  "5": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": { "image": ["4", 0], "upscale_method": "lanczos", "megapixels": 1.0, "resolution_steps": 1 },
+    "_meta": { "title": "NORMALIZE — every upload lands at ~1MP (detection band + predictable VRAM)" }
+  },
+  "6": {
+    "class_type": "DWPreprocessor",
+    "inputs": {
+      "image": ["5", 0],
+      "detect_hand": "disable", "detect_body": "enable", "detect_face": "enable",
+      "resolution": 512,
+      "bbox_detector": "yolox_l.onnx", "pose_estimator": "dw-ll_ucoco_384_bs5.torchscript.pt"
+    },
+    "_meta": { "title": "FACE DETECT — DWPose (both models verified on disk under controlnet_aux ckpts)" }
+  },
+  "7": {
+    "class_type": "SDPoseFaceBBoxes",
+    "inputs": { "keypoints": ["6", 1], "scale": 1.6, "force_square": true },
+    "_meta": { "title": "FACE BOX — 1.6x square window around the detected face" }
+  },
+  "8": {
+    "class_type": "BboxToInt",
+    "inputs": { "bboxes": ["7", 0], "index": 0 },
+    "_meta": { "title": "face coords — x_min/y_min/width/height (+centers) as ints; index chip picks WHICH face" }
+  },
+  "9": {
+    "class_type": "ImageCrop",
+    "inputs": { "image": ["5", 0], "width": ["8", 2], "height": ["8", 3], "x": ["8", 0], "y": ["8", 1] },
+    "_meta": { "title": "CROP — the face window, everything else drops out of the render" }
+  },
+  "10": {
+    "class_type": "ImageScale",
+    "inputs": { "image": ["9", 0], "upscale_method": "lanczos", "width": 1024, "height": 1024, "crop": "disabled" },
+    "_meta": { "title": "RENDER CANVAS — face crop up to 1024^2 for the detail pass" }
+  },
+  "11": {
+    "class_type": "PulidFluxModelLoader",
+    "inputs": { "pulid_file": "pulid_flux_v0.9.1.safetensors" },
+    "_meta": { "title": "PuLID identity model" }
+  },
+  "12": {
+    "class_type": "PulidFluxInsightFaceLoader",
+    "inputs": { "provider": "CPU" },
+    "_meta": { "title": "face analysis (antelopev2) — CPU default keeps ~1GB VRAM headroom; chip may set CUDA" }
+  },
+  "13": {
+    "class_type": "PulidFluxEvaClipLoader",
+    "inputs": {},
+    "_meta": { "title": "EVA02 clip (identity encoder)" }
+  },
+  "14": {
+    "class_type": "ApplyPulidFlux",
+    "inputs": {
+      "model": ["1", 0], "pulid_flux": ["11", 0], "eva_clip": ["13", 0], "face_analysis": ["12", 0], "image": ["5", 0],
+      "weight": 0.9, "start_at": 0.0, "end_at": 1.0, "fusion": "mean",
+      "fusion_weight_max": 1.0, "fusion_weight_min": 0.0, "train_step": 1000, "use_gray": true
+    },
+    "_meta": { "title": "IDENTITY LOCK — from the input's own face; the detailed face stays the same person" }
+  },
+  "15": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["2", 0]
+    },
+    "_meta": { "title": "DETAIL PROMPT — describe texture, never identity (default: 'close-up portrait face of the same person, detailed natural skin texture with visible pores, sharp focused eyes with detailed irises, individual eyebrow hairs, natural lip texture, soft even studio lighting, photorealistic, high detail')" }
+  },
+  "16": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["2", 0]
+    },
+    "_meta": { "title": "NEGATIVE (default: 'different person, changed identity, plastic skin, airbrushed, waxy, blurry, deformed eyes, asymmetric eyes, cross-eyed, bad teeth, extra teeth, watermark, text, logo')" }
+  },
+  "17": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["15", 0], "guidance": 3.5 },
+    "_meta": { "title": "dev guidance 3.5" }
+  },
+  "18": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["10", 0], "vae": ["3", 0] },
+    "_meta": { "title": "encode face crop" }
+  },
+  "19": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["14", 0], "positive": ["17", 0], "negative": ["16", 0], "latent_image": ["18", 0],
+      "seed": "__SEED__", "steps": 20, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": "__DENOISE__"
+    },
+    "_meta": { "title": "DETAIL PASS — denoise 0.45 default (0.3 polish … 0.7 rebuild)" }
+  },
+  "20": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["19", 0], "vae": ["3", 0] },
+    "_meta": { "title": "decode detailed face" }
+  },
+  "21": {
+    "class_type": "ImageScale",
+    "inputs": { "image": ["20", 0], "upscale_method": "lanczos", "width": ["8", 2], "height": ["8", 3], "crop": "disabled" },
+    "_meta": { "title": "SCALE BACK — detailed face returns to exact bbox size for the paste" }
+  },
+  "22": {
+    "class_type": "SolidMask",
+    "inputs": { "value": 1.0, "width": ["8", 2], "height": ["8", 3] },
+    "_meta": { "title": "face rect mask (crop-sized — ImageCompositeMasked resizes mask to SOURCE, not frame)" }
+  },
+  "23": {
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": ["22", 0], "expand": -4, "incremental_expandrate": 0.0, "tapered_corners": true,
+      "flip_input": false, "blur_radius": 16.0, "lerp_alpha": 1.0, "decay_factor": 1.0, "fill_holes": false
+    },
+    "_meta": { "title": "EDGE BLEND — shrink 4px then feather 16px so the seam dissolves into the original" }
+  },
+  "24": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": { "destination": ["5", 0], "source": ["21", 0], "x": ["8", 0], "y": ["8", 1], "resize_source": false, "mask": ["23", 0] },
+    "_meta": { "title": "PASTE-BACK — detailed face onto the untouched frame; everything else bit-identical" }
+  },
+  "25": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["24", 0], "filename_prefix": "nixflix/face-detailer/detail" },
+    "_meta": { "title": "OUTPUT — composited result (primary)" }
+  },
+  "26": {
+    "class_type": "MaskToImage",
+    "inputs": { "mask": ["23", 0] },
+    "_meta": { "title": "debug — feathered face mask as image" }
+  },
+  "27": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["26", 0], "filename_prefix": "nixflix/face-detailer/mask_debug" },
+    "_meta": { "title": "OUTPUT — mask debug (trust surface: WHERE the pass touched)" }
+  },
+  "28": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["21", 0], "filename_prefix": "nixflix/face-detailer/face_pass" },
+    "_meta": { "title": "OUTPUT — raw detailed face crop pre-composite (debug)" }
+  }
+}

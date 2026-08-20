@@ -1,0 +1,401 @@
+<!doctype html>
+<!--
+  nixi_annotate.html — the nixi tab mount (data-shelf="nixi_annotate").
+
+  3 panes:
+    1. Monaco LaTeX editor — annotation blocks as the source of truth
+    2. Browse iframe      — domain allowlist + click-to-sign elements
+    3. PDF.js pane        — render PDFs, click form-line to spawn intake
+
+  Backend: http://127.0.0.1:7840 (proxy_matrix forwards /latex → /nixi_annotate)
+  Storage: stores/nixi_annotate.sqlite (via annotate_store.py)
+  DCC:     every write emits a 5W claim via bin/dcc
+
+  Owner: Tom Lee (Zero2oneZ) · IP Confidential · 2026-07-27
+-->
+<html lang="en">
+<head>
+  <link rel="stylesheet" href="/theme2077.css">
+<meta charset="utf-8">
+<title>nixi annotate · ATH-MaaS lock-in</title>
+<style>
+  :root {
+    --bg: #0e1117; --fg: #e6edf3; --muted: #7d8590;
+    --line: #1f2937; --accent: #2262c6; --warn: #d29922; --ok: #3fb950;
+    --bad: #f85149; --bb-focus: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  header { height: 32px; padding: 4px 8px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+  header .doc-id { font-family: ui-monospace, "SF Mono", monospace; color: var(--muted); }
+  header button { background: var(--line); border: 1px solid var(--line); color: var(--fg); padding: 3px 10px; border-radius: 4px; cursor: pointer; }
+  header button:hover { border-color: var(--accent); }
+  header button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+  main { display: grid; grid-template-columns: 1fr 1fr 320px; height: calc(100% - 32px - 24px); }
+  section.pane { display: flex; flex-direction: column; border-right: 1px solid var(--line); min-width: 0; }
+  section.pane:last-child { border-right: none; }
+  .pane-bar { padding: 4px 8px; border-bottom: 1px solid var(--line); background: #11151c; display: flex; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+  .pane-bar .toggle { display: flex; gap: 2px; }
+  .pane-bar .toggle button { background: transparent; border: 1px solid transparent; color: var(--muted); padding: 2px 8px; border-radius: 4px; cursor: pointer; font-size: 11px; }
+  .pane-bar .toggle button.on { background: var(--accent); color: white; }
+  .pane-bar input[type=text] { flex: 1; background: #1c2129; border: 1px solid var(--line); color: var(--fg); padding: 3px 6px; border-radius: 4px; font: 11px ui-monospace, "SF Mono", monospace; }
+  .pane-body { flex: 1; min-height: 0; position: relative; }
+  #code-pane { width: 100%; height: 100%; }
+  iframe#browse { width: 100%; height: 100%; border: none; background: white; }
+  iframe#browse.gated-error { background: #2d0a0a; }
+  #browse-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-style: italic; }
+  #pdf-pane { width: 100%; height: 100%; background: #1c2129; overflow: auto; padding: 8px; }
+  #pdf-pane canvas { display: block; margin: 0 auto 8px; box-shadow: 0 2px 8px rgba(0,0,0,.4); cursor: pointer; }
+  #pdf-pane .field-overlay { position: absolute; border: 2px solid var(--accent); background: rgba(34,98,198,.15); cursor: pointer; }
+  .bb-focus { outline: 3px solid var(--bb-focus) !important; outline-offset: 2px !important; box-shadow: 0 0 16px rgba(163,113,247,.6) !important; }
+  footer { height: 24px; padding: 4px 8px; border-top: 1px solid var(--line); background: #11151c; font-size: 11px; color: var(--muted); display: flex; gap: 12px; align-items: center; }
+  footer .ok { color: var(--ok); }
+  footer .warn { color: var(--warn); }
+  footer .bad { color: var(--bad); }
+  footer .pulse { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+  #annotate-modal { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #1c2129; border: 1px solid var(--accent); border-radius: 6px; padding: 12px; min-width: 380px; display: none; z-index: 100; }
+  #annotate-modal.show { display: block; }
+  #annotate-modal label { display: block; font-size: 11px; color: var(--muted); margin-top: 8px; }
+  #annotate-modal input, #annotate-modal textarea { width: 100%; background: #0e1117; border: 1px solid var(--line); color: var(--fg); padding: 4px 6px; border-radius: 3px; font: 11px ui-monospace, monospace; }
+  #annotate-modal textarea { min-height: 60px; }
+  #annotate-modal .actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; }
+</style>
+</head>
+<body data-theme="dark">
+
+<header>
+  <span style="color:var(--accent);font-weight:600">📝 nixi annotate</span>
+  <span class="doc-id" id="doc-id-label">doc: <input id="doc-id" type="text" value="doc-thomas-001" style="width:180px;background:transparent;border:1px solid var(--line);color:var(--fg);padding:2px 4px;border-radius:3px"></span>
+  <button id="save-btn" class="primary">💾 Save annotations</button>
+  <button id="reload-btn">⟳ Reload</button>
+  <span style="flex:1"></span>
+  <span style="color:var(--muted);font-size:11px">backend: <span id="api-status">:7840</span></span>
+</header>
+
+<main>
+  <!-- pane 1: LaTeX editor -->
+  <section class="pane" id="pane-editor">
+    <div class="pane-bar">
+      <span>📄 Source (LaTeX / annotations)</span>
+      <span style="flex:1"></span>
+      <span style="font-size:10px;color:var(--muted)">use \begin{annotate}{...} ... \end{annotate}</span>
+    </div>
+    <div class="pane-body">
+      <div id="code-pane"></div>
+    </div>
+  </section>
+
+  <!-- pane 2: Browse iframe -->
+  <section class="pane" id="pane-browse">
+    <div class="pane-bar">
+      <div class="toggle">
+        <button data-pane="browse" class="on">🌐 Browse</button>
+        <button data-pane="sign">🖱 Lock-in</button>
+      </div>
+      <input id="browse-url" type="text" placeholder="https://nixstring.com/intake  (domain allowlist enforced)">
+      <button id="browse-go">go</button>
+      <button id="browse-add-domain" title="request a new domain (DCC)">+</button>
+    </div>
+    <div class="pane-body" id="browse-body">
+      <div id="browse-empty">paste a URL above and click <b>go</b>.<br>Built-in allowlist: nixstring.com · 3xonnel.com · lennoxrisk.com · homerender3d.com · github.io · localhost</div>
+      <iframe id="browse" sandbox="allow-same-origin allow-scripts allow-forms" style="display:none"></iframe>
+    </div>
+  </section>
+
+  <!-- pane 3: PDF preview -->
+  <section class="pane" id="pane-pdf">
+    <div class="pane-bar">
+      <span>📑 PDF</span>
+      <input id="pdf-path" type="text" placeholder="/path/to/insurance-dec-page.pdf">
+      <button id="pdf-load">load</button>
+    </div>
+    <div class="pane-body" id="pdf-pane">
+      <div style="color:var(--muted);font-style:italic;padding:8px">paste a PDF path and click <b>load</b>.<br>Click any form field to spawn a side-by-side intake.</div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="status-allowlist" class="ok">allowlist ✓</span>
+  <span id="status-dcc">DCC: pending</span>
+  <span id="status-sigs">sigs: 0</span>
+  <span id="status-annots">annots: 0</span>
+  <span style="flex:1"></span>
+  <span style="color:var(--muted)">nixi_annotate · ATH-MaaS · stores/nixi_annotate.sqlite</span>
+</footer>
+
+<!-- annotation modal -->
+<div id="annotate-modal">
+  <div style="font-weight:600;color:var(--accent)">🔒 Lock-in annotation</div>
+  <label>target url</label>
+  <input id="modal-url" type="text" readonly>
+  <label>selector</label>
+  <input id="modal-selector" type="text" readonly>
+  <label>signature (auto)</label>
+  <input id="modal-sig" type="text" readonly>
+  <label>note text</label>
+  <textarea id="modal-note" placeholder="why does this element matter?"></textarea>
+  <div class="actions">
+    <button id="modal-cancel">cancel</button>
+    <button id="modal-save" class="primary">save &amp; insert</button>
+  </div>
+</div>
+
+<!-- ──── Monaco loader (CDN) ──── -->
+<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/loader.min.js"></script>
+<!-- pdf.js (CDN) -->
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+
+<script>
+// ──── domain allowlist (per plan §0.3) ────
+const ALLOWED = [
+  /^https?:\/\/([\w-]+\.)?nixstring\.com/,
+  /^https?:\/\/([\w-]+\.)?3xonnel\.com/,
+  /^https?:\/\/([\w-]+\.)?lennoxrisk\.com/,
+  /^https?:\/\/([\w-]+\.)?homerender3d\.com/,
+  /^https?:\/\/([\w-]+\.)?github\.io/,
+  /^https?:\/\/localhost(:\d+)?\//,
+  /^https?:\/\/127\.0\.0\.1(:\d+)?\//,
+];
+
+function gateUrl(u) {
+  try {
+    const full = new URL(u, location.href).href;
+    return ALLOWED.some(re => re.test(full)) ? full : null;
+  } catch { return null; }
+}
+
+// ──── API client ────
+const API = '';  // same-origin via proxy_matrix path /latex → :7840
+async function api(path, body) {
+  const r = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+// ──── Monaco editor (lazy) ────
+let editor = null;
+const STARTER_DOC = `% nixi annotate — annotation lock-in via ATH-MaaS
+% Every \\begin{annotate}{...} block binds a note to a web element signature.
+% Open the Browse pane, paste a URL, click an element, then click 📝 in the toolbar.
+\\documentclass{article}
+\\begin{document}
+\\section*{ATLAS archviz notes}
+
+The Walkthrough Canvas renders ComfyUI outputs via render_frames.py. Every
+scan grows a dataset; CODIE+LoRAs make the next render faster.
+
+\\begin{annotate}{url="https://homerender3d.com/property/1234", selector=".archviz-canvas canvas", signature="REPLACE_ME", state="IS__"}
+This canvas is the WebGL surface — recipe_id-cached Blender greyscale room.
+\\end{annotate}
+
+\\end{document}
+`;
+
+require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs' } });
+require(['vs/editor/editor.main'], () => {
+  editor = monaco.editor.create(document.getElementById('code-pane'), {
+    value: STARTER_DOC,
+    language: 'latex',
+    theme: 'vs-dark',
+    minimap: { enabled: false },
+    fontFamily: 'CMU Serif, "Latin Modern Roman", ui-monospace, monospace',
+    fontSize: 13,
+    wordWrap: 'on',
+  });
+});
+
+// ──── Browse pane ────
+const browseFrame = document.getElementById('browse');
+const browseEmpty = document.getElementById('browse-empty');
+const browseUrl   = document.getElementById('browse-url');
+document.getElementById('browse-go').addEventListener('click', () => {
+  const raw = browseUrl.value.trim();
+  if (!raw) return;
+  const gated = gateUrl(raw);
+  if (!gated) {
+    browseFrame.classList.add('gated-error');
+    browseFrame.style.display = 'none';
+    browseEmpty.style.display = 'flex';
+    browseEmpty.innerHTML = `🚫 <b>${raw}</b> not in allowlist. Built-in: nixstring.com · 3xonnel.com · lennoxrisk.com · homerender3d.com · github.io · localhost.<br>Click <b>+</b> next to the URL bar to request this domain via DCC.`;
+    return;
+  }
+  browseFrame.classList.remove('gated-error');
+  browseFrame.style.display = 'block';
+  browseEmpty.style.display = 'none';
+  browseFrame.src = gated;
+});
+browseFrame.addEventListener('load', () => {
+  // mark current URL in the omnibar
+  try { browseUrl.value = browseFrame.contentWindow.location.href; } catch {}
+});
+
+document.getElementById('browse-add-domain').addEventListener('click', async () => {
+  const domain = browseUrl.value.trim().replace(/^https?:\/\//, '').split('/')[0];
+  if (!domain) return;
+  const r = await api('/api/annotate/domain_add', { domain, added_by: 'user' });
+  alert(`Domain add request submitted to DCC.\n\nDomain: ${r.domain}\nStatus: ${r.status}\nDCC claim: ${r.dcc_claim_id || 'pending'}\n\nA reviewer must approve it in DCC before it lands in your allowlist.`);
+});
+
+// ──── click-to-sign inside the iframe ────
+const modal = document.getElementById('annotate-modal');
+let pendingSignature = null;
+
+browseFrame.addEventListener('click', async (e) => {
+  // only act when in Lock-in mode
+  if (!document.querySelector('.pane-bar .toggle button[data-pane="sign"]').classList.contains('on')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  try {
+    const doc = browseFrame.contentDocument;
+    if (!doc) { alert('cross-origin — use the image-b64 path'); return; }
+    const el = e.target;
+    const rect = el.getBoundingClientRect();
+    const sig = await api('/api/annotate/sign', {
+      url: browseFrame.src,
+      selector: cssPath(el),
+      element: {
+        text: (el.textContent || '').trim().slice(0, 400),
+        bbox: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) },
+        page_text: doc.body.textContent.slice(0, 4000),
+      },
+    });
+    pendingSignature = sig;
+    document.getElementById('modal-url').value = sig.url;
+    document.getElementById('modal-selector').value = sig.selector;
+    document.getElementById('modal-sig').value = sig.visual_hash;
+    modal.classList.add('show');
+    // brief purple glow on the element
+    el.classList.add('bb-focus');
+    setTimeout(() => el.classList.remove('bb-focus'), 1500);
+  } catch (err) {
+    alert('sign failed: ' + err.message);
+  }
+});
+
+function cssPath(el) {
+  const parts = [];
+  while (el && el.nodeType === 1 && parts.length < 8) {
+    let sel = el.nodeName.toLowerCase();
+    if (el.id) sel += '#' + el.id;
+    else if (el.className && typeof el.className === 'string') {
+      const cls = el.className.trim().split(/\s+/).slice(0, 2).join('.');
+      if (cls) sel += '.' + cls;
+    }
+    parts.unshift(sel);
+    el = el.parentElement;
+  }
+  return parts.join(' > ');
+}
+
+document.getElementById('modal-cancel').addEventListener('click', () => {
+  modal.classList.remove('show');
+  pendingSignature = null;
+});
+document.getElementById('modal-save').addEventListener('click', async () => {
+  if (!pendingSignature) return;
+  const note = document.getElementById('modal-note').value.trim();
+  const docId = document.getElementById('doc-id').value.trim();
+  const blockId = await sha1Hex(`${pendingSignature.url}|${pendingSignature.selector}|${Date.now()}`);
+  // first sign (returns signature_id), then attach
+  const sig = await api('/api/annotate/sign', {
+    url: pendingSignature.url, selector: pendingSignature.selector,
+    element: { text: pendingSignature.ocr_text, bbox: pendingSignature.bbox, page_text: '' },
+  });
+  await api('/api/annotate/attach', {
+    doc_id: docId, block_id: blockId, target_url: sig.url,
+    signature_id: sig.signature_id, who: 'tom@zero2onez',
+    what: note.slice(0, 100), why: 'nixi annotate · ATH-MaaS lock-in',
+    where_loc: `${docId}#${sig.selector}`,
+  });
+  // insert annotation block at cursor
+  if (editor) {
+    const block = `\n\\begin{annotate}{url="${sig.url}", selector="${sig.selector}", signature="${sig.visual_hash}", state="IS__"}\n${note}\n\\end{annotate}\n`;
+    const pos = editor.getPosition();
+    editor.executeEdits('nixi', [{ range: new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column), text: block }]);
+  }
+  modal.classList.remove('show');
+  pendingSignature = null;
+  refreshStatus();
+});
+
+async function sha1Hex(s) {
+  const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+}
+
+// ──── pane toggles ────
+document.querySelectorAll('.pane-bar .toggle button').forEach(b => {
+  b.addEventListener('click', () => {
+    b.parentElement.querySelectorAll('button').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+  });
+});
+
+// ──── PDF pane ────
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+const pdfPane = document.getElementById('pdf-pane');
+document.getElementById('pdf-load').addEventListener('click', async () => {
+  const p = document.getElementById('pdf-path').value.trim();
+  if (!p) return;
+  try {
+    const r = await fetch(p);
+    const buf = await r.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    pdfPane.innerHTML = '';
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const vp = page.getViewport({ scale: 1.2 });
+      const c = document.createElement('canvas');
+      c.width = vp.width; c.height = vp.height;
+      await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      c.dataset.page = String(i);
+      c.addEventListener('click', async (e) => {
+        const rect = c.getBoundingClientRect();
+        const r = await api('/api/pdf_forms/spawn', {
+          pdf_path: p, doc_id: document.getElementById('doc-id').value,
+        });
+        alert(`PDF form spawn: ${r.stubbed ? 'STUBBED (nixstring_intake :7831 not yet built)' : 'live'}\nintake_id=${r.intake_id || '(stub)'}\ndoc_url=${r.doc_url}\nfield_count=${r.field_count}`);
+      });
+      pdfPane.appendChild(c);
+    }
+    refreshStatus();
+  } catch (err) {
+    pdfPane.innerHTML = `<div style="color:var(--bad);padding:8px">PDF load failed: ${err.message}</div>`;
+  }
+});
+
+// ──── status footer ────
+async function refreshStatus() {
+  try {
+    const h = await api('/health');
+    document.getElementById('status-sigs').textContent = `sigs: ${h.signatures}`;
+    document.getElementById('status-annots').textContent = `annots: ${h.annotations}`;
+    document.getElementById('api-status').textContent = `:7840 ✓`;
+    document.getElementById('api-status').style.color = 'var(--ok)';
+    document.getElementById('status-dcc').textContent = 'DCC: ok';
+    document.getElementById('status-dcc').style.color = 'var(--ok)';
+  } catch (err) {
+    document.getElementById('api-status').textContent = ':7840 ✗';
+    document.getElementById('api-status').style.color = 'var(--bad)';
+  }
+}
+document.getElementById('reload-btn').addEventListener('click', refreshStatus);
+refreshStatus();
+
+// ──── save = flush edits + emit DCC checkpoint claim (no-op for now) ────
+document.getElementById('save-btn').addEventListener('click', () => {
+  if (editor) editor.trigger('keyboard', 'editor.action.formatDocument');
+  // TODO: POST /api/annotate/attach for any new blocks not yet attached
+  alert('saved (local Monaco state — backend persist happens per annotation)');
+});
+</script>
+
+</body>
+</html>

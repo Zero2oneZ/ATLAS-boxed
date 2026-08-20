@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""asset_migrate · agent #13 migration tool
+
+Walks /data/Projects/ATLAS/assets/INDEX.jsonl and moves (cp, not mv) each
+asset into the canonical layout per canon/asset_layout_v0.json:
+
+  by_category/<category>/<asset_cid>.<ext>          (real file)
+  by_model/<model>/<asset_cid>.<ext>                (symlink)
+  by_subject/<subject>/<asset_cid>.<ext>            (symlink)
+  by_provenance/<source>/<asset_cid>.<ext>          (symlink)
+
+Appends every op to assets/MIGRATION.jsonl.
+
+DRY-RUN BY DEFAULT.  Pass --execute to actually copy.
+"""
+import argparse, json, os, sys, time, hashlib, shutil
+from pathlib import Path
+
+ROOT      = Path('/data/Projects/ATLAS/assets')
+INDEX     = ROOT / 'INDEX.jsonl'
+CANON     = Path('/data/Projects/ATLAS/canon/asset_layout_v0.json')
+MIG_LOG   = ROOT / 'MIGRATION.jsonl'
+CURSOR    = ROOT / 'MIGRATION_CURSOR.json'      # resume state {line_no, ts}
+INDEX_OBJ = ROOT / 'INDEX.json'                 # curated index (read by atlas_asset stats)
+
+# Category map: INDEX guess → canon category
+CAT_MAP = {
+    'image':     'reference',
+    'thumbnail': 'reference',
+    'logo':      'ui_element',
+    'icon':      'ui_element',
+    'texture':   'texture',
+    'video':     'video_frame',
+    'capture':   'reference',
+    'preview':   'reference',
+    'mesh':      'mesh',
+    'avatar':    'character',
+    'depth':     'depth_map',
+    'normal':    'normal_map',
+    'mask':      'mask',
+    'scene':     'scene',
+    'diagram':   'reference',
+}
+
+def safe(s):
+    if not s: return 'unknown'
+    return ''.join(c if c.isalnum() or c in '-_' else '_' for c in str(s).lower())[:64]
+
+def is_unsafe_src(p):
+    p = str(p)
+    # ATLAS .venv / .runs / node_modules / very recent files
+    for bad in ('/.venv/', '/.runs/', '/node_modules/', '/.git/', '/__pycache__/'):
+        if bad in p: return True
+    return False
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--execute', action='store_true', help='actually copy + symlink (default: dry-run)')
+    ap.add_argument('--limit', type=int, default=0, help='stop after N WORK ITEMS (copies or new dst paths) · not raw lines')
+    ap.add_argument('--report', default=str(ROOT/'MIGRATION_DRY_RUN.md'))
+    ap.add_argument('--resume', action='store_true', help='start from cursor in MIGRATION_CURSOR.json (default: from line 1)')
+    ap.add_argument('--no-cursor', action='store_true', help='do not persist cursor (one-shot run)')
+    ap.add_argument('--update-index', action='store_true', help='also write entries to INDEX.json (so atlas_asset stats sees them)')
+    ap.add_argument('--progress', type=int, default=10000, help='print progress every N lines')
+    args = ap.parse_args()
+
+    if not INDEX.exists():
+        print(f'ERROR: missing {INDEX}', file=sys.stderr); sys.exit(2)
+    if not CANON.exists():
+        print(f'ERROR: missing {CANON}', file=sys.stderr); sys.exit(2)
+
+    canon = json.loads(CANON.read_text())
+    valid_cats   = set(canon['categories'])
+    valid_models = set(canon['models'])
+    valid_provs  = set(canon['provenance_sources'])
+
+    plan = {
+        'would_copy': 0,
+        'would_skip_exists': 0,
+        'would_skip_missing_src': 0,
+        'would_skip_unsafe': 0,
+        'would_skip_recent': 0,
+        'would_symlink': 0,
+        'bytes_relocated': 0,
+        'per_cat': {},
+        'per_prov': {},
+    }
+    now = time.time()
+    examples = []
+
+    mig_fh = open(MIG_LOG, 'a') if args.execute else None
+
+    # cursor: where to resume from (line number, 1-indexed)
+    start_line = 1
+    if args.resume and CURSOR.exists():
+        try:
+            cur = json.loads(CURSOR.read_text())
+            start_line = int(cur.get('line_no', 1))
+            print(f'resume: starting at INDEX line {start_line:,}', file=sys.stderr)
+        except Exception as e:
+            print(f'cursor read failed ({e}) · starting at line 1', file=sys.stderr)
+
+    # load existing INDEX.json if updating
+    index_obj = None
+    if args.update_index and args.execute:
+        if INDEX_OBJ.exists():
+            try: index_obj = json.loads(INDEX_OBJ.read_text())
+            except: index_obj = {'version':'v0','assets':{}}
+        else:
+            index_obj = {'version':'v0','updated_at':'','assets':{}}
+        if 'assets' not in index_obj: index_obj['assets']={}
+
+    last_line = start_line - 1
+    work_done = 0
+
+    with open(INDEX) as f:
+        for i, line in enumerate(f, 1):
+            if i < start_line: continue
+            last_line = i
+            if args.progress and i % args.progress == 0:
+                print(f'  ...line {i:,}  copied={plan["would_copy"]:,}  skipped-exists={plan["would_skip_exists"]:,}', file=sys.stderr)
+            try: r = json.loads(line)
+            except: continue
+
+            src       = r.get('orig_path','')
+            cid_raw   = r.get('asset_cid','')
+            ext       = (r.get('ext') or 'bin').lower().lstrip('.')
+            cat_guess = r.get('category_guess','image')
+            prov      = r.get('provenance_guess','other')
+            model     = r.get('model_guess')
+            size      = r.get('size_bytes', 0)
+            mtime_s   = r.get('mtime','')
+
+            # cid: strip "sha256:" prefix; canon spec asks blake3[:16] but INDEX gives sha256[:32]
+            # Per ATLAS hash convention doctrine, sha256[:16] / blake3[:32] both 16-byte prefix · compatible
+            cid = cid_raw.split(':',1)[-1][:16] if cid_raw else None
+            if not cid:
+                plan['would_skip_missing_src'] += 1; continue
+
+            # safety: skip unsafe paths
+            if is_unsafe_src(src):
+                plan['would_skip_unsafe'] += 1; continue
+
+            # safety: skip files modified in last hour
+            if mtime_s:
+                try:
+                    import datetime
+                    mt = datetime.datetime.fromisoformat(mtime_s.replace('Z','+00:00')).timestamp()
+                    if now - mt < 3600:
+                        plan['would_skip_recent'] += 1; continue
+                except: pass
+
+            # category resolution
+            cat = CAT_MAP.get(cat_guess, 'reference')
+            if cat not in valid_cats:
+                cat = 'reference'
+
+            # provenance: map "atlas"/"other" through best-fit
+            prov_canon = prov if prov in valid_provs else ('uploads' if prov == 'other' else prov)
+            if prov_canon not in valid_provs:
+                prov_canon = 'uploads'
+
+            new_path = ROOT / 'by_category' / cat / f'{cid}.{ext}'
+            sym_prov = ROOT / 'by_provenance' / prov_canon / f'{cid}.{ext}'
+            sym_model = ROOT / 'by_model' / (model if model in valid_models else 'human_upload') / f'{cid}.{ext}' if model else None
+
+            plan['per_cat'][cat]       = plan['per_cat'].get(cat, 0) + 1
+            plan['per_prov'][prov_canon] = plan['per_prov'].get(prov_canon, 0) + 1
+
+            # already there?
+            if new_path.exists():
+                plan['would_skip_exists'] += 1
+                continue
+
+            # source missing?
+            if not Path(src).exists():
+                plan['would_skip_missing_src'] += 1; continue
+
+            plan['would_copy'] += 1
+            plan['bytes_relocated'] += size
+            plan['would_symlink'] += (2 if sym_model else 1)
+
+            if len(examples) < 8:
+                examples.append({
+                    'src': src, 'dst': str(new_path),
+                    'sym_prov': str(sym_prov),
+                    'sym_model': str(sym_model) if sym_model else None,
+                    'size': size, 'cid': cid, 'cat': cat, 'prov': prov_canon,
+                })
+
+            if args.execute:
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                sym_prov.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.copy2(src, new_path)
+                except Exception as e:
+                    print(f'  copy fail {src}: {e}', file=sys.stderr); continue
+                # relative symlink target
+                try:
+                    if not sym_prov.exists():
+                        sym_prov.symlink_to(os.path.relpath(new_path, sym_prov.parent))
+                    if sym_model:
+                        sym_model.parent.mkdir(parents=True, exist_ok=True)
+                        if not sym_model.exists():
+                            sym_model.symlink_to(os.path.relpath(new_path, sym_model.parent))
+                except Exception as e:
+                    print(f'  symlink fail: {e}', file=sys.stderr)
+                mig_fh.write(json.dumps({
+                    'op': 'copy', 'old_path': src, 'new_path': str(new_path),
+                    'asset_cid': cid, 'ts': time.time(),
+                }) + '\n')
+                mig_fh.flush()
+                # also register in INDEX.json so atlas_asset stats sees it
+                if index_obj is not None:
+                    index_obj['assets'][cid] = {
+                        'asset_cid': cid,
+                        'path': str(new_path),
+                        'orig_path': src,
+                        'ext': ext,
+                        'size_bytes': size,
+                        'category': cat,
+                        'provenance': prov_canon,
+                        'model': (model if model in valid_models else None),
+                        'subject': None,
+                        'mtime': mtime_s,
+                        'registered_at': time.time(),
+                    }
+
+            work_done += 1
+            # limit counts WORK ITEMS (copy or candidate-copy) · not raw lines
+            if args.limit and work_done >= args.limit:
+                break
+
+    if mig_fh: mig_fh.close()
+
+    # persist cursor (so next run resumes here)
+    if args.execute and not args.no_cursor:
+        try:
+            CURSOR.write_text(json.dumps({
+                'line_no': last_line + 1,  # next run starts here
+                'ts': time.time(),
+                'last_line_processed': last_line,
+            }, indent=2))
+        except Exception as e:
+            print(f'cursor write failed: {e}', file=sys.stderr)
+
+    # write back INDEX.json (full overwrite · keeps prior entries · adds new)
+    if index_obj is not None:
+        import datetime
+        index_obj['updated_at'] = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        try:
+            tmp = INDEX_OBJ.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(index_obj, indent=1))
+            tmp.replace(INDEX_OBJ)
+            print(f'updated {INDEX_OBJ} · assets={len(index_obj["assets"]):,}', file=sys.stderr)
+        except Exception as e:
+            print(f'INDEX.json write failed: {e}', file=sys.stderr)
+
+    # Write report
+    lines = []
+    lines.append(f'# Asset Migration {"EXECUTED" if args.execute else "DRY-RUN"}')
+    lines.append(f'\n_generated {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} · agent #13 of 30_\n')
+    lines.append(f'## Summary\n')
+    lines.append(f'- mode: **{"EXECUTE" if args.execute else "DRY-RUN"}**')
+    lines.append(f'- index: `{INDEX}`')
+    lines.append(f'- canon: `{CANON}`')
+    lines.append(f'- would-copy: **{plan["would_copy"]:,}**')
+    lines.append(f'- would-symlink: **{plan["would_symlink"]:,}**')
+    lines.append(f'- bytes-relocated: **{plan["bytes_relocated"]:,}** ({plan["bytes_relocated"]/1024/1024:.1f} MB)')
+    lines.append(f'- skip exists: {plan["would_skip_exists"]:,}')
+    lines.append(f'- skip missing source: {plan["would_skip_missing_src"]:,}')
+    lines.append(f'- skip unsafe (.venv/.runs/node_modules/.git): {plan["would_skip_unsafe"]:,}')
+    lines.append(f'- skip recent (<1hr mtime): {plan["would_skip_recent"]:,}')
+    lines.append(f'\n## Per-category\n')
+    for k,v in sorted(plan['per_cat'].items(), key=lambda x:-x[1]):
+        lines.append(f'- `{k}` → {v:,}')
+    lines.append(f'\n## Per-provenance\n')
+    for k,v in sorted(plan['per_prov'].items(), key=lambda x:-x[1]):
+        lines.append(f'- `{k}` → {v:,}')
+    lines.append(f'\n## First 8 examples\n')
+    for ex in examples:
+        lines.append(f'- {ex["src"]}')
+        lines.append(f'  -> {ex["dst"]}')
+        lines.append(f'  symlink: {ex["sym_prov"]}')
+        if ex['sym_model']: lines.append(f'  symlink: {ex["sym_model"]}')
+        lines.append('')
+    Path(args.report).write_text('\n'.join(lines))
+    print(f'wrote {args.report}')
+    print(f'would-copy: {plan["would_copy"]:,}  bytes: {plan["bytes_relocated"]:,}  skip-exists: {plan["would_skip_exists"]:,}  skip-unsafe: {plan["would_skip_unsafe"]:,}  skip-recent: {plan["would_skip_recent"]:,}  skip-missing: {plan["would_skip_missing_src"]:,}')
+    print(f'lines processed: {last_line - start_line + 1:,}  cursor next: {last_line + 1:,}  work-done: {work_done:,}')
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# bin/mine_recovery_words · BIP39 12-word phrase from a substrate-derived key
+#
+# Wraps `bin/cipher_keyboard_matrix mine-mnemonic` per the algorithm spec:
+#   SHA-256(0x1F-joined seed parts)[:16] → 128-bit entropy → 4-bit checksum →
+#   12 BIP39 words (Trezor canonical wordlist).
+#
+# Usage:
+#   bin/mine_recovery_words -k "any key string"                # quiet · 12 words
+#   bin/mine_recovery_words -k "key" --derive                  # + BIP39 seed
+#   bin/mine_recovery_words -k "key" --preset bitcoin          # mix with chain values
+#   bin/mine_recovery_words -k "key" --values 666,72,2701      # mix extra values
+#   bin/mine_recovery_words -k "key" --verbose                 # full breakdown
+#   bin/mine_recovery_words --preset atlas                     # preset only · no -k
+#
+# Same math as Satoshi's chain · different entropy source (your key, not CryptGenRandom).
+# DO NOT fund wallets derived from these phrases — they're for substrate signature, not custody.
+
+set -euo pipefail
+
+CKM=/data/Projects/ATLAS/bin/cipher_keyboard_matrix
+KEY=""
+PRESET=""
+VALUES=""
+DERIVE=""
+VERBOSE=0
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") -k <KEY> [options]
+
+Mine a deterministic BIP39 12-word recovery phrase from a key string.
+
+Required (one of):
+  -k, --key KEY        single key/seed string · hashed to 16 bytes via SHA-256
+                       OR  \$PUBKEY  env var (if -k is not given, falls back to \$PUBKEY)
+                       OR --preset NAME  (atlas | bitcoin)
+
+Optional:
+  -p, --preset NAME    add a substrate preset (atlas | bitcoin)
+                       can combine with -k to mix
+  -v, --values CSV     comma-separated extra values to fold into the seed
+  -d, --derive         also emit the 64-byte BIP39 seed (PBKDF2-HMAC-SHA512)
+      --verbose        full report (seed components + entropy + checksum)
+  -h, --help           show this help and exit
+
+Examples:
+  # Just give me 12 words for "my project name"
+  $(basename "$0") -k "atlas v0.1"
+
+  # Mine words from the genesis-block chain analysis preset
+  $(basename "$0") --preset bitcoin
+
+  # Mix a key with extra values
+  $(basename "$0") -k "tom 2026" --values "53,72,666"
+
+  # Show the BIP32 seed too (for downstream wallet derivation)
+  $(basename "$0") -k "my master key" --derive --verbose
+EOF
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -k|--key)       KEY="${2:-}"; shift 2 ;;
+        -p|--preset)    PRESET="${2:-}"; shift 2 ;;
+        -v|--values)    VALUES="${2:-}"; shift 2 ;;
+        -d|--derive)    DERIVE="--derive"; shift ;;
+        --verbose)      VERBOSE=1; shift ;;
+        -h|--help)      usage ;;
+        *)              echo "✗ unknown arg: $1" >&2; usage ;;
+    esac
+done
+
+# Fall back to $PUBKEY env var if -k wasn't passed
+if [[ -z "$KEY" && -n "${PUBKEY:-}" ]]; then
+    KEY="$PUBKEY"
+    [[ $VERBOSE -eq 1 ]] && echo "  (using \$PUBKEY env var · ${#KEY} chars)" >&2
+fi
+
+if [[ -z "$KEY" && -z "$PRESET" && -z "$VALUES" ]]; then
+    echo "✗ at least one of -k / \$PUBKEY env / --preset / --values is required" >&2
+    usage
+fi
+
+ARGS=()
+[[ -n "$KEY"    ]] && ARGS+=(--seed   "$KEY")
+[[ -n "$PRESET" ]] && ARGS+=(--preset "$PRESET")
+[[ -n "$VALUES" ]] && ARGS+=(--values "$VALUES")
+[[ -n "$DERIVE" ]] && ARGS+=("$DERIVE")
+
+if [[ $VERBOSE -eq 1 ]]; then
+    "$CKM" mine-mnemonic "${ARGS[@]}"
+else
+    # Quiet mode · emit just the phrase (and optional seed if --derive)
+    OUT=$("$CKM" mine-mnemonic "${ARGS[@]}")
+    PHRASE=$(printf '%s\n' "$OUT" | sed -n 's/^  phrase: //p')
+    VALID=$(printf '%s\n' "$OUT" | sed -n 's/^  bip39 checksum valid: //p')
+    ENTROPY=$(printf '%s\n' "$OUT" | sed -n 's/^  entropy\[:16\]: *//p')
+    echo "$PHRASE"
+    if [[ -n "$DERIVE" ]]; then
+        SEED=$(printf '%s\n' "$OUT" | sed -n 's/^  bip39 seed (64 bytes): //p')
+        echo
+        echo "entropy: $ENTROPY"
+        echo "bip39 seed: $SEED"
+        echo "checksum valid: $VALID"
+    fi
+fi

@@ -1,0 +1,238 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""mesh_qc — topology + wireframe QC for any GLB.
+
+Two outputs per call:
+  1. wireframe PNGs (front / left / back / right) at 1024² — visual QC
+  2. topology_stats.json with quad % · tri % · ngon flag · vert/face/edge counts
+
+Use BEFORE binding the Rigify armature (after Layer 5 retopo, before Layer 6
+bind) so we don't waste a rig pass on bad topology. Bad topology = uneven
+density, n-gons (>4 sides), or quad ratio < ~90%.
+
+Usage:
+  bin/mesh_qc <glb>                              # → next to the GLB
+  bin/mesh_qc <glb> --out <dir>
+  bin/mesh_qc <glb> --views front,left,back      # default front,left,back,right
+  bin/mesh_qc <glb> --json                       # just dump topology JSON
+
+RECREATE NOTES:
+  - Runs headless Blender via /data/Projects/MySpace++/studio/bin/blender
+    (the same wrapper bin/retopo and bin/biped_rig use). The wrapper sets the
+    NixOS LD_LIBRARY_PATH for libGL/libxcb/libcom_err.
+  - For each angle the script positions a camera ring-style around Z=0, points
+    at the bounding box center, and renders with Eevee + a wireframe shader
+    overlay (Solid + wireframe).
+  - Topology stats counted via bmesh: face.verts count per face → 3 (tri), 4
+    (quad), >4 (ngon). Quad ratio = quads / total faces.
+"""
+import argparse, json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BLENDER = Path("/data/Projects/MySpace++/studio/bin/blender")
+LOG_P = ATLAS / "logs" / "mesh_qc.jsonl"
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+BLENDER_SCRIPT = r'''
+"""Runs under Blender. Reads ATLAS_MESHQC_CFG, emits wireframe PNGs + stats."""
+import bpy, bmesh, json, math, os, sys
+from mathutils import Vector
+from pathlib import Path
+
+CFG = json.loads(os.environ["ATLAS_MESHQC_CFG"])
+GLB = CFG["glb"]
+OUT = Path(CFG["out_dir"])
+VIEWS = CFG["views"]        # list of {name, yaw_deg}
+RES = int(CFG.get("res", 1024))
+OUT.mkdir(parents=True, exist_ok=True)
+
+# fresh scene
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=GLB)
+scene = bpy.context.scene
+
+# compute combined bbox + center
+mesh_objs = [o for o in bpy.data.objects if o.type == "MESH"]
+if not mesh_objs:
+    sys.stderr.write("no mesh objects in GLB\n"); sys.exit(1)
+
+mn = Vector(( float("inf"),)*3); mx = Vector((-float("inf"),)*3)
+for o in mesh_objs:
+    for v in o.bound_box:
+        wv = o.matrix_world @ Vector(v)
+        mn = Vector((min(mn.x, wv.x), min(mn.y, wv.y), min(mn.z, wv.z)))
+        mx = Vector((max(mx.x, wv.x), max(mx.y, wv.y), max(mx.z, wv.z)))
+center = (mn + mx) * 0.5
+height = mx.z - mn.z
+radius = max(mx.x - mn.x, mx.y - mn.y, height) * 1.6
+
+# topology stats
+totals = {"objects": 0, "verts": 0, "faces": 0, "edges": 0,
+          "tris": 0, "quads": 0, "ngons": 0, "per_object": []}
+for o in mesh_objs:
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    n_t = n_q = n_n = 0
+    for f in bm.faces:
+        nv = len(f.verts)
+        if nv == 3:   n_t += 1
+        elif nv == 4: n_q += 1
+        else:         n_n += 1
+    totals["objects"] += 1
+    totals["verts"]   += len(o.data.vertices)
+    totals["faces"]   += len(o.data.polygons)
+    totals["edges"]   += len(o.data.edges)
+    totals["tris"]    += n_t
+    totals["quads"]   += n_q
+    totals["ngons"]   += n_n
+    totals["per_object"].append({
+        "name": o.name, "verts": len(o.data.vertices),
+        "faces": len(o.data.polygons), "tris": n_t, "quads": n_q, "ngons": n_n,
+    })
+    bm.free()
+
+if totals["faces"]:
+    totals["quad_ratio"] = round(totals["quads"] / totals["faces"], 4)
+    totals["tri_ratio"]  = round(totals["tris"]  / totals["faces"], 4)
+    totals["ngon_ratio"] = round(totals["ngons"] / totals["faces"], 4)
+
+# write stats JSON
+stats_p = OUT / "topology_stats.json"
+stats_p.write_text(json.dumps(totals, indent=2))
+print(f"STATS: {stats_p}")
+
+# ── render wireframe views ────────────────────────────────────────────
+# wireframe via Solid shading + show_wire on each mesh
+for o in mesh_objs:
+    o.show_wire = True
+    o.show_all_edges = True
+
+# background white, but use viewport render so we capture wireframe properly
+scene.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in [e.bl_idname for e in bpy.types.RenderEngine.__subclasses__()] else "BLENDER_EEVEE"
+scene.render.resolution_x = RES
+scene.render.resolution_y = RES
+scene.render.resolution_percentage = 100
+scene.render.film_transparent = False
+scene.world.color = (1, 1, 1)
+scene.render.image_settings.file_format = "PNG"
+
+# add even light
+light_data = bpy.data.lights.new(name="key", type="SUN")
+light_data.energy = 3.0
+light = bpy.data.objects.new(name="key", object_data=light_data)
+scene.collection.objects.link(light)
+light.location = (10, -10, 10); light.rotation_euler = (math.radians(35), 0, math.radians(45))
+
+# add camera
+cam_data = bpy.data.cameras.new(name="cam"); cam_data.lens = 50
+cam = bpy.data.objects.new(name="cam", object_data=cam_data)
+scene.collection.objects.link(cam); scene.camera = cam
+
+for view in VIEWS:
+    yaw = math.radians(view["yaw_deg"])
+    cam.location = (center.x + radius * math.sin(yaw),
+                    center.y - radius * math.cos(yaw),
+                    center.z + height * 0.1)
+    # point at center
+    direction = center - cam.location
+    cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    out_p = OUT / f"wire_{view['name']}.png"
+    scene.render.filepath = str(out_p)
+    bpy.ops.render.render(write_still=True)
+    print(f"VIEW: {view['name']}  {out_p}")
+'''
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("glb")
+    ap.add_argument("--out", default=None,
+                    help="output dir (default: <glb_parent>/<glb_stem>.qc)")
+    ap.add_argument("--views", default="front,left,back,right",
+                    help="comma list (front=0, left=-90, back=180, right=90)")
+    ap.add_argument("--res", type=int, default=1024)
+    ap.add_argument("--json", action="store_true",
+                    help="just print stats JSON to stdout (still renders wires)")
+    args = ap.parse_args()
+
+    glb = Path(args.glb)
+    if not glb.is_file(): sys.exit(f"no such GLB: {glb}")
+
+    out_dir = Path(args.out) if args.out else (glb.parent / f"{glb.stem}.qc")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    yaw_map = {"front": 0, "front_3q_left": -45, "left": -90, "back_3q_left": -135,
+               "back": 180, "back_3q_right": 135, "right": 90, "front_3q_right": 45}
+    views = []
+    for name in args.views.split(","):
+        name = name.strip()
+        if name in yaw_map:
+            views.append({"name": name, "yaw_deg": yaw_map[name]})
+        else:
+            print(f"  ⚠ unknown view name: {name}; skipping", file=sys.stderr)
+
+    cfg = {"glb": str(glb), "out_dir": str(out_dir),
+           "views": views, "res": args.res}
+
+    env = os.environ.copy()
+    env["ATLAS_MESHQC_CFG"] = json.dumps(cfg)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(BLENDER_SCRIPT); script_p = f.name
+
+    t0 = time.time()
+    cmd = [str(BLENDER), "-b", "--python", script_p]
+    print(f"  running: {' '.join(cmd[:3])} (script: {script_p})")
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    dt = round(time.time() - t0, 1)
+    os.unlink(script_p)
+
+    if r.returncode != 0:
+        print(r.stdout)
+        print(r.stderr, file=sys.stderr)
+        sys.exit(f"  ✗ blender failed (rc={r.returncode})")
+
+    stats_p = out_dir / "topology_stats.json"
+    if not stats_p.exists():
+        sys.exit("  ✗ no topology_stats.json — Blender run may have failed mid-way")
+
+    stats = json.loads(stats_p.read_text())
+
+    if args.json:
+        print(json.dumps(stats, indent=2))
+    else:
+        print()
+        print(f"  ✓ wireframe + stats → {out_dir}")
+        print(f"     {dt}s · {stats.get('faces',0)} faces")
+        qr = stats.get("quad_ratio", 0)
+        tr = stats.get("tri_ratio", 0)
+        nr = stats.get("ngon_ratio", 0)
+        grade = "A (clean quad mesh)" if qr > 0.95 and nr == 0 else \
+                "B (mostly quads)"   if qr > 0.85 and nr == 0 else \
+                "C (mixed quad/tri)" if qr > 0.5  and nr < 0.05 else \
+                "D (tri-mesh — needs retopo)" if tr > 0.5 else \
+                "F (has n-gons — break them first)"
+        print(f"     verts: {stats.get('verts',0)}  faces: {stats.get('faces',0)}  edges: {stats.get('edges',0)}")
+        print(f"     quads: {stats.get('quads',0)} ({qr*100:.1f}%)  "
+              f"tris: {stats.get('tris',0)} ({tr*100:.1f}%)  "
+              f"ngons: {stats.get('ngons',0)} ({nr*100:.1f}%)")
+        print(f"     grade: {grade}")
+        if nr > 0:
+            print(f"     ⚠ {stats['ngons']} n-gon(s) — convert to quads before rigging")
+
+    _log("mesh_qc", glb=str(glb), out=str(out_dir), elapsed_s=dt,
+         quad_ratio=stats.get("quad_ratio"), grade=grade if not args.json else None)
+
+
+if __name__ == "__main__":
+    main()

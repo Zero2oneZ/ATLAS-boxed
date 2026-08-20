@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# auth — OAuth/login workflow for GitHub (the hub) + HuggingFace.
+# You complete the browser/token step in your terminal; this orchestrates, checks, and SCRUBS leaked
+# tokens out of git remotes (LAW_10: creds live in the vault / the tool's own store, never in a URL).
+set -uo pipefail
+cmd="${1:-status}"
+case "$cmd" in
+ status)
+   echo "== GitHub (the hub) =="
+   gh auth status 2>&1 | sed 's/^/  /' | head -4
+   echo "== HuggingFace =="
+   if command -v huggingface-cli >/dev/null 2>&1; then
+     huggingface-cli whoami 2>&1 | sed 's/^/  /' | head -2
+   else echo "  huggingface-cli not on PATH → pip install huggingface_hub"; fi
+   ;;
+ github)   # GitHub device/web OAuth
+   if gh auth status >/dev/null 2>&1; then echo "already authed as $(gh api user -q .login 2>/dev/null)"
+   else gh auth login --web -h github.com; fi
+   ;;
+ hf)       # HuggingFace token login — ROTATE the leaked one first
+   echo "1) HF → Settings → Access Tokens → REVOKE the exposed hf_DVQZ… token → create a NEW one (write scope)"
+   echo "2) huggingface-cli login   (paste the NEW token — stored in ~/.cache/huggingface/token, never a URL)"
+   if command -v huggingface-cli >/dev/null 2>&1; then
+     read -p "   run huggingface-cli login now? [y/N] " a; [ "${a:-}" = y ] && huggingface-cli login
+   else echo "   (install first: pip install huggingface_hub)"; fi
+   ;;
+ scrub)    # strip any user:token@ embedded in git remote URLs (the Doom-Neural leak)
+   n=0
+   for r in $(find /data/Projects -maxdepth 2 -name .git -type d 2>/dev/null | sed 's:/\.git$::'); do
+     url=$(git -C "$r" remote get-url origin 2>/dev/null) || continue
+     if printf '%s' "$url" | grep -qE '://[^/]+:[^@/]+@'; then
+       clean=$(printf '%s' "$url" | sed -E 's#://[^/@]+:[^@/]+@#://#')
+       git -C "$r" remote set-url origin "$clean" && { echo "  scrubbed token from $(basename "$r")"; n=$((n+1)); }
+     fi
+   done
+   echo "scrubbed $n remote(s). ROTATE any exposed token regardless — scrubbing the URL ≠ revoking the token."
+   ;;
+ *) echo "usage: auth {status|github|hf|scrub}";;
+esac

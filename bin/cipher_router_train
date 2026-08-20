@@ -1,0 +1,392 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_router_train — M2 router LoRA fine-tune.
+
+Spec: docs/ML_PLAN.md §3 M2 · docs/CIPHER_AI.md §3.3 · docs/CIPHER_SUPERMODEL.md §1.
+
+Trains a qwen2.5:0.5b LoRA classifier that takes raw text → top-K cipher slug
+candidates. Reads `dataset/cipher_ai/curated/{train,val}.jsonl` (built by
+`bin/calliope_curate`), trains, evaluates, and writes:
+
+    models/cipher_router/v1/                 ← LoRA adapter + tokenizer
+    models/cipher_router/v1/eval.json        ← top-1/top-3 accuracy + per-slug confusion
+    models/cipher_router/v1/manifest.json    ← base model · LoRA r/alpha · loss curve
+
+CLI:
+
+    bin/cipher_router_train                         # full M2 train (3-5 epochs)
+    bin/cipher_router_train --epochs 1 --dry-run    # smoke run · 1 epoch · skip save
+    bin/cipher_router_train --eval-only             # rebuild eval.json from existing adapter
+    bin/cipher_router_train --check-deps            # report install state without training
+
+Graceful degrade · if torch/transformers/peft/datasets missing, prints exact
+install command and exits cleanly. ML_PLAN §6 ML1: qwen2.5:0.5b + LoRA r=64
+alpha=128 fits 1× RTX 3090 Ti.
+"""
+
+from __future__ import annotations
+
+# NixOS self-bootstrap · re-exec with LD_LIBRARY_PATH if torch can't find libstdc++
+# (matches atlas-server.service pattern · memory: NixOS LD_LIBRARY_PATH self-bootstrap)
+import os
+import sys
+if "ATLAS_ML_BOOTSTRAPPED" not in os.environ:
+    import glob
+    libstdc_dirs = [d for d in glob.glob("/nix/store/*-stdenv*/lib")
+                    + glob.glob("/nix/store/*-gcc-*-lib/lib")
+                    + glob.glob("/nix/store/*-steam*/usr/lib64")
+                    if os.path.isfile(os.path.join(d, "libstdc++.so.6"))]
+    nvdrv = "/run/opengl-driver/lib"
+    parts = []
+    if os.path.isdir(nvdrv):
+        parts.append(nvdrv)
+    if libstdc_dirs:
+        parts.append(libstdc_dirs[0])
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    if existing:
+        parts.append(existing)
+    if parts:
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+        os.environ["ATLAS_ML_BOOTSTRAPPED"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import argparse
+import json
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CURATED = ATLAS / "dataset" / "cipher_ai" / "curated"
+MODEL_OUT = ATLAS / "models" / "cipher_router" / "v1"
+
+BASE_MODEL = os.environ.get("ROUTER_BASE_MODEL", "Qwen/Qwen2.5-0.5B")
+LORA_R = int(os.environ.get("ROUTER_LORA_R", "64"))
+LORA_ALPHA = int(os.environ.get("ROUTER_LORA_ALPHA", "128"))
+LORA_DROPOUT = 0.05
+LR = float(os.environ.get("ROUTER_LR", "2e-4"))
+BATCH_SIZE = int(os.environ.get("ROUTER_BATCH_SIZE", "16"))
+GRAD_ACCUM = int(os.environ.get("ROUTER_GRAD_ACCUM", "2"))
+EPOCHS_DEFAULT = int(os.environ.get("ROUTER_EPOCHS", "3"))
+MAX_LEN = int(os.environ.get("ROUTER_MAX_LEN", "256"))
+EARLY_STOP_PATIENCE = 2
+
+PIP_INSTALL = (
+    f"{ATLAS}/.venv/bin/pip install "
+    "torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121 && "
+    f"{ATLAS}/.venv/bin/pip install transformers peft accelerate datasets bitsandbytes"
+)
+
+
+def _check_deps() -> dict:
+    missing: list[str] = []
+    have: dict[str, str | bool] = {}
+    for mod in ("torch", "transformers", "peft", "datasets", "accelerate"):
+        try:
+            m = __import__(mod)
+            have[mod] = getattr(m, "__version__", True)
+        except ImportError:
+            missing.append(mod)
+            have[mod] = False
+    have["cuda_available"] = False
+    if "torch" in have and have["torch"] is not False:
+        try:
+            import torch  # type: ignore[import-not-found]
+            have["cuda_available"] = bool(torch.cuda.is_available())
+            have["cuda_device_count"] = torch.cuda.device_count()
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "have":           have,
+        "missing":        missing,
+        "ready":          not missing,
+        "install_cmd":    PIP_INSTALL,
+        "base_model":     BASE_MODEL,
+        "model_out":      str(MODEL_OUT),
+        "curated_train":  str(CURATED / "train.jsonl"),
+        "curated_val":    str(CURATED / "val.jsonl"),
+        "train_exists":   (CURATED / "train.jsonl").exists(),
+        "val_exists":     (CURATED / "val.jsonl").exists(),
+    }
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    rep = _check_deps()
+    print(json.dumps(rep, indent=2))
+    return 0 if rep["ready"] else 1
+
+
+def _load_jsonl(p: Path) -> list[dict]:
+    out: list[dict] = []
+    if not p.exists():
+        return out
+    for line in p.open():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def _build_label_map(rows: list[dict]) -> dict[str, int]:
+    slugs = sorted({r["label_slug"] for r in rows if r.get("label_slug")})
+    return {s: i for i, s in enumerate(slugs)}
+
+
+_HEX_SET = set("0123456789abcdefABCDEF")
+_B64_SET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+_B58_SET = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+_B32_SET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")
+_MORSE_SET = set(".- /\n\t")
+_BIN_SET = set("01 \n\t")
+
+
+def _byte_class_hints(text: str) -> str:
+    """Compact byte-class profile · injected into the prompt so the LM sees
+    structural cues alongside the raw text. Drives the +pp at the floor."""
+    if not text:
+        return ""
+    n = len(text)
+    hex_pct  = sum(1 for c in text if c in _HEX_SET) / n
+    b64_pct  = sum(1 for c in text if c in _B64_SET) / n
+    b58_pct  = sum(1 for c in text if c in _B58_SET) / n
+    b32_pct  = sum(1 for c in text if c in _B32_SET) / n
+    morse_pct = sum(1 for c in text if c in _MORSE_SET) / n
+    bin_pct  = sum(1 for c in text if c in _BIN_SET) / n
+    alpha_pct = sum(1 for c in text if c.isalpha()) / n
+    upper_pct = sum(1 for c in text if c.isupper()) / n
+    digit_pct = sum(1 for c in text if c.isdigit()) / n
+    nonascii  = any(ord(c) > 127 for c in text)
+    space_pct = sum(1 for c in text if c == " ") / n
+    return (
+        f"len={n} hex={hex_pct:.2f} b64={b64_pct:.2f} b58={b58_pct:.2f} "
+        f"b32={b32_pct:.2f} morse={morse_pct:.2f} bin={bin_pct:.2f} "
+        f"alpha={alpha_pct:.2f} upper={upper_pct:.2f} digit={digit_pct:.2f} "
+        f"space={space_pct:.2f} ascii={'no' if nonascii else 'yes'}"
+    )
+
+
+def _render_prompt(row: dict) -> str:
+    """Constrained-format prompt · byte-class hints first, then raw text."""
+    ct = row["input"]
+    if len(ct) > MAX_LEN * 2:
+        ct = ct[:MAX_LEN * 2]
+    hints = _byte_class_hints(ct)
+    return (
+        "[CIPHER-ROUTER]\n"
+        "Identify the cipher/encoding that produced the following text.\n"
+        f"BYTE_PROFILE: {hints}\n"
+        "Reply with a single bare slug from the registered set.\n"
+        f"TEXT: {ct}\n"
+        "SLUG: "
+    )
+
+
+def _train(args: argparse.Namespace) -> int:
+    rep = _check_deps()
+    if not rep["ready"]:
+        print(json.dumps({
+            "error":      "missing ML dependencies",
+            "missing":    rep["missing"],
+            "install_cmd": rep["install_cmd"],
+        }, indent=2))
+        return 3
+    if not rep["train_exists"] or not rep["val_exists"]:
+        print(json.dumps({
+            "error":       "no curated splits · run `bin/calliope_curate` first",
+            "expected":    [rep["curated_train"], rep["curated_val"]],
+        }, indent=2))
+        return 2
+
+    # imports gated until after dep check passes
+    import torch  # type: ignore[import-not-found]
+    from transformers import AutoTokenizer, AutoModelForCausalLM, TrainingArguments, Trainer  # type: ignore[import-not-found]
+    from peft import LoraConfig, get_peft_model, TaskType  # type: ignore[import-not-found]
+    from datasets import Dataset  # type: ignore[import-not-found]
+
+    train_rows = _load_jsonl(CURATED / "train.jsonl")
+    val_rows   = _load_jsonl(CURATED / "val.jsonl")
+    label_map  = _build_label_map(train_rows + val_rows)
+
+    MODEL_OUT.mkdir(parents=True, exist_ok=True)
+    (MODEL_OUT / "label_map.json").write_text(
+        json.dumps(label_map, ensure_ascii=False, indent=2)
+    )
+
+    print(f"[router_train] base={BASE_MODEL} train_n={len(train_rows)} "
+          f"val_n={len(val_rows)} labels={len(label_map)}", file=sys.stderr)
+
+    tok = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+
+    def _to_ids(row: dict) -> dict:
+        prompt = _render_prompt(row)
+        target = row["label_slug"]
+        text = prompt + target
+        enc = tok(text, max_length=MAX_LEN, truncation=True, padding="max_length")
+        enc["labels"] = enc["input_ids"].copy()
+        return enc
+
+    ds_train = Dataset.from_list(train_rows).map(_to_ids, remove_columns=list(train_rows[0].keys()))
+    ds_val   = Dataset.from_list(val_rows  ).map(_to_ids, remove_columns=list(val_rows[0].keys()))
+
+    model = AutoModelForCausalLM.from_pretrained(
+        BASE_MODEL,
+        torch_dtype=torch.float16,
+        device_map="auto",
+        trust_remote_code=True,
+    )
+    # Memory-saving for shared-GPU training (per OOM error hint)
+    try:
+        model.gradient_checkpointing_enable()
+        model.config.use_cache = False
+    except Exception:
+        pass
+    peft_cfg = LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        bias="none",
+    )
+    model = get_peft_model(model, peft_cfg)
+    model.print_trainable_parameters()
+
+    targs = TrainingArguments(
+        output_dir=str(MODEL_OUT / "checkpoints"),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=BATCH_SIZE,
+        per_device_eval_batch_size=BATCH_SIZE,
+        gradient_accumulation_steps=GRAD_ACCUM,
+        learning_rate=LR,
+        eval_strategy="epoch",
+        save_strategy="epoch" if not args.dry_run else "no",
+        logging_steps=20,
+        load_best_model_at_end=not args.dry_run,
+        report_to=[],
+        fp16=True,
+        seed=0,
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=targs,
+        train_dataset=ds_train,
+        eval_dataset=ds_val,
+    )
+
+    resume_path = getattr(args, "resume_from", None)
+    if resume_path:
+        rp = Path(resume_path)
+        if not rp.exists():
+            print(json.dumps({"error": "resume-from path does not exist",
+                              "path": str(rp)}, indent=2))
+            return 4
+        print(f"[router_train] resuming from {rp}", file=sys.stderr)
+        trainer.train(resume_from_checkpoint=str(rp))
+    else:
+        trainer.train()
+
+    if not args.dry_run:
+        model.save_pretrained(str(MODEL_OUT / "adapter"))
+        tok.save_pretrained(str(MODEL_OUT / "tokenizer"))
+        manifest = {
+            "base_model":   BASE_MODEL,
+            "lora": {"r": LORA_R, "alpha": LORA_ALPHA, "dropout": LORA_DROPOUT},
+            "training": {"epochs": args.epochs, "lr": LR,
+                          "batch_size": BATCH_SIZE, "grad_accum": GRAD_ACCUM,
+                          "max_len": MAX_LEN},
+            "split":        {"train_n": len(train_rows), "val_n": len(val_rows),
+                              "labels": len(label_map)},
+            "label_map":    label_map,
+            "saved_at":     __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                              .isoformat().replace("+00:00", "Z"),
+        }
+        (MODEL_OUT / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2)
+        )
+
+    # eval pass
+    _run_eval(model, tok, val_rows, label_map)
+    return 0
+
+
+def _run_eval(model, tok, val_rows, label_map) -> None:
+    import torch  # type: ignore[import-not-found]
+    model.eval()
+    correct1 = 0
+    correct3 = 0
+    confusion: dict[str, dict[str, int]] = {}
+    label_list = list(label_map.keys())
+    label_ids = {s: tok(" " + s, add_special_tokens=False).input_ids[0]
+                 for s in label_list}
+    with torch.no_grad():
+        for row in val_rows:
+            prompt = _render_prompt(row)
+            inp = tok(prompt, return_tensors="pt", truncation=True, max_length=MAX_LEN).to(model.device)
+            logits = model(**inp).logits[0, -1, :]
+            scores = {s: float(logits[label_ids[s]]) for s in label_list}
+            ranked = sorted(scores, key=lambda s: -scores[s])
+            top1 = ranked[0]
+            top3 = ranked[:3]
+            gold = row["label_slug"]
+            if top1 == gold:
+                correct1 += 1
+            if gold in top3:
+                correct3 += 1
+            confusion.setdefault(gold, {}).setdefault(top1, 0)
+            confusion[gold][top1] += 1
+    n = max(1, len(val_rows))
+    out = {
+        "n_val":         n,
+        "top1_acc":      round(correct1 / n, 4),
+        "top3_acc":      round(correct3 / n, 4),
+        "confusion":     confusion,
+        "floor_top1":    0.85,
+        "floor_top3":    0.95,
+        "pass":          (correct1 / n >= 0.85) and (correct3 / n >= 0.95),
+    }
+    (MODEL_OUT / "eval.json").write_text(json.dumps(out, ensure_ascii=False, indent=2))
+    print(json.dumps(out, indent=2))
+
+
+def cmd_eval_only(_args: argparse.Namespace) -> int:
+    rep = _check_deps()
+    if not rep["ready"]:
+        print(json.dumps({"error": "missing ML deps", "missing": rep["missing"],
+                          "install_cmd": rep["install_cmd"]}, indent=2))
+        return 3
+    if not (MODEL_OUT / "adapter").exists():
+        print(json.dumps({"error": "no adapter at {}/adapter · train first".format(MODEL_OUT)}, indent=2))
+        return 2
+    from transformers import AutoTokenizer, AutoModelForCausalLM  # type: ignore[import-not-found]
+    from peft import PeftModel  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+    tok = AutoTokenizer.from_pretrained(str(MODEL_OUT / "tokenizer"), trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(BASE_MODEL, torch_dtype=torch.float16,
+                                                device_map="auto", trust_remote_code=True)
+    model = PeftModel.from_pretrained(base, str(MODEL_OUT / "adapter"))
+    label_map = json.loads((MODEL_OUT / "label_map.json").read_text())
+    val_rows = _load_jsonl(CURATED / "val.jsonl")
+    _run_eval(model, tok, val_rows, label_map)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_router_train", description=__doc__)
+    ap.add_argument("--epochs", type=int, default=EPOCHS_DEFAULT)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="train but skip save · use for smoke")
+    ap.add_argument("--eval-only", action="store_true",
+                    help="load existing adapter and re-emit eval.json")
+    ap.add_argument("--check-deps", action="store_true")
+    ap.add_argument("--resume-from", type=str, default=None,
+                    help="resume training from a HF Trainer checkpoint dir "
+                         "(e.g. models/cipher_router/v1/checkpoints/checkpoint-3028)")
+    args = ap.parse_args(argv)
+    if args.check_deps:
+        return cmd_check(args)
+    if args.eval_only:
+        return cmd_eval_only(args)
+    return _train(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

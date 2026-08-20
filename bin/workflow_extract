@@ -1,0 +1,278 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""workflow_extract — reconstruct workflows that have ACTUALLY RUN from chats + logs.
+
+Tom's challenge: "we build alot of these workflows already · these chats in
+atlas should be parsable · we build that along time ago"
+
+This tool stops inventing and starts EXTRACTING. It scans:
+  - chats/*.jsonl               per-session transcripts
+  - dataset/cc-chats.jsonl      109K-line aggregated corpus
+  - dataset/perterminal/*.jsonl 27 per-terminal session files
+  - chains/*.jsonl              chain runs
+  - loop.jsonl                  master agent ledger (32K lines)
+  - LEDGER.jsonl                DONE/CLAIM rows
+  - ledgers/ops/<date>/*.jsonl  the new event log (33K rows)
+  - logs/*.jsonl                per-bin operation logs
+
+And produces:
+  - DISTINCT bin-call sequences observed   (= actual workflows that ran)
+  - Per workflow: case_id · count · last_ts · path_set · sample_chains
+  - Validation report: does passes/character_pipeline_v0 match real history?
+
+USAGE:
+  workflow_extract scan               # full scan, print summary
+  workflow_extract sequences [--min N] # bin-call sequences observed ≥N times
+  workflow_extract for-bin <bin>       # all sessions that called this bin + what came next
+  workflow_extract for-case <case>     # all bins that touched this case
+  workflow_extract chain <chain_id>    # walk a chain, show ordered steps
+  workflow_extract validate <pipeline_id>  # does declared pipeline match observed?
+  workflow_extract export              # write workflows_observed_v0.json under passes/
+"""
+from __future__ import annotations
+import argparse, collections, json, re, sqlite3, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+
+# Phase F1: defensive schema loader (reader · events section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iter_jsonl(p: Path):
+    if not p.exists(): return
+    try:
+        for ln in p.read_text(errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln: continue
+            try: yield json.loads(ln)
+            except Exception: continue
+    except Exception: return
+
+
+def _all_chat_paths() -> list[Path]:
+    out = []
+    for p in (ATLAS / "chats").glob("*.jsonl"): out.append(p)
+    for p in (ATLAS / "dataset").glob("*.jsonl"): out.append(p)
+    for p in (ATLAS / "dataset" / "perterminal").glob("*.jsonl"): out.append(p)
+    return out
+
+
+def _all_chain_paths() -> list[Path]:
+    return list((ATLAS / "chains").glob("*.jsonl"))
+
+
+def _all_log_paths() -> list[Path]:
+    return list((ATLAS / "logs").glob("*.jsonl"))
+
+
+_BIN_RE = re.compile(r"\bbin/([a-zA-Z][\w.-]+)")
+
+
+def _bins_in_text(text: str) -> list[str]:
+    if not isinstance(text, str): return []
+    return _BIN_RE.findall(text)
+
+
+def scan_summary() -> dict:
+    chats = _all_chat_paths(); chains = _all_chain_paths(); logs = _all_log_paths()
+    chat_bytes = sum(p.stat().st_size for p in chats if p.exists())
+    chain_bytes = sum(p.stat().st_size for p in chains if p.exists())
+    log_bytes = sum(p.stat().st_size for p in logs if p.exists())
+    n_events = 0
+    try:
+        c = _conn()
+        n_events = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        c.close()
+    except Exception: pass
+    return {
+        "chat_files": len(chats),    "chat_mb": round(chat_bytes / 1e6, 1),
+        "chain_files": len(chains),  "chain_mb": round(chain_bytes / 1e6, 1),
+        "log_files": len(logs),      "log_mb": round(log_bytes / 1e6, 1),
+        "events_indexed": n_events,
+        "loop_jsonl_lines": sum(1 for _ in _iter_jsonl(ATLAS / "loop.jsonl")),
+        "ledger_lines":    sum(1 for _ in _iter_jsonl(ATLAS / "LEDGER.jsonl")),
+    }
+
+
+def cmd_scan(_args):
+    s = scan_summary()
+    print(json.dumps(s, indent=2))
+
+
+def cmd_sequences(args):
+    """Group consecutive bin invocations per session into sequences."""
+    by_session: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+    for log in _all_log_paths():
+        bin_name = log.stem
+        for row in _iter_jsonl(log):
+            sid = row.get("session") or row.get("case") or f"_{log.stem}"
+            ts = row.get("ts") or row.get("ts_iso") or ""
+            by_session[sid].append((ts, bin_name))
+    for row in _iter_jsonl(ATLAS / "loop.jsonl"):
+        sid = row.get("session") or "_loop"
+        tool = row.get("tool") or row.get("function") or ""
+        if tool and not tool[0].isupper():
+            by_session[sid].append((row.get("ts") or "", tool))
+    seqs = collections.Counter()
+    for sid, events in by_session.items():
+        events.sort(key=lambda e: e[0])
+        chain = [b for _, b in events if b]
+        for i in range(len(chain) - 1):
+            seqs[(chain[i], chain[i + 1])] += 1
+        for i in range(len(chain) - 2):
+            seqs[(chain[i], chain[i + 1], chain[i + 2])] += 1
+    items = [{"sequence": " → ".join(k), "count": v} for k, v in seqs.most_common()
+             if v >= args.min]
+    print(json.dumps({"count": len(items), "sequences": items[:args.limit]}, indent=2))
+
+
+def cmd_for_bin(args):
+    """Sessions that ever called <bin> + what came next/before."""
+    target = args.bin
+    sessions = set(); before = collections.Counter(); after = collections.Counter()
+    log = ATLAS / "logs" / f"{target}.jsonl"
+    rows = list(_iter_jsonl(log))
+    for r in rows:
+        sid = r.get("session") or r.get("case") or "_unknown"
+        sessions.add(sid)
+    for log2 in _all_log_paths():
+        if log2.stem == target: continue
+        for r in _iter_jsonl(log2):
+            sid = r.get("session") or r.get("case") or "_unknown"
+            if sid in sessions:
+                before[log2.stem] += 1
+    out = {
+        "bin": target,
+        "total_invocations": len(rows),
+        "distinct_sessions": len(sessions),
+        "frequently_paired_bins": dict(before.most_common(15)),
+        "sample_input_keys": sorted({k for r in rows[:5] for k in (r.keys() or {})}),
+        "first_5_rows": rows[:5],
+    }
+    print(json.dumps(out, indent=2, default=str))
+
+
+def cmd_for_case(args):
+    case = args.case
+    hits = collections.Counter()
+    paths = set()
+    for log in _all_log_paths():
+        for r in _iter_jsonl(log):
+            blob = json.dumps(r)
+            if case in blob:
+                hits[log.stem] += 1
+                for k in ("path", "out", "target", "src", "image", "glb"):
+                    v = r.get(k)
+                    if isinstance(v, str) and case in v: paths.add(v)
+    try:
+        c = _conn()
+        ev = [dict(r) for r in c.execute(
+            "SELECT bin, kind, path, ts_iso FROM events WHERE path LIKE ? OR meta_json LIKE ? ORDER BY id DESC LIMIT 20",
+            (f"%{case}%", f"%{case}%")).fetchall()]
+        c.close()
+    except Exception: ev = []
+    print(json.dumps({"case": case, "bins_invoked": dict(hits.most_common()),
+                      "paths_seen": sorted(paths)[:30], "recent_events": ev}, indent=2, default=str))
+
+
+def cmd_chain(args):
+    cid = args.chain_id
+    cpath = ATLAS / "chains" / f"{cid}.jsonl"
+    if not cpath.exists(): print(json.dumps({"error": "chain not found"})); sys.exit(2)
+    rows = list(_iter_jsonl(cpath))
+    out = {"chain_id": cid, "step_count": len(rows), "steps": []}
+    for r in rows:
+        out["steps"].append({"ts": r.get("ts"), "agent": r.get("agent_type"),
+                             "preview": (r.get("prompt_preview") or "")[:140],
+                             "status": r.get("status")})
+    print(json.dumps(out, indent=2))
+
+
+def cmd_validate(args):
+    """Compare declared pipeline doctrine vs bins that have actually run."""
+    doc_path = ATLAS / "passes" / "character_pipeline_v0.json"
+    if args.pipeline_id != "character_zeroshot_v0":
+        candidates = [p for p in (ATLAS / "passes").glob("*.json")
+                      if (json.loads(p.read_text()).get("pipeline_id") == args.pipeline_id
+                          if p.exists() else False)]
+        if not candidates: print(json.dumps({"error": "doctrine not found"})); sys.exit(2)
+        doc_path = candidates[0]
+    doc = json.loads(doc_path.read_text())
+    declared_bins = [s.get("bin") for s in doc.get("steps", [])]
+    available = set(p.name for p in (ATLAS / "bin").iterdir() if p.is_file())
+    log_files = {p.stem for p in _all_log_paths()}
+    report = []
+    for s in doc.get("steps", []):
+        bin_name = s.get("bin")
+        report.append({
+            "step_id": s.get("step_id"),
+            "workflow_kind": s.get("workflow_kind"),
+            "bin": bin_name,
+            "bin_exists": bin_name in available,
+            "bin_has_log_history": bin_name in log_files,
+            "log_path": f"logs/{bin_name}.jsonl" if bin_name in log_files else None,
+        })
+    print(json.dumps({"pipeline_id": doc.get("pipeline_id"),
+                      "declared_bins": declared_bins,
+                      "missing_bins": [b for b in declared_bins if b not in available],
+                      "bins_with_history": [b for b in declared_bins if b in log_files],
+                      "step_report": report}, indent=2))
+
+
+def cmd_export(_args):
+    """Write workflows_observed_v0.json under passes/ — the EXTRACTED truth."""
+    summary = scan_summary()
+    by_session: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+    for log in _all_log_paths():
+        for row in _iter_jsonl(log):
+            sid = row.get("session") or row.get("case") or f"_{log.stem}"
+            ts = row.get("ts") or row.get("ts_iso") or ""
+            by_session[sid].append((ts, log.stem))
+    seqs = collections.Counter()
+    for sid, events in by_session.items():
+        events.sort(key=lambda e: e[0])
+        chain = [b for _, b in events if b]
+        for i in range(len(chain) - 1):
+            seqs[(chain[i], chain[i + 1])] += 1
+    sequences = [{"seq": list(k), "count": v} for k, v in seqs.most_common(50)]
+    log_files = {p.stem for p in _all_log_paths()}
+    out = {
+        "_schema": "workflows_observed_v0",
+        "_extracted_from": "logs/*.jsonl + chats/ + dataset/cc-chats.jsonl + loop.jsonl",
+        "_summary": summary,
+        "_bins_with_log_history": sorted(log_files),
+        "_top_sequences_observed": sequences,
+    }
+    p = ATLAS / "passes" / "workflows_observed_v0.json"
+    p.write_text(json.dumps(out, indent=2))
+    print(json.dumps({"written": str(p), "bins_with_history": len(log_files),
+                      "sequences_recorded": len(sequences)}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan").set_defaults(func=cmd_scan)
+    p = sub.add_parser("sequences"); p.add_argument("--min", type=int, default=2); p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(func=cmd_sequences)
+    p = sub.add_parser("for-bin"); p.add_argument("bin"); p.set_defaults(func=cmd_for_bin)
+    p = sub.add_parser("for-case"); p.add_argument("case"); p.set_defaults(func=cmd_for_case)
+    p = sub.add_parser("chain"); p.add_argument("chain_id"); p.set_defaults(func=cmd_chain)
+    p = sub.add_parser("validate"); p.add_argument("pipeline_id"); p.set_defaults(func=cmd_validate)
+    sub.add_parser("export").set_defaults(func=cmd_export)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

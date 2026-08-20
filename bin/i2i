@@ -1,0 +1,83 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i — front-door CLI for the image-to-image quality-eval pipeline.
+
+Four stages, each independently invokable as bin/i2i_<stage>:
+
+  pose       <input image>            → pose skeleton PNG (DWPose)
+  repose     --ref <person> --pose P  → render person in target pose (PuLID + CN-pose)
+  reclothe   --input <img> --wardrobe → swap clothing on existing image (PuLID + CN-canny)
+  eval       --before B --after A     → qwen3-vl score on identity/pose/clothing quality
+
+Plus:
+  status                                 install + per-output inventory
+  install                                print install commands (use bin/i2i_install for real)
+
+Outputs land under i2i/ as:
+  i2i/pose/<hash>.png
+  i2i/repose/<hash>.png
+  i2i/reclothe/<hash>.png
+  i2i/eval/<hash>.json   + side-by-side html
+
+RECREATE NOTES:
+  - Master doc:   /data/Projects/ATLAS/loras/CLAUDE.md  (LoRA pipeline; i2i reuses PuLID-FLUX)
+  - This file:    just a dispatcher; logic lives in bin/i2i_<stage>
+  - Same pattern as bin/lora — each stage bin is self-contained.
+"""
+import argparse, os, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN   = ATLAS / "bin"
+
+STAGES = ["pose", "repose", "reclothe", "eval"]
+
+
+def _dispatch(stage, argv):
+    target = BIN / f"i2i_{stage}"
+    if not target.exists():
+        sys.exit(f"missing: {target}")
+    os.execv(str(target), [str(target)] + list(argv))
+
+
+def _status():
+    """One-line per stage, ✓/· based on artifact presence + install state."""
+    comfy = Path("/home/tom/models/LTX2.3-Studio/comfyui")
+    aux = (comfy / "custom_nodes" / "comfyui_controlnet_aux").exists()
+    cn  = (comfy / "models" / "controlnet" / "flux1-dev-controlnet-union.safetensors").exists()
+    pulid = (comfy / "custom_nodes" / "ComfyUI-PuLID-Flux-Enhanced").exists()
+    print("── install state ──")
+    print(f"   {'✓' if aux else '·'}  comfyui_controlnet_aux (DWPose/Canny/...)")
+    print(f"   {'✓' if cn else '·'}  flux1-dev-controlnet-union.safetensors")
+    print(f"   {'✓' if pulid else '·'}  PuLID-FLUX node (shared with bin/lora_zeroshot)")
+    print()
+    print("── output inventory ──")
+    for sub in STAGES:
+        d = ATLAS / "i2i" / sub
+        n = len(list(d.glob('*.png'))) + len(list(d.glob('*.json'))) if d.is_dir() else 0
+        mark = "✓" if n else "·"
+        print(f"   {mark}  {sub:9s}  {n} outputs")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="ATLAS image→image quality-eval pipeline",
+        usage="bin/i2i <stage> [opts]   (stages: %s | status | install)" % " ".join(STAGES),
+    )
+    ap.add_argument("stage", nargs="?")
+    ap.add_argument("rest", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+
+    if not args.stage:
+        ap.print_help(); return
+    if args.stage == "status":
+        _status(); return
+    if args.stage == "install":
+        # delegate to bin/i2i_install
+        os.execv(str(BIN / "i2i_install"), [str(BIN / "i2i_install")] + list(args.rest))
+    if args.stage in STAGES:
+        _dispatch(args.stage, args.rest); return
+    sys.exit(f"unknown stage: {args.stage}  (try: {' | '.join(STAGES + ['status', 'install'])})")
+
+
+if __name__ == "__main__":
+    main()

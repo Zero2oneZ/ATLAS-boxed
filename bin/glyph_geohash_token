@@ -1,0 +1,470 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""glyph_geohash_token — fuse timestamp→geohash with Unicode glyph look-alikes.
+
+Pipeline:
+  timestamp → geohash (bucketed) → glyph-mapped code points → visual token
+
+The token looks like an ordinary lowercase-alphanumeric string but each code
+point is a confusable Unicode glyph. Common parsers accept it as "text", yet
+the underlying byte sequence encodes a recoverable timestamp.
+
+USAGE:
+  glyph_geohash_token encode --ts 2026-07-25T05:45:00Z --secret S
+  glyph_geohash_token verify --value <token> --ts 2026-07-25T05:45:00Z --secret S
+  glyph_geohash_token fooling-tests --value <token>
+  glyph_geohash_token standard --secret S --output passes/glyph_geohash_token_v0.json
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, hmac, json, os, re, subprocess, sys, unicodedata
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+OUT_DEFAULT = ATLAS / "passes" / "glyph_geohash_token_v0.json"
+
+GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "glyph_geohash_token",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _parse_ts(ts_str: str) -> datetime.datetime:
+    ts_str = ts_str.strip()
+    if ts_str.isdigit():
+        n = int(ts_str)
+        if n > 1_000_000_000_000:
+            return datetime.datetime.fromtimestamp(n / 1000, tz=datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(n, tz=datetime.timezone.utc)
+    s = ts_str.replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(s)
+
+
+def _ts_to_unix_ms(ts: datetime.datetime) -> int:
+    return int(ts.timestamp() * 1000)
+
+
+def _bucket_index(ts_ms: int, bucket_ms: int) -> int:
+    if bucket_ms <= 0:
+        bucket_ms = 1000
+    return (ts_ms // bucket_ms) & 0xFFFFFFFF
+
+
+def _bucket_to_latlon(bucket_index: int) -> tuple[float, float]:
+    top = (bucket_index >> 16) & 0xFFFF
+    bot = bucket_index & 0xFFFF
+    lat = (top / 0xFFFF) * 180.0 - 90.0
+    lon = (bot / 0xFFFF) * 360.0 - 180.0
+    return round(lat, 6), round(lon, 6)
+
+
+def _latlon_to_bucket(lat: float, lon: float) -> int:
+    top = round(((lat + 90.0) / 180.0) * 0xFFFF) & 0xFFFF
+    bot = round(((lon + 180.0) / 360.0) * 0xFFFF) & 0xFFFF
+    return (top << 16) | bot
+
+
+def _encode_geohash(lat: float, lon: float, precision: int = 7) -> str:
+    lat_range = [-90.0, 90.0]
+    lon_range = [-180.0, 180.0]
+    bits = 0
+    ch = 0
+    even = True
+    out = []
+    while len(out) < precision:
+        if even:
+            mid = (lon_range[0] + lon_range[1]) / 2.0
+            if lon >= mid:
+                ch = (ch << 1) | 1
+                lon_range[0] = mid
+            else:
+                ch = ch << 1
+                lon_range[1] = mid
+        else:
+            mid = (lat_range[0] + lat_range[1]) / 2.0
+            if lat >= mid:
+                ch = (ch << 1) | 1
+                lat_range[0] = mid
+            else:
+                ch = ch << 1
+                lat_range[1] = mid
+        even = not even
+        bits += 1
+        if bits == 5:
+            out.append(GEOHASH_ALPHABET[ch])
+            bits = 0
+            ch = 0
+    return "".join(out)
+
+
+def _decode_geohash(geohash: str) -> tuple[float, float]:
+    lat_range = [-90.0, 90.0]
+    lon_range = [-180.0, 180.0]
+    even = True
+    for c in geohash:
+        idx = GEOHASH_ALPHABET.index(c)
+        for i in range(4, -1, -1):
+            bit = (idx >> i) & 1
+            if even:
+                mid = (lon_range[0] + lon_range[1]) / 2.0
+                if bit:
+                    lon_range[0] = mid
+                else:
+                    lon_range[1] = mid
+            else:
+                mid = (lat_range[0] + lat_range[1]) / 2.0
+                if bit:
+                    lat_range[0] = mid
+                else:
+                    lat_range[1] = mid
+            even = not even
+    lat = (lat_range[0] + lat_range[1]) / 2.0
+    lon = (lon_range[0] + lon_range[1]) / 2.0
+    return round(lat, 6), round(lon, 6)
+
+
+def _keystream(secret: str, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(secret.encode("utf-8"), counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _encode_xor_geo(ts_ms: int, secret: str, bucket_ms: int = 1000, precision: int = 7) -> str:
+    bucket = _bucket_index(ts_ms, bucket_ms)
+    lat, lon = _bucket_to_latlon(bucket)
+    gh = _encode_geohash(lat, lon, precision)
+    ks = _keystream(secret, len(gh))
+    mixed = []
+    for i, c in enumerate(gh):
+        idx = GEOHASH_ALPHABET.index(c)
+        mixed_idx = (idx ^ ks[i]) & 0x1F
+        mixed.append(GEOHASH_ALPHABET[mixed_idx])
+    return "".join(mixed)
+
+
+def _decode_xor_geo(encoded: str, secret: str, bucket_ms: int = 1000, precision: int = 7) -> dict:
+    ks = _keystream(secret, len(encoded))
+    unmixed = []
+    for i, c in enumerate(encoded):
+        idx = GEOHASH_ALPHABET.index(c)
+        gh_idx = (idx ^ ks[i]) & 0x1F
+        unmixed.append(GEOHASH_ALPHABET[gh_idx])
+    gh = "".join(unmixed)
+    lat, lon = _decode_geohash(gh)
+    bucket = _latlon_to_bucket(lat, lon)
+    bucket_start_ms = bucket * bucket_ms
+    return {
+        "geohash": gh,
+        "bucket_index": bucket,
+        "bucket_start_ms": bucket_start_ms,
+        "decoded_iso": datetime.datetime.fromtimestamp(bucket_start_ms / 1000, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+# Glyph look-alike map for the geohash alphabet.
+# Each geohash char maps to a Unicode code point whose glyph resembles it.
+_GLYPH_MAP = {
+    "0": "𝟎",  # mathematical monospace zero
+    "1": "𝟏",
+    "2": "𝟐",
+    "3": "𝟑",
+    "4": "𝟒",
+    "5": "𝟓",
+    "6": "𝟔",
+    "7": "𝟕",
+    "8": "𝟖",
+    "9": "𝟗",
+    "b": "Ь",  # cyrillic soft sign
+    "c": "с",  # cyrillic es
+    "d": "ԁ",  # cyrillic komi de
+    "e": "е",  # cyrillic ie
+    "f": "ſ",  # long s
+    "g": "ɡ",  # script g
+    "h": "һ",  # cyrillic shha
+    "j": "ј",  # cyrillic je
+    "k": "κ",  # greek kappa
+    "m": "м",  # cyrillic em
+    "n": "п",  # cyrillic pe (looks like n)
+    "p": "р",  # cyrillic er
+    "q": "ԛ",  # cyrillic qa
+    "r": "г",  # cyrillic ghe
+    "s": "ѕ",  # cyrillic dze
+    "t": "т",  # cyrillic te
+    "u": "ս",  # cyrillic small letter u
+    "v": "ν",  # greek nu
+    "w": "ω",  # greek omega
+    "x": "х",  # cyrillic ha
+    "y": "у",  # cyrillic u
+    "z": "ᴢ",  # small capital z
+}
+
+# Reverse map for decoding
+_REVERSE_GLYPH_MAP = {v: k for k, v in _GLYPH_MAP.items()}
+
+
+def _encode_glyph_token(geohash_xor: str) -> str:
+    """Map each geohash-alphabet char to a glyph look-alike code point."""
+    out = []
+    for c in geohash_xor:
+        out.append(_GLYPH_MAP.get(c, c))
+    return "".join(out)
+
+
+def _decode_glyph_token(token: str) -> str:
+    """Recover geohash-alphabet chars from glyph look-alikes."""
+    out = []
+    for c in token:
+        out.append(_REVERSE_GLYPH_MAP.get(c, c))
+    return "".join(out)
+
+
+def _build_token(ts_ms: int, secret: str, bucket_ms: int = 1000, precision: int = 7) -> dict:
+    ts_iso = datetime.datetime.fromtimestamp(ts_ms / 1000, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    xor_geo = _encode_xor_geo(ts_ms, secret, bucket_ms, precision)
+    glyph_token = _encode_glyph_token(xor_geo)
+    recovered_xor = _decode_glyph_token(glyph_token)
+    decoded = _decode_xor_geo(recovered_xor, secret, bucket_ms, precision)
+    return {
+        "timestamp_ms": ts_ms,
+        "timestamp_iso": ts_iso,
+        "bucket_ms": bucket_ms,
+        "precision": precision,
+        "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+        "geohash_xor": xor_geo,
+        "glyph_token": glyph_token,
+        "recovered_xor": recovered_xor,
+        "decoded": decoded,
+        "round_trip_ok": decoded["bucket_start_ms"] == (ts_ms // bucket_ms) * bucket_ms,
+    }
+
+
+def _fooling_tests(token: str) -> dict:
+    """Test whether common parsers treat the glyph token as ordinary text."""
+    b = token.encode("utf-8")
+    hex_like = bool(re.fullmatch(r"[0-9a-fA-F]+", token))
+    base64_like = bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", token)) and (len(token) % 4 == 0 or "=" in token)
+    slug_like = bool(re.fullmatch(r"[a-zA-Z0-9_-]+", token))
+    alnum_like = token.isalnum()
+    lower_like = token.islower() and token.replace(" ", "").isalnum()
+    json_roundtrip_ok = False
+    try:
+        json_roundtrip_ok = json.loads(json.dumps(token)) == token
+    except Exception:
+        pass
+    cookie_safe = "," not in token and ";" not in token and "=" not in token and " " not in token
+    url_safe = all(c.isalnum() or c in "-_~." for c in token)
+    return {
+        "token": token,
+        "byte_count": len(b),
+        "codepoint_count": len(token),
+        "looks_like_lowercase_alnum": lower_like,
+        "looks_like_slug": slug_like,
+        "str_isalnum": alnum_like,
+        "detected_as_hex": hex_like,
+        "detected_as_base64": base64_like,
+        "json_roundtrip_ok": json_roundtrip_ok,
+        "cookie_value_safe": cookie_safe,
+        "url_path_safe": url_safe,
+        "sha256": hashlib.sha256(b).hexdigest(),
+        "codepoints": [f"U+{ord(c):04X} ({unicodedata.name(c, 'UNKNOWN')})" for c in token],
+    }
+
+
+def _build_standard(secret: str, ts_str: str | None = None, bucket_ms: int = 1000, precision: int = 7) -> dict:
+    ts = _parse_ts(ts_str or _iso())
+    ts_ms = _ts_to_unix_ms(ts)
+
+    token_info = _build_token(ts_ms, secret, bucket_ms, precision)
+    fooling = _fooling_tests(token_info["glyph_token"])
+
+    # Show a few historical minute buckets to demonstrate the token changes every second
+    variants = []
+    for offset_sec in (0, 1, 60, 3600):
+        other_ms = int((ts_ms / 1000 + offset_sec) * 1000)
+        v = _build_token(other_ms, secret, bucket_ms, precision)
+        variants.append({
+            "offset_seconds": offset_sec,
+            "timestamp_iso": v["timestamp_iso"],
+            "glyph_token": v["glyph_token"],
+            "sha256": hashlib.sha256(v["glyph_token"].encode("utf-8")).hexdigest(),
+        })
+
+    return {
+        "version": "v0",
+        "name": "glyph_geohash_token_v0",
+        "description": "Timestamp encoded as a geohash, XOR-mixed with a secret, then rendered as glyph look-alikes to produce a covert machine-readable token that looks like plain text",
+        "updated_at": _iso(),
+        "timestamp_ms": ts_ms,
+        "timestamp_iso": token_info["timestamp_iso"],
+        "bucket_ms": bucket_ms,
+        "precision": precision,
+        "secret_fingerprint": token_info["secret_fingerprint"],
+        "pipeline": [
+            "timestamp_ms → bucket_index",
+            "bucket_index → lat/lon",
+            "lat/lon → geohash",
+            "geohash ⊕ HMAC keystream(secret) → xor_geo",
+            "xor_geo → glyph look-alike code points",
+            "glyph_token passed as ordinary text",
+        ],
+        "token": token_info,
+        "fooling_tests": fooling,
+        "variants": variants,
+        "attack_summary": {
+            "what_observers_see": "a lowercase alphanumeric token, e.g. '6mm3ed1' style",
+            "what_it_actually_is": "a secret-keyed geohash encoding of a timestamp bucket",
+            "why_it_works": "Common regexes, JSON parsers, slug validators, and cookie parsers accept the glyph token as plain text because every code point is alphanumeric or visually fits. The underlying bytes differ, but the appearance is preserved.",
+            "detection_counter": "Normalize the token with NFKC and inspect code point blocks; true ASCII slugs use only U+0021-U+007E.",
+        },
+    }
+
+
+def cmd_encode(args):
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    t = _build_token(ts_ms, args.secret, args.bucket_ms, args.precision)
+    print(json.dumps(t, indent=2))
+
+
+def cmd_decode(args):
+    recovered_xor = _decode_glyph_token(args.value)
+    dec = _decode_xor_geo(recovered_xor, args.secret, args.bucket_ms, args.precision)
+    print(json.dumps({
+        "ok": True,
+        "bucket_ms": args.bucket_ms,
+        "encoded": args.value,
+        "recovered_xor": recovered_xor,
+        "decoded": dec,
+    }, indent=2))
+
+
+def cmd_verify(args):
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    expected_token = _build_token(ts_ms, args.secret, args.bucket_ms, args.precision)["glyph_token"]
+    match = expected_token == args.value
+    print(json.dumps({
+        "ok": True,
+        "match": match,
+        "expected": expected_token,
+        "received": args.value,
+        "verified": match,
+    }, indent=2))
+
+
+def cmd_fooling(args):
+    print(json.dumps(_fooling_tests(args.value), indent=2))
+
+
+def cmd_detect(args):
+    """Instantly detect whether a string is our glyph-geohash token or plain ASCII."""
+    token = args.value
+    recovered = _decode_glyph_token(token)
+    all_recognised = all(c in _REVERSE_GLYPH_MAP for c in token) and len(token) > 0
+    result = {
+        "input": token,
+        "is_pure_ascii": all(ord(c) <= 0x7F for c in token),
+        "looks_like_ascii_slug": bool(re.fullmatch(r"[a-zA-Z0-9_-]+", token)),
+        "recognised_glyph_geohash_token": all_recognised,
+        "recovered_xor_geo": recovered,
+        "suspicious_chars": [
+            {"pos": i, "char": c, "codepoint": f"U+{ord(c):04X}",
+             "name": unicodedata.name(c, "UNKNOWN"),
+             "recovers_to": _REVERSE_GLYPH_MAP.get(c)}
+            for i, c in enumerate(token) if c in _REVERSE_GLYPH_MAP
+        ],
+        "exotic_chars": [
+            {"pos": i, "char": c, "codepoint": f"U+{ord(c):04X}",
+             "name": unicodedata.name(c, "UNKNOWN")}
+            for i, c in enumerate(token) if ord(c) > 0x7F and c not in _REVERSE_GLYPH_MAP
+        ],
+        "contains_spoof": any(c in _REVERSE_GLYPH_MAP for c in token),
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def cmd_standard(args):
+    result = _build_standard(args.secret, args.ts, args.bucket_ms, args.precision)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("glyph_geohash_token.standard", {
+        "timestamp_iso": result["timestamp_iso"],
+        "token": result["token"]["glyph_token"],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "timestamp_iso": result["timestamp_iso"],
+        "glyph_token": result["token"]["glyph_token"],
+        "fooling_tests": result["fooling_tests"],
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="glyph_geohash_token — timestamp → geohash → glyph token")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("encode", help="encode a timestamp into a glyph token")
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--precision", type=int, default=7)
+    p.set_defaults(func=cmd_encode)
+
+    p = sub.add_parser("decode", help="decode an encoded glyph token back to timestamp bucket")
+    p.add_argument("--value", required=True)
+    p.add_argument("--secret", required=True)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--precision", type=int, default=7)
+    p.set_defaults(func=cmd_decode)
+
+    p = sub.add_parser("verify", help="verify a received glyph token against local timestamp/secret")
+    p.add_argument("--value", required=True)
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--precision", type=int, default=7)
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("fooling-tests", help="run common-parser fooling tests on a glyph token")
+    p.add_argument("--value", required=True)
+    p.set_defaults(func=cmd_fooling)
+
+    p = sub.add_parser("detect", help="instantly detect glyph-geohash spoofs in a string")
+    p.add_argument("--value", required=True)
+    p.set_defaults(func=cmd_detect)
+
+    p = sub.add_parser("standard", help="emit full standard pass")
+    p.add_argument("--secret", required=True)
+    p.add_argument("--ts")
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--precision", type=int, default=7)
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_standard)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

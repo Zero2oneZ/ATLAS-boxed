@@ -1,0 +1,221 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""asset_consolidate — DRY-RUN consolidation tool for ATLAS asset roots.
+
+Per passes/asset_roots_v0.json. Dry-run by default (just prints what would
+happen). Pass --execute to apply. Each phase is independent — run in order.
+
+Subcommands:
+  audit                       show current state vs canonical structure
+  plan [--phase N]            print proposed moves (dry-run JSON)
+  execute --phase N --yes     APPLY moves (requires explicit --yes)
+  verify                      check current symlinks match plan
+  serve [--port 9090]         HTTP /audit /plan?phase=N
+"""
+from __future__ import annotations
+import argparse, json, os, sys, shutil, subprocess, time
+from pathlib import Path
+
+PLAN_PATH = Path("/data/Projects/ATLAS/passes/asset_roots_v0.json")
+
+_PLAN = None
+def plan():
+    global _PLAN
+    if _PLAN is None: _PLAN = json.loads(PLAN_PATH.read_text())
+    return _PLAN
+
+
+def get_size_gb(path: str) -> float | None:
+    if not Path(path).exists(): return None
+    try:
+        out = subprocess.check_output(["du", "-sb", path], stderr=subprocess.DEVNULL).decode().split()[0]
+        return round(int(out) / 1024 / 1024 / 1024, 2)
+    except Exception:
+        return None
+
+
+def cmd_audit(args):
+    p = plan()
+    snapshot = p["_inventory_snapshot_2026-06-21"]
+    print(f"{'path':50s} {'declared':>10s}  {'actual GB':>10s}  notes")
+    print("─" * 100)
+    for path, meta in snapshot.items():
+        declared = meta.get("size", "?")
+        actual = get_size_gb(path)
+        actual_str = f"{actual:.1f}" if actual is not None else "MISSING"
+        dupe = " ⚠ DUPE" if meta.get("dupe_substantial") else ""
+        print(f"  {path:48s} {declared:>10s}  {actual_str:>10s}  {meta.get('kind','')[:50]}{dupe}")
+
+
+def cmd_plan(args):
+    p = plan()
+    moves = p["consolidation_moves"]
+    if args.phase:
+        key = f"phase_{args.phase}_" + [k for k in moves if k.startswith(f"phase_{args.phase}_")][0].split("_", 2)[-1]
+        rec = moves[key]
+        print(json.dumps({key: rec}, indent=2))
+    else:
+        print(json.dumps(moves, indent=2))
+
+
+def execute_move(m: dict, dry: bool) -> dict:
+    """Execute ONE move (or dry-run-print it)."""
+    kind = m.get("kind")
+    result = {"kind": kind, "status": "dry_run" if dry else "executed"}
+
+    if kind == "symlink":
+        src = m["from"]; tgt = m["to"]
+        if dry:
+            result["action"] = f"ln -s {tgt} {src}"
+            result["would_remove_existing"] = Path(src).exists() and not Path(src).is_symlink()
+        else:
+            if Path(src).exists() and not Path(src).is_symlink():
+                shutil.move(src, src + ".pre-consolidate")
+                result["backed_up_to"] = src + ".pre-consolidate"
+            Path(src).symlink_to(tgt)
+            result["created_symlink"] = True
+    elif kind == "mkdir":
+        path = m["path"]
+        if dry: result["action"] = f"mkdir -p {path}"
+        else: Path(path).mkdir(parents=True, exist_ok=True); result["created"] = True
+    elif kind == "quarantine_then_delete":
+        src = m["from"]; tgt = m["to"]
+        if dry:
+            result["action"] = f"mv {src} {tgt}  (then manual delete after 7d review)"
+            result["bytes_to_quarantine"] = get_size_gb(src)
+        else:
+            Path(tgt).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(src, tgt)
+            result["moved_to_quarantine"] = tgt
+    elif kind == "rmrf":
+        path = m["path"]
+        if dry: result["action"] = f"rm -rf {path}  ⚠ DESTRUCTIVE"
+        else:
+            shutil.rmtree(path)
+            result["removed"] = True
+    elif kind == "restart":
+        svc = m["service"]
+        if dry: result["action"] = f"systemctl --user restart {svc}"
+        else:
+            subprocess.check_call(["systemctl", "--user", "restart", svc])
+            result["restarted"] = True
+    elif kind == "for_each_subdir":
+        result["action"] = f"iterate {m['in']} subdirs and apply: {m['do']}"
+        result["recommended"] = "run manually after auditing each subdir"
+    else:
+        result["status"] = "unknown_kind"
+
+    return result
+
+
+def cmd_execute(args):
+    if not args.yes:
+        print(json.dumps({"error": "execute requires --yes flag (safety)"}, indent=2))
+        sys.exit(2)
+    p = plan()
+    moves_obj = p["consolidation_moves"]
+    keys = [k for k in moves_obj if k.startswith(f"phase_{args.phase}_")]
+    if not keys:
+        print(json.dumps({"error": f"phase {args.phase} not found"})); sys.exit(2)
+    rec = moves_obj[keys[0]]
+    results = []
+    for m in rec.get("moves", []):
+        try:
+            results.append(execute_move(m, dry=False))
+        except Exception as e:
+            results.append({"kind": m.get("kind"), "status": "error", "error": str(e), "input": m})
+    print(json.dumps({"phase": args.phase, "results": results}, indent=2))
+
+
+def cmd_verify(args):
+    """Check which planned moves are already in place."""
+    p = plan()
+    moves_obj = p["consolidation_moves"]
+    summary = {"applied": [], "pending": [], "blocked": []}
+    for phase_key, rec in moves_obj.items():
+        for m in rec.get("moves", []):
+            kind = m.get("kind")
+            if kind == "symlink":
+                src = Path(m["from"])
+                tgt_str = m["to"].rstrip("/")
+                if src.is_symlink() and str(src.resolve()).rstrip("/") == tgt_str.rstrip("/"):
+                    summary["applied"].append({"phase": phase_key, "from": str(src)})
+                elif src.exists():
+                    summary["blocked"].append({"phase": phase_key, "from": str(src), "reason": "real dir exists, not symlink"})
+                else:
+                    summary["pending"].append({"phase": phase_key, "from": str(src)})
+            elif kind == "mkdir":
+                p_obj = Path(m["path"])
+                summary["applied" if p_obj.exists() else "pending"].append({"phase": phase_key, "path": m["path"]})
+    print(json.dumps(summary, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/audit", "/plan?phase=N", "/verify"]})
+                if parts[0] == "audit":
+                    p = plan()
+                    items = []
+                    for path, meta in p["_inventory_snapshot_2026-06-21"].items():
+                        items.append({"path": path, "declared": meta.get("size"),
+                                      "actual_gb": get_size_gb(path), "kind": meta.get("kind")})
+                    return self._json(200, {"audit": items})
+                if parts[0] == "plan":
+                    phase = (q.get("phase") or [None])[0]
+                    p = plan(); moves_obj = p["consolidation_moves"]
+                    if phase:
+                        keys = [k for k in moves_obj if k.startswith(f"phase_{phase}_")]
+                        return self._json(200, {phase: moves_obj.get(keys[0]) if keys else None})
+                    return self._json(200, moves_obj)
+                if parts[0] == "verify":
+                    class A: pass
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf): cmd_verify(A)
+                    return self._json(200, json.loads(buf.getvalue()))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    plan()  # warm
+    print(f"🗂  asset_consolidate serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("audit").set_defaults(func=cmd_audit)
+    p = sub.add_parser("plan"); p.add_argument("--phase", type=int); p.set_defaults(func=cmd_plan)
+    p = sub.add_parser("execute"); p.add_argument("--phase", type=int, required=True); p.add_argument("--yes", action="store_true"); p.set_defaults(func=cmd_execute)
+    sub.add_parser("verify").set_defaults(func=cmd_verify)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9090); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

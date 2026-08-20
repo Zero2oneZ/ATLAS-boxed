@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""vidplay — friends-only video-pipeline playground.
+
+A small HTMX site for sharing video / image pipelines with friends. Each pipeline
+takes simple inputs (prompt, image, layer picks), runs against the local substrate
+(ATLAS by-cid cache · ComfyUI on :8188 · the existing three.js layer scene at
+assets/engine/three/<proj>), and emits a shareable URL.
+
+Wire-only: NO new model installs, NO new build step. Reuses bin/assets, the engine/three
+viewer, and ComfyUI's local API. Drop-in.
+
+Run:   bin/vidplay --port 9111 --password <shared> [--host 0.0.0.0]
+Open:  http://localhost:9111/   (enter shared password once)
+
+Share a friend a link like:
+  http://<your-host>:9111/play/layer-remix?seed=42&n=5
+  http://<your-host>:9111/play/cutout?cid=<image_cid>
+  http://<your-host>:9111/play/flux?prompt=a+cyberpunk+cat
+"""
+import argparse, base64, hashlib, http.server, json, os, random, secrets, shutil, socketserver, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+ATLAS   = Path("/data/Projects/ATLAS")
+ASSETS  = ATLAS / "assets"
+CAS     = ASSETS / "cas"
+BYLAYER = ASSETS / "by-layer"
+BYPASS  = ASSETS / "by-pass"
+ENGINE  = ASSETS / "engine" / "three"
+OUTPUTS = Path("/data/Projects/MediaLab/outputs")
+SHARE   = ASSETS / "share"; SHARE.mkdir(parents=True, exist_ok=True)
+COMFY   = "http://localhost:8188"
+JOBS    = {}                                              # id → {"status","result","pipeline","inputs"}
+JOBSLOCK = threading.Lock()
+SESSIONS = set()                                          # auth cookies
+
+# ── small helpers ────────────────────────────────────────────────────────────
+def jload(p, d=None):
+    try: return json.load(open(p))
+    except Exception: return d
+
+def manifest():
+    return jload(ASSETS / "manifest.json", {"assets": {}})
+
+def list_layer_bands():
+    if not BYLAYER.exists(): return []
+    return sorted(p.name for p in BYLAYER.iterdir() if p.is_dir())
+
+def pick_assets(seed=42, n=5):
+    """Deterministic asset pick from manifest — same seed = same scene."""
+    rng = random.Random(seed)
+    items = list(manifest()["assets"].values())
+    images = [a for a in items if a["type"] == "image"]
+    return rng.sample(images, min(n, len(images)))
+
+def comfy_alive():
+    try:
+        with urllib.request.urlopen(f"{COMFY}/system_stats", timeout=1) as r: return r.status == 200
+    except Exception: return False
+
+def comfy_submit(workflow):
+    """Submit a workflow JSON to ComfyUI; return prompt_id."""
+    req = urllib.request.Request(f"{COMFY}/prompt", method="POST",
+        data=json.dumps({"prompt": workflow, "client_id": "vidplay"}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r: return json.load(r).get("prompt_id")
+
+def comfy_history(pid):
+    try:
+        with urllib.request.urlopen(f"{COMFY}/history/{pid}", timeout=5) as r: return json.load(r)
+    except Exception: return {}
+
+# ── flux workflow template (the smallest one) ───────────────────────────────
+def flux_workflow(prompt, seed=0, w=768, h=768):
+    """A minimal FLUX-schnell workflow (lower VRAM, faster). Adjust if you prefer dev."""
+    return {
+        "1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"flux1-schnell-fp8.safetensors"}},
+        "2":{"class_type":"CLIPTextEncode","inputs":{"text":prompt,"clip":["1",1]}},
+        "3":{"class_type":"CLIPTextEncode","inputs":{"text":"","clip":["1",1]}},
+        "4":{"class_type":"EmptyLatentImage","inputs":{"width":w,"height":h,"batch_size":1}},
+        "5":{"class_type":"KSampler","inputs":{"seed":seed or int(time.time()),"steps":4,"cfg":1.0,
+              "sampler_name":"euler","scheduler":"simple","denoise":1.0,
+              "model":["1",0],"positive":["2",0],"negative":["3",0],"latent_image":["4",0]}},
+        "6":{"class_type":"VAEDecode","inputs":{"samples":["5",0],"vae":["1",2]}},
+        "7":{"class_type":"SaveImage","inputs":{"filename_prefix":"vidplay","images":["6",0]}},
+    }
+
+# ── job runners (background threads) ─────────────────────────────────────────
+def job_set(jid, **kw):
+    with JOBSLOCK:
+        JOBS.setdefault(jid, {}).update(kw)
+
+def run_layer_remix(jid, seed, n, proj):
+    job_set(jid, status="running", msg=f"composing layer scene seed={seed} n={n}")
+    try:
+        picks = pick_assets(seed, n)
+        proj_dir = ENGINE / proj
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "textures").mkdir(exist_ok=True)
+        (proj_dir / "video").mkdir(exist_ok=True)
+        nodes, places = [], []
+        for a in sorted(picks, key=lambda x: x["layer"]):
+            ef = "." + a["ext"]
+            sub = "textures" if a["type"] == "image" else "video"
+            rel = f"{sub}/{a['layer']:02d}_{a['role']}_{a['cid'][:8]}{ef}"
+            src = CAS / (a["cid"] + ef)
+            dst = proj_dir / rel
+            if not dst.exists():
+                try: os.symlink(src, dst)
+                except Exception: pass
+            nodes.append({"cid":a["cid"],"type":a["type"],"role":a["role"],"layer":a["layer"],
+                          "layer_name":a.get("layer_name","base"),"src":rel})
+            places.append({"parent":"scene_root","child_io":a["cid"],
+                           "transform":{"x":0,"y":0,"z":a["layer"]*-0.05},
+                           "render_order":a["layer"],"edit_mode":"link"})
+        scene = {"version":1,"root":"scene_root","nodes":nodes,"places":places,
+                 "meta":{"seed":seed,"n":n,"pipeline":"layer-remix"}}
+        (proj_dir / "scene.json").write_text(json.dumps(scene, indent=2))
+        if not (proj_dir / "index.html").exists():
+            (proj_dir / "index.html").write_text(THREE_HTML)
+        share_id = secrets.token_urlsafe(6)
+        (SHARE / f"{share_id}.json").write_text(json.dumps(
+            {"pipeline":"layer-remix","proj":proj,"seed":seed,"n":n}))
+        job_set(jid, status="done", result={"viewer":f"/view/{proj}/","share":f"/share/{share_id}",
+                "scene":f"/view/{proj}/scene.json","count":len(picks)})
+    except Exception as e:
+        job_set(jid, status="error", msg=str(e))
+
+def run_cutout(jid, cid, proj):
+    job_set(jid, status="running", msg=f"building cutout cinematic for cid={cid}")
+    try:
+        m = manifest()["assets"].get(cid) or next((a for a in manifest()["assets"].values() if a["cid"].startswith(cid)), None)
+        if not m: job_set(jid, status="error", msg=f"cid {cid} not in manifest"); return
+        proj_dir = ENGINE / proj
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "textures").mkdir(exist_ok=True)
+        (proj_dir / "video").mkdir(exist_ok=True)
+        ef = "." + m["ext"]; src = CAS / (m["cid"] + ef)
+        rel = f"textures/00_{m['role']}_{m['cid'][:8]}{ef}"
+        dst = proj_dir / rel
+        if not dst.exists():
+            try: os.symlink(src, dst)
+            except Exception: pass
+        # Cutout = single node + a few placed copies on z stack for fake-parallax
+        nodes = [{"cid":m["cid"],"type":"image","role":m["role"],"layer":0,
+                  "layer_name":"cutout","src":rel}]
+        places = [{"parent":"scene_root","child_io":m["cid"],
+                   "transform":{"x":0,"y":0,"z":z*-0.15},
+                   "render_order":i*10,"edit_mode":"link"} for i,z in enumerate(range(0,5))]
+        scene = {"version":1,"root":"scene_root","nodes":nodes,"places":places,
+                 "meta":{"cid":m["cid"],"pipeline":"cutout"}}
+        (proj_dir / "scene.json").write_text(json.dumps(scene, indent=2))
+        if not (proj_dir / "index.html").exists():
+            (proj_dir / "index.html").write_text(THREE_HTML)
+        share_id = secrets.token_urlsafe(6)
+        (SHARE / f"{share_id}.json").write_text(json.dumps(
+            {"pipeline":"cutout","proj":proj,"cid":m["cid"]}))
+        job_set(jid, status="done", result={"viewer":f"/view/{proj}/",
+                "share":f"/share/{share_id}","cid":m["cid"]})
+    except Exception as e:
+        job_set(jid, status="error", msg=str(e))
+
+def run_factory(jid, prompt, template, seed):
+    job_set(jid, status="running", msg=f"factory: '{prompt[:60]}'  template={template or '—'}")
+    if not comfy_alive(): job_set(jid, status="error", msg="ComfyUI not reachable on :8188"); return
+    try:
+        cmd = ["python3", str(ATLAS/"bin"/"factory"), prompt, "--mode","quick", "--seed",str(seed or 0), "--width","768", "--height","768", "--quiet"]
+        if template: cmd += ["--use-template", template]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if out.returncode != 0: job_set(jid, status="error", msg=out.stderr.strip() or out.stdout.strip() or "factory failed"); return
+        # factory prints a multi-line JSON object on --quiet success
+        try: res = json.loads(out.stdout.strip())
+        except Exception: res = {}
+        cid = res.get("cid"); path = res.get("path")
+        if not (cid and path): job_set(jid, status="error", msg=f"unexpected factory output: {out.stdout[-200:]}"); return
+        # expose the file under the engine/three/factory_<cid>/textures so vidplay's viewer can see it
+        proj = f"factory_{cid[:8]}"; pdir = ENGINE/proj; (pdir/"textures").mkdir(parents=True, exist_ok=True)
+        rel = f"textures/00_factory_{cid[:8]}.png"; dst = pdir/rel
+        if not dst.exists():
+            try: os.symlink(path, dst)
+            except Exception: shutil.copy(path, dst)
+        scene = {"version":1,"root":"scene_root","meta":{"pipeline":"factory","cid":cid,"prompt":prompt},
+                 "nodes":[{"cid":cid,"type":"image","role":"factory","layer":0,"layer_name":"factory","src":rel}],
+                 "places":[{"parent":"scene_root","child_io":cid,"transform":{"x":0,"y":0,"z":0},"render_order":0,"edit_mode":"link"}]}
+        (pdir/"scene.json").write_text(json.dumps(scene, indent=2))
+        if not (pdir/"index.html").exists(): (pdir/"index.html").write_text(THREE_HTML)
+        share_id = secrets.token_urlsafe(6)
+        (SHARE/f"{share_id}.json").write_text(json.dumps({"pipeline":"factory","prompt":prompt,"template":template,"seed":seed,"cid":cid,"path":path,"proj":proj}))
+        job_set(jid, status="done", result={"viewer":f"/view/{proj}/","share":f"/share/{share_id}","cid":cid,"images":[f"/view/{proj}/{rel}"]})
+    except Exception as e:
+        job_set(jid, status="error", msg=str(e))
+
+def run_flux(jid, prompt, seed):
+    job_set(jid, status="running", msg=f"submitting FLUX: '{prompt[:60]}'")
+    if not comfy_alive(): job_set(jid, status="error", msg="ComfyUI not reachable on :8188"); return
+    try:
+        wf = flux_workflow(prompt, seed)
+        pid = comfy_submit(wf)
+        if not pid: job_set(jid, status="error", msg="ComfyUI rejected prompt"); return
+        job_set(jid, status="running", msg=f"queued in ComfyUI as {pid}, polling…", pid=pid)
+        # Poll for completion
+        for _ in range(600):                                  # ~5 min cap
+            time.sleep(0.5)
+            h = comfy_history(pid).get(pid)
+            if not h: continue
+            outs = h.get("outputs",{})
+            images = []
+            for nid, o in outs.items():
+                for im in o.get("images",[]):
+                    fn = im.get("filename"); sub = im.get("subfolder","")
+                    if fn: images.append(f"{COMFY}/view?filename={urllib.parse.quote(fn)}&subfolder={urllib.parse.quote(sub)}&type=output")
+            if images:
+                share_id = secrets.token_urlsafe(6)
+                (SHARE / f"{share_id}.json").write_text(json.dumps(
+                    {"pipeline":"flux","prompt":prompt,"seed":seed,"images":images}))
+                job_set(jid, status="done", result={"images":images,"share":f"/share/{share_id}"})
+                return
+        job_set(jid, status="error", msg="ComfyUI timeout after 5 min")
+    except Exception as e:
+        job_set(jid, status="error", msg=str(e))
+
+# ── HTML templates ───────────────────────────────────────────────────────────
+PAGE_HEAD = '''<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>vidplay · share pipelines</title>
+<script src="https://unpkg.com/htmx.org@1.9.10"></script>
+<style>
+:root{--bg:#0e0f12;--fg:#e8ecf1;--mut:#7b8794;--acc:#7af0c0;--bad:#ff7a8a;--card:#171a1f;--bord:#262a31}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,Segoe UI,sans-serif}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:980px;margin:0 auto;padding:24px}
+.h{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}
+.h h1{margin:0;font-size:22px;letter-spacing:.5px}.h .sub{color:var(--mut);font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--bord);border-radius:10px;padding:16px;transition:.15s}
+.card:hover{border-color:var(--acc);transform:translateY(-1px)}
+.card h3{margin:0 0 6px;font-size:15px}.card p{margin:0 0 12px;color:var(--mut);font-size:12px}
+.btn{display:inline-block;background:var(--acc);color:#0e0f12;padding:8px 14px;border-radius:6px;font-weight:600;border:0;cursor:pointer;font-size:13px}
+.btn.ghost{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+.btn:hover{filter:brightness(1.1)}
+input,textarea,select{background:#0a0b0d;border:1px solid var(--bord);color:var(--fg);padding:8px 10px;border-radius:6px;width:100%;font:inherit}
+input:focus,textarea:focus{outline:0;border-color:var(--acc)}
+label{display:block;font-size:11px;color:var(--mut);margin:10px 0 4px;text-transform:uppercase;letter-spacing:.6px}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.tag{display:inline-block;background:#0a0b0d;color:var(--mut);font-size:11px;padding:2px 6px;border-radius:4px;margin-right:4px}
+.live{color:var(--acc)}.dead{color:var(--bad)}
+.status{padding:12px;background:#0a0b0d;border-left:3px solid var(--acc);border-radius:0 6px 6px 0;font-family:monospace;font-size:12px}
+.status.err{border-color:var(--bad);color:var(--bad)}
+.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-top:16px}
+.gallery img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:#0a0b0d}
+hr{border:0;border-top:1px solid var(--bord);margin:24px 0}
+.share-link{background:#0a0b0d;padding:8px 12px;border-radius:6px;font-family:monospace;font-size:12px;word-break:break-all;color:var(--acc)}
+</style></head><body><div class=wrap>'''
+
+PAGE_FOOT = '</div></body></html>'
+
+def list_factory_templates():
+    d = ATLAS / "templates"
+    return sorted(p.stem for p in d.glob("*.json")) if d.exists() else []
+
+def page_home(host_hint):
+    comfy = '<span class=live>● ComfyUI live</span>' if comfy_alive() else '<span class=dead>● ComfyUI offline</span>'
+    n_assets = len(manifest()["assets"])
+    tpl_opts = "".join(f'<option value="{t}">{t}</option>' for t in list_factory_templates())
+    return PAGE_HEAD + f'''
+<div class=h><div><h1>vidplay</h1><div class=sub>friends-only pipeline playground · {comfy} · {n_assets} cid'd assets</div></div>
+<div><a href=/gallery class=btn>gallery</a></div></div>
+<div class=grid>
+  <div class=card><h3>layer remix <span class=tag>free</span></h3>
+    <p>recompose ATLAS layered images into a parallax 3D scene. seed = the same scene every time. share the URL → friend sees identical thing.</p>
+    <form action=/play/layer-remix method=get class=row>
+      <input name=seed placeholder=seed type=number value="{random.randint(1,9999)}">
+      <input name=n placeholder="how many layers" type=number value=5 min=2 max=20>
+      <button class=btn type=submit>compose</button></form></div>
+  <div class=card><h3>cutout cinematic <span class=tag>free</span></h3>
+    <p>any cid'd image → back-face cutout 3D scene. parallax for free, no rendering cost. enter an 8-char cid or pick from the gallery.</p>
+    <form action=/play/cutout method=get class=row>
+      <input name=cid placeholder="cid (8 chars)" required>
+      <button class=btn type=submit>cutout</button></form></div>
+  <div class=card><h3>FLUX-schnell <span class=tag>~10s</span></h3>
+    <p>text → image via ComfyUI. 4-step schnell. low cost, good for sketches. share link includes the prompt so friends can remix.</p>
+    <form action=/play/flux method=get>
+      <input name=prompt placeholder="a cyberpunk cat in a teapot" required>
+      <div class=row style="margin-top:8px">
+        <input name=seed placeholder=seed type=number value="{random.randint(1,99999)}">
+        <button class=btn type=submit>generate</button></div></form></div>
+  <div class=card><h3>factory <span class=tag>~10s</span></h3>
+    <p>txt → FLUX-schnell → ATLAS cid'd + pass-tagged + bundle. picks up saved templates. shares the bundle, not just the image.</p>
+    <form action=/play/factory method=get>
+      <input name=prompt placeholder="a paper origami fox" required>
+      <div class=row style="margin-top:8px">
+        <select name=template>
+          <option value="">— no template —</option>{tpl_opts}
+        </select>
+        <input name=seed placeholder=seed type=number value="{random.randint(1,99999)}">
+        <button class=btn type=submit>factory</button></div></form></div>
+  <div class=card style="opacity:.5"><h3>img → video <span class=tag>soon</span></h3>
+    <p>LTX 2.3 / Wan 2.1 are on disk; ComfyUI workflows not yet wired. when they are, drop a card here.</p>
+    <button class=btn ghost disabled>coming soon</button></div>
+</div>
+<hr>
+<p class=sub>share with friends → they get the same view at the URL · the substrate ledger is at <code>{ATLAS}/assets/</code>. open {host_hint} on the LAN.</p>
+''' + PAGE_FOOT
+
+def page_job(jid):
+    j = JOBS.get(jid) or {"status":"unknown","msg":""}
+    if j["status"] == "running":
+        body = f'<div class=status>{j.get("msg","running…")}</div>'
+        return PAGE_HEAD + f'<div class=h><div><h1>vidplay</h1><div class=sub>job {jid}</div></div><div><a href=/ class=btn ghost>home</a></div></div>' + f'<div hx-get=/job/{jid}/poll hx-trigger="every 1s" hx-swap=outerHTML>{body}</div>' + PAGE_FOOT
+    if j["status"] == "error":
+        return PAGE_HEAD + f'<div class=h><div><h1>vidplay</h1><div class=sub>job {jid} · error</div></div><div><a href=/ class=btn ghost>home</a></div></div><div class="status err">{j.get("msg","unknown error")}</div>' + PAGE_FOOT
+    if j["status"] == "done":
+        r = j.get("result", {})
+        body = ['<h3>done.</h3>']
+        if r.get("viewer"):  body.append(f'<p><a class=btn href="{r["viewer"]}">open 3D viewer →</a></p>')
+        if r.get("images"):
+            body.append('<div class=gallery>' + ''.join(f'<a href="{u}"><img src="{u}"></a>' for u in r["images"]) + '</div>')
+        if r.get("share"):
+            sh = r["share"]
+            body.append(f'<label>share link</label><div class=share-link>http://HOST{sh}</div>')
+        return PAGE_HEAD + f'<div class=h><div><h1>vidplay</h1><div class=sub>job {jid} · done</div></div><div><a href=/ class=btn ghost>home</a></div></div>' + ''.join(body) + PAGE_FOOT
+    return PAGE_HEAD + '<div class="status err">unknown job</div>' + PAGE_FOOT
+
+def page_login():
+    return PAGE_HEAD + '''
+<div class=h><div><h1>vidplay</h1><div class=sub>friends only</div></div></div>
+<form action=/login method=post style="max-width:340px">
+  <label>shared password</label><input name=p type=password autofocus required>
+  <p><button class=btn type=submit>enter</button></p>
+</form>
+''' + PAGE_FOOT
+
+def page_gallery():
+    cards = []
+    for sf in sorted(SHARE.glob("*.json"), key=lambda p: -p.stat().st_mtime)[:60]:
+        meta = jload(sf, {})
+        share_id = sf.stem
+        label = meta.get("pipeline","?")
+        if meta.get("prompt"): label += f": {meta['prompt'][:50]}"
+        elif meta.get("cid"): label += f": cid {meta['cid'][:8]}"
+        elif meta.get("seed"): label += f": seed {meta['seed']}"
+        cards.append(f'<div class=card><h3>{label}</h3><p>share id: <a href=/share/{share_id}>{share_id}</a></p></div>')
+    grid = '<div class=grid>' + (''.join(cards) or '<p class=sub>no shares yet</p>') + '</div>'
+    return PAGE_HEAD + '<div class=h><div><h1>vidplay</h1><div class=sub>recent shares</div></div><div><a href=/ class=btn ghost>home</a></div></div>' + grid + PAGE_FOOT
+
+def page_share(share_id):
+    sf = SHARE / f"{share_id}.json"
+    if not sf.exists(): return PAGE_HEAD + '<div class="status err">share not found</div>' + PAGE_FOOT
+    meta = jload(sf, {}); p = meta.get("pipeline")
+    if p == "layer-remix":
+        url = f"/play/layer-remix?seed={meta['seed']}&n={meta['n']}"
+        view = f"/view/{meta['proj']}/"
+    elif p == "cutout":
+        url = f"/play/cutout?cid={meta['cid']}"
+        view = f"/view/{meta['proj']}/"
+    elif p == "flux":
+        url = f"/play/flux?prompt={urllib.parse.quote(meta['prompt'])}&seed={meta.get('seed','')}"
+        imgs = meta.get("images",[])
+        view = None
+    elif p == "factory":
+        url = f"/play/factory?prompt={urllib.parse.quote(meta['prompt'])}&template={urllib.parse.quote(meta.get('template','') or '')}&seed={meta.get('seed','')}"
+        view = f"/view/{meta['proj']}/"
+    else:
+        url, view = "/", None
+    body = [f'<div class=h><div><h1>vidplay</h1><div class=sub>shared: {p}</div></div><div><a href=/ class=btn ghost>home</a></div></div>']
+    if view: body.append(f'<p><a class=btn href="{view}">open scene →</a></p>')
+    if p == "flux" and meta.get("images"):
+        body.append('<div class=gallery>' + ''.join(f'<a href="{u}"><img src="{u}"></a>' for u in meta["images"]) + '</div>')
+    body.append(f'<hr><label>remix this</label><p><a class=btn href="{url}">re-run with same inputs</a></p>')
+    body.append(f'<label>pipeline meta</label><pre class=share-link>{json.dumps(meta,indent=2)}</pre>')
+    return PAGE_HEAD + ''.join(body) + PAGE_FOOT
+
+# Reuse the three.js viewer that bin/assets engine three emits.
+THREE_HTML = '''<!doctype html><meta charset=utf-8><title>vidplay scene</title>
+<style>html,body{margin:0;height:100%;background:#111;color:#9af;font:12px monospace;overflow:hidden}#hud{position:fixed;top:6px;left:8px;background:#0008;padding:4px 8px;border-radius:4px}</style>
+<div id=hud>loading…</div>
+<script type=importmap>{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+<script type=module>
+import * as T from "three";
+const hud=document.getElementById("hud");
+const r=new T.WebGLRenderer({antialias:true}); r.setSize(innerWidth,innerHeight); document.body.appendChild(r.domElement);
+const s=new T.Scene(); const c=new T.PerspectiveCamera(50,innerWidth/innerHeight,0.1,1000); c.position.z=6;
+addEventListener("resize",()=>{r.setSize(innerWidth,innerHeight);c.aspect=innerWidth/innerHeight;c.updateProjectionMatrix()});
+const scene=await fetch("scene.json").then(r=>r.json());
+const byCid=Object.fromEntries(scene.nodes.map(n=>[n.cid,n]));
+const tex=new T.TextureLoader();
+for(const p of scene.places){
+  const n=byCid[p.child_io]; if(!n) continue;
+  let mat;
+  if(n.type==="video"){
+    const v=document.createElement("video"); v.src=n.src; v.loop=true; v.muted=true; v.autoplay=true; v.playsInline=true; v.play();
+    mat=new T.MeshBasicMaterial({map:new T.VideoTexture(v),transparent:true,side:T.DoubleSide});
+  } else {
+    mat=new T.MeshBasicMaterial({map:tex.load(n.src),transparent:true,side:T.DoubleSide});
+  }
+  const m=new T.Mesh(new T.PlaneGeometry(4,4), mat);
+  m.position.set(p.transform.x,p.transform.y,p.transform.z);
+  m.renderOrder=p.render_order; s.add(m);
+}
+hud.textContent=`${scene.nodes.length} nodes · ${scene.places.length} placements · drag=orbit · wheel=zoom · auto-camera animates`;
+let down=false; addEventListener("mousedown",()=>down=true); addEventListener("mouseup",()=>down=false);
+addEventListener("mousemove",e=>{if(down){c.position.x-=e.movementX*0.01;c.position.y+=e.movementY*0.01;}});
+addEventListener("wheel",e=>{c.position.z=Math.max(1,c.position.z+e.deltaY*0.01)},{passive:true});
+// gentle auto-camera so the parallax shows up as a video-like loop
+let t=0; (function loop(){requestAnimationFrame(loop); if(!down){t+=0.005; c.position.x=Math.sin(t)*1.0; c.position.y=Math.cos(t*0.7)*0.4; c.lookAt(0,0,0);} r.render(s,c)})();
+</script>
+'''
+
+# ── HTTP server ──────────────────────────────────────────────────────────────
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a): pass               # quiet
+
+    def _send(self, code, body, content="text/html; charset=utf-8", extra=None):
+        body_b = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", content)
+        self.send_header("Content-Length", str(len(body_b)))
+        for k,v in (extra or {}).items(): self.send_header(k,v)
+        self.end_headers(); self.wfile.write(body_b)
+
+    def _auth_ok(self):
+        c = self.headers.get("Cookie","")
+        for kv in c.split(";"):
+            kv=kv.strip()
+            if kv.startswith("vp=") and kv[3:] in SESSIONS: return True
+        return False
+
+    def _need_auth(self):
+        if not self.server.password: return False
+        if self._auth_ok(): return False
+        if self.path.startswith("/static/") or self.path.startswith("/login"): return False
+        self._send(303, "", extra={"Location":"/login"}); return True
+
+    def do_GET(self):
+        if self._need_auth(): return
+        u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
+        p = u.path
+        if p == "/" or p == "":
+            host = f"http://{self.headers.get('Host','localhost')}"
+            return self._send(200, page_home(host))
+        if p == "/login": return self._send(200, page_login())
+        if p == "/gallery": return self._send(200, page_gallery())
+        if p.startswith("/share/"): return self._send(200, page_share(p.split("/")[2]))
+        if p == "/play/layer-remix":
+            seed = int(q.get("seed",["42"])[0]); n = int(q.get("n",["5"])[0])
+            jid = uuid.uuid4().hex[:8]; proj = f"layer_{seed}_{n}"
+            JOBS[jid] = {"status":"queued","pipeline":"layer-remix"}
+            threading.Thread(target=run_layer_remix, args=(jid,seed,n,proj), daemon=True).start()
+            return self._send(303, "", extra={"Location":f"/job/{jid}"})
+        if p == "/play/cutout":
+            cid = q.get("cid",[""])[0].strip()
+            if not cid: return self._send(400, PAGE_HEAD+'<div class="status err">missing cid</div>'+PAGE_FOOT)
+            jid = uuid.uuid4().hex[:8]; proj = f"cutout_{cid[:8]}"
+            JOBS[jid] = {"status":"queued","pipeline":"cutout"}
+            threading.Thread(target=run_cutout, args=(jid,cid,proj), daemon=True).start()
+            return self._send(303, "", extra={"Location":f"/job/{jid}"})
+        if p == "/play/flux":
+            prompt = q.get("prompt",[""])[0].strip(); seed = int(q.get("seed",["0"])[0] or 0)
+            if not prompt: return self._send(400, PAGE_HEAD+'<div class="status err">missing prompt</div>'+PAGE_FOOT)
+            jid = uuid.uuid4().hex[:8]
+            JOBS[jid] = {"status":"queued","pipeline":"flux"}
+            threading.Thread(target=run_flux, args=(jid,prompt,seed), daemon=True).start()
+            return self._send(303, "", extra={"Location":f"/job/{jid}"})
+        if p == "/play/factory":
+            prompt = q.get("prompt",[""])[0].strip(); template = q.get("template",[""])[0].strip()
+            seed = int(q.get("seed",["0"])[0] or 0)
+            if not prompt: return self._send(400, PAGE_HEAD+'<div class="status err">missing prompt</div>'+PAGE_FOOT)
+            jid = uuid.uuid4().hex[:8]
+            JOBS[jid] = {"status":"queued","pipeline":"factory"}
+            threading.Thread(target=run_factory, args=(jid,prompt,template,seed), daemon=True).start()
+            return self._send(303, "", extra={"Location":f"/job/{jid}"})
+        if p.startswith("/job/") and p.endswith("/poll"):
+            jid = p.split("/")[2]; return self._send(200, page_job(jid))
+        if p.startswith("/job/"):
+            jid = p.split("/")[2]; return self._send(200, page_job(jid))
+        if p.startswith("/launch/"):
+            rel = p[len("/launch/"):]
+            full = ATLAS / "launches" / rel
+            if full.is_dir(): full = full / "index.html"
+            try:
+                data = open(full, "rb").read()
+                ct = "text/html"
+                if full.suffix == ".css":   ct = "text/css"
+                if full.suffix == ".js":    ct = "application/javascript"
+                if full.suffix == ".json":  ct = "application/json"
+                if full.suffix in (".png",".jpg",".jpeg",".webp",".gif",".svg"): ct = f"image/{'svg+xml' if full.suffix=='.svg' else full.suffix[1:]}"
+                return self._send(200, data, content=ct)
+            except Exception:
+                return self._send(404, PAGE_HEAD+'<div class="status err">launch not found</div>'+PAGE_FOOT)
+        if p.startswith("/view/"):
+            # serve from ATLAS/assets/engine/three/<proj>/<rest>
+            rel = p[len("/view/"):]
+            full = ENGINE / rel
+            if full.is_dir(): full = full / "index.html"
+            try:
+                data = open(full, "rb").read()
+                ct = "text/html" if full.suffix in (".html","") else ("application/json" if full.suffix==".json" else "application/octet-stream")
+                if full.suffix in (".png",".jpg",".jpeg",".webp",".gif"): ct = f"image/{full.suffix[1:]}"
+                if full.suffix in (".mp4",".webm"): ct = f"video/{full.suffix[1:]}"
+                return self._send(200, data, content=ct)
+            except Exception:
+                return self._send(404, PAGE_HEAD+'<div class="status err">not found</div>'+PAGE_FOOT)
+        self._send(404, PAGE_HEAD+'<div class="status err">404</div>'+PAGE_FOOT)
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/login":
+            ln = int(self.headers.get("Content-Length",0)); body = self.rfile.read(ln).decode()
+            q = urllib.parse.parse_qs(body); pw = (q.get("p",[""])[0])
+            if pw == self.server.password:
+                tok = secrets.token_urlsafe(18); SESSIONS.add(tok)
+                return self._send(303, "", extra={"Location":"/","Set-Cookie":f"vp={tok}; HttpOnly; Path=/; Max-Age=2592000"})
+            return self._send(401, PAGE_HEAD + '<div class="status err">wrong password</div><p><a href=/login>back</a></p>' + PAGE_FOOT)
+        self._send(404, "")
+
+class TServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    password = None
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=9111)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--password", default=os.environ.get("VIDPLAY_PASSWORD",""))
+    args = ap.parse_args()
+    if not args.password:
+        args.password = secrets.token_urlsafe(8)
+        print(f"vidplay: no --password given, generated: {args.password}")
+    s = TServer((args.host, args.port), H); s.password = args.password
+    print(f"vidplay: http://{args.host}:{args.port}/  (password: {args.password})")
+    print(f"vidplay: ComfyUI={'live' if comfy_alive() else 'OFFLINE'} · assets={len(manifest()['assets'])}")
+    try: s.serve_forever()
+    except KeyboardInterrupt: print("\nvidplay: bye")

@@ -1,0 +1,103 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media — front-door CLI for the ATLAS media_pool (ElevenLabs-style image library).
+
+  ingest      mirror from filesystem sources into the content-addressed library
+  classify    structured-axis cleanup via SMALL VL (kind/crop/sex/pose/has_text/...)
+  prompt      extract positive/negative/background/rag_summary per image
+  embed       embed rag_summary via nomic-embed-text for vector search
+  label       run heavy qwen3-vl on each item (rich free-form captions)
+  search      query the pool (text / case / similar-to-image / --vector RAG)
+  promote     copy top-N items into a case's loras/datasets/<client>/raw/
+  pinterest   pull a user's pinned images (OAuth gated — env vars required)
+  status      counts + last-labeled timestamps
+  stats       label distribution + per-source counts
+
+RECREATE NOTES:
+  - Master doc: /data/Projects/ATLAS/media_pool/CLAUDE.md
+  - Each stage's bin (bin/media_<stage>) is independently invokable.
+  - This file is just a dispatcher.
+"""
+import argparse, json, os, sqlite3, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+DB = POOL / "index.db"
+BIN = ATLAS / "bin"
+STAGES = ["ingest", "classify", "prompt", "embed", "label", "search", "promote", "pinterest"]
+
+# Phase F1: defensive schema loader (reader · media_pool section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn():
+    c = sqlite3.connect(str(DB))
+    _apply_schema(c, sections=["media_pool"])
+    return c
+
+
+def _dispatch(stage, argv):
+    target = BIN / f"media_{stage}"
+    if not target.exists(): sys.exit(f"missing: {target}")
+    os.execv(str(target), [str(target)] + list(argv))
+
+
+def _status():
+    print(f"pool root:  {POOL}")
+    if not DB.exists():
+        print("  (no index.db yet — run bin/media ingest)"); return
+    c = _conn()
+    n_items, = c.execute("SELECT COUNT(*) FROM items").fetchone()
+    n_labels, = c.execute("SELECT COUNT(*) FROM labels").fetchone()
+    n_collections, = c.execute("SELECT COUNT(*) FROM collections").fetchone()
+    by_source = c.execute(
+        "SELECT source, COUNT(*) FROM items GROUP BY source ORDER BY 2 DESC"
+    ).fetchall()
+    labeled_count, = c.execute(
+        "SELECT COUNT(DISTINCT hash) FROM labels WHERE source='qwen3-vl'"
+    ).fetchone()
+    print(f"  items:        {n_items}")
+    print(f"  labeled:      {labeled_count}  ({100*labeled_count//max(1,n_items)}%)")
+    print(f"  labels rows:  {n_labels}")
+    print(f"  collections:  {n_collections}")
+    print(f"  by source:    {dict(by_source)}")
+
+
+def _stats():
+    if not DB.exists():
+        print("(no index.db yet)"); return
+    c = _conn()
+    print("── top tags (qwen3-vl freeform) ──")
+    rows = c.execute(
+        "SELECT value, COUNT(*) AS n FROM labels WHERE key='tag_freeform' GROUP BY value ORDER BY n DESC LIMIT 30"
+    ).fetchall()
+    for tag, n in rows:
+        print(f"  {n:>4}  {tag}")
+    print("\n── top subjects ──")
+    rows = c.execute(
+        "SELECT value, COUNT(*) AS n FROM labels WHERE key='subject' GROUP BY value ORDER BY n DESC LIMIT 15"
+    ).fetchall()
+    for subj, n in rows:
+        print(f"  {n:>4}  {subj}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="ATLAS media pool — ElevenLabs-style image library",
+        usage="bin/media <stage> [opts]   (stages: %s | status | stats)"
+              % " ".join(STAGES),
+    )
+    ap.add_argument("stage", nargs="?")
+    ap.add_argument("rest", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+    if not args.stage:
+        ap.print_help(); return
+    if args.stage == "status": _status(); return
+    if args.stage == "stats":  _stats(); return
+    if args.stage in STAGES:   _dispatch(args.stage, args.rest); return
+    sys.exit(f"unknown stage: {args.stage}  (try: {' | '.join(STAGES + ['status','stats'])})")
+
+
+if __name__ == "__main__":
+    main()

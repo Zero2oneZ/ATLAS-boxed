@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""
+atlas_deep_scanner — walk the entire ATLAS tree and produce a structural map.
+
+Outputs:
+  stores/atlas_scan.json      — machine-readable full tree
+  stores/atlas_scan.md        — human-readable summary
+  stores/atlas_map.svg        — visual map (simplified)
+
+Usage:
+  python3 bin/atlas_deep_scan
+  python3 bin/atlas_deep_scan --scope /data/Projects/ATLAS
+  python3 bin/atlas_deep_scan --draw-map
+"""
+from __future__ import annotations
+import os, sys, json, time, hashlib, argparse, re
+from pathlib import Path
+from dataclasses import dataclass, field, asdict
+from collections import Counter, defaultdict
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+STORES = os.path.join(ATLAS, "stores")
+
+# ─── File type classification ───────────────────────────────────────────────
+
+EXT_TO_TYPE = {
+    # Code
+    ".py": "code/python", ".js": "code/javascript", ".jsx": "code/javascript",
+    ".ts": "code/typescript", ".tsx": "code/typescript",
+    ".rs": "code/rust", ".go": "code/go", ".sh": "code/shell",
+    ".bash": "code/shell", ".zsh": "code/shell",
+    ".html": "code/html", ".css": "code/css", ".scss": "code/css",
+    ".sql": "code/sql", ".json": "data/json", ".jsonl": "data/jsonl",
+    ".yaml": "data/yaml", ".yml": "data/yaml", ".toml": "data/toml",
+    ".xml": "data/xml", ".svg": "data/svg", ".bb": "data/bb",
+    # Assets
+    ".png": "asset/image", ".jpg": "asset/image", ".jpeg": "asset/image",
+    ".gif": "asset/image", ".webp": "asset/image", ".svg": "asset/vector",
+    ".mp4": "asset/video", ".mov": "asset/video", ".webm": "asset/video",
+    ".mp3": "asset/audio", ".wav": "asset/audio", ".ogg": "asset/audio",
+    ".ttf": "asset/font", ".otf": "asset/font", ".woff": "asset/font",
+    ".gltf": "asset/3d", ".glb": "asset/3d", ".fbx": "asset/3d",
+    ".obj": "asset/3d", ".blend": "asset/3d",
+    # Documents
+    ".md": "doc/markdown", ".txt": "doc/text", ".rst": "doc/text",
+    ".pdf": "doc/pdf", ".docx": "doc/word", ".odt": "doc/word",
+    # Data / DB
+    ".db": "data/sqlite", ".sqlite": "data/sqlite", ".sqlite3": "data/sqlite",
+    ".csv": "data/csv", ".tsv": "data/csv", ".parquet": "data/parquet",
+    ".bin": "data/binary", ".dat": "data/binary", ".pt": "data/pytorch",
+    ".pth": "data/pytorch", ".onnx": "data/onnx", ".safetensors": "data/model",
+    ".ckpt": "data/model", ".pkl": "data/pickle", ".npy": "data/numpy",
+    # Config
+    ".env": "config/env", ".ini": "config/ini", ".cfg": "config/ini",
+    ".conf": "config/ini", ".service": "config/systemd",
+    # Git / Build
+    ".gitignore": "meta/git", ".gitattributes": "meta/git",
+    ".dockerfile": "meta/docker", ".dockerignore": "meta/docker",
+    ".nix": "meta/nix", ".lock": "meta/lock", ".sum": "meta/lock",
+    # Hidden / special
+    ".chain": "meta/chain", ".bak": "meta/backup", ".tmp": "meta/temp",
+    ".log": "meta/log",
+}
+
+DIR_TO_ROLE = {
+    "bin": "tool",
+    "web": "frontend",
+    "app": "app",
+    "apps": "app",
+    "intelligence": "brain",
+    "stores": "data",
+    "db": "data",
+    "assets": "asset",
+    "media": "asset",
+    "docs": "doc",
+    "experiments": "exp",
+    "tests": "test",
+    "archive": "archive",
+    "backups": "archive",
+    "tmp": "temp",
+    "cache": "temp",
+    "logs": "log",
+    "build": "build",
+    "builds": "build",
+    "forge": "build",
+    "chains": "meta",
+    ".chain": "meta",
+    ".claude": "meta",
+    ".git": "meta",
+    "__pycache__": "meta",
+    "node_modules": "meta",
+    ".venv": "env",
+    "venv": "env",
+    ".nix": "env",
+    "r0": "runtime",
+    "sessions": "runtime",
+    "ledgers": "runtime",
+    "operations": "runtime",
+    "captures": "capture",
+    "screenshots": "capture",
+    "launches": "launch",
+    "branches": "launch",
+    "bundles": "bundle",
+    "layers": "bundle",
+    "particles": "bundle",
+    "models": "model",
+    "loras": "model",
+    "modelfiles": "model",
+    "bench": "benchmark",
+    "godot": "engine",
+    "rust": "engine",
+    "stacks": "deploy",
+    "droplet": "deploy",
+    "docker": "deploy",
+}
+
+
+# ─── Data structures ────────────────────────────────────────────────────────
+
+@dataclass
+class FileEntry:
+    path: str
+    rel_path: str
+    name: str
+    ext: str
+    type: str
+    size: int
+    depth: int
+    mtime: float
+    parent_dir: str
+
+@dataclass
+class DirEntry:
+    path: str
+    rel_path: str
+    name: str
+    depth: int
+    role: str
+    file_count: int = 0
+    total_size: int = 0
+    types: Counter = field(default_factory=Counter)
+    children: list = field(default_factory=list)
+    is_leaf: bool = False
+
+
+# ─── Scanner ────────────────────────────────────────────────────────────────
+
+class AtlasScanner:
+    def __init__(self, root: str):
+        self.root = Path(root)
+        self.files: list[FileEntry] = []
+        self.dirs: list[DirEntry] = []
+        self.by_type: Counter = Counter()
+        self.by_role: Counter = Counter()
+        self.by_ext: Counter = Counter()
+        self.total_files = 0
+        self.total_bytes = 0
+        self.max_depth = 0
+        self.symlinks = 0
+        self.empty_dirs = 0
+        self.bins = []      # executable scripts
+        self.services = []  # potential services (servers, daemons)
+        self.entry_points = []  # main entry files
+        self.html_surfaces = []  # web/*.html with frontend classification
+
+    def _classify_file(self, path: Path, depth: int) -> FileEntry:
+        ext = path.suffix.lower()
+        name = path.name
+        # Check for no-extension special files
+        ftype = EXT_TO_TYPE.get(ext, "unknown")
+        if ext == "" and name.startswith("."):
+            # hidden files
+            if ".git" in name:
+                ftype = "meta/git"
+            elif "env" in name.lower():
+                ftype = "config/env"
+            else:
+                ftype = "meta/hidden"
+        elif ext == "" and "." not in name:
+            ftype = "code/noext"
+        # Executable?
+        if os.access(path, os.X_OK) and not path.is_dir():
+            ftype = ftype.replace("code/", "executable/") if ftype.startswith("code/") else "executable/script"
+            if str(path.parent).endswith("bin") or str(path.parent).endswith("scripts"):
+                self.bins.append(str(path))
+                if any(kw in name.lower() for kw in ["server", "serve", "daemon", "service", "proxy", "router", "loop", "watchdog", "listener"]):
+                    self.services.append(str(path))
+        # Entry points
+        if name in ("main.py", "main.js", "index.js", "index.html", "app.py", "server.py", "__main__.py", "setup.py", "Cargo.toml", "package.json"):
+            self.entry_points.append(str(path))
+
+        stat = path.stat()
+        entry = FileEntry(
+            path=str(path),
+            rel_path=str(path.relative_to(self.root)),
+            name=name,
+            ext=ext,
+            type=ftype,
+            size=stat.st_size,
+            depth=depth,
+            mtime=stat.st_mtime,
+            parent_dir=str(path.parent),
+        )
+        # Classify HTML surfaces by frontend stack
+        if ftype == "code/html":
+            try:
+                self.html_surfaces.append(self._analyze_html(path, entry.rel_path))
+            except Exception:
+                pass
+        return entry
+
+    def _analyze_html(self, path: Path, rel_path: str) -> dict:
+        """Detect the frontend stack of an HTML surface."""
+        text = path.read_text(errors="ignore")
+        lowered = text.lower()
+        # Read up to first 8 KB — enough for <head>
+        head = text[:8192]
+
+        # Stack detectors
+        has_react = any(p in lowered for p in [
+            "react.development.js", "react.production.min.js",
+            "react-dom.development.js", "react-dom.production.min.js",
+            "window.react", "unpkg.com/react", "esm.sh/react",
+        ])
+        has_app_jsx = "/yabs/app.jsx" in lowered or "/yabs/app_v2.jsx" in lowered
+        has_babel_jsx = 'type="text/babel"' in lowered
+        has_theme2077 = "theme2077" in lowered or "--theme-" in lowered or "--scene-h" in lowered
+        has_htmx = "htmx" in lowered or "hx-get=" in lowered or "hx-post=" in lowered
+        has_yabs_style = "/yabs/style.css" in lowered or "/yabs/app_v2.css" in lowered
+        has_inline_style = "<style" in lowered
+        has_importmap = "importmap" in lowered
+
+        # Decide canonical kind
+        if has_react or has_app_jsx or has_babel_jsx:
+            kind = "react"
+        elif has_theme2077:
+            kind = "theme2077"
+        elif has_htmx:
+            kind = "htmx"
+        elif has_yabs_style:
+            kind = "yabs"
+        elif has_inline_style:
+            kind = "inline-style"
+        else:
+            kind = "vanilla"
+
+        # Extract <title>
+        title = ""
+        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()
+
+        # Extract stylesheets
+        stylesheets = re.findall(r'<link[^>]*rel=["\']stylesheet["\'][^>]*href=["\']([^"\']+)["\']', head, re.IGNORECASE)
+        stylesheets += re.findall(r'<link[^>]*href=["\']([^"\']+)["\'][^>]*rel=["\']stylesheet["\']', head, re.IGNORECASE)
+
+        # Extract scripts
+        scripts = re.findall(r'<script[^>]*src=["\']([^"\']+)["\']', head, re.IGNORECASE)
+
+        return {
+            "path": str(path),
+            "rel_path": rel_path,
+            "name": path.name,
+            "title": title,
+            "frontend_kind": kind,
+            "flags": {
+                "react": has_react,
+                "app_jsx": has_app_jsx,
+                "babel_jsx": has_babel_jsx,
+                "theme2077": has_theme2077,
+                "htmx": has_htmx,
+                "yabs_style": has_yabs_style,
+                "inline_style": has_inline_style,
+                "importmap": has_importmap,
+            },
+            "stylesheets": stylesheets[:10],
+            "scripts": scripts[:10],
+        }
+
+    def _classify_dir(self, path: Path, depth: int) -> DirEntry:
+        name = path.name
+        role = "other"
+        for key, val in DIR_TO_ROLE.items():
+            if key in name.lower():
+                role = val
+                break
+        # Special overrides
+        if "EXPERIMENTAL_WEBBROSWSER" in str(path) or "webbrowser" in name.lower():
+            role = "browser"
+        elif "nixstring" in name.lower():
+            role = "product/nixstring"
+        elif "trollz" in name.lower():
+            role = "product/trollz"
+        elif "gently" in name.lower():
+            role = "platform/gently"
+        elif "myspace" in name.lower():
+            role = "product/myspace"
+        elif "master_mind" in name.lower() or "MASTERMIND" in str(path):
+            role = "brain/mastermind"
+        elif "arena" in name.lower():
+            role = "brain/arena"
+        elif "intelligence" in str(path):
+            role = "brain"
+        elif "proxy" in name.lower():
+            role = "infra/proxy"
+        elif "orchestrator" in name.lower():
+            role = "brain/orchestrator"
+
+        return DirEntry(
+            path=str(path),
+            rel_path=str(path.relative_to(self.root)),
+            name=name,
+            depth=depth,
+            role=role,
+        )
+
+    def scan(self, max_depth: int = 8):
+        print(f"[scan] Walking {self.root} ...")
+        t0 = time.time()
+
+        for root, dnames, fnames in os.walk(self.root):
+            rpath = Path(root)
+            depth = len(rpath.relative_to(self.root).parts)
+            if depth > max_depth:
+                del dnames[:]
+                continue
+            if depth > self.max_depth:
+                self.max_depth = depth
+
+            # Classify directory
+            d_entry = self._classify_dir(rpath, depth)
+            self.dirs.append(d_entry)
+            self.by_role[d_entry.role] += 1
+
+            # Files
+            for fname in fnames:
+                fpath = rpath / fname
+                if fpath.is_symlink():
+                    self.symlinks += 1
+                    continue
+                if not fpath.is_file():
+                    continue
+                try:
+                    f_entry = self._classify_file(fpath, depth + 1)
+                except (OSError, PermissionError):
+                    continue
+                self.files.append(f_entry)
+                self.by_type[f_entry.type] += 1
+                self.by_ext[f_entry.ext or "_noext"] += 1
+                d_entry.file_count += 1
+                d_entry.total_size += f_entry.size
+                d_entry.types[f_entry.type] += 1
+                self.total_files += 1
+                self.total_bytes += f_entry.size
+
+            if not fnames:
+                self.empty_dirs += 1
+            d_entry.is_leaf = len(dnames) == 0
+            d_entry.children = dnames.copy()
+
+        self.scan_time = time.time() - t0
+        print(f"[scan] Done in {self.scan_time:.2f}s: {self.total_files} files, {len(self.dirs)} dirs, {self.total_bytes} bytes")
+
+    # ─── Report builders ─────────────────────────────────────────────────────
+
+    def _build_tree_summary(self, max_nodes: int = 100) -> list[dict]:
+        """Return a hierarchical tree summary (pruned)."""
+        tree = defaultdict(list)
+        for d in self.dirs:
+            if d.depth <= 4:
+                tree[d.depth].append({
+                    "name": d.name,
+                    "role": d.role,
+                    "files": d.file_count,
+                    "size": d.total_size,
+                    "path": d.rel_path,
+                })
+        return [tree[d] for d in sorted(tree)[:5]]
+
+    def _find_hotspots(self) -> list[dict]:
+        """Directories with highest file counts or sizes."""
+        by_count = sorted(self.dirs, key=lambda d: d.file_count, reverse=True)[:15]
+        by_size = sorted(self.dirs, key=lambda d: d.total_size, reverse=True)[:15]
+        hotspots = {}
+        for d in by_count:
+            hotspots[d.rel_path] = {"files": d.file_count, "size": d.total_size, "role": d.role}
+        for d in by_size:
+            if d.rel_path in hotspots:
+                hotspots[d.rel_path]["size"] = d.total_size
+            else:
+                hotspots[d.rel_path] = {"files": d.file_count, "size": d.total_size, "role": d.role}
+        return [{"path": k, **v} for k, v in hotspots.items()]
+
+    def _find_connections(self) -> list[dict]:
+        """Cross-references between components."""
+        conns = []
+        # Ports mentioned in files
+        port_map = defaultdict(list)
+        for f in self.files:
+            if f.type in ("code/python", "code/javascript", "code/shell"):
+                try:
+                    if f.size > 5_000_000:  # Skip huge files
+                        continue
+                    text = Path(f.path).read_text(errors="ignore")
+                    for line in text.splitlines()[:200]:
+                        if ":7" in line and "port" in line.lower():
+                            for tok in line.split():
+                                if tok.startswith(":7") or tok.startswith("127.0.0.1:7") or tok.startswith("localhost:7"):
+                                    port = tok.split(":")[-1].strip("\"")
+                                    if port.isdigit() and 7000 <= int(port) < 8000:
+                                        port_map[port].append(f.rel_path)
+                except Exception:
+                    pass
+        for port, paths in port_map.items():
+            if len(paths) > 1:
+                conns.append({"kind": "port_conflict_risk", "port": port, "files": list(set(paths))[:5]})
+        return conns
+
+    def to_json(self) -> dict:
+        return {
+            "meta": {
+                "root": str(self.root),
+                "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "scan_time_sec": round(self.scan_time, 2),
+                "total_files": self.total_files,
+                "total_dirs": len(self.dirs),
+                "total_bytes": self.total_bytes,
+                "max_depth": self.max_depth,
+                "symlinks_skipped": self.symlinks,
+                "empty_dirs": self.empty_dirs,
+            },
+            "summary": {
+                "by_type": dict(self.by_type.most_common(40)),
+                "by_role": dict(self.by_role.most_common(40)),
+                "by_ext": dict(self.by_ext.most_common(30)),
+            },
+            "tree": self._build_tree_summary(),
+            "hotspots": self._find_hotspots(),
+            "connections": self._find_connections(),
+            "bins": self.bins[:30],
+            "services": self.services[:30],
+            "entry_points": self.entry_points[:30],
+            "top_files": [
+                {"path": f.rel_path, "size": f.size, "type": f.type}
+                for f in sorted(self.files, key=lambda x: x.size, reverse=True)[:30]
+            ],
+            "html_surfaces": sorted(self.html_surfaces, key=lambda h: h["rel_path"]),
+        }
+
+    def to_md(self) -> str:
+        j = self.to_json()
+        m = j["meta"]
+        lines = [
+            "# ATLAS Deep Scan Report",
+            f"**Root**: `{m['root']}`  ",
+            f"**Scanned**: {m['scanned_at']}  ",
+            f"**Files**: {m['total_files']:,} | **Dirs**: {m['total_dirs']:,} | **Size**: {_humansize(m['total_bytes'])} | **Depth**: {m['max_depth']}",
+            "",
+            "## Type Breakdown (Top 40)",
+            "",
+            "| Type | Count |",
+            "|------|-------|",
+        ]
+        for t, c in j["summary"]["by_type"].items():
+            lines.append(f"| {t} | {c:,} |")
+
+        lines += [
+            "",
+            "## Directory Roles",
+            "",
+            "| Role | Dirs |",
+            "|------|-------|",
+        ]
+        for r, c in j["summary"]["by_role"].items():
+            lines.append(f"| {r} | {c} |")
+
+        lines += [
+            "",
+            "## Hotspots (Most Active Directories)",
+            "",
+            "| Path | Role | Files | Size |",
+            "|------|------|-------|------|",
+        ]
+        for h in j["hotspots"][:20]:
+            lines.append(f"| `{h['path']}` | {h['role']} | {h.get('files',0):,} | {_humansize(h.get('size',0))} |")
+
+        lines += [
+            "",
+            "## Service Candidates (Executables with server-like names)",
+            "",
+        ]
+        for s in j["services"][:20]:
+            lines.append(f"- `{s}`")
+
+        lines += [
+            "",
+            "## Port Connections (Conflict Risks)",
+            "",
+        ]
+        for c in j["connections"]:
+            lines.append(f"- **Port {c['port']}** → {', '.join(c['files'][:3])}")
+
+        lines += [
+            "",
+            "## Largest Files",
+            "",
+            "| Path | Size | Type |",
+            "|------|------|------|",
+        ]
+        for f in j["top_files"][:20]:
+            lines.append(f"| `{f['path']}` | {_humansize(f['size'])} | {f['type']} |")
+
+        lines += [
+            "",
+            "## Entry Points",
+            "",
+        ]
+        for ep in j["entry_points"][:20]:
+            lines.append(f"- `{ep}`")
+
+        lines += [
+            "",
+            "---",
+            f"*Generated by atlas_deep_scan in {m['scan_time_sec']}s*",
+        ]
+        return "\n".join(lines)
+
+    def draw_map(self) -> str:
+        """Generate a simple SVG map of the directory structure."""
+        # Collect roles at each depth
+        depth_roles = defaultdict(lambda: Counter())
+        for d in self.dirs:
+            if d.depth <= 5:
+                depth_roles[d.depth][d.role] += 1
+
+        width = 1200
+        height = 800
+        depth_count = max(1, len(depth_roles))
+        col_w = width // (depth_count + 1)
+
+        svg_parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">',
+            f'  <rect width="{width}" height="{height}" fill="#0f172a"/>',
+            '  <text x="20" y="30" fill="#94a3b8" font-size="14" font-family="monospace">ATLAS Structure Map</text>',
+        ]
+
+        colors = {
+            "brain": "#8b5cf6", "browser": "#06b6d4", "frontend": "#22c55e",
+            "app": "#f59e0b", "tool": "#e2e8f0", "asset": "#f43f5e",
+            "data": "#3b82f6", "doc": "#64748b", "runtime": "#a855f7",
+            "product/nixstring": "#ec4899", "product/trollz": "#f97316",
+            "platform/gently": "#14b8a6", "brain/mastermind": "#d946ef",
+            "brain/arena": "#6366f1", "infra/proxy": "#84cc16",
+            "other": "#475569", "meta": "#334155", "env": "#1e293b",
+        }
+
+        y_base = 80
+        for depth, roles in sorted(depth_roles.items()):
+            x = 40 + depth * col_w
+            y = y_base
+            svg_parts.append(f'  <text x="{x}" y="{y - 15}" fill="#64748b" font-size="10" font-family="monospace">depth {depth}</text>')
+            for role, count in roles.most_common(12):
+                color = colors.get(role, "#475569")
+                h = min(80, 10 + count * 3)
+                svg_parts.append(f'  <rect x="{x}" y="{y}" width="{col_w - 20}" height="{h}" rx="4" fill="{color}" opacity="0.7"/>')
+                svg_parts.append(f'  <text x="{x + 5}" y="{y + 15}" fill="white" font-size="9" font-family="monospace">{role}</text>')
+                svg_parts.append(f'  <text x="{x + 5}" y="{y + 28}" fill="#cbd5e1" font-size="8" font-family="monospace">{count}</text>')
+                y += h + 8
+
+        svg_parts.append('</svg>')
+        return "\n".join(svg_parts)
+
+
+def _humansize(n: int) -> str:
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(n) < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS Deep Scanner")
+    p.add_argument("--scope", default=ATLAS, help="Root directory to scan")
+    p.add_argument("--max-depth", type=int, default=8, help="Maximum directory depth")
+    p.add_argument("--draw-map", action="store_true", help="Generate SVG map")
+    p.add_argument("--json-out", default=os.path.join(STORES, "atlas_scan.json"))
+    p.add_argument("--md-out", default=os.path.join(STORES, "atlas_scan.md"))
+    p.add_argument("--svg-out", default=os.path.join(STORES, "atlas_map.svg"))
+    args = p.parse_args()
+
+    scanner = AtlasScanner(args.scope)
+    scanner.scan(max_depth=args.max_depth)
+
+    os.makedirs(STORES, exist_ok=True)
+
+    # JSON
+    with open(args.json_out, "w", encoding="utf-8") as f:
+        json.dump(scanner.to_json(), f, indent=2, ensure_ascii=False)
+    print(f"[out] {args.json_out}")
+
+    # Markdown
+    with open(args.md_out, "w", encoding="utf-8") as f:
+        f.write(scanner.to_md())
+    print(f"[out] {args.md_out}")
+
+    # HTML surface index
+    scope_path = Path(args.scope)
+    web_dir = scope_path / "web" if (scope_path / "web").is_dir() else (scope_path if scope_path.name == "web" else None)
+    if web_dir and scanner.html_surfaces:
+        surface_index = {
+            "version": "surface_index_v0",
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "n_surfaces": len(scanner.html_surfaces),
+            "by_kind": dict(Counter(h["frontend_kind"] for h in scanner.html_surfaces).most_common()),
+            "surfaces": scanner.html_surfaces,
+        }
+        surface_path = web_dir / "surface_index.json"
+        with open(surface_path, "w", encoding="utf-8") as f:
+            json.dump(surface_index, f, indent=2, ensure_ascii=False)
+        print(f"[out] {surface_path}")
+
+    # SVG Map
+    if args.draw_map:
+        with open(args.svg_out, "w", encoding="utf-8") as f:
+            f.write(scanner.draw_map())
+        print(f"[out] {args.svg_out}")
+
+    # Quick console summary
+    j = scanner.to_json()
+    print(f"\n{'='*50}")
+    print(f"  ATLAS SCAN COMPLETE")
+    print(f"{'='*50}")
+    print(f"  Files : {j['meta']['total_files']:,}")
+    print(f"  Dirs  : {j['meta']['total_dirs']:,}")
+    print(f"  Size  : {_humansize(j['meta']['total_bytes'])}")
+    print(f"  Depth : {j['meta']['max_depth']}")
+    print(f"  Svcs  : {len(j['services'])}")
+    print(f"  Time  : {j['meta']['scan_time_sec']}s")
+    print(f"{'='*50}")
+
+
+if __name__ == "__main__":
+    main()

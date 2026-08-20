@@ -1,0 +1,84 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""crosspost — post to the user's socials by driving their OWN logged-in tabs (no platform API).
+
+nixstring is the browser; the user is already signed into TikTok/X/FB/etc inside it. We use CDP to
+open each platform's composer in the user's authenticated tab and PRE-FILL the caption — the user taps
+Post. No API keys, no app review, no scraping. Assisted + user-confirmed (reliable + ToS-defensible).
+
+  crosspost tabs                      the fixed social-tab shelf
+  crosspost detect                    which socials are OPEN (logged-in) right now (via CDP)
+  crosspost compose <platform> --text T [--media URL]   open + pre-fill that platform's composer
+  crosspost all --text T [--media URL]                  pre-fill every open platform's composer
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sys, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CFG = json.loads((ATLAS / "passes" / "social_tabs_v0.json").read_text())
+TABS = CFG["tabs"]
+CDP = "http://127.0.0.1:9222"
+DRIVE = str(ATLAS / "bin" / "atlas_drive")
+
+def _cdp_targets():
+    try:
+        return json.loads(urllib.request.urlopen(CDP + "/json", timeout=4).read())
+    except Exception:
+        return []
+
+def detect():
+    """Which social platforms have an OPEN tab (≈ the user is logged in there)."""
+    pages = [t.get("url", "") for t in _cdp_targets() if t.get("type") == "page"]
+    open_map = {}
+    for pid, t in TABS.items():
+        dom = t["url"].split("//", 1)[-1].split("/")[0].replace("www.", "")
+        open_map[pid] = any(dom in u for u in pages)
+    return {"ok": True, "cdp_up": bool(pages), "open": [p for p, v in open_map.items() if v],
+            "closed": [p for p, v in open_map.items() if not v], "detail": open_map}
+
+def _drive(*args):
+    try:
+        return subprocess.run(["node", DRIVE, *args], capture_output=True, text=True, timeout=25).stdout.strip()
+    except Exception as e:
+        return f"drive-error: {e}"
+
+# best-effort caption fill: focus the composer's editable field, insert the text, fire input
+def _fill_js(text):
+    t = json.dumps(text)
+    return ("(function(t){var e=document.querySelector('[contenteditable=\"true\"],textarea,[role=\"textbox\"]');"
+            "if(!e)return 'NO_FIELD';e.focus();if(e.tagName==='TEXTAREA'){e.value=t;"
+            "e.dispatchEvent(new Event('input',{bubbles:true}));}else{try{document.execCommand('insertText',false,t)}"
+            "catch(x){e.textContent=t;e.dispatchEvent(new Event('input',{bubbles:true}))}}return 'PREFILLED'})(" + t + ")")
+
+def compose(platform, text, media=None):
+    t = TABS.get(platform)
+    if not t: return {"ok": False, "error": f"unknown platform '{platform}'", "known": list(TABS)}
+    url = t.get("composer") or t["url"]
+    nav = _drive("nav", url)
+    filled = _drive("eval", _fill_js(text)) if text else "(no caption)"
+    return {"ok": True, "platform": platform, "opened": url, "prefill": filled.splitlines()[-1] if filled else "",
+            "media": (f"attach {media} by drag/drop — file inputs aren't driven headless" if media and t.get("media") else None),
+            "note": "composer pre-filled in your logged-in tab · review + tap Post (we never auto-submit)"}
+
+def post_all(text, media=None):
+    d = detect()
+    if not d["cdp_up"]: return {"ok": False, "error": "browser CDP not up (bin/atlas_browser start)"}
+    results = [compose(p, text, media) for p in d["open"]]
+    return {"ok": True, "posted_to": d["open"], "skipped_closed": d["closed"], "results": results,
+            "note": "each open social has its composer pre-filled — go tap Post in each tab"}
+
+def main():
+    ap = argparse.ArgumentParser(prog="crosspost")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tabs"); sub.add_parser("detect")
+    c = sub.add_parser("compose"); c.add_argument("platform"); c.add_argument("--text", default=""); c.add_argument("--media")
+    a = sub.add_parser("all"); a.add_argument("--text", default=""); a.add_argument("--media")
+    args = ap.parse_args()
+    if args.cmd == "tabs":
+        print(json.dumps({"ok": True, "shelf": [{"id": k, "name": v["name"], "emoji": v["emoji"], "kind": v["kind"]} for k, v in TABS.items()]}, indent=2))
+    elif args.cmd == "detect": print(json.dumps(detect(), indent=2))
+    elif args.cmd == "compose": print(json.dumps(compose(args.platform, args.text, args.media), indent=2))
+    elif args.cmd == "all": print(json.dumps(post_all(args.text, args.media), indent=2))
+
+if __name__ == "__main__":
+    main()

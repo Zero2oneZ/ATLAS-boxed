@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""dag_ingest · walk every known ComfyUI-style workflow JSON on disk and upsert
+into bot_memory.sqlite (dag_workflows / dag_nodes / dag_edges / dag_predictions).
+Emits .bb kernels via bin/comfy_to_bb after successful upsert.
+
+Handles BOTH ComfyUI JSON shapes:
+  - API format: {"<node_id>": {"class_type": "...", "inputs": {...}}, ...}
+  - GUI format: {"nodes":[{"id":N,"type":"...","widgets_values":[...],
+                          "inputs":[{"name":..,"link":..}], "outputs":[...]}],
+                  "links":[[link_id, from_id, from_slot, to_id, to_slot, type], ...]}
+
+Auto-discovers from these source roots (edit SOURCES below to add more):
+  - /data/Projects/MediaLab/studio/workflows                  (8 curated)
+  - /data/Projects/MediaLab/workflows                         (1 curated)
+  - /data/Projects/MediaLab/image/sd35-large                  (1 example)
+  - /data/Projects/MediaLab/.venv/lib/**/comfyui_workflow_templates_*/**  (~363 templates)
+  - /home/tom/models/LTX2.3-Studio/workflows                  (6 curated)
+  - /home/tom/models/LTX2.3-Studio/comfyui/blueprints         (~100 LTX post-fx)
+  - /home/tom/models/LTX2.3-Studio/comfyui/comfy              (~more LTX)
+
+Skip patterns (noise): studio/outputs/*, workflow_index.json, .bak files,
+node_modules, __pycache__, .git.
+
+Usage:
+    bin/dag_ingest                # full sweep + seed + emit .bb
+    bin/dag_ingest --sync         # same, verbose
+    bin/dag_ingest --stats        # print counts only
+    bin/dag_ingest --no-bb        # skip .bb emit (for cheap re-runs)
+"""
+import glob, hashlib, json, os, re, sqlite3, sys, time
+
+ATLAS = "/data/Projects/ATLAS"
+DB    = f"{ATLAS}/stores/bot_memory.sqlite"
+PASSES = f"{ATLAS}/passes/dag_predictions_v0.json"
+
+# Source directories — every *.json under each is a candidate (subject to skip rules).
+SOURCES = [
+    "/data/Projects/MediaLab/studio/workflows",
+    "/data/Projects/MediaLab/workflows",
+    "/data/Projects/MediaLab/image/sd35-large",
+    "/data/Projects/MediaLab/.venv/lib/python3.13/site-packages/comfyui_workflow_templates_core",
+    "/data/Projects/MediaLab/.venv/lib/python3.13/site-packages/comfyui_workflow_templates_media_api",
+    "/data/Projects/MediaLab/.venv/lib/python3.13/site-packages/comfyui_workflow_templates_media_image",
+    "/data/Projects/MediaLab/.venv/lib/python3.13/site-packages/comfyui_workflow_templates_media_other",
+    "/data/Projects/MediaLab/.venv/lib/python3.13/site-packages/comfyui_workflow_templates_media_video",
+    "/home/tom/models/LTX2.3-Studio/workflows",
+    "/home/tom/models/LTX2.3-Studio/comfyui/blueprints",
+    "/home/tom/models/LTX2.3-Studio/comfyui/comfy",
+]
+
+SKIP_TOKENS = ("/outputs/", "workflow_index.json", ".bak", "/node_modules/", "/__pycache__/", "/.git/")
+
+# node-class → role heuristic (both formats use identical class names).
+ROLE_MAP = {
+    "LoadImage":            ("input_image",  1),
+    "LoadImageMask":        ("input_mask",   1),
+    "LoadVideo":            ("input_video",  1),
+    "LoadAudio":            ("input_audio",  1),
+    "CLIPTextEncode":       ("input_prompt", 1),
+    "CLIPTextEncodeFlux":   ("input_prompt", 1),
+    "CLIPTextEncodeSDXL":   ("input_prompt", 1),
+    "EmptyLatentImage":     ("input_dims",   1),
+    "EmptySD3LatentImage":  ("input_dims",   1),
+    "EmptyHunyuanLatentVideo": ("input_dims",1),
+    "KSampler":             ("sampler",      1),
+    "KSamplerAdvanced":     ("sampler",      1),
+    "SamplerCustomAdvanced":("sampler",      1),
+    "SaveImage":            ("output_image", 0),
+    "PreviewImage":         ("output_image", 0),
+    "SaveAnimatedWEBP":     ("output_video", 0),
+    "VHS_VideoCombine":     ("output_video", 0),
+    "SaveVideo":            ("output_video", 0),
+    "UNETLoader":           ("model",        0),
+    "CheckpointLoaderSimple":("model",       0),
+    "VAELoader":            ("vae",          0),
+    "VAEDecode":            ("vae_op",       0),
+    "VAEEncode":            ("vae_op",       0),
+    "DualCLIPLoader":       ("clip",         0),
+    "CLIPLoader":           ("clip",         0),
+    "TripleCLIPLoader":     ("clip",         0),
+}
+
+# Filename → (asset_kind, extra intent tags) heuristic.
+KIND_HINTS = [
+    (re.compile(r"(t2v|txt2vid|text.?to.?video)", re.I), "video", ["t2v"]),
+    (re.compile(r"(i2v|img2vid|image.?to.?video)", re.I), "video", ["i2v"]),
+    (re.compile(r"(a2v|audio.?to.?video)",      re.I), "video", ["audio_driven"]),
+    (re.compile(r"(v2v|vid2vid|video.?to.?video)", re.I), "video", ["v2v"]),
+    (re.compile(r"(video|animatediff|animate)",  re.I), "video", []),
+    (re.compile(r"(3d|mesh|trellis|hunyuan_3d|zsphere)", re.I), "mesh", []),
+    (re.compile(r"(audio|tts|dialogue|voice|elevenlabs|whisper)", re.I), "audio", []),
+    (re.compile(r"(edit|inpaint|outpaint|repose|reclothe|swap)", re.I), "edit", []),
+    (re.compile(r"(upscale|topaz|esrgan)",       re.I), "image", ["upscale"]),
+    (re.compile(r"(sdxl|sd15|sd3|flux|dalle|z_image|hidream|qwen_image|hunyuan_image|hunyuan.image)", re.I), "image", []),
+    (re.compile(r"(txt2img|text.?to.?image)",    re.I), "image", ["t2i"]),
+    (re.compile(r"(img2img|image.?to.?image)",   re.I), "image", ["i2i"]),
+]
+
+INTENT_HINTS = [
+    (re.compile(r"schnell|fast|turbo|lcm|lightning", re.I), "fast"),
+    (re.compile(r"large|pro|dev\b|xl",           re.I), "quality"),
+    (re.compile(r"photorealistic|photograph|real", re.I), "photographic"),
+    (re.compile(r"cinematic|film",               re.I), "cinematic"),
+    (re.compile(r"anime|cartoon|manga",          re.I), "stylized"),
+    (re.compile(r"upscale|enhance|refine",       re.I), "upscale"),
+    (re.compile(r"lipsync",                      re.I), "lipsync"),
+    (re.compile(r"keyframe|interp",              re.I), "keyframe"),
+    (re.compile(r"style",                        re.I), "style"),
+    (re.compile(r"canny|depth|control",          re.I), "control"),
+    (re.compile(r"inpaint|outpaint",             re.I), "edit"),
+]
+
+
+def _hash(s):
+    try:
+        import blake3
+        return blake3.blake3(s.encode() if isinstance(s,str) else s).hexdigest()[:32]
+    except Exception:
+        return hashlib.sha256(s.encode() if isinstance(s,str) else s).hexdigest()[:32]
+
+def _canonical(o):
+    return json.dumps(o, sort_keys=True, separators=(",",":"))
+
+def _infer(path):
+    name = os.path.splitext(os.path.basename(path))[0]
+    asset_kind = "image"
+    tags = []
+    for pat, k, extra in KIND_HINTS:
+        if pat.search(name):
+            asset_kind = k
+            tags.extend(extra)
+            break
+    for pat, tag in INTENT_HINTS:
+        if pat.search(name) and tag not in tags:
+            tags.append(tag)
+    engine = "ltx23" if "LTX2.3-Studio" in path else "comfyui"
+    if "LTX2.3-Studio" in path and asset_kind == "image":
+        # LTX studio also handles image via ComfyUI runtime; keep engine consistent
+        engine = "comfyui"
+    if not tags:
+        tags = ["default"]
+    return name, engine, asset_kind, tags
+
+def _parse_api_format(raw):
+    """{node_id_str: {class_type, inputs: {slot: value|[from_id, from_slot]}}}"""
+    nodes, edges = [], []
+    for nid, node in raw.items():
+        if not isinstance(node, dict): continue
+        ct = node.get("class_type")
+        if not ct: continue
+        role, patchable = ROLE_MAP.get(ct, (None, 0))
+        defaults = node.get("inputs", {}) or {}
+        clean_defaults = {}
+        for slot, val in defaults.items():
+            if isinstance(val, list) and len(val)==2 and isinstance(val[0], (str,int)):
+                edges.append((str(val[0]), str(val[1]), str(nid), slot))
+            else:
+                clean_defaults[slot] = val
+        nodes.append({"node_id": str(nid), "class_type": ct, "role": role,
+                      "patchable": patchable, "defaults_json": _canonical(clean_defaults)})
+    return nodes, edges
+
+def _parse_gui_format(raw):
+    """{nodes:[{id, type, widgets_values, inputs:[{name,link}], ...}],
+        links:[[link_id, from_id, from_slot, to_id, to_slot, type], ...]}"""
+    nodes, edges = [], []
+    node_list = raw.get("nodes", []) or []
+    link_list = raw.get("links", []) or []
+    # link_id → (from_id, from_slot, type)
+    link_by_id = {}
+    for lk in link_list:
+        if not isinstance(lk, list) or len(lk) < 5: continue
+        link_id = lk[0]; from_id = lk[1]; from_slot = lk[2]
+        link_by_id[link_id] = (from_id, from_slot)
+    for n in node_list:
+        if not isinstance(n, dict): continue
+        nid = str(n.get("id",""))
+        ct = n.get("type") or n.get("class_type")
+        if not ct: continue
+        # Skip pure UI-only nodes that aren't executable.
+        if ct in ("MarkdownNote","Note","Reroute","PrimitiveNode"): continue
+        role, patchable = ROLE_MAP.get(ct, (None, 0))
+        # widgets_values is a positional array; we can't map to slot names without the class schema.
+        # Store it as-is for reference; consumers can zip against a class schema later.
+        wv = n.get("widgets_values", [])
+        defaults = {"widgets_values": wv} if wv else {}
+        nodes.append({"node_id": nid, "class_type": ct, "role": role,
+                      "patchable": patchable, "defaults_json": _canonical(defaults)})
+        # inputs is a list of {name, link}
+        for inp in n.get("inputs", []) or []:
+            if not isinstance(inp, dict): continue
+            link_id = inp.get("link")
+            if link_id is None: continue
+            src = link_by_id.get(link_id)
+            if not src: continue
+            from_id, from_slot = src
+            edges.append((str(from_id), str(from_slot), nid, inp.get("name","in")))
+    return nodes, edges
+
+def _parse_workflow(path):
+    with open(path) as f:
+        raw = json.load(f)
+    cid = _hash(_canonical(raw))
+    # Detect format
+    if isinstance(raw, dict) and "nodes" in raw and isinstance(raw["nodes"], list):
+        nodes, edges = _parse_gui_format(raw)
+    else:
+        nodes, edges = _parse_api_format(raw)
+    return cid, nodes, edges
+
+def _discover():
+    """Return absolute paths of every candidate workflow JSON, skipping noise."""
+    out = []
+    seen = set()
+    for src in SOURCES:
+        if not os.path.isdir(src): continue
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__" and d != "node_modules"]
+            for f in files:
+                if not f.endswith(".json"): continue
+                p = os.path.join(root, f)
+                if any(tok in p for tok in SKIP_TOKENS): continue
+                if p in seen: continue
+                seen.add(p)
+                out.append(p)
+    return sorted(out)
+
+def ingest(session_cid=None, verbose=False):
+    sess = session_cid or os.environ.get("ATLAS_SESSION_CID") or "ingest_boot"
+    c = sqlite3.connect(DB, isolation_level=None, timeout=30.0)
+    c.row_factory = sqlite3.Row
+    now = time.time()
+    n_ingested = n_skipped = n_bad = n_empty = 0
+    workflow_by_name = {}
+    paths = _discover()
+    if verbose: print(f"DISCOVERED {len(paths)} candidate JSONs", file=sys.stderr)
+    for path in paths:
+        name, engine, asset_kind, intents = _infer(path)
+        try:
+            cid, nodes, edges = _parse_workflow(path)
+        except Exception as e:
+            n_bad += 1
+            if verbose: print(f"BAD  {path}: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
+        if not nodes:
+            n_empty += 1
+            if verbose: print(f"EMPTY {path}", file=sys.stderr)
+            continue
+        # store canonical name (basename without extension); may collide across dirs — that's fine
+        workflow_by_name.setdefault(name, cid)
+        exists = list(c.execute("SELECT 1 FROM dag_workflows WHERE workflow_cid=?", (cid,)))
+        if exists:
+            n_skipped += 1
+            continue
+        c.execute("""INSERT INTO dag_workflows(workflow_cid,name,path,engine,gpu_slot,vram_peak_mb,intent_tags,asset_kind,installed_at,installed_by)
+                     VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (cid, name, path, engine, None, None, _canonical(intents), asset_kind, now, sess))
+        for n in nodes:
+            c.execute("""INSERT OR REPLACE INTO dag_nodes(workflow_cid,node_id,class_type,role,patchable,defaults_json)
+                         VALUES(?,?,?,?,?,?)""",
+                      (cid, n["node_id"], n["class_type"], n["role"], n["patchable"], n["defaults_json"]))
+        for fn,fs,tn,ts in edges:
+            c.execute("""INSERT OR REPLACE INTO dag_edges(workflow_cid,from_node,from_slot,to_node,to_slot)
+                         VALUES(?,?,?,?,?)""", (cid, fn, fs, tn, ts))
+        n_ingested += 1
+        if verbose and n_ingested % 25 == 0:
+            print(f"  ... ingested {n_ingested}", file=sys.stderr)
+
+    n_preds = _seed_predictions(c, workflow_by_name, now)
+    c.close()
+    n_bb = 0
+    if "--no-bb" not in sys.argv:
+        try:
+            from importlib.machinery import SourceFileLoader
+            _bb = SourceFileLoader("_comfy_to_bb", f"{ATLAS}/bin/comfy_to_bb").load_module()
+            results = _bb.emit_all()
+            n_bb = sum(1 for r in results if r.get("wrote"))
+        except Exception as e:
+            sys.stderr.write(f"comfy_to_bb emit failed: {e}\n")
+    return {"discovered": len(paths), "ingested": n_ingested, "skipped": n_skipped,
+            "bad": n_bad, "empty": n_empty, "predictions": n_preds, "bb_emitted": n_bb}
+
+def _seed_predictions(c, wf_by_name, now):
+    if not os.path.exists(PASSES):
+        return 0
+    with open(PASSES) as f: data = json.load(f)
+    n = 0
+    for row in data.get("predictions", []):
+        intent = row["intent"]; kind = row["asset_kind"]
+        pick_name = row["workflow"]
+        backups = row.get("backups", [])
+        conf = float(row.get("confidence", 0.9))
+        wf_cid = wf_by_name.get(pick_name)
+        if not wf_cid: continue
+        backup_cids = [wf_by_name[b] for b in backups if b in wf_by_name]
+        pred_cid = _hash(f"{intent}|{kind}|{pick_name}")[:16]
+        c.execute("""INSERT OR REPLACE INTO dag_predictions(pred_cid,intent,asset_kind,input_signature,workflow_cid,backup_json,confidence,source,updated_at)
+                     VALUES(?,?,?,?,?,?,?,'table',?)""",
+                  (pred_cid, intent, kind, None, wf_cid, _canonical(backup_cids), conf, now))
+        n += 1
+    return n
+
+def stats():
+    c = sqlite3.connect(DB)
+    def q(sql): return list(c.execute(sql))[0][0]
+    print("dag_workflows :", q("SELECT COUNT(*) FROM dag_workflows"))
+    print("dag_nodes     :", q("SELECT COUNT(*) FROM dag_nodes"))
+    print("dag_edges     :", q("SELECT COUNT(*) FROM dag_edges"))
+    print("dag_predictions:", q("SELECT COUNT(*) FROM dag_predictions"))
+    print("recipes       :", q("SELECT COUNT(*) FROM recipes"))
+    print("dag_runs      :", q("SELECT COUNT(*) FROM dag_runs"))
+    print("plans         :", q("SELECT COUNT(*) FROM plans"))
+    for k in ("image","video","mesh","audio","edit"):
+        n = q(f"SELECT COUNT(*) FROM dag_workflows WHERE asset_kind='{k}'")
+        if n: print(f"  by_kind {k:8s}: {n}")
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if "--stats" in args:
+        stats(); sys.exit(0)
+    verbose = "--sync" in args or "-v" in args
+    r = ingest(verbose=verbose)
+    print(json.dumps(r))

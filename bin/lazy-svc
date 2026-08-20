@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""lazy-svc — ATLAS lazy GPU-service activator (socket activation + idle unload).
+
+For services we must NOT edit (read-only archives) but that sit warm holding VRAM, this owns the
+PUBLIC port, starts the real backend ON DEMAND at first connection, proxies to it, and SIGTERMs it
+after it goes idle — so the VRAM is released until the next request brings it back. "A few seconds
+of cold start instead of a permanently clogged card."
+
+Registry: ollama/lazy_services.json = [
+  { "name":"api_server", "listen_host":"0.0.0.0", "listen_port":8765, "backend_host":"127.0.0.1",
+    "backend_port":18765, "cwd":"/data/Projects/GentlyOS-Rusted-Metal",
+    "cmd":["/home/tom/miniconda3/envs/ml-train/bin/python3","-m","uvicorn","deploy.api_server:app",
+           "--host","127.0.0.1","--port","18765","--workers","1"],
+    "env":{"CUDA_VISIBLE_DEVICES":"1"}, "idle_timeout_s":600, "start_timeout_s":120 } ]
+
+  ./bin/lazy-svc            # run in foreground (or nohup ... & ; one process serves all entries)
+"""
+import json, os, select, signal, socket, subprocess, sys, threading, time
+
+ATLAS = "/data/Projects/ATLAS"
+REG   = f"{ATLAS}/ollama/lazy_services.json"
+
+
+class Lazy:
+    def __init__(self, s):
+        self.s = s
+        self.name = s["name"]
+        self.proc = None
+        self.last = 0.0
+        self.lock = threading.Lock()
+
+    def _backend_up(self):
+        try:
+            c = socket.create_connection((self.s["backend_host"], self.s["backend_port"]), timeout=1)
+            c.close(); return True
+        except Exception:
+            return False
+
+    def ensure(self):
+        with self.lock:
+            if self.proc and self.proc.poll() is None and self._backend_up():
+                return True
+            if not (self.proc and self.proc.poll() is None):
+                env = {**os.environ, **self.s.get("env", {})}
+                log = open(f"/tmp/lazy-{self.name}.log", "ab")
+                print(f"[lazy-svc] {self.name}: cold-start → {' '.join(self.s['cmd'])}", flush=True)
+                self.proc = subprocess.Popen(self.s["cmd"], cwd=self.s.get("cwd"), env=env,
+                                             stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                                             start_new_session=True)
+            deadline = time.time() + self.s.get("start_timeout_s", 120)
+            while time.time() < deadline:
+                if self._backend_up(): return True
+                if self.proc.poll() is not None:
+                    print(f"[lazy-svc] {self.name}: backend exited during start", flush=True)
+                    return False
+                time.sleep(0.5)
+            return self._backend_up()
+
+    def stop_if_idle(self, now):
+        with self.lock:
+            if (self.proc and self.proc.poll() is None and self.last
+                    and now - self.last >= self.s.get("idle_timeout_s", 600)):
+                print(f"[lazy-svc] {self.name}: idle {int(now-self.last)}s → SIGTERM (release VRAM)", flush=True)
+                try: os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                except Exception:
+                    try: self.proc.terminate()
+                    except Exception: pass
+                self.proc = None
+
+    def _pipe(self, a, b):
+        try:
+            while True:
+                r, _, _ = select.select([a, b], [], [], 60)
+                if not r:
+                    if a.fileno() < 0 or b.fileno() < 0: break
+                    continue
+                for src in r:
+                    dst = b if src is a else a
+                    data = src.recv(65536)
+                    if not data: return
+                    dst.sendall(data); self.last = time.time()
+        except Exception:
+            return
+        finally:
+            for s in (a, b):
+                try: s.close()
+                except Exception: pass
+
+    def handle(self, client):
+        self.last = time.time()
+        if not self.ensure():
+            try: client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except Exception: pass
+            client.close(); return
+        try:
+            backend = socket.create_connection((self.s["backend_host"], self.s["backend_port"]), timeout=5)
+        except Exception:
+            client.close(); return
+        self._pipe(client, backend)
+
+    def serve(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.s.get("listen_host", "0.0.0.0"), self.s["listen_port"]))
+        srv.listen(64)
+        print(f"[lazy-svc] {self.name}: listening on {self.s.get('listen_host','0.0.0.0')}:{self.s['listen_port']}"
+              f" → backend :{self.s['backend_port']} (idle {self.s.get('idle_timeout_s',600)}s)", flush=True)
+        while True:
+            try:
+                client, _ = srv.accept()
+                threading.Thread(target=self.handle, args=(client,), daemon=True).start()
+            except Exception:
+                time.sleep(0.2)
+
+
+def main():
+    try:
+        specs = json.load(open(REG))
+    except Exception as e:
+        print(f"lazy-svc: cannot read {REG}: {e}", file=sys.stderr); sys.exit(1)
+    svcs = [Lazy(s) for s in specs]
+    for s in svcs:
+        threading.Thread(target=s.serve, daemon=True).start()
+
+    def reaper():
+        while True:
+            now = time.time()
+            for s in svcs: s.stop_if_idle(now)
+            time.sleep(15)
+    threading.Thread(target=reaper, daemon=True).start()
+
+    print(f"lazy-svc: {len(svcs)} service(s) armed: {', '.join(s.name for s in svcs)}", flush=True)
+    try:
+        while True: time.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nlazy-svc stopped.")
+
+
+if __name__ == "__main__":
+    main()

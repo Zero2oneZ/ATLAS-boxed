@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>agent_chain - ASCII heartbeat + inline IDE</title>
+<style>
+  :root {
+    --bg: #050608; --fg: #c8cce0; --dim: #4b4f6b;
+    --green: #00b894; --red: #ff7675; --yellow: #fdcb6e;
+    --blue: #74b9ff; --magenta: #a29bfe; --cyan: #00d2d3;
+    --panel: #07080f; --border: #1a1c2e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg);
+    font-family: 'SF Mono','Fira Code',Consolas,monospace; font-size: 14px; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+
+  /* top control bar */
+  #top {
+    flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    padding: 8px 14px;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  #top label { font-size: 11px; color: var(--dim); }
+  #top input, #top select {
+    background: #0b0c15; border: 1px solid var(--border); color: var(--fg);
+    font-family: inherit; font-size: 12px; padding: 5px 7px;
+  }
+  #top input[type="color"] { padding: 2px; width: 34px; height: 26px; }
+  #top button {
+    background: #11121f; border: 1px solid var(--green); color: var(--green);
+    padding: 5px 12px; cursor: pointer; font-family: inherit; font-size: 12px;
+  }
+  #top button:hover { border-color: var(--blue); color: var(--blue); }
+
+  /* symbol config */
+  #symbols {
+    flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+    background: #080910;
+    padding: 5px 14px;
+    display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+    font-size: 11px; color: var(--dim);
+  }
+  #symbols input {
+    width: 40px; background: #0b0c15; border: 1px solid var(--border); color: var(--fg);
+    font-family: inherit; font-size: 11px; padding: 3px 4px; text-align: center;
+  }
+
+  /* conflict bar */
+  #conflicts {
+    flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+    background: #0f0f15;
+    padding: 6px 14px;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    font-size: 11px; color: var(--dim);
+  }
+  #conflicts .bar {
+    border: 1px dashed var(--red); border-radius: 4px; padding: 4px 8px;
+    color: var(--red); cursor: pointer;
+  }
+  #conflicts .bar:hover { background: rgba(255,118,117,0.12); }
+  #conflicts .bar.resolved { border-color: var(--green); color: var(--green); }
+  #conflicts .none { color: var(--dim); }
+
+  /* conflict chat panel */
+  #conflict-panel {
+    flex: 0 0 auto;
+    min-height: 120px; max-height: 35vh;
+    border-bottom: 1px solid var(--border);
+    background: #0a0b13;
+    display: none; flex-direction: column;
+  }
+  #conflict-panel.on { display: flex; }
+  #conflict-head {
+    padding: 6px 14px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--dim);
+  }
+  #conflict-chat { flex: 1; overflow: auto; padding: 8px 14px; }
+  #conflict-chat .msg { margin-bottom: 4px; font-size: 12px; }
+  #conflict-chat .from { color: var(--blue); font-weight: bold; }
+  #conflict-input {
+    display: flex; gap: 6px; padding: 6px 14px; border-top: 1px solid var(--border);
+  }
+  #conflict-input input { flex: 1; background: #0b0c15; border: 1px solid var(--border); color: var(--fg); font-family: inherit; font-size: 12px; padding: 5px 7px; }
+  #conflict-input button { background: #11121f; border: 1px solid var(--green); color: var(--green); padding: 5px 10px; cursor: pointer; font-family: inherit; font-size: 11px; }
+  #conflict-input button.resolve { border-color: var(--green); color: var(--green); }
+
+  /* canvas */
+  #canvas-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    padding: 14px;
+    white-space: pre;
+    line-height: 1.5;
+  }
+  .row { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 4px; }
+  .glyph-label {
+    width: 70px; flex-shrink: 0; text-align: right;
+    font-weight: bold; user-select: none;
+  }
+  .chain { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+  .sym {
+    cursor: pointer; user-select: none; padding: 0 2px;
+  }
+  .sym.heartbeat { color: var(--green); }
+  .sym.halt { color: var(--red); font-weight: bold; }
+  .sym.bang { color: var(--yellow); font-weight: bold; }
+  .sym.block-open { color: var(--cyan); }
+  .sym.block-marker { color: var(--magenta); }
+  .sym.reply {
+    color: var(--dim); font-size: 12px;
+    max-width: 300px; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sym:hover { background: rgba(116,185,255,0.15); border-radius: 3px; }
+
+  /* inline IDE */
+  #ide {
+    flex: 0 0 auto;
+    min-height: 140px; max-height: 45vh;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    display: none; flex-direction: column;
+  }
+  #ide.on { display: flex; }
+  #ide-head {
+    padding: 6px 14px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--dim);
+  }
+  #ide-head b { color: var(--fg); }
+  #ide-body {
+    flex: 1; display: flex; flex-direction: row;
+  }
+  #ide textarea {
+    flex: 1; background: #0b0c15; border: none; color: var(--fg);
+    font-family: inherit; font-size: 13px; padding: 10px 14px;
+    resize: none; outline: none;
+    line-height: 1.5;
+  }
+  #ide-actions {
+    flex: 0 0 auto; width: 160px; border-left: 1px solid var(--border);
+    padding: 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  #ide-actions button {
+    background: #11121f; border: 1px solid var(--border); color: var(--fg);
+    padding: 6px; cursor: pointer; font-family: inherit; font-size: 11px;
+  }
+  #ide-actions button.primary { border-color: var(--green); color: var(--green); }
+  #ide-actions button.danger { border-color: var(--red); color: var(--red); }
+  #ide-actions button:hover { border-color: var(--blue); color: var(--blue); }
+  #ide-context {
+    flex: 0 0 auto; max-height: 120px; overflow: auto;
+    border-top: 1px solid var(--border); padding: 8px 14px;
+    font-size: 11px; color: var(--dim);
+  }
+
+  #promptbar {
+    flex: 0 0 auto;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    padding: 8px 14px;
+    display: flex; gap: 8px; align-items: center;
+  }
+  #promptbar input {
+    flex: 1; background: #0b0c15; border: 1px solid var(--border); color: var(--fg);
+    font-family: inherit; font-size: 13px; padding: 8px;
+  }
+  #promptbar button {
+    background: #11121f; border: 1px solid var(--blue); color: var(--blue);
+    padding: 8px 14px; cursor: pointer; font-family: inherit; font-size: 12px;
+  }
+  #toast { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); padding: 6px 12px;
+    background: #11121f; border: 1px solid var(--border); font-size: 11px; color: var(--dim);
+    opacity: 0; transition: opacity .2s; z-index: 50; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <label>glyph:</label>
+    <input id="launch-glyph" type="text" maxlength="3" value="A" style="width:40px">
+    <label>name:</label>
+    <input id="launch-name" type="text" placeholder="Greg C" style="width:120px">
+    <label>system prompt:</label>
+    <input id="launch-prompt" type="text" placeholder="agent poet film critic - read all outputs and critique the plans of each agent" style="width:360px">
+    <label>color:</label>
+    <input id="launch-color" type="color" value="#74b9ff">
+    <button onclick="launchAgent()">launch agent</button>
+    <button onclick="demo()" style="border-color:var(--yellow);color:var(--yellow)">demo</button>
+  </div>
+
+  <div id="symbols">
+    <span>heartbeat:</span><input id="sym-heartbeat" value="-<>" onchange="render()">
+    <span>block open:</span><input id="sym-block-open" value="<#" onchange="render()">
+    <span>block close:</span><input id="sym-block-close" value="#>" onchange="render()">
+    <span>block marker:</span><input id="sym-block-marker" value="<@>" onchange="render()">
+    <span>halt:</span><input id="sym-halt" value="<|>" onchange="render()">
+    <span>bang:</span><input id="sym-bang" value="[>}" onchange="render()">
+  </div>
+
+  <div id="conflicts">
+    <span class="none">no conflicts - DCC clean</span>
+  </div>
+
+  <div id="conflict-panel">
+    <div id="conflict-head">
+      <span>conflict chat · <b id="conflict-cid">...</b> · {<span id="conflict-pair"></span>}</span>
+      <span style="color:var(--dim);cursor:pointer" onclick="hideConflict()">close [x]</span>
+    </div>
+    <div id="conflict-chat"></div>
+    <div id="conflict-input">
+      <input id="conflict-line" type="text" placeholder="chat in pair...">
+      <button onclick="sendConflictLine()">send</button>
+      <button class="resolve" onclick="resolveConflict()">resolve</button>
+    </div>
+  </div>
+
+  <div id="canvas-wrap">
+    <div id="canvas"></div>
+  </div>
+
+  <div id="ide">
+    <div id="ide-head">
+      <span>inline IDE - agent <b id="ide-agent">...</b> turn <b id="ide-turn">...</b></span>
+      <span style="color:var(--dim)">use @agent to route · Enter = newline · close = prompt</span>
+    </div>
+    <div id="ide-body">
+      <textarea id="ide-text" placeholder="type here... @Greg explain this conflict"></textarea>
+      <div id="ide-actions">
+        <button class="primary" onclick="closeIde(true)">close + prompt</button>
+        <button onclick="closeIde(false)">cancel</button>
+        <button class="danger" onclick="haltAgent()">halt agent</button>
+        <button onclick="bangAgent()">[>} bang</button>
+      </div>
+    </div>
+    <div id="ide-context">context will appear here...</div>
+  </div>
+
+  <div id="promptbar">
+    <input id="quick" type="text" placeholder="quick one-line command (e.g. @Greg critique builder-3)">
+    <button onclick="quickCommand()">send ▸</button>
+  </div>
+  <div id="toast"></div>
+</div>
+
+<script>
+const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+let lastState = null;
+let openBlock = null; // { agent_id, turn }
+let openConflict = null; // cid
+
+function showToast(m){ const t=document.getElementById('toast'); t.textContent=m; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1800); }
+function symbols(){
+  return {
+    heartbeat: document.getElementById('sym-heartbeat').value || '-<>',
+    block_open: document.getElementById('sym-block-open').value || '<#',
+    block_close: document.getElementById('sym-block-close').value || '#>',
+    block_marker: document.getElementById('sym-block-marker').value || '<@>',
+    halt: document.getElementById('sym-halt').value || '<|>',
+    bang: document.getElementById('sym-bang').value || '[>}',
+  };
+}
+
+async function loadState(){
+  try{
+    lastState = await fetch('/api/agent_chain/state').then(r=>r.json());
+    render();
+  }catch(e){ showToast('state: '+e.message); }
+}
+
+function renderConflicts(){
+  const box = document.getElementById('conflicts');
+  box.innerHTML = '';
+  const conflicts = lastState && lastState.conflicts ? lastState.conflicts : {};
+  const active = Object.values(conflicts).filter(c=>c.status==='open');
+  const resolved = Object.values(conflicts).filter(c=>c.status==='resolved');
+  if(!active.length && !resolved.length){
+    box.innerHTML = '<span class="none">no conflicts - DCC clean</span>'; return;
+  }
+  active.forEach(c=>{
+    const b = document.createElement('span'); b.className='bar';
+    b.textContent = `{${c.pair.join(',')}} ${c.reason.slice(0,30)}`;
+    b.onclick = ()=> openConflict(c.cid);
+    box.appendChild(b);
+  });
+  resolved.forEach(c=>{
+    const b = document.createElement('span'); b.className='bar resolved';
+    b.textContent = `{${c.pair.join(',')}} resolved ${c.future_hash ? c.future_hash.slice(0,8) : ''}`;
+    b.onclick = ()=> openConflict(c.cid);
+    box.appendChild(b);
+  });
+}
+
+function render(){
+  renderConflicts();
+  const canvas = document.getElementById('canvas');
+  canvas.innerHTML = '';
+  if(!lastState || !lastState.rows || !lastState.rows.length){
+    canvas.innerHTML = '<span style="color:var(--dim)">no agents yet - launch one above</span>';
+    return;
+  }
+  const sym = symbols();
+  lastState.rows.forEach(row=>{
+    const r = document.createElement('div'); r.className='row';
+    const label = document.createElement('span');
+    label.className='glyph-label'; label.style.color = row.color || '#74b9ff';
+    label.textContent = row.glyph + ' ' + row.name;
+    label.title = row.agent_id;
+    r.appendChild(label);
+    const chain = document.createElement('span'); chain.className='chain';
+    row.cells.forEach(c=>{
+      const span = document.createElement('span'); span.className='sym ' + c.kind;
+      if(c.kind==='heartbeat'){ span.textContent = sym.heartbeat; span.title = `turn ${c.turn}`; }
+      else if(c.kind==='block_open'){ span.textContent = sym.block_open; span.title = `open block turn ${c.turn}`; }
+      else if(c.kind==='block_marker'){ span.textContent = sym.block_marker; span.title = `block ${c.hash||''}`; }
+      else if(c.kind==='halt'){ span.textContent = sym.halt; span.title = c.reason||'halt'; }
+      else if(c.kind==='bang'){ span.textContent = sym.bang; span.title = 'bang - reset'; }
+      else if(c.kind==='reply'){ span.textContent = c.text; span.title = c.text; }
+      span.dataset.agent = row.agent_id;
+      if(c.turn) span.dataset.turn = c.turn;
+      span.onclick = ()=> onSymClick(row.agent_id, c);
+      chain.appendChild(span);
+    });
+    // invisible clickable tail to append heartbeat or open block
+    const tail = document.createElement('span'); tail.className='sym'; tail.textContent=' ';
+    tail.style.cursor='pointer'; tail.title='click to open block / heartbeat';
+    tail.onclick = ()=> openIde(row.agent_id, row.cells.length+1);
+    chain.appendChild(tail);
+    r.appendChild(chain);
+    canvas.appendChild(r);
+  });
+}
+
+async function launchAgent(){
+  const glyph = document.getElementById('launch-glyph').value || 'A';
+  const name = document.getElementById('launch-name').value.trim();
+  const system_prompt = document.getElementById('launch-prompt').value.trim();
+  const color = document.getElementById('launch-color').value;
+  if(!name || !system_prompt){ showToast('need name + system prompt'); return; }
+  const r = await fetch('/api/agent_chain/launch',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({glyph, name, system_prompt, color})
+  }).then(r=>r.json());
+  if(r.error){ showToast('launch failed: '+r.error); return; }
+  showToast(`launched ${name}`);
+  loadState();
+}
+
+async function heartbeat(agent_id){
+  const r = await fetch('/api/agent_chain/heartbeat',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({agent_id})
+  }).then(r=>r.json());
+  if(r.error){ showToast('heartbeat: '+r.error); return; }
+  loadState();
+}
+
+function onSymClick(agent_id, cell){
+  if(cell.kind==='heartbeat'){ openIde(agent_id, cell.turn); }
+  else if(cell.kind==='block_marker'){ openIde(agent_id, cell.turn); }
+  else if(cell.kind==='halt'){ showToast(`agent ${agent_id} is halted: ${cell.reason||''}`); }
+  else if(cell.kind==='bang'){ showToast(`agent ${agent_id} banged (reset)`); }
+  else { openIde(agent_id, cell.turn || 1); }
+}
+
+async function openIde(agent_id, turn){
+  openBlock = { agent_id, turn };
+  document.getElementById('ide-agent').textContent = agent_id;
+  document.getElementById('ide-turn').textContent = turn;
+  document.getElementById('ide').classList.add('on');
+  document.getElementById('ide-text').value = '';
+  document.getElementById('ide-text').focus();
+  // fetch context
+  try{
+    const ctx = await fetch('/api/agent_chain/query',{method:'POST',headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent_id, turn, query:'context'})}).then(r=>r.json());
+    document.getElementById('ide-context').textContent = ctx.reply || '(no context)';
+  }catch(e){ document.getElementById('ide-context').textContent = 'context unavailable'; }
+}
+
+function hideIde(){
+  document.getElementById('ide').classList.remove('on');
+  openBlock = null;
+}
+
+async function closeIde(prompt){
+  if(!openBlock) return;
+  const text = document.getElementById('ide-text').value;
+  if(!prompt){ hideIde(); return; }
+  // open block
+  await fetch('/api/agent_chain/block_open',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({agent_id: openBlock.agent_id, turn: openBlock.turn})
+  }).then(r=>r.json());
+  // write lines
+  const lines = text.split('\n');
+  for(const line of lines){
+    await fetch('/api/agent_chain/block_line',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent_id: openBlock.agent_id, turn: openBlock.turn, line})
+    }).then(r=>r.json());
+  }
+  // close block
+  const r = await fetch('/api/agent_chain/block_close',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({agent_id: openBlock.agent_id, turn: openBlock.turn, lines})
+  }).then(r=>r.json());
+  hideIde();
+  showToast(r.reply || 'block closed');
+  loadState();
+}
+
+async function haltAgent(){
+  if(!openBlock) return;
+  const reason = document.getElementById('ide-text').value || 'manual halt';
+  await fetch('/api/agent_chain/halt',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({agent_id: openBlock.agent_id, reason})
+  }).then(r=>r.json());
+  hideIde(); loadState(); showToast('agent halted');
+}
+
+async function bangAgent(){
+  if(!openBlock) return;
+  await fetch('/api/agent_chain/bang',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({agent_id: openBlock.agent_id})
+  }).then(r=>r.json());
+  hideIde(); loadState(); showToast('agent banged');
+}
+
+async function quickCommand(){
+  const inp = document.getElementById('quick');
+  const text = inp.value.trim(); if(!text) return;
+  inp.value = '';
+  // find first agent; route via @mention if present
+  let target = lastState && lastState.rows[0] ? lastState.rows[0].agent_id : null;
+  const m = text.match(/@(\S+)/);
+  if(m && lastState){
+    const name = m[1].toLowerCase();
+    const found = lastState.rows.find(r=>
+      r.name.toLowerCase().startsWith(name) ||
+      r.agent_id.toLowerCase().includes(name) ||
+      r.glyph.toLowerCase()===name
+    );
+    if(found) target = found.agent_id;
+  }
+  if(!target){ showToast('no agent to route to'); return; }
+  const turn = 1 + (lastState.rows.find(r=>r.agent_id===target)?.cells.length || 0);
+  await fetch('/api/agent_chain/block_open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:target, turn})}).then(r=>r.json());
+  await fetch('/api/agent_chain/block_line',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:target, turn, line:text})}).then(r=>r.json());
+  const r = await fetch('/api/agent_chain/block_close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:target, turn, lines:[text]})}).then(r=>r.json());
+  showToast(r.reply || 'sent'); loadState();
+}
+
+async function demo(){
+  // launch three agents
+  const agents = [
+    {glyph:'P', name:'Planner', system_prompt:'plan the next build steps', color:'#00b894'},
+    {glyph:'B', name:'Builder', system_prompt:'execute code changes', color:'#74b9ff'},
+    {glyph:'G', name:'Greg C', system_prompt:'poet film critic - critique all plans and outputs', color:'#a29bfe'},
+  ];
+  for(const a of agents){
+    await fetch('/api/agent_chain/launch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(a)}).then(r=>r.json());
+  }
+  // give each some heartbeats
+  const state = await fetch('/api/agent_chain/state').then(r=>r.json());
+  for(const row of state.rows){
+    for(let i=0;i<3;i++) await heartbeat(row.agent_id);
+  }
+  // halt builder
+  await fetch('/api/agent_chain/halt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:'chain:builder', reason:'scope conflict on /BACKEND/logic/nixstring'})}).then(r=>r.json());
+  // open conflict pair: Greg + Builder
+  await fetch('/api/agent_chain/conflict_open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    agent_ids: ['chain:greg_c','chain:builder'],
+    scope: '/BACKEND/logic/nixstring',
+    file: 'intake.py',
+    reason: 'Builder halted: scope conflict',
+    offender: {agent_id:'chain:builder', turn:3, file:'intake.py', edit_time:Date.now()}
+  })}).then(r=>r.json());
+  loadState();
+  showToast('demo loaded with conflict');
+}
+
+async function openConflict(cid){
+  openConflict = cid;
+  const c = lastState.conflicts[cid];
+  if(!c){ showToast('conflict not found'); return; }
+  document.getElementById('conflict-cid').textContent = cid.slice(0,16);
+  document.getElementById('conflict-pair').textContent = c.pair.join(',');
+  const chat = document.getElementById('conflict-chat');
+  chat.innerHTML = '';
+  (c.chat||[]).forEach(msg=>{
+    const div = document.createElement('div'); div.className='msg';
+    div.innerHTML = `<span class="from">${esc(msg.from)}</span>: ${esc(msg.line)}`;
+    chat.appendChild(div);
+  });
+  if(c.status==='resolved'){
+    const div = document.createElement('div'); div.className='msg';
+    div.innerHTML = `<span style="color:var(--green)">resolved by ${esc(c.resolved_by||'?')} · ${esc(c.future_hash||'')}</span>`;
+    chat.appendChild(div);
+  }
+  document.getElementById('conflict-panel').classList.add('on');
+}
+
+function hideConflict(){
+  document.getElementById('conflict-panel').classList.remove('on');
+  openConflict = null;
+}
+
+async function sendConflictLine(){
+  if(!openConflict) return;
+  const inp = document.getElementById('conflict-line');
+  const line = inp.value.trim(); if(!line) return;
+  inp.value = '';
+  const c = lastState.conflicts[openConflict];
+  const from = c.pair[0]; // first agent speaks; later add selector
+  await fetch('/api/agent_chain/conflict_chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cid:openConflict, from_agent:from, line})}).then(r=>r.json());
+  loadState();
+  openConflict(openConflict);
+}
+
+async function resolveConflict(){
+  if(!openConflict) return;
+  const agreement = prompt('agreement text / future hash intent:'); if(!agreement) return;
+  const c = lastState.conflicts[openConflict];
+  await fetch('/api/agent_chain/conflict_resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cid:openConflict, agreement, from_agent:c.pair[0]})}).then(r=>r.json());
+  hideConflict(); loadState(); showToast('conflict resolved');
+}
+
+document.getElementById('quick').addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ e.preventDefault(); quickCommand(); } });
+document.getElementById('ide-text').addEventListener('keydown',(e)=>{
+  if(e.key==='Enter' && e.ctrlKey){ e.preventDefault(); closeIde(true); }
+});
+document.getElementById('conflict-line').addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ e.preventDefault(); sendConflictLine(); } });
+
+loadState();
+setInterval(loadState, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""nodes — normalize ComfyUI nodes by IO PORT TYPE (the io_hash keystone, for visual nodes).
+
+Each node's identity = (intake port types) -> (output port types), read from the SOURCE via AST
+(INPUT_TYPES / RETURN_TYPES / CATEGORY) — not from workflow strings, so UUID group-node noise is gone.
+
+  io_sig   = (IN_TYPES) -> (OUT_TYPES)        the FIXED CHAIN (types must match to connect)
+  io_hash  = blake3(io_sig)                   the pole — same io_hash = interchangeable node
+  symbolic = <category>/<name>                the placeholder that MORPHS (dynamic case use)
+
+So a chain is fixed by TYPE (IMAGE→LATENT→IMAGE), and any node matching a slot's IO can fill it.
+
+Usage: nodes [COMFY_ROOT]   (default /data/Projects/ComfyUI)  → ATLAS/atoms/nodes_index.json
+"""
+import ast, hashlib, json, os, sys
+from collections import defaultdict
+
+ATLAS="/data/Projects/ATLAS"; OUT=os.path.join(ATLAS,"atoms")
+def b3(s,n=12): return hashlib.sha256(s.encode()).hexdigest()[:n]
+SCALAR={"INT","FLOAT","STRING","BOOLEAN","NUMBER"}
+# authoritative overrides for nodes whose INPUT_TYPES/RETURN_TYPES are built dynamically
+# (AST sees empty IO). Ground truth would come from a running ComfyUI /object_info.
+KNOWN_IO={
+ "CLIPTextEncode": (["CLIP","STRING"], ["CONDITIONING"]),
+ "CLIPTextEncodeSDXL": (["CLIP","STRING","INT"], ["CONDITIONING"]),
+}
+
+def const_strs(node):
+    return [n.value for n in ast.walk(node) if isinstance(n,ast.Constant) and isinstance(n.value,str)]
+
+def input_types(fn):
+    """port types = first element of each ("TYPE", ...) tuple in INPUT_TYPES; List → COMBO."""
+    ports=[]
+    for t in ast.walk(fn):
+        if isinstance(t,ast.Tuple) and t.elts:
+            e=t.elts[0]
+            if isinstance(e,ast.Constant) and isinstance(e.value,str):
+                v=e.value
+                if v.isupper() or v in SCALAR: ports.append(v)
+            elif isinstance(e,(ast.List,ast.ListComp)):
+                ports.append("COMBO")
+    # dedup preserve order
+    seen=set(); out=[]
+    for p in ports:
+        if p not in seen: seen.add(p); out.append(p)
+    return out
+
+def scan(root):
+    files=[os.path.join(root,"nodes.py")]
+    for d in ("comfy_extras","custom_nodes"):
+        for r,_,fs in os.walk(os.path.join(root,d)):
+            for f in fs:
+                if f.endswith(".py"): files.append(os.path.join(r,f))
+    nodes={}
+    for p in files:
+        try: tree=ast.parse(open(p,encoding="utf-8",errors="ignore").read())
+        except Exception: continue
+        for cls in [n for n in ast.walk(tree) if isinstance(n,ast.ClassDef)]:
+            rets=None; ins=None; cat=""
+            for item in cls.body:
+                if isinstance(item,ast.Assign):
+                    names=[t.id for t in item.targets if isinstance(t,ast.Name)]
+                    if "RETURN_TYPES" in names:
+                        rets=[s for s in const_strs(item.value) if (s.isupper() or s in SCALAR)]
+                    if "CATEGORY" in names:
+                        cs=const_strs(item.value); cat=cs[0] if cs else ""
+                if isinstance(item,(ast.FunctionDef,ast.AsyncFunctionDef)) and item.name=="INPUT_TYPES":
+                    ins=input_types(item)
+            if rets is None and ins is None: continue      # not a comfy node
+            ins=ins or []; rets=rets or []
+            io_sig=f"({','.join(ins)}) -> ({','.join(rets)})"
+            nodes[cls.name]={"name":cls.name,"category":cat or "uncategorized","in":ins,"out":rets,
+                             "io_sig":io_sig,"io_hash":b3(io_sig),
+                             "symbolic":f"{(cat or 'uncategorized')}/{cls.name}"}
+    return nodes
+
+def main():
+    root=sys.argv[1] if len(sys.argv)>1 else "/data/Projects/ComfyUI"
+    os.makedirs(OUT,exist_ok=True)
+    nodes=scan(root)
+    for name,(i,o) in KNOWN_IO.items():
+        if name in nodes:
+            nodes[name]["in"]=i; nodes[name]["out"]=o
+            nodes[name]["io_sig"]=f"({','.join(i)}) -> ({','.join(o)})"
+            nodes[name]["io_hash"]=b3(nodes[name]["io_sig"])
+    producers=defaultdict(list); consumers=defaultdict(list); io_classes=defaultdict(list)
+    for n in nodes.values():
+        for t in n["out"]: producers[t].append(n["name"])
+        for t in n["in"]:  consumers[t].append(n["name"])
+        io_classes[n["io_hash"]].append(n["name"])
+    json.dump({"root":root,"node_count":len(nodes),"nodes":nodes,
+               "producers":{k:v for k,v in producers.items()},
+               "consumers":{k:v for k,v in consumers.items()},
+               "io_classes":{k:v for k,v in io_classes.items()}},
+              open(os.path.join(OUT,"nodes_index.json"),"w"),indent=1)
+
+    swap=sorted(io_classes.items(),key=lambda kv:-len(kv[1]))
+    print(f"NODES normalized by IO port type — {len(nodes)} real typed nodes (AST, no UUID noise)")
+    print(f"  distinct io-signatures: {len(io_classes)}  ·  port types: {len(set(list(producers)+list(consumers)))}")
+    print(f"\nINTERCHANGEABLE SLOTS (same io_hash = swap freely = dynamic case use):")
+    for h,names in swap[:8]:
+        sig=nodes[names[0]]["io_sig"]
+        print(f"  {len(names):3}× {sig[:60]:60} e.g. {', '.join(names[:3])}")
+    # FIXED CHAIN demo: a type-valid path CHECKPOINT→COND→LATENT→IMAGE
+    print(f"\nFIXED CHAIN by type (each link type-checks; any matching node fills the slot):")
+    chain=[("MODEL/CLIP/VAE","CheckpointLoaderSimple"),("CONDITIONING","CLIPTextEncode"),
+           ("LATENT","KSampler"),("IMAGE","VAEDecode"),("saved","SaveImage")]
+    for t,ex in chain:
+        alts=[n for n in nodes if t.split('/')[0] in nodes[n]["out"]]
+        print(f"  [{t:14}] e.g. {ex:22} ({len(alts)} interchangeable producers)" if alts else f"  [{t:14}] {ex}")
+    print(f"\n  symbolic placeholder form: <category>/<name> :: (IN)->(OUT)   e.g. {nodes.get('KSampler',{}).get('symbolic','sampling/KSampler')} :: {nodes.get('KSampler',{}).get('io_sig','')}")
+    print(f"  written → {OUT}/nodes_index.json")
+
+if __name__=="__main__": main()

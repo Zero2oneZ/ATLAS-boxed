@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# claude_cleaner_daemon_oneshot — runs the claude_cleaner daemon for 5 minutes
+# in the foreground, demonstrates events firing, then exits cleanly.
+#
+# Useful for manual smoke-testing the daemon WITHOUT installing the systemd
+# unit. Watches /data/Projects/ATLAS/intelligence/orcs/instances/ (a small
+# tree so the baseline sweep is fast and the rate-limit doesn't swallow
+# expected events).
+#
+# Output is streamed to your terminal AND tee'd to /tmp/claude_cleaner_oneshot.<pid>.log
+#
+# Exit codes:
+#   0  daemon ran the full window and exited via --stop-after
+#   1  daemon binary or python missing
+#   2  daemon crashed before the window elapsed
+#
+# Usage:
+#   bin/claude_cleaner_daemon_oneshot                 # 300s window, default root
+#   bin/claude_cleaner_daemon_oneshot 60 /tmp/foo     # custom seconds + root
+
+set -euo pipefail
+
+ATLAS="/data/Projects/ATLAS"
+PY="${ATLAS}/.venv/bin/python3"
+DAEMON="${ATLAS}/bin/claude_cleaner"
+
+WINDOW_SEC="${1:-300}"
+WATCH_ROOT="${2:-${ATLAS}/intelligence/orcs/instances}"
+LOG="/tmp/claude_cleaner_oneshot.$$.log"
+
+if [[ ! -x "${PY}" ]]; then
+  echo "FATAL: python missing at ${PY}" >&2
+  exit 1
+fi
+if [[ ! -x "${DAEMON}" ]]; then
+  echo "FATAL: daemon missing at ${DAEMON}" >&2
+  exit 1
+fi
+if [[ ! -d "${WATCH_ROOT}" ]]; then
+  echo "NOTE: watch root ${WATCH_ROOT} did not exist — creating" >&2
+  mkdir -p "${WATCH_ROOT}"
+fi
+
+echo "──────────────────────────────────────────────────────────────────────────"
+echo "  claude_cleaner daemon · ONESHOT"
+echo "  window:       ${WINDOW_SEC}s"
+echo "  watch root:   ${WATCH_ROOT}"
+echo "  rate-limit:   5s  (tight so smoke-tests see emits)"
+echo "  poll-interval:30s"
+echo "  tee log:      ${LOG}"
+echo "──────────────────────────────────────────────────────────────────────────"
+echo
+
+# Lower rate-limit to 5s so a single touch during the window guarantees an emit.
+# --stop-after gives us a clean, deterministic exit.
+cd "${ATLAS}"
+"${PY}" "${DAEMON}" daemon \
+  --root "${WATCH_ROOT}" \
+  --interval 30 \
+  --rate-limit 5 \
+  --stop-after "${WINDOW_SEC}" 2>&1 | tee "${LOG}"
+rc="${PIPESTATUS[0]}"
+
+echo
+echo "──────────────────────────────────────────────────────────────────────────"
+echo "  daemon exit code: ${rc}"
+echo "  tee log:          ${LOG}"
+# Emit lines `emit kind=...` go to daemon.log (append-only ledger log), NOT
+# stdout. Stdout receives only the JSON summary at exit. Read the summary's
+# "emits" counter for the smoke verdict, and tail daemon.log for the lines.
+DAEMON_LOG="${ATLAS}/intelligence/claude_cleaner/daemon.log"
+emits=$(python3 -c "
+import json, re, sys
+try:
+    txt = open('${LOG}').read()
+    m = re.search(r'\\{[^{}]*\"emits\"\\s*:\\s*\\d+[^{}]*\\}', txt, re.DOTALL)
+    print(json.loads(m.group(0))['emits'] if m else 0)
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)
+echo "  emits observed:   ${emits}  (read from daemon's exit-summary JSON)"
+if [[ "${emits}" -ge 1 ]]; then
+  echo "  SMOKE: PASS (>=1 emit fired during the window)"
+  echo "  ledger lines (tail of ${DAEMON_LOG}):"
+  tail -n "${emits}" "${DAEMON_LOG}" | grep "^\[.*emit kind=" || true
+else
+  echo "  SMOKE: WARN (no emits — write a NON-dotfile to ${WATCH_ROOT} during the window)"
+fi
+echo "──────────────────────────────────────────────────────────────────────────"
+exit "${rc}"

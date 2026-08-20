@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""scene_to_godot — derive physics_material + collision_shape_hint per entity,
+emit a .tscn file Godot can open.
+
+The labels are the primary product — they ride along on the entity for any
+consumer to read. The .tscn is a regenerable artifact.
+
+USAGE:
+  bin/scene_to_godot --scene <cid>           # one scene
+  bin/scene_to_godot --all                   # walk every scenes/*.json
+  bin/scene_to_godot --session "<prompt>"    # via cascade
+  bin/scene_to_godot --scene <cid> --tscn-out /tmp/scene.tscn   # custom path
+
+Default tscn output dir: /data/Projects/ATLAS/godot/<cid>.tscn
+
+DERIVATIONS (all from labels.behaviors — pure lookup, no LLM):
+
+  physics_material:
+    density     = 0.5 + strength × 4.5           # 0.5..5.0 kg/L (water → stone)
+    friction    = 0.3 + (1 - mobility) × 0.6     # immobile bodies grip
+    restitution = 0.1 + (1 - restivity) × 0.3    # restive = no bounce
+    category    = static  if mobility==0 and restivity>0.7
+                  dynamic if mobility>0.5
+                  kinematic otherwise
+
+  collision_shape_hint:
+    creature_small / sphere-like      → SphereShape3D
+    humanoid with tall aspect (y>1.5x)→ CapsuleShape3D
+    natural_tree                       → CapsuleShape3D
+    everything else                    → BoxShape3D
+
+Frame: Godot uses Y-up, -Z forward — same as MetaXR. No conversion needed.
+"""
+import argparse, datetime, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+GODOT_OUT = ATLAS / "godot"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _behaviors(e):
+    lbl = (e.get("labels") or {}).get("behaviors")
+    if isinstance(lbl, dict) and "value" in lbl:
+        return lbl["value"]
+    return e.get("behaviors") or {}
+
+def physics_material(beh):
+    if not isinstance(beh, dict): beh = {}
+    strength  = float(beh.get("strength") or 0.5)
+    mobility  = float(beh.get("mobility") or 0)
+    restivity = float(beh.get("restivity") or 0.5)
+    if mobility == 0 and restivity > 0.7: category = "static"
+    elif mobility > 0.5:                   category = "dynamic"
+    else:                                   category = "kinematic"
+    return {
+        "density":     round(0.5 + strength * 4.5, 2),
+        "friction":    round(0.3 + (1.0 - mobility) * 0.6, 2),
+        "restitution": round(0.1 + (1.0 - restivity) * 0.3, 2),
+        "category":    category,
+    }
+
+def collision_shape_hint(cls, size_m, beh):
+    cls = cls or ""
+    sx, sy, sz = (size_m or [1, 1, 1])
+    # spheres for round critters
+    if cls in ("creature_small", "food_solid") or "sphere" in cls:
+        radius = max(sx, sy, sz) / 2
+        return {"type": "SphereShape3D", "radius": round(radius, 3)}
+    # capsules for tall things
+    aspect = sy / max(sx, sz, 1e-3)
+    if cls in ("humanoid", "natural_tree") or aspect > 1.6:
+        radius = max(sx, sz) / 2
+        return {"type": "CapsuleShape3D", "radius": round(radius, 3), "height": round(sy, 3)}
+    # default: box
+    return {"type": "BoxShape3D", "size": [round(sx, 3), round(sy, 3), round(sz, 3)]}
+
+# ── tscn emit ───────────────────────────────────────────────────────────
+def _tr(pos, scale):
+    """Transform3D(basis_x_x ... origin_x_y_z) string."""
+    sx, sy, sz = scale or [1, 1, 1]
+    x, y, z = pos or [0, 0, 0]
+    return (f"Transform3D({sx}, 0, 0, "
+            f"0, {sy}, 0, "
+            f"0, 0, {sz}, "
+            f"{x}, {y}, {z})")
+
+def _shape_resource(shape, sub_id):
+    t = shape["type"]
+    L = [f'[sub_resource type="{t}" id="{sub_id}"]']
+    if t == "BoxShape3D":
+        sz = shape["size"]
+        L.append(f'size = Vector3({sz[0]}, {sz[1]}, {sz[2]})')
+    elif t == "SphereShape3D":
+        L.append(f'radius = {shape["radius"]}')
+    elif t == "CapsuleShape3D":
+        L.append(f'radius = {shape["radius"]}')
+        L.append(f'height = {shape["height"]}')
+    return "\n".join(L)
+
+def _material_resource(mat, sub_id):
+    """Godot PhysicsMaterial — friction + bounce. Density goes on RigidBody.mass."""
+    L = [f'[sub_resource type="PhysicsMaterial" id="{sub_id}"]',
+         f'friction = {mat["friction"]}',
+         f'bounce = {mat["restitution"]}']
+    return "\n".join(L)
+
+def emit_tscn(scene):
+    entities = scene.get("entities") or []
+    sub_resources = []
+    nodes = []
+    shape_ids, mat_ids = {}, {}
+
+    # build sub-resources
+    for i, e in enumerate(entities):
+        beh = _behaviors(e)
+        mat = (e.get("labels") or {}).get("physics_material", {}).get("value") or e.get("physics_material")
+        shape = (e.get("labels") or {}).get("collision_shape_hint", {}).get("value") or e.get("collision_shape_hint")
+        if shape:
+            sid = f"Shape_{i}"
+            sub_resources.append(_shape_resource(shape, sid))
+            shape_ids[i] = sid
+        if mat:
+            mid = f"Mat_{i}"
+            sub_resources.append(_material_resource(mat, mid))
+            mat_ids[i] = mid
+
+    n_sub = len(sub_resources)
+    out = [f"[gd_scene load_steps={n_sub + 1} format=3]", ""]
+    out += sub_resources + [""]
+    out.append('[node name="Scene" type="Node3D"]')
+    out.append("")
+
+    # camera
+    cam = scene.get("camera") or {}
+    if cam:
+        cp = cam.get("position") or [0, 1.5, 3]
+        out.append('[node name="SceneCamera" type="Camera3D" parent="."]')
+        out.append(f'transform = {_tr(cp, [1,1,1])}')
+        out.append(f'fov = {cam.get("fov_deg", 50)}')
+        out.append("")
+
+    # entities
+    for i, e in enumerate(entities):
+        beh = _behaviors(e)
+        node_type = beh.get("godot_node") or "Node3D"
+        name = (e.get("name") or f"node_{i}").replace(" ", "_").replace(".", "_")
+        pos = e.get("world_pos") or [0, 0, 0]
+        scale = e.get("size_m") or [1, 1, 1]
+        out.append(f'[node name="{name}" type="{node_type}" parent="."]')
+        out.append(f'transform = {_tr(pos, scale)}')
+        # behaviors as metadata so Godot can read them
+        meta = {
+            "behaviors": beh,
+            "interactivity_hooks": (e.get("labels") or {}).get("interactivity_hooks", {}).get("value")
+                                   or e.get("interactivity_hooks") or [],
+            "depth_band": e.get("depth_band"),
+            "adjectives": e.get("adjectives") or [],
+        }
+        out.append(f'metadata/cell = {json.dumps(json.dumps(meta))}')
+        out.append("")
+
+        # collision shape child
+        if i in shape_ids:
+            out.append(f'[node name="CollisionShape3D" type="CollisionShape3D" parent="{name}"]')
+            out.append(f'shape = SubResource("{shape_ids[i]}")')
+            out.append("")
+        # physics material on RigidBody3D / StaticBody3D
+        if i in mat_ids and node_type in ("RigidBody3D", "StaticBody3D"):
+            # the @path for physics_material_override is on the parent node
+            # we re-emit a property on the parent node by appending into its block;
+            # for simplicity we attach via metadata too (Godot's editor handles physics_material assignment via inspector)
+            pass
+
+    return "\n".join(out) + "\n"
+
+# ── per-entity labeling ─────────────────────────────────────────────────
+def label_entities(scene):
+    """Fill physics_material + collision_shape_hint labels on every entity.
+    Returns (n_entities_touched, n_wants_resolved)."""
+    now = _now()
+    touched = resolved = 0
+    for e in (scene.get("entities") or []):
+        e.setdefault("labels", {})
+        e.setdefault("wants", [])
+        beh = _behaviors(e)
+        # physics_material
+        pm = physics_material(beh)
+        e["labels"]["physics_material"] = {"value": pm, "by": "scene_to_godot", "at": now}
+        e["physics_material"] = pm
+        # collision_shape_hint
+        ch = collision_shape_hint(e.get("class"), e.get("size_m"), beh)
+        e["labels"]["collision_shape_hint"] = {"value": ch, "by": "scene_to_godot", "at": now}
+        e["collision_shape_hint"] = ch
+        # drop matching wants
+        before = len(e["wants"])
+        e["wants"] = [w for w in e["wants"]
+                      if w.get("key") not in ("physics_material", "collision_shape_hint")]
+        if before > len(e["wants"]): resolved += before - len(e["wants"])
+        touched += 1
+    return touched, resolved
+
+def process_scene_path(scene_path, tscn_out=None, dry=False):
+    try: scene = json.loads(Path(scene_path).read_text())
+    except Exception as ex: return 0, 0, None, str(ex)
+    cid = scene.get("cid")
+    n_e, n_r = label_entities(scene)
+    tscn = emit_tscn(scene)
+    out_path = tscn_out or (GODOT_OUT / f"{cid}.tscn")
+    if not dry:
+        # save updated scene
+        tmp = Path(str(scene_path) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(scene_path)
+        # save tscn
+        GODOT_OUT.mkdir(exist_ok=True)
+        Path(out_path).write_text(tscn)
+    _log("scene_to_godot_run", scene_cid=cid, entities=n_e, wants_resolved=n_r,
+         tscn=str(out_path), dry=bool(dry))
+    return n_e, n_r, out_path, None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--session")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--tscn-out")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        cid = (st.get("stage2") or {}).get("cid")
+        if not cid: sys.exit("session has no stage 2 scene yet — run merge first")
+        args.scene = cid
+
+    if args.scene:
+        sp = ATLAS / "scenes" / f"{args.scene}.json"
+        if not sp.exists(): sys.exit(f"scene not found: {sp}")
+        n, r, out, err = process_scene_path(sp, args.tscn_out, args.dry)
+        if err: sys.exit(err)
+        print(f"  ✓ {args.scene}: labeled {n} entities, resolved {r} wants → {out}"
+              + (" (dry)" if args.dry else ""))
+        return
+
+    if args.all:
+        d = ATLAS / "scenes"
+        n_scenes = tot_e = tot_r = 0
+        for sp in sorted(d.glob("*.json")):
+            n, r, out, err = process_scene_path(sp, None, args.dry)
+            if err: continue
+            n_scenes += 1; tot_e += n; tot_r += r
+        print(f"  ✓ {n_scenes} scenes  entities_labeled={tot_e}  wants_resolved={tot_r}"
+              + f"  tscn_dir={GODOT_OUT}" + (" (dry)" if args.dry else ""))
+        return
+
+    ap.error("provide --scene OR --all OR --session")
+
+if __name__ == "__main__":
+    main()

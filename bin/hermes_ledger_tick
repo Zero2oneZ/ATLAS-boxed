@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""HERMES-LEDGER · reconciliation daemon tick
+   Walks orders + payments + connect_accounts + payout state ·
+   verifies invariants · emits hermes.reconciled events. Hourly.
+   Read-heavy · writes only to hermes_audit table.
+"""
+import os, sys, time, json, sqlite3
+ATLAS = "/data/Projects/ATLAS"
+DB = f"{ATLAS}/stores/bot_memory.sqlite"
+NOW = time.time()
+
+stats = {"orders_checked": 0, "orders_stuck_pending": 0, "orders_paid_no_payout": 0,
+         "referrals_pending_payout": 0, "connect_accounts_stalled": 0,
+         "payout_needed": 0, "reconcile_ok": 0, "started_at": NOW}
+
+c = sqlite3.connect(DB, isolation_level=None)
+c.row_factory = sqlite3.Row
+c.executescript("""
+CREATE TABLE IF NOT EXISTS hermes_audit (
+  audit_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind         TEXT NOT NULL,       -- order_stuck · payout_needed · referral_owed · connect_stalled · ok
+  ref_id       TEXT,
+  detail       TEXT,
+  amount_cents INTEGER DEFAULT 0,
+  ts           REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hermes_kind ON hermes_audit(kind, ts DESC);
+""")
+
+# 1. Stuck pending orders (>24h in pending)
+try:
+    stuck = c.execute("""SELECT order_id, buyer_party, amount_cents, created_at FROM orders
+                          WHERE status='pending' AND created_at < ?""", (NOW - 86400,)).fetchall()
+    for o in stuck:
+        c.execute("""INSERT INTO hermes_audit(kind, ref_id, detail, amount_cents, ts)
+                     VALUES(?,?,?,?,?)""",
+                  ("order_stuck", str(o["order_id"]),
+                   f"pending {int((NOW - o['created_at']) / 3600)}h · buyer {o['buyer_party']}",
+                   o["amount_cents"] or 0, NOW))
+        stats["orders_stuck_pending"] += 1
+except Exception as e: sys.stderr.write(f"stuck orders: {e}\n")
+
+# 2. Paid orders with listing_id but payout not settled (payouts_done != True)
+try:
+    unpaid = c.execute("""SELECT order_id, amount_cents, reseller_amount_cents, promoter_amount_cents,
+                                 seller_party, referrer_party, meta_json, paid_at
+                          FROM orders WHERE status='paid' AND listing_id IS NOT NULL""").fetchall()
+    for o in unpaid:
+        try: meta = json.loads(o["meta_json"] or "{}")
+        except Exception: meta = {}
+        if meta.get("payouts_done"): continue
+        # If order paid >2h ago and payout not done, flag
+        if (o["paid_at"] or 0) and NOW - o["paid_at"] > 2 * 3600:
+            owed = (o["reseller_amount_cents"] or 0) + (o["promoter_amount_cents"] or 0)
+            c.execute("""INSERT INTO hermes_audit(kind, ref_id, detail, amount_cents, ts)
+                         VALUES(?,?,?,?,?)""",
+                      ("payout_needed", str(o["order_id"]),
+                       f"reseller={o['reseller_amount_cents']/100:.0f} promoter={o['promoter_amount_cents']/100:.0f}",
+                       owed, NOW))
+            stats["orders_paid_no_payout"] += 1
+            stats["payout_needed"] += 1
+except Exception as e: sys.stderr.write(f"payout audit: {e}\n")
+
+# 3. Referral credits stuck in 'converted' (not paid out)
+try:
+    r = c.execute("""SELECT referrer_party, COUNT(*) AS n, SUM(credit_cents) AS owed
+                     FROM referral_credits WHERE status='converted' GROUP BY referrer_party""").fetchall()
+    for row in r:
+        c.execute("""INSERT INTO hermes_audit(kind, ref_id, detail, amount_cents, ts)
+                     VALUES(?,?,?,?,?)""",
+                  ("referral_owed", row["referrer_party"],
+                   f"{row['n']} conversions pending payout", row["owed"] or 0, NOW))
+        stats["referrals_pending_payout"] += row["n"]
+except Exception as e: sys.stderr.write(f"referral audit: {e}\n")
+
+# 4. Connect accounts stalled mid-onboarding (>3 days · not complete)
+try:
+    stalled = c.execute("""SELECT party_id, stripe_account_id, created_at FROM connect_accounts
+                            WHERE onboarding_complete=0 AND created_at < ?""", (NOW - 3 * 86400,)).fetchall()
+    for a in stalled:
+        c.execute("""INSERT INTO hermes_audit(kind, ref_id, detail, amount_cents, ts)
+                     VALUES(?,?,?,?,?)""",
+                  ("connect_stalled", a["party_id"],
+                   f"{a['stripe_account_id']} · {int((NOW - a['created_at']) / 86400)}d stalled",
+                   0, NOW))
+        stats["connect_accounts_stalled"] += 1
+except Exception as e: sys.stderr.write(f"connect audit: {e}\n")
+
+# Count baseline
+try:
+    stats["orders_checked"] = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+except Exception: pass
+
+# If any anomaly, emit alert
+alert_count = (stats["orders_stuck_pending"] + stats["orders_paid_no_payout"]
+                + stats["referrals_pending_payout"] + stats["connect_accounts_stalled"])
+if alert_count == 0:
+    c.execute("INSERT INTO hermes_audit(kind, detail, ts) VALUES(?,?,?)",
+              ("ok", "all reconciled", NOW))
+    stats["reconcile_ok"] = 1
+
+c.close()
+
+stats["duration_ms"] = int((time.time() - NOW) * 1000)
+try:
+    import subprocess as _sp
+    _sp.run([f"{ATLAS}/bin/atlas_log", "emit", "hermes.reconciled", DB,
+             "--kv", f"orders={stats['orders_checked']}",
+             "--kv", f"stuck={stats['orders_stuck_pending']}",
+             "--kv", f"payout_needed={stats['payout_needed']}",
+             "--kv", f"referrals_owed={stats['referrals_pending_payout']}",
+             "--kv", f"connect_stalled={stats['connect_accounts_stalled']}",
+             "--kv", f"ms={stats['duration_ms']}"],
+            capture_output=True, timeout=3)
+except Exception: pass
+
+print(json.dumps(stats))

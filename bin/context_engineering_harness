@@ -1,0 +1,363 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""context_engineering_harness — scan · plan · coordinate · continue.
+
+The harness does NOT replace the loops.  It reads their state, plans the next
+work, and dispatches existing ATLAS tools to do it.  All operations are local;
+the harness itself makes no model calls.
+
+USAGE:
+  context_engineering_harness scan
+  context_engineering_harness plan [--json]
+  context_engineering_harness run [--limit N] [--dry-run]
+  context_engineering_harness loop --interval 60 [--once]
+  context_engineering_harness status
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, subprocess, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+BIN = ATLAS / "bin"
+R0 = ATLAS / "r0" / "ceh"
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+PREPLAN = ATLAS / "r0" / "preplan"
+FOCUS_ROOT = ATLAS / "focus_plans"
+SESSION = os.environ.get("ATLAS_SESSION_CID", "unknown")
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(BIN / "atlas_log"), "emit",
+             "--bin", "context_engineering_harness",
+             "--kind", kind,
+             "--session", SESSION,
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _sh(args: list, timeout: int = 30) -> str:
+    try:
+        r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _json_or_empty(text: str) -> dict:
+    try:
+        return json.loads(text)
+    except Exception:
+        return {}
+
+
+def _events_conn() -> sqlite3.Connection:
+    c = sqlite3.connect(str(EVENTS_DB), timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+# ── scan: read existing loop state ─────────────────────────────────────────
+def scan() -> dict:
+    out = {"ts": _iso(), "session": SESSION}
+
+    # 1. live sessions
+    try:
+        c = _events_conn()
+        rows = c.execute("""
+            SELECT session_cid, project, cwd, status, started_at, terminal_id
+            FROM sessions WHERE status='live' ORDER BY started_at DESC
+        """).fetchall()
+        c.close()
+        out["live_sessions"] = [dict(r) for r in rows]
+    except Exception as e:
+        out["live_sessions_error"] = str(e)
+
+    # 2. domain staleness from orchestrator_loop
+    orch = _json_or_empty(_sh([str(BIN / "orchestrator_loop"), "status"], timeout=30))
+    out["orchestrator"] = orch
+
+    # 3. planner ready nodes per scope
+    scopes = []
+    if PREPLAN.exists():
+        scopes = sorted([p.stem for p in PREPLAN.glob("*.json")])
+    planner_status = []
+    for scope in scopes[:20]:  # cap to keep scans fast
+        s = _json_or_empty(_sh([str(BIN / "planner"), "scan", scope, "--json"], timeout=20))
+        if not isinstance(s, dict):
+            s = {}
+        # planner returns counts as ints
+        ready = s.get("ready", 0) if isinstance(s.get("ready"), int) else len(s.get("ready", []))
+        blocked = s.get("blocked", 0) if isinstance(s.get("blocked"), int) else len(s.get("blocked", []))
+        done = s.get("done", 0) if isinstance(s.get("done"), int) else len(s.get("done", []))
+        planner_status.append({"scope": scope, "ready": ready, "blocked": blocked, "done": done, "overall": s.get("overall"), "raw": s})
+    out["planner_scopes"] = planner_status
+
+    # 4. cell pending per scope
+    cell_status = []
+    for scope in scopes[:10]:
+        p = _json_or_empty(_sh([str(BIN / "cell"), "pending", scope], timeout=15))
+        cell_status.append({"scope": scope, "pending": len(p.get("pending", []))})
+    out["cell_pending"] = cell_status
+
+    # 5. contextd
+    out["contextd"] = _json_or_empty(_sh([str(BIN / "contextd"), "show"], timeout=15))
+
+    # 6. focus plans age
+    focus_files = []
+    try:
+        for p in sorted((FOCUS_ROOT / "by_session").glob("FOCUS_PLAN_*.md"), key=os.path.getmtime, reverse=True)[:30]:
+            cid = p.stem.replace("FOCUS_PLAN_", "")
+            age_min = round((time.time() - os.path.getmtime(p)) / 60, 1)
+            focus_files.append({"session_cid": cid, "path": str(p), "age_min": age_min})
+    except Exception:
+        pass
+    out["focus_plans"] = focus_files
+
+    # 7. notify stats
+    out["notify"] = _json_or_empty(_sh([str(BIN / "notify"), "stats"], timeout=15))
+
+    return out
+
+
+# ── plan: build prioritized work queue ─────────────────────────────────────
+def plan(scan_data: dict) -> dict:
+    queue = []
+    ts = scan_data.get("ts", _iso())
+
+    # P0: stale domains
+    for d in scan_data.get("orchestrator", {}).get("stale_domains", []):
+        if d.get("stale"):
+            domain = d.get("domain")
+            loops = d.get("loops", [])
+            # loop entries are "loop-name: description"; use only the short name
+            loop_full = loops[0] if loops else "*"
+            loop = loop_full.split(":")[0].strip() if ":" in loop_full else loop_full
+            h = d.get("hours_ago")
+            reason_h = f"{round(h, 1)}h" if isinstance(h, (int, float)) else "never run"
+            queue.append({
+                "id": f"orch:{domain}:{loop}",
+                "priority": 0,
+                "action": "orch_tick",
+                "scope": domain,
+                "loop": loop,
+                "reason": f"domain {domain} stale ({reason_h})",
+                "bin_command": [str(BIN / "orchestrator_loop"), "tick", domain, loop],
+            })
+
+    # P1: ready planner nodes
+    for s in scan_data.get("planner_scopes", []):
+        if s.get("ready", 0) > 0:
+            scope = s.get("scope")
+            queue.append({
+                "id": f"planner:{scope}",
+                "priority": 1,
+                "action": "planner_step",
+                "scope": scope,
+                "reason": f"{s['ready']} ready nodes in {scope}",
+                "bin_command": [str(BIN / "planner"), "step", scope, "--json"],
+            })
+
+    # P2: passed-higher cells
+    for c in scan_data.get("cell_pending", []):
+        if c.get("pending", 0) > 0:
+            scope = c.get("scope")
+            queue.append({
+                "id": f"cell:{scope}",
+                "priority": 2,
+                "action": "cell_escalate",
+                "scope": scope,
+                "reason": f"{c['pending']} cells passed higher in {scope}",
+                "bin_command": [str(BIN / "planner"), "loop", scope, "--rounds", "1"],
+            })
+
+    # P3: stale focus plans
+    for fp in scan_data.get("focus_plans", []):
+        if fp.get("age_min", 0) > 30:
+            sid = fp.get("session_cid")
+            queue.append({
+                "id": f"focus:{sid}",
+                "priority": 3,
+                "action": "focus_refresh",
+                "scope": sid,
+                "reason": f"FOCUS_PLAN age {fp['age_min']} min",
+                "bin_command": [str(BIN / "focus"), "refresh", sid],
+            })
+
+    # P4: contextd backlog digest
+    ctx = scan_data.get("contextd", {})
+    nodes = ctx.get("nodes", [])
+    if nodes:
+        queue.append({
+            "id": "contextd:digest",
+            "priority": 4,
+            "action": "context_digest",
+            "scope": "rlp-browser",
+            "reason": f"{len(nodes)} context DAG nodes since last digest",
+            "bin_command": None,  # handled specially
+        })
+
+    queue.sort(key=lambda x: x["priority"])
+    return {"ts": ts, "queue": queue, "count": len(queue)}
+
+
+def _to_bb(plan_data: dict) -> str:
+    lines = [f"# ceh plan · {plan_data.get('ts', _iso())}", f"let count {plan_data.get('count', 0)}"]
+    for item in plan_data.get("queue", []):
+        args = json.dumps({"priority": item["priority"], "scope": item.get("scope", ""), "action": item["action"]}, separators=(",", ":"))
+        lines.append(f"ceh({args})")
+    return "\n".join(lines)
+
+
+# ── run / coordinate: dispatch top-N items ──────────────────────────────────
+def run(plan_data: dict, limit: int = 3, dry_run: bool = False) -> dict:
+    queue = plan_data.get("queue", [])[:limit]
+    results = []
+    for item in queue:
+        cmd = item.get("bin_command")
+        if item["action"] == "context_digest":
+            if not dry_run:
+                _log_event("ceh.context_digest", {"node_count": item.get("reason", "")})
+                subprocess.run([str(BIN / "notify"), "broadcast", "--kind", "ceh_digest",
+                                "--payload", json.dumps({"action": "context_digest", "reason": item["reason"]})],
+                               capture_output=True, timeout=10)
+            results.append({**item, "dry_run": dry_run, "dispatched": not dry_run, "note": "context_digest logged + notified"})
+            continue
+        if not cmd:
+            results.append({**item, "error": "no command", "dispatched": False})
+            continue
+        if dry_run:
+            results.append({**item, "dry_run": True, "dispatched": False, "command": " ".join(str(c) for c in cmd)})
+            continue
+        out = _sh(cmd, timeout=120)
+        results.append({**item, "dispatched": True, "stdout_tail": out[:400]})
+
+    return {"ts": _iso(), "dry_run": dry_run, "limit": limit, "dispatched": len([r for r in results if r.get("dispatched")]), "results": results}
+
+
+# ── persist state and notify ────────────────────────────────────────────────
+def persist(scan_data: dict, plan_data: dict, run_data: dict):
+    R0.mkdir(parents=True, exist_ok=True)
+    cid = hashlib.sha256(json.dumps(plan_data, sort_keys=True).encode()).hexdigest()[:16]
+    state = {
+        "ts": _iso(),
+        "cid": cid,
+        "scan": scan_data,
+        "plan": plan_data,
+        "run": run_data,
+    }
+    (R0 / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+    (R0 / "plan.bb").write_text(_to_bb(plan_data), encoding="utf-8")
+    _log_event("ceh.cycle", {
+        "cid": cid,
+        "queue_size": plan_data.get("count", 0),
+        "dispatched": run_data.get("dispatched", 0),
+        "dry_run": run_data.get("dry_run", False),
+    })
+    subprocess.run([str(BIN / "notify"), "broadcast", "--kind", "ceh_cycle",
+                    "--payload", json.dumps({"cid": cid, "queue_size": plan_data.get("count", 0)})],
+                   capture_output=True, timeout=10)
+    return state
+
+
+# ── commands ──────────────────────────────────────────────────────────────
+def cmd_scan(args):
+    data = scan()
+    print(json.dumps(data, indent=2, default=str))
+
+
+def cmd_plan(args):
+    data = scan()
+    p = plan(data)
+    if args.json:
+        print(json.dumps(p, indent=2))
+    else:
+        print(f"CEH plan · {p['ts']} · {p['count']} items")
+        for item in p["queue"]:
+            print(f"  [P{item['priority']}] {item['action']:<18} {item.get('scope',''):<30} {item['reason']}")
+
+
+def cmd_run(args):
+    data = scan()
+    p = plan(data)
+    r = run(p, limit=args.limit, dry_run=args.dry_run)
+    state = persist(data, p, r)
+    print(json.dumps({"plan_count": p["count"], "dispatched": r["dispatched"], "dry_run": r["dry_run"], "state": str(R0 / "state.json"), "results": r["results"]}, indent=2, default=str))
+
+
+def cmd_status(args):
+    data = scan()
+    p = plan(data)
+    by_prio = {}
+    for item in p["queue"]:
+        by_prio[item["priority"]] = by_prio.get(item["priority"], 0) + 1
+    live = len(data.get("live_sessions", []))
+    stale = sum(1 for d in data.get("orchestrator", {}).get("stale_domains", []) if d.get("stale"))
+    ready = sum(s.get("ready", 0) for s in data.get("planner_scopes", []))
+    pending = sum(c.get("pending", 0) for c in data.get("cell_pending", []))
+    print(json.dumps({
+        "ts": _iso(),
+        "live_sessions": live,
+        "stale_domains": stale,
+        "planner_ready_nodes": ready,
+        "cell_pending": pending,
+        "work_queue": p["count"],
+        "priority_breakdown": by_prio,
+        "state_file": str(R0 / "state.json"),
+    }, indent=2))
+
+
+def cmd_loop(args):
+    while True:
+        t0 = time.time()
+        try:
+            data = scan()
+            p = plan(data)
+            r = run(p, limit=3, dry_run=False)
+            persist(data, p, r)
+            elapsed = round(time.time() - t0, 2)
+            print(f"[{_iso()}] ceh cycle · queue={p['count']} · dispatched={r['dispatched']} · elapsed={elapsed}s")
+        except Exception as e:
+            print(f"[{_iso()}] ceh cycle error: {e}", file=sys.stderr)
+            _log_event("ceh.error", {"error": str(e)})
+        if args.once:
+            break
+        time.sleep(args.interval)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="context_engineering_harness — scan · plan · coordinate · continue")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("scan", help="read all loop state and emit JSON").set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("plan", help="build prioritized work queue")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("run", help="execute top-N queued items")
+    p.add_argument("--limit", type=int, default=3)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("status", help="one-line summary").set_defaults(func=cmd_status)
+
+    p = sub.add_parser("loop", help="continuous scan-plan-run cycle")
+    p.add_argument("--interval", type=int, default=60, help="seconds between cycles")
+    p.add_argument("--once", action="store_true", help="run one cycle then exit")
+    p.set_defaults(func=cmd_loop)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

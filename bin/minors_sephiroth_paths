@@ -1,0 +1,310 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/minors_sephiroth_paths · 56 minors → sephira positions on Tree of Life + paths
+
+Tom's request:
+  · minors mapped to the major-pathway nodes (the sephiroth)
+  · each minor's value linked to the paths that touch its sephira
+  · the forced SHA-256 hash for each
+  · the BITWISE-NOT (opposite binary) of each hash
+
+KABBALISTIC POSITIONING:
+  Each rank corresponds to a sephira (Tree-of-Life node 1-10):
+    Aces            → 1  Kether     (Crown)
+    2s              → 2  Chokmah    (Wisdom)
+    3s              → 3  Binah      (Understanding)
+    4s              → 4  Chesed     (Mercy)
+    5s              → 5  Geburah    (Severity)
+    6s              → 6  Tiphareth  (Beauty)
+    7s              → 7  Netzach    (Victory)
+    8s              → 8  Hod        (Splendor)
+    9s              → 9  Yesod      (Foundation)
+    10s             → 10 Malkuth    (Kingdom)
+  Court cards (Crowley Thoth):
+    Knights         → Chokmah (2)   YOD · fire-of-the-suit
+    Queens          → Binah (3)     HEH · water-of-the-suit
+    Princes         → Tiphareth (6) VAV · air-of-the-suit
+    Princesses      → Malkuth (10)  final-HEH · earth-of-the-suit
+  Suits (four worlds of Kabbalah):
+    Wands           → Atziluth (Fire, archetypal)
+    Cups            → Briah    (Water, creative)
+    Swords          → Yetzirah (Air, formative)
+    Disks           → Assiah   (Earth, material)
+
+Each sephira is touched by SEVERAL Liber 777 paths. We list those for each minor.
+
+HASH DERIVATION (identical to majors):
+  payload   = base_wallet_bytes ‖ genesis_hash_bytes ‖ minor_name_bytes ‖ deck_pos_byte
+  hash      = SHA-256(payload)
+  inverse   = bitwise NOT of hash (XOR with 0xff·0xff·0xff·…)
+
+Subcommands:
+  list                   all 56 minors · sephira · paths · hash · inverse
+  table                  compact 56-row table
+  by-sephira N           show all minors at sephira N (1..10)
+  by-suit SUIT           wands | cups | swords | disks
+  hash POS               full forced hash + inverse for one minor (pos 22..77)
+  paths                  show the 22 paths and which sephiroth they connect
+  json                   dump full JSON → .shared/minors_sephiroth_paths.json
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+
+SEPHIROTH = {
+    1: ("Kether",     "Crown",          "white",          1.00),
+    2: ("Chokmah",    "Wisdom",         "gray",           2.00),
+    3: ("Binah",      "Understanding",  "black",          3.00),
+    4: ("Chesed",     "Mercy",          "blue",           4.00),
+    5: ("Geburah",    "Severity",       "red",            5.00),
+    6: ("Tiphareth",  "Beauty",         "yellow/gold",    6.00),
+    7: ("Netzach",    "Victory",        "green",          7.00),
+    8: ("Hod",        "Splendor",       "orange",         8.00),
+    9: ("Yesod",      "Foundation",     "violet",         9.00),
+    10:("Malkuth",    "Kingdom",        "russet/citrine/olive/black", 10.00),
+}
+
+# 22 paths · (path_number, Liber-777-key, major_pos, major_name, from_sephira, to_sephira, hebrew, element)
+PATHS_22 = {
+    11: (0,  "The Fool",           1, 2, "Aleph",  "Air"),
+    12: (1,  "The Magician",       1, 3, "Beth",   "Mercury"),
+    13: (2,  "The High Priestess", 1, 6, "Gimel",  "Moon"),
+    14: (3,  "The Empress",        2, 3, "Daleth", "Venus"),
+    15: (4,  "The Emperor",        2, 6, "Heh",    "Aries"),
+    16: (5,  "The Hierophant",     2, 4, "Vav",    "Taurus"),
+    17: (6,  "The Lovers",         3, 6, "Zayin",  "Gemini"),
+    18: (7,  "The Chariot",        3, 5, "Cheth",  "Cancer"),
+    19: (8,  "Strength",           4, 5, "Teth",   "Leo"),
+    20: (9,  "The Hermit",         4, 6, "Yod",    "Virgo"),
+    21: (10, "Wheel of Fortune",   4, 7, "Kaph",   "Jupiter"),
+    22: (11, "Justice",            5, 6, "Lamed",  "Libra"),
+    23: (12, "The Hanged Man",     5, 8, "Mem",    "Water"),
+    24: (13, "Death",              6, 7, "Nun",    "Scorpio"),
+    25: (14, "Temperance",         6, 9, "Samekh", "Sagittarius"),
+    26: (15, "The Devil",          6, 8, "Ayin",   "Capricorn"),
+    27: (16, "The Tower",          7, 8, "Peh",    "Mars"),
+    28: (17, "The Star",           7, 9, "Tzaddi", "Aquarius"),
+    29: (18, "The Moon",           7, 10,"Qoph",   "Pisces"),
+    30: (19, "The Sun",            8, 9, "Resh",   "Sun"),
+    31: (20, "Judgement",          8, 10,"Shin",   "Fire/Spirit"),
+    32: (21, "The World",          9, 10,"Tav",    "Saturn/Earth"),
+}
+
+# For each sephira, which paths touch it
+SEPHIRA_PATHS = {}
+for path_num, (_, _, f, t, _, _) in PATHS_22.items():
+    SEPHIRA_PATHS.setdefault(f, []).append(path_num)
+    SEPHIRA_PATHS.setdefault(t, []).append(path_num)
+for k in SEPHIRA_PATHS:
+    SEPHIRA_PATHS[k] = sorted(SEPHIRA_PATHS[k])
+
+# Suit → world
+SUIT_WORLD = {
+    "wands":  ("Atziluth", "Fire",  "YOD"),
+    "cups":   ("Briah",    "Water", "first HEH"),
+    "swords": ("Yetzirah", "Air",   "VAV"),
+    "disks":  ("Assiah",   "Earth", "final HEH"),
+}
+
+# Rank → sephira (court cards mapped per Crowley)
+RANK_SEPHIRA = {
+    "ace":      (1, "Aces/Roots"),
+    "2":        (2, "2s"),
+    "3":        (3, "3s"),
+    "4":        (4, "4s"),
+    "5":        (5, "5s"),
+    "6":        (6, "6s"),
+    "7":        (7, "7s"),
+    "8":        (8, "8s"),
+    "9":        (9, "9s"),
+    "10":       (10, "10s"),
+    "princess": (10, "Princesses → Malkuth (final HEH)"),
+    "prince":   (6,  "Princes → Tiphareth (VAV)"),
+    "queen":    (3,  "Queens → Binah (first HEH)"),
+    "knight":   (2,  "Knights → Chokmah (YOD)"),
+}
+
+RANK_ORDER = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+SUITS = ["wands", "cups", "swords", "disks"]
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = SUITS[suit_idx]
+    return TAROT["MINOR_ARCANA"][suit][RANK_ORDER[rank_idx]]["name"]
+
+
+def minor_meta(pos):
+    if pos < 22 or pos >= 78: return None
+    p = pos - 22
+    suit_idx = p // 14
+    rank_idx = p % 14
+    suit = SUITS[suit_idx]
+    rank = RANK_ORDER[rank_idx]
+    sephira_num, sephira_role = RANK_SEPHIRA[rank]
+    world, element, yhvh = SUIT_WORLD[suit]
+    sephira_name, sephira_meaning, sephira_color, _ = SEPHIROTH[sephira_num]
+    paths_touching = SEPHIRA_PATHS[sephira_num]
+    paths_meta = [{"path_num": pn, "major_pos": PATHS_22[pn][0], "major": PATHS_22[pn][1],
+                   "hebrew": PATHS_22[pn][4], "element": PATHS_22[pn][5]} for pn in paths_touching]
+    return {
+        "deck_pos": pos,
+        "card": card_at(pos),
+        "suit": suit, "rank": rank,
+        "world": world, "world_element": element, "yhvh_letter": yhvh,
+        "sephira_num": sephira_num, "sephira_name": sephira_name,
+        "sephira_meaning": sephira_meaning, "sephira_color": sephira_color,
+        "sephira_role": sephira_role,
+        "paths_touching": paths_touching,
+        "paths_meta": paths_meta,
+    }
+
+
+def forced_hash(pos, name):
+    wallet_b = SATOSHI_ADDR.encode("utf-8")
+    genesis_b = bytes.fromhex(GENESIS_HASH)
+    name_b = name.encode("utf-8")
+    payload = wallet_b + genesis_b + name_b + bytes([pos])
+    digest = hashlib.sha256(payload).digest()
+    return digest
+
+
+def hash_inverse(digest):
+    """Bitwise NOT · XOR with all 0xff"""
+    return bytes(b ^ 0xFF for b in digest)
+
+
+def card_for_minor(pos):
+    meta = minor_meta(pos)
+    digest = forced_hash(pos, meta["card"])
+    inverse = hash_inverse(digest)
+    first_byte = digest[0]
+    inv_first_byte = inverse[0]
+    return {
+        **meta,
+        "forced_hash_hex": digest.hex(),
+        "forced_hash_first_byte_hex": f"0x{first_byte:02X}",
+        "forced_hash_first_byte_dec": first_byte,
+        "forced_hash_first_byte_bin": f"{first_byte:08b}",
+        "forced_hash_mod_22_card": card_at(first_byte % 22),
+        "forced_hash_mod_78_card": card_at(first_byte % 78),
+        "inverse_hash_hex": inverse.hex(),
+        "inverse_first_byte_hex": f"0x{inv_first_byte:02X}",
+        "inverse_first_byte_dec": inv_first_byte,
+        "inverse_first_byte_bin": f"{inv_first_byte:08b}",
+        "inverse_mod_22_card": card_at(inv_first_byte % 22),
+        "inverse_mod_78_card": card_at(inv_first_byte % 78),
+    }
+
+
+def cmd_list(args):
+    for pos in range(22, 78):
+        r = card_for_minor(pos)
+        print(f"\n  ─────────────────────────────────────────────────────────")
+        print(f"  pos {pos:>2d}  {r['card']}")
+        print(f"    suit={r['suit']:<7s} world={r['world']:<9s} element={r['world_element']:<6s} yhvh={r['yhvh_letter']}")
+        print(f"    sephira #{r['sephira_num']} {r['sephira_name']} ({r['sephira_meaning']})")
+        print(f"    paths touching this sephira: {r['paths_touching']}")
+        for pm in r["paths_meta"]:
+            print(f"        path {pm['path_num']:>2d} · {pm['major']:<22s} ({pm['hebrew']:<7s} {pm['element']})")
+        print(f"    forced_hash:  {r['forced_hash_hex']}")
+        print(f"        first byte 0x{r['forced_hash_first_byte_dec']:02X}={r['forced_hash_first_byte_dec']} ={r['forced_hash_first_byte_bin']}")
+        print(f"        mod22 → {r['forced_hash_mod_22_card']:<22s} mod78 → {r['forced_hash_mod_78_card']}")
+        print(f"    inverse_hash: {r['inverse_hash_hex']}")
+        print(f"        first byte 0x{r['inverse_first_byte_dec']:02X}={r['inverse_first_byte_dec']} ={r['inverse_first_byte_bin']}")
+        print(f"        mod22 → {r['inverse_mod_22_card']:<22s} mod78 → {r['inverse_mod_78_card']}")
+
+
+def cmd_table(args):
+    print(f"\n  56 MINORS → SEPHIROTH · PATHS · FORCED HASH · INVERSE HASH\n")
+    print(f"  {'POS':>3}  {'CARD':<24s}  {'SUIT':<7s}  {'SEPH':<10s}  {'PATHS':<26s}  {'FWD_HASH first 12':<14s}  {'INV_HASH first 12':<14s}")
+    print(f"  {'-'*3}  {'-'*24}  {'-'*7}  {'-'*10}  {'-'*26}  {'-'*14}  {'-'*14}")
+    for pos in range(22, 78):
+        r = card_for_minor(pos)
+        paths_str = ",".join(str(p) for p in r["paths_touching"])
+        print(f"  {pos:>3d}  {r['card']:<24s}  {r['suit']:<7s}  {r['sephira_num']:>2d}={r['sephira_name']:<7s}  {paths_str:<26s}  {r['forced_hash_hex'][:12]:<14s}  {r['inverse_hash_hex'][:12]:<14s}")
+
+
+def cmd_by_sephira(args):
+    n = args.n
+    if not (1 <= n <= 10): sys.exit("  sephira must be 1..10")
+    print(f"\n  ALL MINORS AT SEPHIRA #{n} = {SEPHIROTH[n][0]} ({SEPHIROTH[n][1]})")
+    print(f"  paths touching this sephira: {SEPHIRA_PATHS[n]}\n")
+    for pos in range(22, 78):
+        r = card_for_minor(pos)
+        if r["sephira_num"] != n: continue
+        print(f"  pos {pos:>2d}  {r['card']:<24s}  {r['suit']:<7s} ({r['world_element']})  fwd={r['forced_hash_hex'][:16]}  inv={r['inverse_hash_hex'][:16]}")
+
+
+def cmd_by_suit(args):
+    suit = args.suit
+    if suit not in SUITS: sys.exit(f"  suit must be {SUITS}")
+    print(f"\n  ALL MINORS IN SUIT '{suit}' ({SUIT_WORLD[suit][0]} · {SUIT_WORLD[suit][1]})\n")
+    for pos in range(22, 78):
+        r = card_for_minor(pos)
+        if r["suit"] != suit: continue
+        print(f"  pos {pos:>2d}  {r['card']:<24s}  seph #{r['sephira_num']:>2d}={r['sephira_name']:<9s}  paths {r['paths_touching']}")
+        print(f"           fwd={r['forced_hash_hex'][:20]}…  →mod22 {r['forced_hash_mod_22_card']}")
+        print(f"           inv={r['inverse_hash_hex'][:20]}…  →mod22 {r['inverse_mod_22_card']}")
+
+
+def cmd_hash(args):
+    pos = args.pos
+    if not (22 <= pos < 78): sys.exit("  pos must be 22..77 (minor arcana)")
+    print(json.dumps(card_for_minor(pos), indent=2, default=str))
+
+
+def cmd_paths(args):
+    print(f"\n  THE 22 PATHS · which sephiroth each connects\n")
+    print(f"  {'PATH':>4}  {'KEY':>3}  {'MAJOR':<22s}  {'HEB':<7s}  {'ELEMENT':<13s}  {'FROM':<12s} {'TO':<12s}")
+    for pn in sorted(PATHS_22):
+        key, name, fs, ts, heb, el = PATHS_22[pn]
+        print(f"  {pn:>4d}  {key:>3d}  {name:<22s}  {heb:<7s}  {el:<13s}  {SEPHIROTH[fs][0]:<12s} {SEPHIROTH[ts][0]:<12s}")
+    print(f"\n  THE 10 SEPHIROTH · which paths touch each\n")
+    print(f"  {'#':>3}  {'NAME':<11s}  {'MEANING':<16s}  paths_touching")
+    for k in sorted(SEPHIROTH):
+        n, mean, _, _ = SEPHIROTH[k]
+        print(f"  {k:>3d}  {n:<11s}  {mean:<16s}  {SEPHIRA_PATHS[k]}")
+
+
+def cmd_json(args):
+    rows = [card_for_minor(p) for p in range(22, 78)]
+    out = {
+        "base_wallet": SATOSHI_ADDR,
+        "genesis": GENESIS_HASH,
+        "count": len(rows),
+        "sephiroth": {k: {"name": v[0], "meaning": v[1], "color": v[2]} for k, v in SEPHIROTH.items()},
+        "paths": {pn: {"key": v[0], "major": v[1], "from": v[2], "to": v[3], "hebrew": v[4], "element": v[5]} for pn, v in PATHS_22.items()},
+        "sephira_paths": SEPHIRA_PATHS,
+        "minors": rows,
+    }
+    out_file = ATLAS / ".shared" / "minors_sephiroth_paths.json"
+    out_file.parent.mkdir(exist_ok=True, parents=True)
+    out_file.write_text(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=2, default=str))
+    print(f"\n  persisted → {out_file}  ({out_file.stat().st_size:,} bytes)", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    sub.add_parser("table")
+    p = sub.add_parser("by-sephira"); p.add_argument("n", type=int)
+    p = sub.add_parser("by-suit"); p.add_argument("suit")
+    p = sub.add_parser("hash"); p.add_argument("pos", type=int)
+    sub.add_parser("paths")
+    sub.add_parser("json")
+    args = ap.parse_args()
+    {"list": cmd_list, "table": cmd_table, "by-sephira": cmd_by_sephira, "by-suit": cmd_by_suit,
+     "hash": cmd_hash, "paths": cmd_paths, "json": cmd_json}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

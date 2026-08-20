@@ -1,0 +1,209 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""flow_map — ATLAS connectivity query · who depends on what · blast radius.
+
+For any node (bin/X · passes/X.json · *.jsonl stream · GUI surface) shows:
+  upstream:    who feeds INTO this node
+  downstream:  who reads FROM this node
+  blast:       if I edit/break this node, what breaks
+
+Subcommands:
+  graph                       full adjacency JSON (bins, passes, jsonls, gui surfaces)
+  upstream <name>             who feeds <name>
+  downstream <name>           who reads <name>
+  blast <name>                full radius scan
+  surface                     map of GUI fetches → bin handler (where wired)
+  orphans                     substrate JSONs with no consumers
+  serve [--port 9092]         HTTP /graph /upstream/<n> /downstream/<n> /blast/<n>
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+BINS = ROOT / "bin"
+PASSES = ROOT / "passes"
+SERVER = ROOT / "server.py"
+WEB = ROOT / "web"
+
+
+def grep_files(needle: str, paths: list[Path]) -> list[str]:
+    """Return basenames of files containing needle."""
+    out = []
+    for p in paths:
+        if not p.is_file(): continue
+        try:
+            if needle in p.read_text(errors="ignore"):
+                out.append(p.name)
+        except Exception:
+            pass
+    return sorted(set(out))
+
+
+def bin_paths():
+    return [p for p in BINS.iterdir() if p.is_file() and not p.suffix == ".pyc"]
+
+
+def all_pass_names():
+    return sorted(p.stem for p in PASSES.glob("*.json"))
+
+
+def upstream_of(name: str) -> dict:
+    """What does <name> READ from?"""
+    target = BINS / name
+    if not target.exists():
+        target = PASSES / f"{name}.json"
+    if not target.exists():
+        return {"error": f"{name} not found"}
+    try:
+        text = target.read_text(errors="ignore")
+    except Exception as e:
+        return {"error": str(e)}
+    passes_read = sorted(set(p.stem for p in PASSES.glob("*.json") if p.stem in text))
+    bins_called = sorted(set(b.name for b in bin_paths()
+                              if b.name != name and f"bin/{b.name}" in text))
+    return {"node": name, "passes_read": passes_read, "bins_called": bins_called,
+            "passes_count": len(passes_read), "bins_count": len(bins_called)}
+
+
+def downstream_of(name: str) -> dict:
+    """What READS from <name>?"""
+    paths = bin_paths() + [SERVER] + list(WEB.glob("*.jsx")) + list(WEB.glob("*.js")) + list(WEB.glob("*.css"))
+    consumers = grep_files(name, paths)
+    consumers = [c for c in consumers if c != name and c != f"{name}.json"]
+    return {"node": name, "consumers": consumers, "consumer_count": len(consumers)}
+
+
+def blast_radius(name: str) -> dict:
+    """Full blast-radius for editing <name>."""
+    up = upstream_of(name)
+    down = downstream_of(name)
+    tier2 = []
+    for c in down.get("consumers", []):
+        c_stem = Path(c).stem.replace(".json", "")
+        sub_down = downstream_of(c_stem)
+        if sub_down.get("consumers"):
+            tier2.append({"node": c, "depends_on_self": True, "their_consumers": sub_down["consumers"]})
+    return {
+        "node": name,
+        "upstream_deps": up,
+        "downstream_consumers": down,
+        "tier_2_blast": tier2,
+        "tier_2_count": len(tier2),
+        "verdict": ("ISOLATED" if down["consumer_count"] == 0 else
+                    "LOCAL" if down["consumer_count"] <= 2 and not tier2 else
+                    "WIDE")
+    }
+
+
+def surface_map() -> dict:
+    """GUI /api/* fetches → which bins or routes handle them."""
+    fetches = []
+    if not (WEB / "app.jsx").exists():
+        return {"error": "web/app.jsx missing"}
+    text = (WEB / "app.jsx").read_text(errors="ignore")
+    import re
+    for m in re.finditer(r'fetch\(["\']?(/api/[a-zA-Z0-9_/-]+)', text):
+        fetches.append(m.group(1).split("?")[0])
+    fetches = sorted(set(fetches))
+    return {"fetch_count": len(fetches), "fetches": fetches}
+
+
+def cmd_graph(args):
+    nodes_passes = all_pass_names()
+    nodes_bins = sorted(b.name for b in bin_paths())
+    edges = []
+    for b in bin_paths():
+        try:
+            text = b.read_text(errors="ignore")
+        except Exception:
+            continue
+        for p in nodes_passes:
+            if p in text:
+                edges.append({"from": b.name, "kind": "reads_pass", "to": p})
+        for ob in nodes_bins:
+            if ob != b.name and f"bin/{ob}" in text:
+                edges.append({"from": b.name, "kind": "calls_bin", "to": ob})
+    sm = surface_map()
+    print(json.dumps({
+        "nodes": {"passes": nodes_passes, "bins": nodes_bins},
+        "edges": edges,
+        "edge_count": len(edges),
+        "gui_surface": sm
+    }, indent=2))
+
+
+def cmd_upstream(args): print(json.dumps(upstream_of(args.name), indent=2))
+def cmd_downstream(args): print(json.dumps(downstream_of(args.name), indent=2))
+def cmd_blast(args): print(json.dumps(blast_radius(args.name), indent=2))
+def cmd_surface(args): print(json.dumps(surface_map(), indent=2))
+
+
+def cmd_orphans(args):
+    out = []
+    for n in all_pass_names():
+        if downstream_of(n)["consumer_count"] == 0:
+            out.append(n)
+    print(json.dumps({"count": len(out), "orphans": out}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload, indent=2).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if not parts: return self._json(200, {"endpoints": ["/graph", "/upstream/<n>", "/downstream/<n>", "/blast/<n>", "/surface", "/orphans"]})
+                if parts == ["graph"]:
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf): cmd_graph(None)
+                    return self._json(200, json.loads(buf.getvalue()))
+                if parts == ["surface"]: return self._json(200, surface_map())
+                if parts == ["orphans"]:
+                    out = [n for n in all_pass_names() if downstream_of(n)["consumer_count"] == 0]
+                    return self._json(200, {"count": len(out), "orphans": out})
+                if len(parts) == 2 and parts[0] == "upstream":   return self._json(200, upstream_of(parts[1]))
+                if len(parts) == 2 and parts[0] == "downstream": return self._json(200, downstream_of(parts[1]))
+                if len(parts) == 2 and parts[0] == "blast":      return self._json(200, blast_radius(parts[1]))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    print(f"🕸  flow_map · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), H) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("graph").set_defaults(func=cmd_graph)
+    p = sub.add_parser("upstream"); p.add_argument("name"); p.set_defaults(func=cmd_upstream)
+    p = sub.add_parser("downstream"); p.add_argument("name"); p.set_defaults(func=cmd_downstream)
+    p = sub.add_parser("blast"); p.add_argument("name"); p.set_defaults(func=cmd_blast)
+    sub.add_parser("surface").set_defaults(func=cmd_surface)
+    sub.add_parser("orphans").set_defaults(func=cmd_orphans)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9092); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

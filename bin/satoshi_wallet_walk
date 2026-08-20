@@ -1,0 +1,261 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/satoshi_wallet_walk · Satoshi's genesis wallet (1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa)
+
+The OG address: receives the 50 BTC coinbase reward from genesis block 0.
+Famously UNSPENDABLE due to a quirk in Satoshi's original code — the genesis
+coinbase tx wasn't properly indexed, so the 50 BTC are permanently frozen.
+
+This bin treats the 34-character base58 address as a tarot/vector substrate:
+  · each base58 char value (0-57) → tarot card position (mod 78 · or mod 22 for majors)
+  · 34 sequential rotations of a seed color · one per character
+  · gematria-style sum of all char values
+  · address-as-recipe for an OP-language trace
+  · pulls current chain stats: balance (still ~70+ BTC due to "tip the genesis" donations)
+
+Subcommands:
+  info               · show address metadata · balance · tx count from mempool.space
+  walk [--seed HEX]  · walk seed color through 34 base58-char rotations
+  every-card         · map each char to its tarot card · show full sequence
+  gematria           · sum char values · compute substrate-style metrics
+"""
+import argparse, json, math, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+SATOSHI_GENESIS_ADDRESS = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+BASE58_ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+BASE58_INDEX = {c: i for i, c in enumerate(BASE58_ALPHA)}
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-satoshi-wallet/1.0 (research · contact: tomlee3ddesign@gmail.com)"
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def major_name(idx):
+    return TAROT["MAJOR_ARCANA"][str(idx % 22)]["name"]
+
+
+def hex_to_oklab(hex_color):
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    def linear(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = linear(r), linear(g), linear(b)
+    l_ = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_ = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_ = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = l_ ** (1 / 3), m_ ** (1 / 3), s_ ** (1 / 3)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def oklab_to_hex(L, a, b):
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b_lin = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    def srgb(c): return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    r, g, b_lin = srgb(r), srgb(g), srgb(b_lin)
+    r, g, b_lin = max(0, min(1, r)), max(0, min(1, g)), max(0, min(1, b_lin))
+    return "#{:02X}{:02X}{:02X}".format(int(round(r * 255)), int(round(g * 255)), int(round(b_lin * 255)))
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg); cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis; n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0: return v
+    ax, ay, az = ax / n, ay / n, az / n; vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+            vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+            vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t))
+
+
+def fetch_wallet():
+    try:
+        r = requests.get(f"{MEMPOOL}/address/{SATOSHI_GENESIS_ADDRESS}",
+                         headers={"User-Agent": UA}, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        print(f"  (network fetch failed · returning static data · {e})", file=sys.stderr)
+        return None
+
+
+def cmd_info(args):
+    print(f"  ADDRESS: {SATOSHI_GENESIS_ADDRESS}")
+    print(f"  LENGTH:  {len(SATOSHI_GENESIS_ADDRESS)} base58 chars\n")
+    w = fetch_wallet()
+    if w:
+        funded = w.get("chain_stats", {}).get("funded_txo_sum", 0)
+        spent = w.get("chain_stats", {}).get("spent_txo_sum", 0)
+        tx_count = w.get("chain_stats", {}).get("tx_count", 0)
+        balance_btc = (funded - spent) / 100_000_000
+        funded_btc = funded / 100_000_000
+        print(json.dumps({
+            "address": SATOSHI_GENESIS_ADDRESS,
+            "tx_count": tx_count,
+            "total_funded_btc": funded_btc,
+            "total_spent_btc": spent / 100_000_000,
+            "current_balance_btc": balance_btc,
+            "mempool_data": w.get("chain_stats", {}),
+            "note": "the 50 BTC genesis coinbase is UNSPENDABLE due to Satoshi's original code · all funds on this address since are TIPS sent by people · still unspendable",
+        }, indent=2))
+    else:
+        print(json.dumps({"address": SATOSHI_GENESIS_ADDRESS, "static_known": "50 BTC genesis coinbase + ~20 BTC in tips · all unspendable"}, indent=2))
+
+
+def cmd_gematria(args):
+    addr = SATOSHI_GENESIS_ADDRESS
+    values = [BASE58_INDEX[c] for c in addr]
+    total = sum(values)
+    mod_22 = total % 22; mod_78 = total % 78
+    print(json.dumps({
+        "address": addr,
+        "char_count": len(addr),
+        "char_values": values,
+        "sum": total,
+        "sum_mod_22_major_arcana": {"value": mod_22, "card": major_name(mod_22)},
+        "sum_mod_78_full_deck":    {"value": mod_78, "card": card_at(mod_78)},
+        "sum_mod_360_degrees":     total % 360,
+        "min_char": min(values), "max_char": max(values),
+        "mean_char": round(sum(values) / len(values), 3),
+    }, indent=2))
+
+
+def cmd_every_card(args):
+    addr = SATOSHI_GENESIS_ADDRESS
+    print(f"\n  THE OG ADDRESS · char-by-char tarot mapping\n")
+    print(f"  {'POS':>3} {'CH':>2} {'B58':>3} | {'B58→MAJOR (mod 22)':<26s} | {'B58→FULL (mod 78)':<28s}")
+    print(f"  {'-'*3} {'-'*2} {'-'*3}-+-{'-'*26}-+-{'-'*28}")
+    from collections import Counter
+    major_count = Counter(); full_count = Counter()
+    for i, c in enumerate(addr):
+        v = BASE58_INDEX[c]
+        major = major_name(v); full = card_at(v)
+        major_count[major] += 1; full_count[full] += 1
+        print(f"  {i+1:>3} {c:>2} {v:>3} | {major:<26s} | {full:<28s}")
+    print(f"\n  MAJOR distribution (mod 22):")
+    for name, n in major_count.most_common(8):
+        print(f"    {name:<25s} × {n}")
+    print(f"\n  FULL-DECK distribution (mod 78):")
+    for name, n in full_count.most_common(8):
+        print(f"    {name:<25s} × {n}")
+
+
+def cmd_walk(args):
+    addr = SATOSHI_GENESIS_ADDRESS
+    L0, a0, b0 = hex_to_oklab(args.seed_color); cx = 0.5
+    v = (L0 - cx, a0, b0); v_initial = v
+    trajectory = []; total_angle = 0.0
+    for i, c in enumerate(addr):
+        v_b58 = BASE58_INDEX[c]
+        m = major_name(v_b58)
+        full = card_at(v_b58)
+        seed = (v_b58 + 1) * 31 + i * 17
+        ax = math.sin(seed * 0.7); ay = math.cos(seed * 0.9); az = math.sin(seed * 1.3)
+        angle = (v_b58 + 1) * (360 / 58)  # spread 0-360° based on base58 value
+        total_angle += angle
+        v = rodrigues_rotate(v, (ax, ay, az), angle)
+        hex_step = oklab_to_hex(v[0] + cx, v[1], v[2])
+        trajectory.append({"pos": i + 1, "char": c, "base58_value": v_b58, "major": m, "full_card": full, "angle": angle, "color": hex_step})
+
+    dx = v[0] - v_initial[0]; dy = v[1] - v_initial[1]; dz = v[2] - v_initial[2]
+    distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    print(json.dumps({
+        "address": addr, "seed": args.seed_color,
+        "final_color": trajectory[-1]["color"],
+        "rotations_applied": len(trajectory),
+        "total_angle_deg": round(total_angle, 2),
+        "approx_revolutions": round(total_angle / 360, 3),
+        "distance_in_oklab": round(distance, 4),
+    }, indent=2))
+    print(f"\n  TRAJECTORY · 34 base58 chars of the OG address:")
+    for t in trajectory:
+        print(f"    [{t['pos']:>2}] {t['char']} (v={t['base58_value']:>2})  {t['major']:<25s} {t['full_card']:<25s} ∠{t['angle']:>6.1f}° → {t['color']}")
+
+
+def cmd_hex_ascii(args):
+    """Map each char to: ASCII hex · base58 numeric value · base58 hex · tarot mappings"""
+    addr = SATOSHI_GENESIS_ADDRESS
+    print(f"\n  ADDRESS: {addr}\n")
+    print(f"  {'POS':>3}  {'CH':>2}  {'DEC':>3}  {'ASCII HEX':>9}  {'B58 VAL':>7}  {'B58 HEX':>7}  {'B58 BINARY':>11}  | {'MAJOR (mod22)':<22s} | {'FULL (mod78)':<22s}")
+    print(f"  {'-'*3}  {'-'*2}  {'-'*3}  {'-'*9}  {'-'*7}  {'-'*7}  {'-'*11}  +-{'-'*22}-+-{'-'*22}")
+
+    ascii_hex_concat = ""
+    b58_hex_concat = ""
+    b58_dec_concat = ""
+    for i, c in enumerate(addr):
+        ascii_dec = ord(c)
+        ascii_hex = f"0x{ascii_dec:02X}"
+        b58_val = BASE58_INDEX[c]
+        b58_hex = f"0x{b58_val:02X}"
+        b58_bin = f"{b58_val:08b}"
+        major = major_name(b58_val)
+        full = card_at(b58_val)
+        ascii_hex_concat += f"{ascii_dec:02X}"
+        b58_hex_concat += f"{b58_val:02X}"
+        b58_dec_concat += f"{b58_val:02d}"
+        print(f"  {i+1:>3}  {c:>2}  {ascii_dec:>3}  {ascii_hex:>9}  {b58_val:>7}  {b58_hex:>7}  {b58_bin:>11}  | {major:<22s} | {full:<22s}")
+
+    # also decode the whole base58 as a single big integer (the underlying number)
+    n = 0
+    for c in addr:
+        n = n * 58 + BASE58_INDEX[c]
+    decoded_hex = hex(n)
+    decoded_bytes = n.bit_length() // 8 + 1
+
+    print(f"\n  AGGREGATE VIEWS:")
+    print(f"    ASCII bytes (concat hex, {len(addr)} bytes):")
+    print(f"      {ascii_hex_concat}")
+    print(f"    Base58 values (concat hex, {len(addr)} bytes):")
+    print(f"      {b58_hex_concat}")
+    print(f"    Base58 values (concat decimal):")
+    print(f"      {b58_dec_concat}")
+    print(f"\n  WHOLE ADDRESS DECODED AS BASE58 → SINGLE NUMBER:")
+    print(f"    decimal:   {n}")
+    print(f"    hex:       {decoded_hex}")
+    print(f"    bit_length: {n.bit_length()}")
+    print(f"    byte_length: {decoded_bytes}  (canonical bitcoin address = 25 bytes · 1 version + 20 hash160 + 4 checksum)")
+
+    # SHA256/BLAKE3 of the address string
+    import hashlib
+    sha = hashlib.sha256(addr.encode()).hexdigest()
+    print(f"\n  HASHES of the ASCII address string:")
+    print(f"    SHA-256: {sha}")
+    try:
+        import blake3 as _b3
+        print(f"    BLAKE3:  {_b3.blake3(addr.encode()).hexdigest()}")
+    except ImportError:
+        print(f"    BLAKE3:  (blake3 module not installed · skipped)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("info")
+    p = sub.add_parser("walk"); p.add_argument("--seed-color", default="#FFD700")
+    sub.add_parser("every-card")
+    sub.add_parser("gematria")
+    sub.add_parser("hex-ascii")
+    args = ap.parse_args()
+    {"info": cmd_info, "walk": cmd_walk, "every-card": cmd_every_card, "gematria": cmd_gematria, "hex-ascii": cmd_hex_ascii}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

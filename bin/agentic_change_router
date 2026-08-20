@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""agentic_change_router — classify an incoming change into cc / mm / nixi lane.
+
+Implements the AGENTIC_HANDOFF_PROTOCOL boundary rules:
+  - cc   = Claude DEV: architectural ambiguity / novel design / multi-file reasoning
+  - mm   = MASTERMIND: headless deterministic bash/orchestrator commands
+  - nixi = working app runtime: executes verified graphs; requests new boxes from cc
+
+Nixi is the app agent, not a dev agent. It detects needs, requests construction,
+and executes cold-code graphs that Claude DEV designs.
+
+Every architecture-affecting decision is recorded in
+`ops_events.architecture_change_log` (anti-zombie). Nixi-ready changes are
+serialized as instruction graphs and queued.
+
+USAGE:
+  agentic_change_router classify --input '{"scope":"homerender3d.com/archviz",...}'
+  agentic_change_router log --change-id ... --session cc-main --kind caddy_config --scope ... --rationale "..."
+  agentic_change_router emit-nixi --change-id ... --graph-file graph.json
+  agentic_change_router poll --since 2026-07-27T00:00:00Z
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone
+
+ATLAS = Path("/data/Projects/ATLAS")
+SCHEMA_DIR = ATLAS / "BACKEND" / "db" / "ops_events"
+DEFAULT_DB_URL = os.environ.get("DATABASE_URL", "")
+
+# Canonical scopes that already have verified Nixi graph templates.
+NIXI_KNOWN_SCOPES = {
+    "proxy_matrix_routing": [
+        r"r0/proxy_matrix_registry\.json",
+        r"droplet/Caddyfile\.",
+    ],
+    "tenant_page_copy": [
+        r"droplet/sites/[^/]+/",
+    ],
+    "schema_deploy": [
+        r"BACKEND/db/ops_events/.*\.sql",
+    ],
+    "registry_sync": [
+        r"r0/proxy_matrix_registry\.json",
+    ],
+}
+
+# Multi-subsystem / novel keywords that force cc reasoning.
+CC_TRIGGERS = {
+    "novel", "redesign", "refactor", "rearchitect", "ambiguity",
+    "should", "decide", "choose", "policy", "doctrine", "new domain",
+    "new hub", "new backend", "security model", "auth", "encryption",
+    "token", "payment", "billing", "compliance", "regulatory",
+}
+
+# Pure bash/orchestrator keywords that go to mm directly.
+MM_TRIGGERS = {
+    "restart", "reload", "run ./launch", "systemctl", "bin/sen", "bin/mm",
+    "orchestrator_loop", "mm run", "git pull", "git status", "tail -f",
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _cid(*parts) -> str:
+    payload = "|".join(str(p) for p in parts)
+    return hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+
+def _load_json(text: str) -> dict:
+    try:
+        return json.loads(text)
+    except Exception as e:
+        raise SystemExit(f"bad JSON input: {e}")
+
+
+def classify(input_payload: dict) -> dict:
+    scope = input_payload.get("scope", "")
+    description = (input_payload.get("description") or "").lower()
+    affected = input_payload.get("affected_paths", [])
+    intent = (input_payload.get("user_intent") or "").lower()
+    requestor = (input_payload.get("requestor") or "").lower()
+    text = f"{scope} {description} {intent}"
+
+    # Nixi app runtime path
+    if requestor.startswith("nixi-app-"):
+        # If the app itself says it needs a new API/capability, route to cc to design the box
+        novel_in_app = any(t in (description + " " + intent) for t in ("new api", "new feature", "new capability", "new dimension", "needs new"))
+        if novel_in_app:
+            return {"routed_to": "cc", "confidence": 0.85, "reason": "nixi-app requests a new box/capability"}
+        # Known pattern → execute directly
+        for kind, patterns in NIXI_KNOWN_SCOPES.items():
+            for pth in affected:
+                if any(re.search(pat, pth) for pat in patterns):
+                    return {"routed_to": "nixi", "confidence": 0.85, "reason": f"nixi-app known pattern: {kind}"}
+        # App runtime is asking for something it doesn't have a graph for → cc designs
+        return {"routed_to": "cc", "confidence": 0.8, "reason": "nixi-app requests new box (no verified graph)"}
+
+    # Fast mm path: explicit headless commands
+    if any(t in text for t in MM_TRIGGERS) and not any(t in text for t in CC_TRIGGERS):
+        return {"routed_to": "mm", "confidence": 0.85, "reason": "headless deterministic command"}
+
+    # Fast cc path: architectural ambiguity or novel subsystem
+    if any(t in text for t in CC_TRIGGERS):
+        return {"routed_to": "cc", "confidence": 0.9, "reason": "architectural ambiguity / novel subsystem"}
+
+    # Count subsystem breadth
+    subsystems = set()
+    for p in affected:
+        ps = Path(p).parts
+        if len(ps) > 1:
+            subsystems.add(ps[0])
+    if len(subsystems) >= 3:
+        return {"routed_to": "cc", "confidence": 0.8, "reason": f"affects {len(subsystems)} subsystems"}
+
+    # Generic Nixi path: known scope with bounded, file-level changes
+    for kind, patterns in NIXI_KNOWN_SCOPES.items():
+        for p in affected:
+            if any(re.search(pat, p) for pat in patterns):
+                return {"routed_to": "nixi", "confidence": 0.75, "reason": f"known nixi scope: {kind}"}
+
+    # Default: cc because safe
+    return {"routed_to": "cc", "confidence": 0.6, "reason": "default — needs reasoning"}
+
+
+def _require_db_url() -> str:
+    url = DEFAULT_DB_URL or os.environ.get("DATABASE_URL", "")
+    if not url:
+        print("ERROR: DATABASE_URL not set", file=sys.stderr)
+        sys.exit(1)
+    return url
+
+
+def _db_exec(sql: str, params: tuple):
+    try:
+        import psycopg2
+    except ImportError:
+        print("ERROR: psycopg2 not installed. pip install psycopg2-binary", file=sys.stderr)
+        sys.exit(1)
+    conn = psycopg2.connect(_require_db_url())
+    conn.autocommit = True
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, params)
+    finally:
+        cur.close()
+        conn.close()
+
+
+def log_change(args: argparse.Namespace) -> None:
+    change_id = args.change_id or _cid(args.session, args.kind, args.scope, args.rationale, _now())
+    sql = """
+    INSERT INTO architecture_change_log (change_id, session_cid, kind, scope, decision, rationale,
+                                          affected_files, status, requested_by, designed_by, executed_by,
+                                          ts_iso, updated_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+    ON CONFLICT (change_id) DO UPDATE SET
+        decision = EXCLUDED.decision,
+        rationale = EXCLUDED.rationale,
+        affected_files = EXCLUDED.affected_files,
+        status = EXCLUDED.status,
+        requested_by = COALESCE(EXCLUDED.requested_by, architecture_change_log.requested_by),
+        designed_by = COALESCE(EXCLUDED.designed_by, architecture_change_log.designed_by),
+        executed_by = COALESCE(EXCLUDED.executed_by, architecture_change_log.executed_by),
+        updated_at = NOW()
+    """
+    _db_exec(sql, (
+        change_id, args.session, args.kind, args.scope, args.decision, args.rationale,
+        args.affected_files or [], args.status or "proposed",
+        getattr(args, "requested_by", None),
+        getattr(args, "designed_by", None),
+        getattr(args, "executed_by", None)
+    ))
+    print(json.dumps({"ok": True, "change_id": change_id}, indent=2))
+
+
+def emit_nixi(args: argparse.Namespace) -> None:
+    change_id = args.change_id
+    graph_path = Path(args.graph_file)
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    graph_id = graph.get("graph_id") or str(uuid.uuid4())
+    job_id = args.job_id or str(uuid.uuid4())
+
+    # Insert graph cache
+    _db_exec("""
+        INSERT INTO instruction_graph_cache (graph_id, source_nixi, instructions_json, sandbox_json, status, updated_at)
+        VALUES (%s, %s, %s, %s, 'verified', NOW())
+        ON CONFLICT (graph_id) DO UPDATE SET
+            instructions_json = EXCLUDED.instructions_json,
+            sandbox_json = EXCLUDED.sandbox_json,
+            status = EXCLUDED.status,
+            updated_at = NOW()
+    """, (graph_id, graph.get("source_nixi", "agentic_change_router"), json.dumps(graph.get("instructions", [])), json.dumps(graph.get("sandbox", {}))))
+
+    # Insert job queue row
+    _db_exec("""
+        INSERT INTO nixi_job_queue (job_id, change_id, source_agent, priority, graph_id, scope, status, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, 'queued', NOW())
+        ON CONFLICT (job_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            updated_at = NOW()
+    """, (job_id, change_id, args.source_agent, args.priority or 1, graph_id, args.scope or "unknown"))
+
+    # Link change log to graph
+    _db_exec("""
+        UPDATE architecture_change_log
+        SET nixi_graph_id = %s, status = 'queued', updated_at = NOW(),
+            executed_by = COALESCE(executed_by, %s)
+        WHERE change_id = %s
+    """, (graph_id, args.source_agent, change_id))
+
+    print(json.dumps({"ok": True, "job_id": job_id, "graph_id": graph_id, "change_id": change_id}, indent=2))
+
+
+def cmd_classify(args: argparse.Namespace):
+    payload = _load_json(args.input)
+    result = classify(payload)
+    result["input"] = payload
+    print(json.dumps(result, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Agentic change router: cc / mm / nixi")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("classify", help="classify a change payload")
+    p.add_argument("--input", required=True, help='JSON payload: {"scope":"...", "description":"...", "affected_paths":[], "user_intent":"..."}')
+    p.set_defaults(func=cmd_classify)
+
+    p = sub.add_parser("log", help="write an architecture_change_log row")
+    p.add_argument("--change-id", default=None)
+    p.add_argument("--session", required=True)
+    p.add_argument("--kind", required=True)
+    p.add_argument("--scope", required=True)
+    p.add_argument("--rationale", required=True)
+    p.add_argument("--decision", default="approved")
+    p.add_argument("--status", default="proposed")
+    p.add_argument("--affected-files", type=json.loads, default=[])
+    p.add_argument("--requested-by", default=None)
+    p.add_argument("--designed-by", default=None)
+    p.add_argument("--executed-by", default=None)
+    p.set_defaults(func=log_change)
+
+    p = sub.add_parser("emit-nixi", help="queue a Nixi instruction graph")
+    p.add_argument("--change-id", required=True)
+    p.add_argument("--graph-file", required=True)
+    p.add_argument("--source-agent", default="cc-main")
+    p.add_argument("--priority", type=int, default=1)
+    p.add_argument("--scope", default=None)
+    p.add_argument("--job-id", default=None)
+    p.set_defaults(func=emit_nixi)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

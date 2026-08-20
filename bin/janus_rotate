@@ -1,0 +1,364 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+# DB-LOADER-EXEMPT: external DB · not managed by db/schema/000_master.sql
+# reason: writes to /data/Projects/claudius-maximus/.orcx/ledger/orc-ledger.db
+# (orc swarm ledger · owned by claudius-maximus project · Phase F1 2026-06-24)
+"""bin/janus_rotate — JANUS's key-rotation engine.
+
+Per Tom 2026-06-22 ("the rotation just salts the key and grabs the btc
+block height and a bunch of random network data from all the agents
+below").
+
+Each rotation derives a new salt from three sources:
+  · btc_block_height_at_rotation_time   (8 bytes · external · proof-of-work)
+  · entropy_pool_from_swarm             (sub-agents' ledger signatures · stream_cids · timestamps)
+  · monotonic_rotation_counter          (forward-only · prevents replay)
+
+The salt drives derivation of gateway-tokens that wrap upstream API
+keys. Clients of the swarm use the gateway-token. JANUS validates and
+proxies. Upstream keys (Anthropic/Stripe/io.net/etc) NEVER leave the
+secrets_store boundary.
+
+Each rotation is a ledger event with full provenance — so any future
+audit can replay the salt derivation from public data alone.
+
+Usage:
+  bin/janus_rotate                              # rotate all known services
+  bin/janus_rotate --service anthropic ionet    # just these
+  bin/janus_rotate --status                     # show current rotation state
+  bin/janus_rotate --history                    # list past rotations
+  bin/janus_rotate --dry-run                    # derive but don't persist
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+JANUS_HOME = Path("/data/Projects/claudius-maximus/.orcx/agents/forge-21dd942f")
+ROTATIONS_DIR = JANUS_HOME / "rotations"
+STATE_FILE = JANUS_HOME / "rotations/state.json"
+LEDGER_DB = Path("/data/Projects/claudius-maximus/.orcx/ledger/orc-ledger.db")
+
+# Default services to rotate (each must have an upstream key in secrets_store)
+DEFAULT_SERVICES = [
+    "anthropic", "openai", "deepseek", "huggingface",
+    "stripe", "paypal", "porkbun", "digitalocean",
+    "livepeer", "ionet", "twilio", "twitch",
+    "cloudflare", "telegram", "snap", "meta",
+]
+
+# Map service tag → secrets_store key name(s) that hold the upstream credential
+SERVICE_TO_SECRET = {
+    "anthropic":     ["ANTHROPIC_API_KEY"],
+    "openai":        ["OPENAI_API_KEY"],
+    "deepseek":      ["INFERENCE_API_KEY"],
+    "huggingface":   ["HUGGINGFACE_API_KEY", "HF_TOKEN"],
+    "stripe":        ["STRIPE_API_KEY"],
+    "paypal":        ["PAYPAL_CLIENT_SECRET"],
+    "porkbun":       ["PORKBUN_SECRET_KEY"],
+    "digitalocean":  ["DO_API_TOKEN", "DIGITAL_OCEAN_API"],
+    "livepeer":      ["LIVEPEER_API_KEY"],
+    "ionet":         ["IO_API_KEY"],
+    "twilio":        ["TWILIO_AUTH_TOKEN"],
+    "twitch":        ["TWITCH_CLIENT_SECRET"],
+    "cloudflare":    ["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"],
+    "telegram":      ["TELEGRAM_BOT_TOKEN"],
+    "snap":          ["SNAP_CLIENT_SECRET", "SNAP_KIT_API_KEY"],
+    "meta":          ["META_APP_SECRET", "META_GRAPH_TOKEN"],
+}
+
+
+# ─── blake3 ────────────────────────────────────────────────────────
+
+
+def b3(data: bytes) -> bytes:
+    try:
+        import blake3  # type: ignore
+        return blake3.blake3(data).digest()
+    except ImportError:
+        return hashlib.sha256(data).digest()
+
+
+# ─── 1. BTC block height (with fallbacks) ─────────────────────────
+
+
+BTC_BLOCK_ENDPOINTS = [
+    "https://mempool.space/api/blocks/tip/height",
+    "https://blockchain.info/q/getblockcount",
+    "https://blockstream.info/api/blocks/tip/height",
+]
+
+
+def fetch_btc_block_height(timeout: float = 5.0) -> int:
+    last_err = None
+    for url in BTC_BLOCK_ENDPOINTS:
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                text = r.read().decode("utf-8").strip()
+                return int(text)
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"all BTC block-height endpoints failed: {last_err}")
+
+
+# ─── 2. swarm entropy pool ─────────────────────────────────────────
+
+
+def aggregate_swarm_entropy(limit: int = 256) -> bytes:
+    """Aggregate entropy from the orc-ledger swarm activity.
+
+    Pulls:
+      · last N event signatures (ed25519-derived randomness)
+      · last N event timestamps (low bits are jitter)
+      · last N parent_event ids (graph noise)
+      · last N agent_ids (BLAKE3 prefixes from spawn events)
+    """
+    if not LEDGER_DB.exists():
+        return b3(b"no-ledger-fallback")
+
+    chunks: list[bytes] = []
+    conn = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro&immutable=1", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT signature, timestamp, COALESCE(parent_event, 0), agent_id "
+            "FROM events ORDER BY id DESC LIMIT ?",
+            (limit,)
+        ).fetchall()
+        for sig, ts, parent, aid in rows:
+            if sig:
+                chunks.append(sig.encode("utf-8")[:32])
+            chunks.append(struct.pack(">Q", ts & 0xFFFFFFFF))
+            chunks.append(struct.pack(">Q", parent & 0xFFFFFFFFFFFFFFFF))
+            if aid:
+                chunks.append(aid.encode("utf-8")[:32])
+    finally:
+        conn.close()
+
+    # Also pull from contribution_streams sqlite if it exists
+    contrib_db = ATLAS / "intelligence" / "contributions" / "ledger.sqlite"  # Phase C 2026-06-24
+    if contrib_db.exists():
+        try:
+            conn2 = sqlite3.connect(f"file:{contrib_db}?mode=ro", uri=True)
+            try:
+                rows2 = conn2.execute(
+                    "SELECT stream_cid, timestamp FROM contribution_streams "
+                    "ORDER BY id DESC LIMIT ?",
+                    (limit,)
+                ).fetchall()
+                for cid, ts in rows2:
+                    if cid:
+                        chunks.append(cid.encode("utf-8"))
+                    chunks.append(struct.pack(">Q", ts & 0xFFFFFFFF))
+            finally:
+                conn2.close()
+        except Exception:
+            pass
+
+    return b3(b"".join(chunks)) if chunks else b3(b"empty-swarm-fallback")
+
+
+# ─── 3. rotation state (counter + history) ────────────────────────
+
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return {"counter": 0, "prev_salt": None, "rotations": []}
+    return json.loads(STATE_FILE.read_text())
+
+
+def save_state(state: dict):
+    ROTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+    os.chmod(STATE_FILE, 0o600)
+
+
+# ─── 4. the rotation itself ────────────────────────────────────────
+
+
+def derive_salt(prev_salt: bytes | None, btc_height: int, entropy: bytes, counter: int) -> bytes:
+    return b3(
+        (prev_salt or b3(b"genesis-rotation"))
+        + struct.pack(">Q", btc_height)
+        + entropy
+        + struct.pack(">Q", counter)
+    )
+
+
+def derive_gateway_token(upstream_key: str, salt: bytes, service_tag: str) -> str:
+    """The token sub-agents use to access this upstream service via JANUS."""
+    raw = b3(upstream_key.encode("utf-8") + salt + service_tag.encode("utf-8"))
+    return raw[:16].hex()  # 32-hex-char gateway token
+
+
+def get_upstream_keys(service: str, tenant: str = "main") -> dict[str, str]:
+    """Look up upstream credentials for a service from secrets_store."""
+    sys.path.insert(0, str(ATLAS))
+    from secrets_store import secret_get, master_key_load_or_create
+    master_key_load_or_create()
+    out: dict[str, str] = {}
+    for name in SERVICE_TO_SECRET.get(service, []):
+        v = secret_get(name, tenant)
+        if v:
+            out[name] = v
+    return out
+
+
+def rotate_service(service: str, salt: bytes, tenant: str = "main") -> dict:
+    keys = get_upstream_keys(service, tenant)
+    if not keys:
+        return {"service": service, "skipped": "no upstream key in secrets_store"}
+    tokens = {}
+    for secret_name, upstream_key in keys.items():
+        tokens[secret_name] = derive_gateway_token(upstream_key, salt, service)
+    return {
+        "service": service,
+        "tokens":  tokens,   # secret_name → gateway_token
+        "n_keys":  len(keys),
+    }
+
+
+def write_ledger_event(rotation_record: dict):
+    """Log the rotation to the orc-ledger so any future audit can replay
+    the salt derivation. Records BTC height, entropy hash, counter — NOT
+    the salt itself or the gateway-tokens (those stay in JANUS's state)."""
+    if not LEDGER_DB.exists():
+        return
+    try:
+        conn = sqlite3.connect(LEDGER_DB)
+        try:
+            payload = json.dumps({
+                "btc_block_height":      rotation_record["btc_height"],
+                "entropy_pool_blake3":   rotation_record["entropy_blake3"],
+                "counter":               rotation_record["counter"],
+                "services_rotated":      rotation_record["services"],
+                "at":                    rotation_record["at"],
+            }, sort_keys=True)
+            conn.execute(
+                "INSERT INTO events (agent_id, event_type, target_path, payload, "
+                "timestamp, signature, entry_box) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("forge-21dd942f", "GradientReflection", "secrets/rotation",
+                 payload, int(time.time()), "janus-rotation-sig", "solbox"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"  warn: ledger write failed: {e}", file=sys.stderr)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="JANUS · key-rotation engine")
+    ap.add_argument("--service", nargs="*", default=None, help="Services to rotate (default: all known)")
+    ap.add_argument("--tenant", default="main")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--status", action="store_true", help="Show current rotation state")
+    ap.add_argument("--history", action="store_true", help="List past rotations")
+    args = ap.parse_args()
+
+    state = load_state()
+
+    if args.status:
+        print(f"  counter:        {state['counter']}")
+        print(f"  prev_salt:      {state.get('prev_salt') or '(none yet)'}")
+        print(f"  rotations:      {len(state['rotations'])}")
+        if state["rotations"]:
+            last = state["rotations"][-1]
+            print(f"  last_at:        {last['at']}  ({time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(last['at']))} UTC)")
+            print(f"  last_btc_block: {last['btc_height']}")
+        return 0
+
+    if args.history:
+        for r in state["rotations"][-20:]:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["at"]))
+            print(f"  #{r['counter']:4d}  {ts}  btc={r['btc_height']}  services={','.join(r['services'])}")
+        return 0
+
+    services = args.service or DEFAULT_SERVICES
+
+    print(f"═══ JANUS · rotation #{state['counter'] + 1} ═══")
+
+    # 1. BTC block height
+    try:
+        btc_height = fetch_btc_block_height()
+        print(f"  btc_block_height:   {btc_height}")
+    except Exception as e:
+        print(f"  warn: btc fetch failed ({e}), using block 0 as fallback", file=sys.stderr)
+        btc_height = 0
+
+    # 2. swarm entropy
+    entropy = aggregate_swarm_entropy()
+    print(f"  entropy_pool blake3: {entropy.hex()[:16]}…  ({len(entropy)} bytes)")
+
+    # 3. monotonic counter
+    new_counter = state["counter"] + 1
+
+    # 4. derive salt
+    prev_salt = bytes.fromhex(state["prev_salt"]) if state.get("prev_salt") else None
+    new_salt = derive_salt(prev_salt, btc_height, entropy, new_counter)
+    print(f"  new_salt blake3:     {new_salt.hex()[:16]}…")
+
+    # 5. rotate each service
+    print(f"  rotating {len(services)} services...")
+    per_service = []
+    for s in services:
+        r = rotate_service(s, new_salt, args.tenant)
+        per_service.append(r)
+        if "skipped" in r:
+            print(f"    {s:14s} SKIP  {r['skipped']}")
+        else:
+            print(f"    {s:14s} OK    {r['n_keys']} key(s) wrapped · token prefixes: {', '.join(t[:8] for t in r['tokens'].values())}")
+
+    rotation_record = {
+        "counter":         new_counter,
+        "btc_height":      btc_height,
+        "entropy_blake3":  entropy.hex(),
+        "salt_blake3":     new_salt.hex(),
+        "at":              int(time.time()),
+        "services":        [r["service"] for r in per_service if "tokens" in r],
+        "per_service":     per_service,
+    }
+
+    if args.dry_run:
+        print()
+        print("  dry-run · not persisted")
+        return 0
+
+    # Persist (mode 0o600)
+    rotation_file = ROTATIONS_DIR / f"rotation_{new_counter:06d}.json"
+    rotation_file.write_text(json.dumps(rotation_record, indent=2))
+    os.chmod(rotation_file, 0o600)
+
+    # Update state
+    state["counter"]    = new_counter
+    state["prev_salt"]  = new_salt.hex()
+    state["rotations"].append({
+        "counter":    new_counter,
+        "btc_height": btc_height,
+        "at":         rotation_record["at"],
+        "services":   rotation_record["services"],
+        "file":       rotation_file.name,
+    })
+    save_state(state)
+
+    # Audit to ledger
+    write_ledger_event(rotation_record)
+
+    print()
+    print(f"  persisted: {rotation_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

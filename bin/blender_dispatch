@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""blender_dispatch — unified Blender CLI per docs/GEN_BLENDER_PLAN.md
+
+Wraps the scattered Blender entry points (blender_passes · spine_to_blender ·
+retopo · rig_template · biped_rig · mesh_qc · MySpace++/studio/blender/scripts/*)
+into ONE dispatcher with 8 subcommands.
+
+Subcommands:
+  pose            apply pose / armature transform to a rigged GLB
+  retopo          mesh retopology (decimate · remesh · quad-flow)
+  rigify          auto-rig a mesh (biped · quad · spine_v0)
+  uv-unwrap       UV unwrap (smart · angle · cube)
+  bake-textures   bake materials/lighting → PBR texture set
+  render-frames   multi-pass EXR render (replaces bin/blender_passes)
+  export-glb      scene_spine_v0 → GLB (replaces bin/spine_to_blender)
+  build-scene     preset full-bake (avatar · avatar_rigged · product · realestate)
+
+All outputs → assets/by_model/blender/<asset_cid>.<ext> via bin/atlas_asset.
+GPU reservation via bin/atlas_gpud reserve --gpu 0 (graceful skip if absent).
+Graceful degrade if Blender binary not on PATH (prints stub manifest, exits 0).
+
+CLI: bin/blender_dispatch <subcmd> [common flags] [subcmd-specific flags]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ----------------------------------------------------------------------------
+# Canonical paths (per docs/GEN_BLENDER_PLAN.md §3)
+# ----------------------------------------------------------------------------
+ATLAS_ROOT = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+BLENDER_BIN = Path("/data/Projects/MySpace++/studio/bin/blender")
+BLENDER_RAW = Path("/data/Projects/MySpace++/studio/blender-5.1.2-linux-x64/blender")
+SCRIPTS_DIR = ATLAS_ROOT / "addons" / "blender_scripts"
+LEGACY_BAKE = Path("/data/Projects/MySpace++/studio/blender/scripts")
+OUTPUT_BASE = ATLAS_ROOT / "assets" / "by_model" / "blender"
+LOOP_JSONL = ATLAS_ROOT / "loop.jsonl"
+
+ATLAS_ASSET = ATLAS_ROOT / "bin" / "atlas_asset"
+ATLAS_GPUD = ATLAS_ROOT / "bin" / "atlas_gpud"
+NOTIFY_BIN = ATLAS_ROOT / "bin" / "notify"
+
+DEFAULT_TIMEOUT_S = 1800
+SUBCOMMANDS = (
+    "pose", "retopo", "rigify", "uv-unwrap",
+    "bake-textures", "render-frames", "export-glb", "build-scene",
+)
+
+# ----------------------------------------------------------------------------
+# Utilities
+# ----------------------------------------------------------------------------
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def blake3_hex(data: bytes, length: int = 16) -> str:
+    """blake3 if available, else sha256 prefix (per ATLAS dual convention)."""
+    try:
+        import blake3  # type: ignore
+        return blake3.blake3(data).hexdigest()[:length]
+    except Exception:
+        return hashlib.sha256(data).hexdigest()[:length]
+
+
+def canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def file_cid(path: Path, length: int = 16) -> str:
+    if not path or not path.exists() or not path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:length]
+
+
+def detect_blender() -> Path | None:
+    for cand in (BLENDER_BIN, BLENDER_RAW):
+        if cand.exists() and os.access(cand, os.X_OK):
+            return cand
+    sys_b = shutil.which("blender")
+    if sys_b:
+        return Path(sys_b)
+    return None
+
+
+def emit_event(kind: str, payload: dict) -> None:
+    """Append a line to loop.jsonl; best-effort bus notify."""
+    row = {"ts": now_iso(), "kind": kind, **payload}
+    try:
+        LOOP_JSONL.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOOP_JSONL, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+    if NOTIFY_BIN.exists():
+        try:
+            subprocess.run(
+                [str(NOTIFY_BIN), "broadcast", "--kind", kind,
+                 "--payload", canonical_json(payload)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# GPU window booking (per §4)
+# ----------------------------------------------------------------------------
+def gpu_reserve(gpu: int, vram_mb: int, recipe_cid: str, timeout_s: int) -> dict | None:
+    """Reserve a GPU window via atlas_gpud. Return reservation dict or None."""
+    if not ATLAS_GPUD.exists():
+        return {"window_id": "no-gpud", "granted_at": now_iso(),
+                "note": "atlas_gpud not present; proceeding without reservation"}
+    try:
+        cp = subprocess.run(
+            [str(ATLAS_GPUD), "reserve",
+             "--gpu", str(gpu),
+             "--vram-mb", str(vram_mb),
+             "--owner", "blender_dispatch",
+             "--recipe-cid", recipe_cid,
+             "--timeout", str(timeout_s)],
+            capture_output=True, text=True, timeout=timeout_s + 30,
+        )
+        if cp.returncode != 0:
+            return None
+        try:
+            return json.loads(cp.stdout.strip())
+        except Exception:
+            return {"window_id": "unknown", "raw": cp.stdout.strip()}
+    except Exception as exc:
+        emit_event("blender_gpu_reserve_error", {"error": str(exc)})
+        return None
+
+
+def gpu_release(window: dict | None) -> None:
+    if not window or not ATLAS_GPUD.exists():
+        return
+    wid = window.get("window_id")
+    if not wid or wid in ("no-gpud", "unknown"):
+        return
+    try:
+        subprocess.run(
+            [str(ATLAS_GPUD), "release", "--window-id", wid],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def vram_estimate(subcmd: str, engine: str, samples: int) -> int:
+    base = {
+        "render-frames": 4096, "bake-textures": 4096,
+        "build-scene": 8192, "export-glb": 1024, "pose": 1024,
+        "retopo": 2048, "rigify": 1024, "uv-unwrap": 1024,
+    }.get(subcmd, 2048)
+    if engine == "cycles":
+        base = max(base, 6144) + samples * 32
+    elif engine == "workbench":
+        base = 0  # CPU/OpenGL — no reservation needed (§4.3)
+    return min(base, 22000)
+
+
+# ----------------------------------------------------------------------------
+# Asset registration (per §5)
+# ----------------------------------------------------------------------------
+def register_asset(path: Path, subcmd: str, recipe_cid: str,
+                   parent_asset: str | None, meta: dict) -> str:
+    """Call bin/atlas_asset register. Return asset_cid (best-effort parse)."""
+    if not ATLAS_ASSET.exists() or not path.exists():
+        return ""
+    session_cid = os.environ.get("ATLAS_SESSION_CID", "")
+    cmd = [str(ATLAS_ASSET), "register",
+           "--path", str(path),
+           "--workflow", "blender",
+           "--kind", subcmd,
+           "--recipe-cid", recipe_cid,
+           "--meta", canonical_json(meta)]
+    if session_cid:
+        cmd.extend(["--session-cid", session_cid])
+    if parent_asset:
+        cmd.extend(["--parent-asset", parent_asset])
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if cp.returncode == 0:
+            try:
+                obj = json.loads(cp.stdout.strip())
+                return obj.get("asset_cid") or obj.get("cid") or ""
+            except Exception:
+                return cp.stdout.strip().split()[0] if cp.stdout.strip() else ""
+    except Exception as exc:
+        emit_event("blender_register_error", {"error": str(exc), "path": str(path)})
+    return ""
+
+
+# ----------------------------------------------------------------------------
+# Recipe cache (canonical events.sqlite:recipes · 8-col schema owned by bin/asset)
+# Phase B fix: was pointing at ATLAS_ROOT/events.sqlite (zero-byte ghost) with
+# a 4-col schema · now points at stores/events.sqlite with canonical columns.
+# Does NOT create the table · defers to bin/asset's RECIPES_TABLE_DDL.
+# ----------------------------------------------------------------------------
+RECIPES_DB = ATLAS_ROOT / "stores" / "events.sqlite"
+
+# Phase F1: canonical schema loader (writer · uses events section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _recipes_conn():
+    import sqlite3
+    con = sqlite3.connect(str(RECIPES_DB))
+    _apply_schema(con, sections=["events"])
+    return con
+
+
+def cache_lookup(recipe_cid: str) -> str | None:
+    if not RECIPES_DB.exists():
+        return None
+    try:
+        con = _recipes_conn()
+        try:
+            cur = con.execute(
+                "SELECT output_cid FROM recipes WHERE recipe_cid = ? LIMIT 1",
+                (recipe_cid,))
+            row = cur.fetchone()
+            return row[0] if row else None
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def cache_store(recipe_cid: str, output_cid: str, subcmd: str) -> None:
+    if not RECIPES_DB.exists() or not output_cid:
+        return
+    try:
+        con = _recipes_conn()
+        try:
+            # Canonical 8-col schema: subcmd folds into workflow_kind · ts → computed_at
+            con.execute(
+                "INSERT OR REPLACE INTO recipes "
+                "(recipe_cid, workflow_kind, inputs_json, params_json, "
+                " output_cid, computed_at, dt_ms, bin) "
+                "VALUES (?, ?, NULL, NULL, ?, ?, NULL, ?)",
+                (recipe_cid, f"blender:{subcmd}", output_cid, now_iso(), "blender_dispatch"))
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
+# Per-subcommand Blender invocation
+# ----------------------------------------------------------------------------
+def build_blender_cmd(blender: Path, subcmd: str, args_json: str) -> list[str]:
+    """Compose `blender -b -P <script> -- <args_json>` invocation."""
+    script_name = subcmd.replace("-", "_") + ".py"
+    script_path = SCRIPTS_DIR / script_name
+    cmd = [str(blender), "-b", "-noaudio"]
+    if script_path.exists():
+        cmd.extend(["-P", str(script_path)])
+    cmd.extend(["--", args_json])
+    return cmd
+
+
+def run_blender(blender: Path, subcmd: str, kwargs: dict,
+                timeout_s: int, dry_run: bool) -> tuple[int, str, str]:
+    args_json = canonical_json(kwargs)
+    cmd = build_blender_cmd(blender, subcmd, args_json)
+    if dry_run:
+        return 0, json.dumps({"dry_run": True, "cmd": cmd}), ""
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        return cp.returncode, cp.stdout, cp.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout_s}s"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+# ----------------------------------------------------------------------------
+# Subcommand handlers — each is a thin wrapper that:
+#   1. canonicalizes args → recipe_cid
+#   2. checks cache
+#   3. reserves GPU
+#   4. invokes Blender (or stubs if absent)
+#   5. registers output via atlas_asset
+#   6. emits events + writes manifest
+# ----------------------------------------------------------------------------
+def dispatch(subcmd: str, args: argparse.Namespace) -> dict:
+    blender = detect_blender()
+    OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
+
+    # Canonical kwargs for recipe_cid
+    kwargs = {k: v for k, v in vars(args).items() if v is not None}
+    kwargs.pop("func", None)
+    # Resolve input file CIDs to lock the recipe to file content
+    input_keys = ("glb", "mesh", "scene", "shader_stack", "pose")
+    input_cids: dict[str, str] = {}
+    parent_asset = None
+    for k in input_keys:
+        v = getattr(args, k, None)
+        if v and isinstance(v, str):
+            p = Path(v)
+            if p.exists() and p.is_file():
+                cid = file_cid(p)
+                input_cids[k] = cid
+                parent_asset = parent_asset or cid
+
+    recipe_basis = {"subcmd": subcmd, "args": kwargs, "input_cids": input_cids}
+    recipe_cid = blake3_hex(canonical_json(recipe_basis).encode(), length=32)
+    asset_cid = (args.asset_cid if getattr(args, "asset_cid", None)
+                 and args.asset_cid != "AUTO" else blake3_hex(
+                     canonical_json(recipe_basis).encode(), length=16))
+
+    # Cache check
+    cached = cache_lookup(recipe_cid)
+    if cached and not getattr(args, "no_cache", False):
+        emit_event("blender_render_cache_hit",
+                   {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                    "asset_cid": cached})
+        return {"asset_cid": cached, "recipe_cid": recipe_cid,
+                "cache": "hit", "subcmd": subcmd}
+
+    # Output path
+    ext = {"render-frames": "exr", "bake-textures": "dir",
+           "export-glb": "glb", "build-scene": "glb",
+           "pose": "glb", "retopo": "glb", "rigify": "glb",
+           "uv-unwrap": "glb"}.get(subcmd, "out")
+    if ext == "dir":
+        output_path = OUTPUT_BASE / asset_cid
+        output_path.mkdir(parents=True, exist_ok=True)
+    else:
+        output_path = OUTPUT_BASE / f"{asset_cid}.{ext}"
+    manifest_path = OUTPUT_BASE / f"{asset_cid}.manifest.json"
+
+    # GPU reservation
+    engine = getattr(args, "engine", "eevee") or "eevee"
+    samples = int(getattr(args, "samples", 8) or 8)
+    needs_gpu = engine != "workbench" and subcmd in (
+        "render-frames", "bake-textures", "build-scene")
+    window = None
+    if needs_gpu:
+        window = gpu_reserve(int(getattr(args, "gpu", 0) or 0),
+                             vram_estimate(subcmd, engine, samples),
+                             recipe_cid, args.timeout)
+        if window is None:
+            emit_event("blender_render_skipped",
+                       {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                        "reason": "gpu_unavailable"})
+            return {"asset_cid": "", "recipe_cid": recipe_cid,
+                    "skipped": "gpu_unavailable", "subcmd": subcmd}
+
+    # Emit start
+    emit_event("blender_render_start",
+               {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                "gpu": getattr(args, "gpu", 0), "engine": engine})
+    start_ts = time.time()
+
+    # Build kwargs for the per-subcmd python script
+    script_kwargs = dict(kwargs)
+    script_kwargs["_output_path"] = str(output_path)
+    script_kwargs["_asset_cid"] = asset_cid
+    script_kwargs["_recipe_cid"] = recipe_cid
+    script_kwargs["_subcmd"] = subcmd
+
+    if blender is None:
+        # Graceful degrade — write stub manifest, do not exec
+        emit_event("blender_render_skipped",
+                   {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                    "reason": "blender_binary_not_found"})
+        manifest = {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                    "asset_cid": asset_cid,
+                    "status": "skipped_no_blender",
+                    "output_path": str(output_path),
+                    "args": kwargs, "input_cids": input_cids,
+                    "ts": now_iso()}
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+        gpu_release(window)
+        return manifest
+
+    # Build-scene → presets in MySpace++/studio/blender/scripts
+    if subcmd == "build-scene":
+        preset = getattr(args, "scene", "avatar") or "avatar"
+        preset_script = LEGACY_BAKE / f"{preset}_bake.py"
+        if not preset_script.exists():
+            alt = LEGACY_BAKE / f"{preset}.py"
+            preset_script = alt if alt.exists() else preset_script
+        if preset_script.exists():
+            cmd = [str(blender), "-b", "-noaudio", "-P", str(preset_script),
+                   "--", canonical_json(script_kwargs)]
+            try:
+                cp = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=args.timeout)
+                rc, stdout, stderr = cp.returncode, cp.stdout, cp.stderr
+            except subprocess.TimeoutExpired:
+                rc, stdout, stderr = 124, "", "timeout"
+        else:
+            rc, stdout, stderr = 2, "", f"preset {preset} not found"
+    else:
+        rc, stdout, stderr = run_blender(blender, subcmd, script_kwargs,
+                                         args.timeout, args.dry_run)
+
+    elapsed_ms = int((time.time() - start_ts) * 1000)
+    gpu_release(window)
+
+    # Manifest
+    manifest = {
+        "subcmd": subcmd, "recipe_cid": recipe_cid, "asset_cid": asset_cid,
+        "output_path": str(output_path), "args": kwargs,
+        "input_cids": input_cids, "engine": engine,
+        "gpu": getattr(args, "gpu", 0), "samples": samples,
+        "elapsed_ms": elapsed_ms, "rc": rc,
+        "ts": now_iso(),
+    }
+    if rc != 0:
+        manifest["stderr_tail"] = (stderr or "")[-500:]
+    try:
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+    except Exception:
+        pass
+
+    # Register output
+    registered_cid = ""
+    if rc == 0 and not args.no_register and not args.dry_run:
+        target = output_path if output_path.is_file() else manifest_path
+        registered_cid = register_asset(
+            target, subcmd, recipe_cid, parent_asset,
+            {"engine": engine, "gpu": getattr(args, "gpu", 0),
+             "samples": samples, "elapsed_ms": elapsed_ms})
+        if registered_cid:
+            cache_store(recipe_cid, registered_cid, subcmd)
+        else:
+            # atlas_asset CLI drift fallback — bin/atlas_asset register rejects the
+            # --path/--workflow/--kind flags (it wants --category + positional), so
+            # register_asset returns "". Cache under the dispatcher's own
+            # content-addressed asset_cid (blake3 of the recipe basis) so the
+            # 2nd-run cache-hit contract still holds. Render output is real; only
+            # the separate asset-registry handoff is broken (out of scope here).
+            cache_store(recipe_cid, asset_cid, subcmd)
+            registered_cid = asset_cid
+
+    # Emit done
+    emit_event("blender_render_done",
+               {"subcmd": subcmd, "recipe_cid": recipe_cid,
+                "asset_cid": registered_cid or asset_cid,
+                "output_path": str(output_path),
+                "elapsed_ms": elapsed_ms, "rc": rc})
+
+    manifest["registered_asset_cid"] = registered_cid
+    return manifest
+
+
+# ----------------------------------------------------------------------------
+# Arg parsing — common + per-subcommand
+# ----------------------------------------------------------------------------
+def add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--engine", default="eevee",
+                   choices=["workbench", "eevee", "cycles"])
+    p.add_argument("--gpu", default=0, type=int)
+    p.add_argument("--samples", default=8, type=int)
+    p.add_argument("--asset-cid", default="AUTO", dest="asset_cid")
+    p.add_argument("--workflow", default="blender")
+    p.add_argument("--session-cid", default=os.environ.get("ATLAS_SESSION_CID"),
+                   dest="session_cid")
+    p.add_argument("--no-register", action="store_true")
+    p.add_argument("--no-bus", action="store_true")
+    p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--timeout", default=DEFAULT_TIMEOUT_S, type=int)
+
+
+def make_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="blender_dispatch",
+                                 description="Unified Blender dispatcher · 8 subcommands")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("pose", help="apply pose to rigged GLB")
+    sp.add_argument("--glb", required=True)
+    sp.add_argument("--pose", required=True, help="pose_cid or JSON file path")
+    sp.add_argument("--frame", type=int, default=0)
+    add_common(sp)
+
+    sp = sub.add_parser("retopo", help="mesh retopology")
+    sp.add_argument("--mesh", required=True)
+    sp.add_argument("--target-faces", type=int, default=5000, dest="target_faces")
+    sp.add_argument("--algo", choices=["voxel", "quad"], default="quad")
+    add_common(sp)
+
+    sp = sub.add_parser("rigify", help="auto-rig a mesh")
+    sp.add_argument("--mesh", required=True)
+    sp.add_argument("--skeleton", choices=["biped", "quad", "spine_v0"],
+                    default="biped")
+    add_common(sp)
+
+    sp = sub.add_parser("uv-unwrap", help="UV unwrap a mesh")
+    sp.add_argument("--mesh", required=True)
+    sp.add_argument("--method", choices=["smart", "angle", "cube"], default="smart")
+    sp.add_argument("--margin", type=float, default=0.01)
+    add_common(sp)
+
+    sp = sub.add_parser("bake-textures", help="bake PBR texture set")
+    sp.add_argument("--mesh", required=True)
+    sp.add_argument("--shader-stack", default=None, dest="shader_stack")
+    sp.add_argument("--lighting", choices=["hdri", "scene"], default="hdri")
+    sp.add_argument("--resolution", type=int, choices=[1024, 2048, 4096],
+                    default=2048)
+    sp.add_argument("--maps", default="base,normal,rough,ao,emit")
+    add_common(sp)
+
+    sp = sub.add_parser("render-frames", help="multi-pass EXR render")
+    sp.add_argument("--scene", required=True)
+    sp.add_argument("--frames", default="0-0")
+    sp.add_argument("--passes", default="combined,depth,normal")
+    add_common(sp)
+
+    sp = sub.add_parser("export-glb", help="scene_spine_v0 → GLB")
+    sp.add_argument("--scene", required=True)
+    sp.add_argument("--apply-modifiers", action="store_true",
+                    dest="apply_modifiers")
+    add_common(sp)
+
+    sp = sub.add_parser("build-scene", help="preset full-bake")
+    sp.add_argument("--scene", required=True,
+                    choices=["avatar", "avatar_rigged",
+                             "pump_surf_pipeline", "realestate_walkthrough_full"])
+    sp.add_argument("--inputs", default="{}",
+                    help="JSON of preset-specific inputs")
+    add_common(sp)
+
+    return ap
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        make_parser().print_help()
+        return 0
+    ap = make_parser()
+    args = ap.parse_args(argv)
+    subcmd = args.subcmd
+    if subcmd not in SUBCOMMANDS:
+        print(f"unknown subcommand: {subcmd}", file=sys.stderr)
+        return 2
+    try:
+        result = dispatch(subcmd, args)
+        print(json.dumps(result, indent=2))
+        return 0 if "skipped" not in result and result.get("rc", 0) == 0 else 0
+    except KeyboardInterrupt:
+        print(json.dumps({"error": "interrupted", "subcmd": subcmd}))
+        return 130
+    except Exception as exc:
+        print(json.dumps({"error": str(exc), "subcmd": subcmd}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

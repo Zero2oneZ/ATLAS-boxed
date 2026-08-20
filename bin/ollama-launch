@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# ollama-launch — pick a model, run it through the ATLAS cascade pipeline
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+ATLAS="/data/Projects/ATLAS"
+OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+
+C_RESET="\033[0m"
+C_BOLD="\033[1m"
+C_CYAN="\033[36m"
+C_GREEN="\033[32m"
+C_YELLOW="\033[33m"
+C_DIM="\033[2m"
+
+# ── helpers ────────────────────────────────────────────────────────────────
+ollama_status() {
+    curl -s "$OLLAMA_URL/api/tags" 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    models = d.get("models", [])
+    print(f"Ollama server: UP  ({len(models)} models loaded)")
+    for m in models:
+        name = m.get("name", "?")
+        size = m.get("size", 0)
+        sz = f"{size/1024/1024/1024:.1f} GB" if size else "?"
+        print(f"  • {name:40s} {sz:>10s}")
+except Exception as e:
+    print(f"Ollama server: DOWN ({e})")
+' || echo "Ollama server: DOWN (cannot reach $OLLAMA_URL)"
+}
+
+model_list() {
+    curl -s "$OLLAMA_URL/api/tags" 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    for m in d.get("models", []):
+        print(m.get("name","?"))
+except: pass
+' || echo ""
+}
+
+show_help() {
+    cat <<'EOF'
+Usage: ollama-launch <cmd> [args]
+
+Commands:
+  status                           Show ollama server + loaded models
+  list                             List all available model names
+  run --model <m> "<prompt>"      Run cascade pipeline with chosen actor model
+  run --model <m> --planner <p>    Override planner model too
+  run --model <m> --router <r>     Override router model too
+  claude [options] "<prompt>"      Cascade → Claude Code (planner→router→claude actor)
+  chat --model <m>                Interactive chat with a model
+  serve                            Ensure ollama server is running
+
+Examples:
+  ollama-launch status
+  ollama-launch list
+  ollama-launch run --model qwen3.5:27b "refactor the login handler"
+  ollama-launch run --model qwen3.5:0.8b --planner qwen3.5:27b "write a .bb parser"
+  ollama-launch claude "refactor web/app.jsx to HTMX"
+  ollama-launch claude --model kimi-k2.6:cloud "write a .bb parser"
+  ollama-launch chat --model llama3:latest
+EOF
+}
+
+# ── status ─────────────────────────────────────────────────────────────────
+cmd_status() {
+    echo -e "${C_BOLD}Ollama Status${C_RESET}"
+    ollama_status
+    echo ""
+    echo -e "${C_BOLD}Cascade Defaults${C_RESET}"
+    echo "  PLANNER : ${CASCADE_PLANNER:-qwen3.5:27b}"
+    echo "  ROUTER  : ${CASCADE_ROUTER:-llama3:latest}"
+    echo "  ACTOR   : ${CASCADE_ACTOR:-qwen3.5:0.8b}"
+}
+
+# ── list ──────────────────────────────────────────────────────────────────
+cmd_list() {
+    echo -e "${C_BOLD}Available Models${C_RESET}"
+    model_list | while read -r name; do
+        echo "  $name"
+    done
+}
+
+# ── run (cascade pipeline) ──────────────────────────────────────────────────
+cmd_run() {
+    local model="" planner="" router="" prompt=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model)   model="$2"; shift 2 ;;
+            --planner) planner="$2"; shift 2 ;;
+            --router)  router="$2";  shift 2 ;;
+            --)        shift; prompt="$*"; break ;;
+            -h|--help) show_help; exit 0 ;;
+            *)
+                if [[ -z "$prompt" ]]; then prompt="$1"; fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$model" ]]; then
+        echo -e "${C_YELLOW}Error: --model is required${C_RESET}" >&2
+        echo "  Use: ollama-launch run --model <model> '<prompt>'" >&2
+        echo "  Run 'ollama-launch list' to see models." >&2
+        exit 1
+    fi
+
+    if [[ -z "$prompt" ]]; then
+        echo -e "${C_YELLOW}Error: prompt is required${C_RESET}" >&2
+        exit 1
+    fi
+
+    # Set env overrides
+    export CASCADE_ACTOR="$model"
+    [[ -n "$planner" ]] && export CASCADE_PLANNER="$planner"
+    [[ -n "$router" ]]  && export CASCADE_ROUTER="$router"
+
+    echo -e "${C_CYAN}▶ CASCADE RUN${C_RESET}"
+    echo "  planner : ${CASCADE_PLANNER:-qwen3.5:27b}"
+    echo "  router  : ${CASCADE_ROUTER:-llama3:latest}"
+    echo "  actor   : ${CASCADE_ACTOR}"
+    echo "  prompt  : $prompt"
+    echo ""
+
+    cd "$ATLAS" && ./bin/cascade_drive run "$prompt"
+}
+
+# ── chat ────────────────────────────────────────────────────────────────────
+cmd_chat() {
+    local model=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model) model="$2"; shift 2 ;;
+            -h|--help) show_help; exit 0 ;;
+            *) shift ;;
+        esac
+    done
+
+    if [[ -z "$model" ]]; then
+        echo -e "${C_YELLOW}Error: --model is required${C_RESET}" >&2
+        exit 1
+    fi
+
+    echo -e "${C_CYAN}▶ Interactive chat with $model${C_RESET}"
+    echo "  Type 'quit' or Ctrl+D to exit."
+    echo ""
+
+    while true; do
+        read -r -p "you> " line || break
+        [[ "$line" == "quit" ]] && break
+        [[ -z "$line" ]] && continue
+        curl -s "$OLLAMA_URL/api/generate" \
+            -H "Content-Type: application/json" \
+            -d "{\"model\":\"$model\",\"prompt\":\"$line\",\"stream\":false}" \
+            2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("response","").strip())' \
+            || echo "[error reaching ollama]"
+        echo ""
+    done
+}
+
+# ── claude (cascade → claude code spawn) ─────────────────────────────────────
+cmd_claude() {
+    local model="" planner="" router="" prompt="" actor="claude-sonnet-5"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model)   model="$2"; shift 2 ;;
+            --planner) planner="$2"; shift 2 ;;
+            --router)  router="$2";  shift 2 ;;
+            --actor)   actor="$2";  shift 2 ;;
+            --)        shift; prompt="$*"; break ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: ollama-launch claude [options] "<prompt>"
+
+Spawn a cascade task where the planner decomposes the prompt,
+the router validates, and the actor runs Claude Code on a git branch.
+
+Options:
+  --model <m>     Planner model (default: qwen3.5:27b local)
+  --planner <p>   Override planner explicitly
+  --router <r>    Override router explicitly
+  --actor <a>     Claude actor model (default: claude-sonnet-5)
+
+Examples:
+  ollama-launch claude "refactor web/app.jsx to HTMX"
+  ollama-launch claude --model kimi-k2.6:cloud "write a .bb parser"
+  ollama-launch claude --model glm-5.2:cloud --actor claude-opus-5 "audit security"
+EOF
+                exit 0
+                ;;
+            *)
+                if [[ -z "$prompt" ]]; then prompt="$1"; fi
+                shift
+                ;;
+        esac
+    done
+
+    # Defaults: local models unless overridden
+    local _planner="${planner:-${model:-qwen3.5:27b}}"
+    local _router="${router:-llama3:latest}"
+    local _actor="$actor"
+
+    if [[ -z "$prompt" ]]; then
+        echo -e "${C_YELLOW}Error: prompt is required${C_RESET}" >&2
+        echo "  Use: ollama-launch claude \"<your task>\"" >&2
+        exit 1
+    fi
+
+    echo -e "${C_CYAN}▶ CASCADE → CLAUDE${C_RESET}"
+    echo "  planner : $_planner"
+    echo "  router  : $_router"
+    echo "  actor   : $_actor"
+    echo "  prompt  : $prompt"
+    echo ""
+
+    # Ensure cascade_server is reachable
+    if ! curl -s "http://127.0.0.1:7825/health" >/dev/null 2>&1; then
+        echo -e "${C_YELLOW}⚠ cascade_server not running on :7825${C_RESET}"
+        echo "  Starting it now..."
+        cd "$ATLAS" && python3 BACKEND/api/cascade_server/server.py &
+        sleep 2
+    fi
+
+    # Submit task via HTTP API so /yabs can see it
+    local resp
+    resp=$(curl -s -X POST "http://127.0.0.1:7825/api/cascade/task" \
+        -H "Content-Type: application/json" \
+        -d "{\"prompt\":\"$prompt\",\"scope\":\"rlp-cascade\",\"include_tree\":true}" 2>/dev/null)
+
+    local task_id
+    task_id=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("task_id",""))' 2>/dev/null)
+
+    if [[ -n "$task_id" ]]; then
+        echo -e "${C_GREEN}✓ Task submitted${C_RESET}"
+        echo "  task_id : $task_id"
+        echo "  status  : http://127.0.0.1:7825/api/cascade/status/$task_id"
+        echo "  sessions: http://127.0.0.1:7825/api/cascade/sessions"
+    else
+        echo -e "${C_RED}✗ Task submission failed${C_RESET}" >&2
+        echo "  response: $resp" >&2
+        exit 1
+    fi
+}
+
+# ── serve ───────────────────────────────────────────────────────────────────
+cmd_serve() {
+    if curl -s "$OLLAMA_URL/api/tags" >/dev/null 2>&1; then
+        echo -e "${C_GREEN}Ollama already running on $OLLAMA_URL${C_RESET}"
+        ollama_status
+        return 0
+    fi
+    echo -e "${C_YELLOW}Starting ollama serve...${C_RESET}"
+    ollama serve &
+    local pid=$!
+    sleep 2
+    if curl -s "$OLLAMA_URL/api/tags" >/dev/null 2>&1; then
+        echo -e "${C_GREEN}Ollama started (PID $pid)${C_RESET}"
+    else
+        echo -e "${C_RED}Failed to start ollama${C_RESET}" >&2
+        exit 1
+    fi
+}
+
+# ── dispatch ────────────────────────────────────────────────────────────────
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+    status)  cmd_status "$@" ;;
+    list)    cmd_list "$@" ;;
+    run)     cmd_run "$@" ;;
+    chat)    cmd_chat "$@" ;;
+    claude)  cmd_claude "$@" ;;
+    serve)   cmd_serve "$@" ;;
+    help|--help|-h) show_help ;;
+    *) echo "Unknown command: $cmd"; show_help; exit 1 ;;
+esac

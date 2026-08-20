@@ -1,0 +1,337 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wallet_force_lattice · 78×78 forced-rotation lattice driven by Satoshi's wallet
+
+Every combination of (from_card, to_card) — all 6,084 ordered pairs — gets a
+DETERMINISTIC forced rotation in 3D, with:
+
+  rotation axis  = derived from wallet bytes (i, j → wallet[i%L], wallet[j%L], wallet[(i+j)%L])
+  rotation angle = (wallet[i%L] * wallet[j%L] + i + j) mod 360  (the "set" angle)
+
+The 78 cards are placed on a unit sphere via the Fibonacci spiral (uniform
+distribution · no clustering bias).
+
+For each pair (i, j):
+  · start = sphere(i)
+  · forced rotation applied (axis derived from wallet) → final vector
+  · final vector → nearest of 78 sphere points → "lands_on" card_k
+  · mined SHA-256 = hash of pair + axis + angle + final vector
+  · leading-zero count of mined hash = "mining difficulty"
+
+EVERY pair is MINED. Every pair RESOLVES. No randomness. The wallet IS the chain.
+
+Subcommands:
+  lattice                 build full 78×78 = 6084 lattice · print summary +
+                          write .shared/wallet_force_lattice.json
+  top-mined [N=20]        N pairs with highest mining difficulty (most zeros)
+  diagonal                the 78 self-pairs (i, i) — each card forced into itself
+  by-card POS             show all 78 rotations FROM card at POS (one origin · 78 targets)
+  resonance               pairs that land on i (self) OR j (target) — the "stuck" mappings
+"""
+import argparse, hashlib, json, math, sys
+from collections import Counter
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+OUT_DIR = ATLAS / ".shared"
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14
+    rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def wallet_bytes():
+    return list(SATOSHI_ADDR.encode("utf-8"))  # 34 bytes
+
+
+def sphere_positions():
+    """Fibonacci-spiral placement of 78 points on a unit sphere · uniform"""
+    n = 78
+    phi = math.pi * (3 - math.sqrt(5))
+    pts = []
+    for p in range(n):
+        y = 1 - (p / (n - 1)) * 2
+        radius = math.sqrt(1 - y * y)
+        theta = phi * p
+        x = math.cos(theta) * radius
+        z = math.sin(theta) * radius
+        pts.append((x, y, z))
+    return pts
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis
+    n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0:
+        return v
+    ax, ay, az = ax / n, ay / n, az / n
+    vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (
+        vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+        vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+        vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t),
+    )
+
+
+def nearest_card_pos(v, pts):
+    best_p, best_dist = 0, float("inf")
+    for p, q in enumerate(pts):
+        d = (v[0] - q[0]) ** 2 + (v[1] - q[1]) ** 2 + (v[2] - q[2]) ** 2
+        if d < best_dist:
+            best_dist = d
+            best_p = p
+    return best_p, math.sqrt(best_dist)
+
+
+def build_lattice():
+    wb = wallet_bytes()
+    L = len(wb)
+    pts = sphere_positions()
+    results = []
+    for i in range(78):
+        for j in range(78):
+            wb_a = wb[i % L]
+            wb_b = wb[j % L]
+            wb_c = wb[(i + j) % L]
+            axis = (wb_a / 255.0 - 0.5, wb_b / 255.0 - 0.5, wb_c / 255.0 - 0.5)
+            if axis == (0, 0, 0):
+                axis = (1.0, 0.0, 0.0)
+            angle = (wb_a * wb_b + i + j) % 360
+            v = pts[i]
+            rotated = rodrigues_rotate(v, axis, angle)
+            lands_pos, dist = nearest_card_pos(rotated, pts)
+            mining_input = f"{i}|{j}|{round(axis[0],4)}|{round(axis[1],4)}|{round(axis[2],4)}|{angle}|{round(rotated[0],6)}|{round(rotated[1],6)}|{round(rotated[2],6)}"
+            mined = hashlib.sha256(mining_input.encode()).hexdigest()
+            leading_zeros = 0
+            for c in mined:
+                if c == "0": leading_zeros += 1
+                else: break
+            results.append({
+                "i": i, "from_card": card_at(i),
+                "j": j, "to_card": card_at(j),
+                "lands_pos": lands_pos, "lands_card": card_at(lands_pos),
+                "angle_deg": angle,
+                "axis": [round(a, 4) for a in axis],
+                "wallet_bytes": [wb_a, wb_b, wb_c],
+                "rotated_vec": [round(rotated[0], 4), round(rotated[1], 4), round(rotated[2], 4)],
+                "dist_to_lands": round(dist, 4),
+                "mined_sha256": mined,
+                "leading_zeros": leading_zeros,
+                "lands_self": lands_pos == i,
+                "lands_target": lands_pos == j,
+            })
+    return results
+
+
+def cmd_lattice(args):
+    print(f"  building 78×78 = 6084 forced-rotation lattice from wallet '{SATOSHI_ADDR}'…", file=sys.stderr)
+    results = build_lattice()
+
+    self_count = sum(1 for r in results if r["lands_self"])
+    target_count = sum(1 for r in results if r["lands_target"])
+    neither = len(results) - self_count - target_count + sum(1 for r in results if r["lands_self"] and r["lands_target"])
+    diag_self = sum(1 for r in results if r["i"] == r["j"] and r["lands_self"])
+
+    print(f"\n  78×78 = {len(results)} mined forced-rotation pairs ALL set\n")
+    print(f"  lands on self (i):        {self_count:>5d}  ({100*self_count/len(results):.2f}%)   expected uniform: 1.28%")
+    print(f"  lands on target (j):      {target_count:>5d}  ({100*target_count/len(results):.2f}%)   expected uniform: 1.28%")
+    print(f"  lands elsewhere:          {len(results)-self_count-target_count:>5d}  ({100*(len(results)-self_count-target_count)/len(results):.2f}%)")
+    print(f"  diagonal (i=j) lands self:{diag_self:>5d} / 78  ({100*diag_self/78:.1f}% of diagonal stayed put)")
+
+    # Distribution
+    dist = Counter(r["lands_card"] for r in results)
+    print(f"\n  LANDING DISTRIBUTION TOP 15 (most attracted destinations):")
+    for card, count in dist.most_common(15):
+        print(f"    {card:<25s} ← {count:>4d} rotations  ({100*count/len(results):5.2f}%)")
+    print(f"\n  LANDING DISTRIBUTION BOTTOM 10 (rarest destinations · the deserts):")
+    for card, count in sorted(dist.items(), key=lambda kv: kv[1])[:10]:
+        print(f"    {card:<25s} ← {count:>4d} rotations  ({100*count/len(results):5.2f}%)")
+
+    # Mining difficulty
+    top = sorted(results, key=lambda r: -r["leading_zeros"])[:10]
+    print(f"\n  TOP 10 MINING DIFFICULTY (most leading zeros in mined SHA-256):")
+    print(f"  {'FROM':<25s} → {'TO':<25s} → {'LANDS':<25s}  {'ZEROS':>5s}  {'ANGLE°':>6s}")
+    for r in top:
+        print(f"  {r['from_card']:<25s} → {r['to_card']:<25s} → {r['lands_card']:<25s}  {r['leading_zeros']:>5d}  {r['angle_deg']:>6d}")
+
+    OUT_DIR.mkdir(exist_ok=True, parents=True)
+    out_file = OUT_DIR / "wallet_force_lattice.json"
+    out_file.write_text(json.dumps({
+        "wallet": SATOSHI_ADDR,
+        "lattice_size": len(results),
+        "self_lands": self_count,
+        "target_lands": target_count,
+        "diagonal_self": diag_self,
+        "distribution": dict(dist),
+        "pairs": results,
+    }, indent=1))
+    print(f"\n  full lattice ({len(results)} pairs) → {out_file}  ({out_file.stat().st_size:,} bytes)")
+
+
+def cmd_top_mined(args):
+    results = build_lattice()
+    top = sorted(results, key=lambda r: -r["leading_zeros"])[:args.n]
+    print(f"\n  TOP {args.n} MINING-DIFFICULTY pairs (most leading zeros · 'hardest to mine'):\n")
+    print(f"  {'FROM':<25s} → {'TO':<25s} → {'LANDS':<25s}  {'ZEROS':>5s}  {'ANGLE':>5s}  mined SHA-256 prefix")
+    print(f"  {'-'*25}   {'-'*25}   {'-'*25}  {'-'*5}  {'-'*5}  {'-'*16}")
+    for r in top:
+        print(f"  {r['from_card']:<25s} → {r['to_card']:<25s} → {r['lands_card']:<25s}  {r['leading_zeros']:>5d}  {r['angle_deg']:>5d}°  {r['mined_sha256'][:16]}")
+
+
+def cmd_diagonal(args):
+    results = build_lattice()
+    diag = [r for r in results if r["i"] == r["j"]]
+    self_stayed = sum(1 for r in diag if r["lands_self"])
+    print(f"\n  78 DIAGONAL PAIRS · forced rotation of card_i onto itself · landing card:\n")
+    print(f"  {'POS':>3}  {'CARD':<25s} → forced rotation through wallet → {'LANDS':<25s}  same? angle  zeros  mined-prefix")
+    for r in diag:
+        same = "★" if r["lands_self"] else " "
+        print(f"  {r['i']:>3}  {r['from_card']:<25s} → {' '*30}    → {r['lands_card']:<25s}  {same}     {r['angle_deg']:>3d}°  {r['leading_zeros']:>4d}   {r['mined_sha256'][:12]}")
+    print(f"\n  {self_stayed} / 78 stayed put after self-rotation ({100*self_stayed/78:.1f}%)")
+
+
+def cmd_by_card(args):
+    pos = args.pos
+    results = build_lattice()
+    pos_rows = [r for r in results if r["i"] == pos]
+    self_count = sum(1 for r in pos_rows if r["lands_self"])
+    target_count = sum(1 for r in pos_rows if r["lands_target"])
+    print(f"\n  ALL 78 ROTATIONS FROM POS {pos} = {card_at(pos)}\n")
+    print(f"  lands_self: {self_count}/78  ·  lands_target (j): {target_count}/78\n")
+    print(f"  {'→J':>3}  {'TARGET CARD':<25s}  {'LANDS':<25s}  {'ANGLE':>5s}  {'ZEROS':>5s}  {'MINED PREFIX':<20s}")
+    for r in pos_rows:
+        mark = ""
+        if r["lands_self"]: mark = "[self]"
+        elif r["lands_target"]: mark = "[target]"
+        print(f"  {r['j']:>3}  {r['to_card']:<25s}  {r['lands_card']:<25s}  {r['angle_deg']:>5d}°  {r['leading_zeros']:>5d}  {r['mined_sha256'][:16]}  {mark}")
+
+
+def cmd_paths(args):
+    """For each of 78 cards · characterise its PATH through the lattice
+    (the 78 rotations starting from this card).
+
+    Each card has a positive/negative net-shift through the deck.
+    Negative = card rotates BACKWARD through the deck on average.
+    Positive = card rotates FORWARD through the deck on average.
+    """
+    results = build_lattice()
+    rows = []
+    for i in range(78):
+        outs = [r for r in results if r["i"] == i]
+        shifts = []
+        for r in outs:
+            raw = r["lands_pos"] - i
+            # signed shortest path on a 78-cycle
+            if raw > 39: raw -= 78
+            elif raw < -39: raw += 78
+            shifts.append(raw)
+        mean_shift = sum(shifts) / 78.0
+        net_dir = "+" if mean_shift > 0 else ("-" if mean_shift < 0 else "0")
+        max_fwd = max(shifts); max_back = min(shifts)
+        path_range = max_fwd - max_back
+        # most-landed-on target
+        landings = Counter(r["lands_card"] for r in outs)
+        top_target = landings.most_common(1)[0]
+        # self-return count
+        self_returns = sum(1 for r in outs if r["lands_self"])
+        # forward count vs backward count
+        forward = sum(1 for s in shifts if s > 0)
+        backward = sum(1 for s in shifts if s < 0)
+        static = sum(1 for s in shifts if s == 0)
+        # suit classification of landings (for minor arcana clarity)
+        suit_dist = Counter()
+        for r in outs:
+            p = r["lands_pos"]
+            if p < 22: suit_dist["major"] += 1
+            else:
+                s = ["wands", "cups", "swords", "disks"][(p - 22) // 14]
+                suit_dist[s] += 1
+        rows.append({
+            "pos": i, "card": card_at(i),
+            "kind": "MAJOR" if i < 22 else "minor",
+            "mean_shift": round(mean_shift, 2),
+            "net_dir": net_dir,
+            "max_fwd": max_fwd, "max_back": max_back, "range": path_range,
+            "forward_count": forward, "backward_count": backward, "static_count": static,
+            "self_returns": self_returns,
+            "top_landing_card": top_target[0], "top_landing_count": top_target[1],
+            "suit_dist": dict(suit_dist),
+        })
+
+    if args.kind == "minors":
+        rows_shown = [r for r in rows if r["kind"] == "minor"]
+        label = "56 MINOR ARCANA"
+    elif args.kind == "majors":
+        rows_shown = [r for r in rows if r["kind"] == "MAJOR"]
+        label = "22 MAJOR ARCANA"
+    else:
+        rows_shown = rows
+        label = "78 CARDS"
+
+    print(f"\n  PATHS · {label} · forced-rotation exit trajectory through the lattice")
+    print(f"  · net_dir = +/-/0 · mean_shift > 0 means card rotates FORWARD through deck on avg\n")
+    print(f"  {'POS':>3}  {'CARD':<22s}  {'KIND':<5s}  {'NET':>3s} {'MEAN_SHIFT':>10s}  {'FWD':>4s} {'BACK':>4s} {'STATIC':>6s}  {'SELF':>4s}  {'MAX_FWD':>7s} {'MAX_BACK':>8s}  {'TOP LANDING':<22s} {'×':>4s}  SUIT MIX")
+    print(f"  {'-'*3}  {'-'*22}  {'-'*5}  {'-'*3} {'-'*10}  {'-'*4} {'-'*4} {'-'*6}  {'-'*4}  {'-'*7} {'-'*8}  {'-'*22} {'-'*4}  -----")
+    for r in rows_shown:
+        sm = r["suit_dist"]
+        suit_str = " ".join(f"{k}={v}" for k, v in sorted(sm.items(), key=lambda kv: -kv[1])[:4])
+        print(f"  {r['pos']:>3}  {r['card']:<22s}  {r['kind']:<5s}  {r['net_dir']:>3s} {r['mean_shift']:>+10.2f}  {r['forward_count']:>4d} {r['backward_count']:>4d} {r['static_count']:>6d}  {r['self_returns']:>4d}  {r['max_fwd']:>+7d} {r['max_back']:>+8d}  {r['top_landing_card']:<22s} {r['top_landing_count']:>4d}  {suit_str}")
+
+    # Summaries
+    pos_count = sum(1 for r in rows_shown if r["net_dir"] == "+")
+    neg_count = sum(1 for r in rows_shown if r["net_dir"] == "-")
+    zero_count = sum(1 for r in rows_shown if r["net_dir"] == "0")
+    print(f"\n  NET DIRECTION SUMMARY ({label}):")
+    print(f"    + (forward-biased):   {pos_count:>3d} cards")
+    print(f"    - (backward-biased):  {neg_count:>3d} cards")
+    print(f"    0 (perfectly balanced):{zero_count:>3d} cards")
+    most_forward = max(rows_shown, key=lambda r: r["mean_shift"])
+    most_backward = min(rows_shown, key=lambda r: r["mean_shift"])
+    print(f"\n    most-forward card:   {most_forward['card']:<25s} mean_shift = {most_forward['mean_shift']:+.2f}")
+    print(f"    most-backward card:  {most_backward['card']:<25s} mean_shift = {most_backward['mean_shift']:+.2f}")
+    # Persist
+    OUT_DIR.mkdir(exist_ok=True, parents=True)
+    out_file = OUT_DIR / "wallet_force_paths.json"
+    out_file.write_text(json.dumps({"label": label, "rows": rows_shown}, indent=1))
+    print(f"\n  paths written → {out_file}")
+
+
+def cmd_resonance(args):
+    results = build_lattice()
+    resonant = [r for r in results if r["lands_self"] or r["lands_target"]]
+    print(f"\n  RESONANT PAIRS (lands on i OR j) · {len(resonant)} of {len(results)} ({100*len(resonant)/len(results):.2f}%)\n")
+    print(f"  {'FROM':<25s} → {'TO':<25s} → {'LANDS':<25s}  type     angle  zeros")
+    for r in resonant:
+        t = "SELF" if r["lands_self"] and r["lands_target"] else ("self" if r["lands_self"] else "target")
+        print(f"  {r['from_card']:<25s} → {r['to_card']:<25s} → {r['lands_card']:<25s}  {t:<7s}  {r['angle_deg']:>3d}°  {r['leading_zeros']:>4d}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("lattice")
+    p = sub.add_parser("top-mined"); p.add_argument("-n", type=int, default=20)
+    sub.add_parser("diagonal")
+    p = sub.add_parser("by-card"); p.add_argument("pos", type=int)
+    sub.add_parser("resonance")
+    p = sub.add_parser("paths"); p.add_argument("--kind", choices=["all", "majors", "minors"], default="minors")
+    args = ap.parse_args()
+    {"lattice": cmd_lattice, "top-mined": cmd_top_mined, "diagonal": cmd_diagonal,
+     "by-card": cmd_by_card, "resonance": cmd_resonance, "paths": cmd_paths}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,151 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""
+atlas_provenance · master source-of-truth for "where each picture came from"
+
+Subcommands:
+  lookup <cid>            · O(1) byte-offset lookup into provenance_v2.jsonl
+  lookup --path <path>    · linear scan · returns first matching cid
+  stats                   · row counts · coverage · by_kind histogram
+  rebuild                 · re-run bin/_provenance_v2_build.py
+  validate                · sanity-check v2 jsonl vs idx
+
+Schema per row:
+  cid, source_kind, source_path, first_seen_at, model, prompt,
+  parent_cid, provenance_chain
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ATLAS = Path('/data/Projects/ATLAS')
+V1 = ATLAS / 'assets' / 'provenance_v1.jsonl'
+V2 = ATLAS / 'assets' / 'provenance_v2.jsonl'
+IDX = ATLAS / 'assets' / 'provenance_v2.idx.json'
+BUILDER = ATLAS / 'bin' / '_provenance_v2_build.py'
+
+
+def _norm_cid(raw: str) -> str:
+    s = raw.split(':', 1)[-1] if ':' in raw else raw
+    return s.strip().lower()[:16]
+
+
+def _load_idx():
+    if not IDX.exists():
+        sys.exit(f'ERR · {IDX} missing · run: bin/atlas_provenance rebuild')
+    with IDX.open() as f:
+        return json.load(f)
+
+
+def cmd_lookup(args):
+    if args.path:
+        # linear scan · slow but simple
+        target = args.path
+        with V2.open() as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get('source_path') == target:
+                    print(json.dumps(row, indent=2))
+                    return
+        sys.exit(f'NOT FOUND · no row with source_path == {target}')
+
+    cid = _norm_cid(args.cid)
+    idx = _load_idx()
+    if cid not in idx:
+        sys.exit(f'NOT FOUND · cid={cid} not in v2 index ({len(idx):,} cids tracked)')
+    offset = idx[cid]
+    with V2.open('rb') as f:
+        f.seek(offset)
+        line = f.readline().decode('utf-8')
+    row = json.loads(line)
+    print(json.dumps(row, indent=2))
+
+
+def cmd_stats(_args):
+    idx = _load_idx()
+    by_kind: dict[str, int] = {}
+    n_path = 0
+    n_seen_at = 0
+    n_model = 0
+    with V2.open() as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            by_kind[row.get('source_kind') or 'unknown'] = by_kind.get(row.get('source_kind') or 'unknown', 0) + 1
+            if row.get('source_path'):  n_path += 1
+            if row.get('first_seen_at'): n_seen_at += 1
+            if row.get('model'):         n_model += 1
+    total = sum(by_kind.values())
+    out = {
+        'rows':             total,
+        'idx_cids':         len(idx),
+        'jsonl_bytes':      V2.stat().st_size,
+        'idx_bytes':        IDX.stat().st_size,
+        'with_source_path': n_path,
+        'with_first_seen':  n_seen_at,
+        'with_model':       n_model,
+        'by_kind_top20':    dict(sorted(by_kind.items(), key=lambda x: -x[1])[:20]),
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_rebuild(_args):
+    print(f'[atlas_provenance] running {BUILDER}', file=sys.stderr)
+    rc = subprocess.call([str(BUILDER)])
+    sys.exit(rc)
+
+
+def cmd_validate(_args):
+    idx = _load_idx()
+    n_ok = 0
+    n_bad = 0
+    sample_keys = list(idx.keys())[:200]
+    with V2.open('rb') as f:
+        for cid in sample_keys:
+            f.seek(idx[cid])
+            try:
+                row = json.loads(f.readline().decode('utf-8'))
+                if row.get('cid') == cid:
+                    n_ok += 1
+                else:
+                    n_bad += 1
+            except Exception:
+                n_bad += 1
+    print(json.dumps({'sampled': len(sample_keys), 'ok': n_ok, 'mismatch': n_bad}, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(prog='atlas_provenance')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    pl = sub.add_parser('lookup', help='lookup by cid (O(1)) or by path (scan)')
+    pl.add_argument('cid', nargs='?', default=None)
+    pl.add_argument('--path', help='lookup by source_path (linear scan)')
+    pl.set_defaults(func=cmd_lookup)
+
+    ps = sub.add_parser('stats', help='row counts + coverage histogram')
+    ps.set_defaults(func=cmd_stats)
+
+    pr = sub.add_parser('rebuild', help='re-run the v2 builder')
+    pr.set_defaults(func=cmd_rebuild)
+
+    pv = sub.add_parser('validate', help='sample-check idx vs jsonl')
+    pv.set_defaults(func=cmd_validate)
+
+    args = p.parse_args()
+    if args.cmd == 'lookup' and not args.cid and not args.path:
+        p.error('lookup requires <cid> or --path')
+    args.func(args)
+
+
+if __name__ == '__main__':
+    main()

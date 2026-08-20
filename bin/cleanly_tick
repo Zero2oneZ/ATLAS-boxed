@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""CLEANLY-CLAUDE · fs-tree audit daemon tick
+   Walks /data/Projects/ATLAS/ + subprojects · records file-tree deltas ·
+   validates CLEANLY_CLAUDE.md contracts · emits cleanly.audit events.
+   Read-only + append-only writes to .shared/cleanly/cleanly_changes.sqlite.
+   Fires every 5 minutes via systemd timer.
+"""
+import os, sys, time, json, hashlib, sqlite3
+ATLAS = "/data/Projects/ATLAS"
+CLEANLY_DB = f"{ATLAS}/.shared/cleanly/cleanly_changes.sqlite"
+NOW = time.time()
+
+# Watchlist: dirs to audit + CLEANLY_CLAUDE.md per subproject
+WATCH_ROOTS = [
+    ATLAS,
+    "/data/Projects/gently",
+    "/home/tom/Projects/TrollzDotFun",
+    "/data/Projects/MediaLab",
+    "/data/Projects/zero2onez",
+    "/data/Projects/claudius-maximus",
+]
+
+# Ignore patterns · match early to avoid heavy traversal
+IGNORE = ("/.git/", "/node_modules/", "/.venv/", "/__pycache__/", "/target/",
+          "/dist/", "/build/", "/.nix/", "/chain_cache/", ".pyc", ".so", ".lock")
+
+stats = {"scanned": 0, "changed": 0, "contracts_ok": 0, "contracts_missing": 0,
+         "started_at": NOW}
+
+# Ensure DB
+os.makedirs(os.path.dirname(CLEANLY_DB), exist_ok=True)
+c = sqlite3.connect(CLEANLY_DB, isolation_level=None)
+c.executescript("""
+CREATE TABLE IF NOT EXISTS file_snapshots (
+  path TEXT PRIMARY KEY,
+  mtime REAL NOT NULL,
+  size INTEGER NOT NULL,
+  hash TEXT,
+  last_seen REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cleanly_events (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL,           -- created · modified · deleted · contract_ok · contract_missing
+  ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cleanly_contracts (
+  project_root TEXT PRIMARY KEY,
+  contract_hash TEXT,
+  last_validated REAL NOT NULL,
+  status TEXT NOT NULL           -- ok · missing · outdated
+);
+""")
+
+def _hash_head(path, size):
+    """Cheap fingerprint · first 4KB · avoids reading big files."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        return hashlib.blake2b(head, digest_size=16).hexdigest()
+    except Exception: return None
+
+# 1. Fs walk · track deltas
+seen = set()
+for root in WATCH_ROOTS:
+    if not os.path.isdir(root): continue
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not any(ig.strip("/") == d for ig in IGNORE)]
+        if any(ig in dirpath for ig in IGNORE): continue
+        for fn in filenames:
+            if any(fn.endswith(ig.strip("/")) for ig in IGNORE): continue
+            path = os.path.join(dirpath, fn)
+            try: st = os.stat(path)
+            except Exception: continue
+            if st.st_size > 5 * 1024 * 1024: continue  # skip big files
+            seen.add(path)
+            stats["scanned"] += 1
+            row = c.execute("SELECT mtime, size, hash FROM file_snapshots WHERE path=?", (path,)).fetchone()
+            if row is None:
+                h = _hash_head(path, st.st_size)
+                c.execute("INSERT INTO file_snapshots(path, mtime, size, hash, last_seen) VALUES(?,?,?,?,?)",
+                          (path, st.st_mtime, st.st_size, h, NOW))
+                c.execute("INSERT INTO cleanly_events(path, kind, ts) VALUES(?,?,?)", (path, "created", NOW))
+                stats["changed"] += 1
+            else:
+                pm, ps, ph = row
+                if abs(pm - st.st_mtime) > 1 or ps != st.st_size:
+                    h = _hash_head(path, st.st_size)
+                    if h != ph:
+                        c.execute("UPDATE file_snapshots SET mtime=?, size=?, hash=?, last_seen=? WHERE path=?",
+                                  (st.st_mtime, st.st_size, h, NOW, path))
+                        c.execute("INSERT INTO cleanly_events(path, kind, ts) VALUES(?,?,?)", (path, "modified", NOW))
+                        stats["changed"] += 1
+                    else:
+                        c.execute("UPDATE file_snapshots SET last_seen=? WHERE path=?", (NOW, path))
+                else:
+                    c.execute("UPDATE file_snapshots SET last_seen=? WHERE path=?", (NOW, path))
+
+# 2. Detect deletions (snapshots not seen this run · but only within our watch roots)
+if seen:
+    within_watch = " OR ".join(["path LIKE ?" for _ in WATCH_ROOTS])
+    args = [f"{r}%" for r in WATCH_ROOTS]
+    stale = c.execute(f"SELECT path FROM file_snapshots WHERE last_seen < ? AND ({within_watch})",
+                      (NOW - 300, *args)).fetchall()
+    for (p,) in stale:
+        if p not in seen and not os.path.exists(p):
+            c.execute("INSERT INTO cleanly_events(path, kind, ts) VALUES(?,?,?)", (p, "deleted", NOW))
+            c.execute("DELETE FROM file_snapshots WHERE path=?", (p,))
+            stats["changed"] += 1
+
+# 3. Validate CLEANLY_CLAUDE.md contracts per root
+for root in WATCH_ROOTS:
+    contract = os.path.join(root, "CLEANLY_CLAUDE.md")
+    if os.path.isfile(contract):
+        try:
+            h = hashlib.blake2b(open(contract, "rb").read(), digest_size=16).hexdigest()
+            c.execute("""INSERT OR REPLACE INTO cleanly_contracts(project_root, contract_hash, last_validated, status)
+                         VALUES(?,?,?,?)""", (root, h, NOW, "ok"))
+            stats["contracts_ok"] += 1
+        except Exception: pass
+    else:
+        c.execute("""INSERT OR REPLACE INTO cleanly_contracts(project_root, contract_hash, last_validated, status)
+                     VALUES(?,?,?,?)""", (root, None, NOW, "missing"))
+        stats["contracts_missing"] += 1
+
+c.close()
+
+stats["duration_ms"] = int((time.time() - NOW) * 1000)
+try:
+    import subprocess as _sp
+    _sp.run([f"{ATLAS}/bin/atlas_log", "emit", "cleanly.audit", CLEANLY_DB,
+             "--kv", f"scanned={stats['scanned']}",
+             "--kv", f"changed={stats['changed']}",
+             "--kv", f"contracts_ok={stats['contracts_ok']}",
+             "--kv", f"contracts_missing={stats['contracts_missing']}",
+             "--kv", f"ms={stats['duration_ms']}"],
+            capture_output=True, timeout=3)
+except Exception: pass
+
+print(json.dumps(stats))

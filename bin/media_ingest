@@ -1,0 +1,221 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_ingest — copy/symlink images from sources into the content-addressed pool.
+
+For each candidate file:
+  - sha256 hash → take first 16 hex chars as the canonical hash
+  - if hash already in items table, RECORD the alt src path (don't recopy)
+  - else copy file into library/<hash>.<ext>, record in items, generate thumb
+
+Usage:
+  bin/media_ingest                                # walks ~/Pictures by default
+  bin/media_ingest --src <dir> [--src <dir> ...]  # explicit sources
+  bin/media_ingest --copy            # copy bytes (default; dedupe-safe)
+  bin/media_ingest --symlink         # symlink instead (faster; library can break if source moves)
+  bin/media_ingest --dry             # plan only, no writes
+  bin/media_ingest --reset           # rebuild index.db from library/ (CAUTION)
+
+RECREATE NOTES:
+  - DDL block at top of main() is the canonical schema; bin/media_search +
+    bin/media_label query against it.
+  - Hash = sha256[:16] of the raw bytes. Two files with same bytes (e.g.
+    same Pinterest pin downloaded twice) collide into one library entry.
+  - Thumbs: 512px max side, JPEG quality 85, written via PIL.
+  - We DO NOT track moves/deletes of source files — the canonical store
+    is media_pool/library/. Source paths are FYI in items.src_path.
+"""
+import argparse, hashlib, json, mimetypes, os, shutil, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+DB = POOL / "index.db"
+LIB = POOL / "library"
+THUMBS = POOL / "thumbs"
+LOG_P = ATLAS / "logs" / "media_ingest.jsonl"
+
+EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"}
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+def _hash(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _classify_source(src_path):
+    s = str(src_path).lower()
+    if "/pictures/" in s or s.startswith(str(Path.home() / "Pictures").lower()): return "pictures"
+    if "/pinterest/" in s: return "pinterest"
+    if "/uploads/" in s:   return "uploads"
+    if "/downloads/" in s: return "downloads"
+    return "_raw"
+
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §6 (media_pool).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _connect():
+    POOL.mkdir(parents=True, exist_ok=True)
+    LIB.mkdir(exist_ok=True)
+    THUMBS.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB), timeout=30)
+    # WAL = concurrent readers + one writer, much better for batch workloads
+    # like media_classify + media_prompt + media_embed running back-to-back.
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA wal_autocheckpoint=1000")
+    except sqlite3.OperationalError:
+        pass  # another writer holds it; default rollback journal stays in effect
+    _apply_schema(c, sections=["media_pool"])
+    return c
+
+
+def _ext_for(p):
+    e = Path(p).suffix.lower()
+    return e if e else ".bin"
+
+
+def _generate_thumb(src_p, hash_str):
+    from PIL import Image, ImageOps
+    out = THUMBS / f"{hash_str}.jpg"
+    if out.exists(): return out
+    try:
+        im = Image.open(src_p)
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((512, 512), Image.LANCZOS)
+        im.save(out, "JPEG", quality=85)
+        return out
+    except Exception as e:
+        _log("thumb_failed", src=str(src_p), err=str(e)); return None
+
+
+def _exif_dt(p):
+    try:
+        from PIL import Image
+        im = Image.open(p)
+        exif = im.getexif() or {}
+        return exif.get(36867)  # DateTimeOriginal
+    except Exception:
+        return None
+
+
+def _dimensions(p):
+    try:
+        from PIL import Image
+        return Image.open(p).size
+    except Exception:
+        return (None, None)
+
+
+def ingest_path(c, src_p, *, mode="copy"):
+    if not src_p.is_file() or src_p.suffix.lower() not in EXTS:
+        return None, "not-image"
+    try:
+        h = _hash(src_p)
+    except Exception as e:
+        return None, f"hash-fail:{e}"
+    existing = c.execute("SELECT hash FROM items WHERE hash = ?", (h,)).fetchone()
+    ext = _ext_for(src_p)
+    dest = LIB / f"{h}{ext}"
+    if existing:
+        return h, "dup"
+    if mode == "copy":
+        if not dest.exists():
+            shutil.copy2(src_p, dest)
+    elif mode == "symlink":
+        if not dest.exists():
+            dest.symlink_to(src_p.resolve())
+    w, ht = _dimensions(dest)
+    mime, _ = mimetypes.guess_type(str(dest))
+    bytes_ = dest.stat().st_size
+    exif_dt = _exif_dt(dest)
+    c.execute("""INSERT OR IGNORE INTO items
+                 (hash,src_path,mime,ext,width,height,bytes,exif_dt,ingested_at,source)
+                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
+              (h, str(src_p), mime, ext, w, ht, bytes_, exif_dt, _now(),
+               _classify_source(src_p)))
+    _generate_thumb(dest, h)
+    return h, "new"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", action="append", default=None,
+                    help="source dir; can repeat. default: ~/Pictures")
+    ap.add_argument("--copy", action="store_true", help="copy bytes (default)")
+    ap.add_argument("--symlink", action="store_true",
+                    help="symlink into library/ instead of copying")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--reset", action="store_true",
+                    help="WIPE index.db then rebuild from library/")
+    args = ap.parse_args()
+
+    if args.reset:
+        if DB.exists():
+            DB.unlink()
+            print(f"  removed {DB}")
+    c = _connect()
+
+    if args.reset:
+        # rebuild from existing library/ files
+        for p in sorted(LIB.iterdir()):
+            ingest_path(c, p, mode="copy")  # idempotent (won't recopy)
+        c.commit()
+        n, = c.execute("SELECT COUNT(*) FROM items").fetchone()
+        print(f"  reindexed {n} items from {LIB}")
+        return
+
+    srcs = [Path(s).expanduser() for s in (args.src or ["~/Pictures"])]
+    srcs = [s for s in srcs if s.is_dir()]
+    if not srcs:
+        sys.exit("no source dirs found")
+
+    mode = "symlink" if args.symlink else "copy"
+    candidates = []
+    for s in srcs:
+        for p in s.rglob("*"):
+            if p.is_file() and p.suffix.lower() in EXTS:
+                candidates.append(p)
+    print(f"  candidates: {len(candidates)}  sources: {[str(s) for s in srcs]}  mode: {mode}")
+
+    if args.dry:
+        for p in candidates[:10]:
+            print(f"  [dry]  {p}")
+        if len(candidates) > 10: print(f"  … +{len(candidates)-10} more")
+        return
+
+    new = dup = skip = 0
+    t0 = time.time()
+    for i, p in enumerate(candidates):
+        _, status = ingest_path(c, p, mode=mode)
+        if status == "new":  new += 1
+        elif status == "dup": dup += 1
+        else:                skip += 1
+        if (i + 1) % 50 == 0:
+            c.commit()
+            print(f"   … {i+1}/{len(candidates)}  new={new}  dup={dup}  skip={skip}")
+    c.commit()
+    dt = time.time() - t0
+    print(f"\n  ✓ ingested: new={new}  dup={dup}  skip={skip}   {dt:.1f}s")
+    _log("ingest_run", sources=[str(s) for s in srcs], new=new, dup=dup, skip=skip,
+         elapsed_s=round(dt, 1))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,289 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""plan — CLI for the ATLAS Plan DB (plans/<plan_id>.json).
+
+Mirrors server.py contract EXACTLY (same _safe_id, _plan_uuid, schema, locks).
+Server.py owns the live HTTP routes; this is the CLI side for materializing
+PLAN docs, scripting, and reading.
+
+USAGE:
+  plan new <kind> --intent "..." [--owner X] [--tenant T] [--parent PID] [--chain CID]
+  plan get <plan_id>
+  plan list [--kind K] [--tenant T] [--status S] [--limit 50]
+  plan tree <root_plan_id>                  # show parent + children recursively
+  plan update <plan_id> --status done [--artifact P]... [--entity E]... [--cost-gpu-s N]
+  plan complete <plan_id> [--status done|failed|aborted] [--artifact P]...
+  plan chain-new [--parent CID]              # mint new chain_id
+  plan chain-append <chain_id> --agent T --prompt P [--plan PID] [--status S]
+  plan chain-load <chain_id>
+  plan attach <plan_id> --chain <chain_id>   # link existing plan ↔ chain
+
+Companion: bin/atlas_log (events) · bin/atlas_where (query) · server.py /api/plan(s).json
+"""
+from __future__ import annotations
+import argparse, datetime, glob, hashlib, json, os, re, sys, threading, time
+from pathlib import Path
+
+ATLAS = "/data/Projects/ATLAS"
+PLANS_DIR = f"{ATLAS}/plans"
+CHAINS_DIR = f"{ATLAS}/chains"
+LOOP_JSONL = f"{ATLAS}/loop.jsonl"
+_PLAN_LOCK = threading.RLock()
+_CHAIN_LOCK = threading.RLock()
+
+
+def _now_ts() -> int: return int(time.time())
+def _iso() -> str: return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _safe_id(s: str | None, prefix: str) -> str:
+    if not s: return prefix + "_unknown"
+    s = re.sub(r"[^A-Za-z0-9._-]", "_", s)[:64]
+    return s or (prefix + "_empty")
+def _plan_uuid() -> str:
+    return hashlib.sha256(f"plan|{time.time()}|{os.getpid()}|{os.urandom(8).hex()}".encode()).hexdigest()[:16]
+def _chain_uuid() -> str:
+    return hashlib.sha256(f"chain|{time.time()}|{os.getpid()}|{os.urandom(8).hex()}".encode()).hexdigest()[:16]
+
+
+def plan_path(pid: str) -> str: return f"{PLANS_DIR}/{_safe_id(pid,'plan')}.json"
+def chain_path(cid: str) -> str: return f"{CHAINS_DIR}/{_safe_id(cid,'chain')}.jsonl"
+
+
+def plan_create(kind: str, intent: str, owner: str = "", tenant: str = "main",
+                parent_plan_id: str | None = None, chain_id: str | None = None) -> str:
+    os.makedirs(PLANS_DIR, exist_ok=True)
+    pid = _plan_uuid()
+    row = {
+        "plan_id": pid, "kind": kind, "intent": (intent or "")[:600],
+        "owner": owner or "", "tenant": tenant or "main",
+        "chain_id": chain_id, "parent_plan_id": parent_plan_id,
+        "started_at": _now_ts(), "completed_at": None, "status": "running",
+        "agents_used": [], "artifacts_produced": [], "entities_touched": [],
+        "cost": {"gpu_seconds": 0, "model_tokens": {}, "usd_estimate": 0},
+    }
+    p = plan_path(pid); tmp = p + ".tmp"
+    with _PLAN_LOCK:
+        with open(tmp, "w") as g: g.write(json.dumps(row, indent=2))
+        os.replace(tmp, p)
+    return pid
+
+
+def plan_load(pid: str) -> dict | None:
+    p = plan_path(pid)
+    if not os.path.isfile(p): return None
+    try: return json.load(open(p))
+    except Exception: return None
+
+
+def plan_update_row(pid: str, fn) -> dict | None:
+    with _PLAN_LOCK:
+        row = plan_load(pid)
+        if not row: return None
+        fn(row)
+        p = plan_path(pid); tmp = p + ".tmp"
+        with open(tmp, "w") as g: g.write(json.dumps(row, indent=2))
+        os.replace(tmp, p)
+        return row
+
+
+def plan_complete(pid: str, status: str = "done", artifacts=None, entities=None, cost=None) -> dict | None:
+    def _put(r):
+        r["completed_at"] = _now_ts(); r["status"] = status
+        if artifacts: r["artifacts_produced"] = list(dict.fromkeys((r.get("artifacts_produced") or []) + list(artifacts)))
+        if entities:  r["entities_touched"]   = list(dict.fromkeys((r.get("entities_touched") or []) + list(entities)))
+        if cost:
+            c = r.get("cost") or {}
+            for k, v in (cost or {}).items():
+                if isinstance(v, dict): c.setdefault(k, {}).update(v)
+                elif isinstance(v, (int, float)): c[k] = (c.get(k) or 0) + v
+                else: c[k] = v
+            r["cost"] = c
+    return plan_update_row(pid, _put)
+
+
+def plan_list(kind=None, tenant=None, owner=None, status=None, since=None, limit=100) -> list[dict]:
+    os.makedirs(PLANS_DIR, exist_ok=True)
+    rows = []
+    for p in sorted(glob.glob(f"{PLANS_DIR}/*.json"), key=os.path.getmtime, reverse=True):
+        try: r = json.load(open(p))
+        except Exception: continue
+        if kind and r.get("kind") != kind: continue
+        if tenant and r.get("tenant") != tenant: continue
+        if owner and r.get("owner") != owner: continue
+        if status and r.get("status") != status: continue
+        if since:
+            try:
+                if (r.get("started_at") or 0) < int(since): continue
+            except Exception: pass
+        rows.append(r)
+        if len(rows) >= limit: break
+    return rows
+
+
+def plan_tree(root_pid: str) -> dict:
+    root = plan_load(root_pid)
+    if not root: return {"error": "not_found", "plan_id": root_pid}
+    children = [r for r in plan_list(limit=1000) if r.get("parent_plan_id") == root_pid]
+    children.sort(key=lambda r: r.get("started_at") or 0)
+    return {"root": root, "children": children, "child_count": len(children)}
+
+
+def chain_new(parent_chain_id=None) -> str:
+    os.makedirs(CHAINS_DIR, exist_ok=True)
+    cid = _chain_uuid()
+    with open(chain_path(cid), "a") as g:
+        g.write(json.dumps({"ts": _iso(), "step_id": "__chain_start__",
+                            "parent_step_id": None, "agent_type": "_init",
+                            "parent_chain_id": parent_chain_id, "status": "open"}) + "\n")
+    return cid
+
+
+def chain_append_step(chain_id: str, agent_type: str, prompt: str,
+                      return_text: str | None = None, parent_step_id=None,
+                      plan_id=None, status: str = "running") -> str:
+    if not chain_id: chain_id = chain_new()
+    os.makedirs(CHAINS_DIR, exist_ok=True)
+    step_id = hashlib.sha256(f"step|{chain_id}|{time.time()}|{os.urandom(4).hex()}".encode()).hexdigest()[:12]
+    prompt_sha = hashlib.sha256((prompt or "").encode()).hexdigest()[:16]
+    ts = _iso()
+    row = {"ts": ts, "step_id": step_id, "parent_step_id": parent_step_id,
+           "agent_type": agent_type or "general-purpose", "prompt_sha": prompt_sha,
+           "prompt_preview": (prompt or "")[:200], "return_sha": None,
+           "return_summary": None, "status": status,
+           "plan_id": plan_id, "chain_id": chain_id}
+    if return_text is not None:
+        row["return_sha"] = hashlib.sha256((return_text or "").encode()).hexdigest()[:16]
+        row["return_summary"] = (return_text or "")[:500]
+    with _CHAIN_LOCK:
+        with open(chain_path(chain_id), "a") as g: g.write(json.dumps(row) + "\n")
+    lbl = hashlib.sha256(f"chain|{chain_id}".encode()).hexdigest()[:10]
+    loop_row = {"ts": ts, "session": f"chain-{chain_id}", "tool": "spawn_agent",
+                "folder": "chains", "function": agent_type or "agent", "point": "main",
+                "opcode": "AGENT", "status": status, "what": (prompt or "")[:120],
+                "label": lbl, "coord_key": lbl,
+                "hash": hashlib.sha256((ts + (prompt or "")).encode()).hexdigest()[:12],
+                "chain_id": chain_id, "step_id": step_id, "plan_id": plan_id}
+    try: open(LOOP_JSONL, "a").write(json.dumps(loop_row) + "\n")
+    except Exception: pass
+    return step_id
+
+
+def chain_load(chain_id: str) -> list[dict]:
+    p = chain_path(chain_id)
+    if not os.path.isfile(p): return []
+    out = []
+    for ln in open(p).read().splitlines():
+        if not ln.strip(): continue
+        try: out.append(json.loads(ln))
+        except Exception: pass
+    return out
+
+
+def cmd_new(args):
+    pid = plan_create(args.kind, args.intent, owner=args.owner or "",
+                      tenant=args.tenant or "main",
+                      parent_plan_id=args.parent, chain_id=args.chain)
+    print(json.dumps({"plan_id": pid, "kind": args.kind, "intent": args.intent}, indent=2))
+
+
+def cmd_get(args):
+    row = plan_load(args.plan_id)
+    if not row:
+        print(json.dumps({"error": "not_found", "plan_id": args.plan_id})); sys.exit(2)
+    print(json.dumps(row, indent=2))
+
+
+def cmd_list(args):
+    rows = plan_list(kind=args.kind, tenant=args.tenant, owner=args.owner,
+                     status=args.status, limit=args.limit)
+    print(json.dumps({"count": len(rows), "plans": rows}, indent=2))
+
+
+def cmd_tree(args):
+    print(json.dumps(plan_tree(args.root), indent=2))
+
+
+def cmd_update(args):
+    def _put(r):
+        if args.status: r["status"] = args.status
+        if args.artifact: r["artifacts_produced"] = list(dict.fromkeys((r.get("artifacts_produced") or []) + args.artifact))
+        if args.entity:   r["entities_touched"]   = list(dict.fromkeys((r.get("entities_touched") or [])   + args.entity))
+        if args.cost_gpu_s is not None:
+            c = r.get("cost") or {"gpu_seconds": 0, "model_tokens": {}, "usd_estimate": 0}
+            c["gpu_seconds"] = (c.get("gpu_seconds") or 0) + args.cost_gpu_s; r["cost"] = c
+        if args.completed_at is not None: r["completed_at"] = args.completed_at
+    row = plan_update_row(args.plan_id, _put)
+    if not row: print(json.dumps({"error": "not_found", "plan_id": args.plan_id})); sys.exit(2)
+    print(json.dumps(row, indent=2))
+
+
+def cmd_complete(args):
+    row = plan_complete(args.plan_id, status=args.status, artifacts=args.artifact, entities=args.entity,
+                        cost={"gpu_seconds": args.cost_gpu_s} if args.cost_gpu_s else None)
+    if not row: print(json.dumps({"error": "not_found", "plan_id": args.plan_id})); sys.exit(2)
+    print(json.dumps(row, indent=2))
+
+
+def cmd_chain_new(args):
+    cid = chain_new(parent_chain_id=args.parent)
+    print(json.dumps({"chain_id": cid}, indent=2))
+
+
+def cmd_chain_append(args):
+    sid = chain_append_step(args.chain_id, args.agent, args.prompt,
+                            return_text=args.ret, parent_step_id=args.parent_step,
+                            plan_id=args.plan, status=args.status or "running")
+    print(json.dumps({"step_id": sid, "chain_id": args.chain_id}, indent=2))
+
+
+def cmd_chain_load(args):
+    print(json.dumps({"chain_id": args.chain_id, "steps": chain_load(args.chain_id)}, indent=2))
+
+
+def cmd_attach(args):
+    row = plan_update_row(args.plan_id, lambda r: r.update({"chain_id": args.chain}))
+    if not row: print(json.dumps({"error": "not_found", "plan_id": args.plan_id})); sys.exit(2)
+    print(json.dumps({"plan_id": args.plan_id, "chain_id": row.get("chain_id")}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new"); p.add_argument("kind"); p.add_argument("--intent", required=True)
+    p.add_argument("--owner"); p.add_argument("--tenant"); p.add_argument("--parent"); p.add_argument("--chain")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("get"); p.add_argument("plan_id"); p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("list"); p.add_argument("--kind"); p.add_argument("--tenant")
+    p.add_argument("--owner"); p.add_argument("--status"); p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("tree"); p.add_argument("root"); p.set_defaults(func=cmd_tree)
+
+    p = sub.add_parser("update"); p.add_argument("plan_id")
+    p.add_argument("--status"); p.add_argument("--artifact", action="append")
+    p.add_argument("--entity", action="append"); p.add_argument("--cost-gpu-s", type=float, dest="cost_gpu_s")
+    p.add_argument("--completed-at", type=int, dest="completed_at"); p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("complete"); p.add_argument("plan_id"); p.add_argument("--status", default="done")
+    p.add_argument("--artifact", action="append"); p.add_argument("--entity", action="append")
+    p.add_argument("--cost-gpu-s", type=float, dest="cost_gpu_s"); p.set_defaults(func=cmd_complete)
+
+    p = sub.add_parser("chain-new"); p.add_argument("--parent"); p.set_defaults(func=cmd_chain_new)
+
+    p = sub.add_parser("chain-append"); p.add_argument("chain_id"); p.add_argument("--agent", required=True)
+    p.add_argument("--prompt", required=True); p.add_argument("--ret"); p.add_argument("--parent-step", dest="parent_step")
+    p.add_argument("--plan"); p.add_argument("--status"); p.set_defaults(func=cmd_chain_append)
+
+    p = sub.add_parser("chain-load"); p.add_argument("chain_id"); p.set_defaults(func=cmd_chain_load)
+
+    p = sub.add_parser("attach"); p.add_argument("plan_id"); p.add_argument("--chain", required=True)
+    p.set_defaults(func=cmd_attach)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

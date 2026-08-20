@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# claude_gate — cc BASH front door. EVERY Claude/Anthropic call routes through here.
+#
+# This wraps the atlas-claude-gate Rust crate (rust/atlas-runtime/atlas-claude-gate):
+#   * injects a rotating emoji-canary into the system prompt
+#   * catches every emoji in the reply → security dept (.security/quarantine.jsonl)
+#   * logs sha256(path)+timestamp+source+rotating convo-id → .security/CLAUDE.gate.md
+#   * NEVER writes 3rd-party-generated text to disk (hashes only)
+#
+# Usage:
+#   bin/claude_gate gate --source <path> [--model M] [--system S] [--prompt P|-] [--dry-run]
+#   echo "text" | bin/claude_gate scan --source <path>
+#   bin/claude_gate verify          # assert no 3rd-party text persisted
+#   bin/claude_gate rotate          # archive quarantine queue, mint fresh
+#   bin/claude_gate canary --convo <id>
+#   bin/claude_gate wait            # block until a TRIPWIRE lands, then print + exit
+#
+# The Rust toolchain's `cc` linker is shadowed by the cc terminal-manager, so we
+# pin the real toolchain on PATH for any (re)build.
+
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GATE_DIR="$ROOT/rust/atlas-runtime"
+BIN="$GATE_DIR/target/release/claude-gate"
+
+build() {
+  PATH=/run/current-system/sw/bin:"$PATH" \
+  CC=/run/current-system/sw/bin/cc \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/run/current-system/sw/bin/cc \
+  cargo build --release --manifest-path "$GATE_DIR/Cargo.toml" -p atlas-claude-gate
+}
+
+[[ -x "$BIN" ]] || { echo "[claude_gate] building…" >&2; build >&2; }
+
+# `wait` — tail the quarantine queue for the next TRIPWIRE (forbidden glyph leak).
+if [[ "${1:-}" == "wait" ]]; then
+  Q="$ROOT/.security/quarantine.jsonl"
+  echo "[claude_gate] waiting for next TRIPWIRE in $Q …" >&2
+  # start from current end of file so we only see new records
+  start=0; [[ -f "$Q" ]] && start=$(wc -l < "$Q")
+  while true; do
+    if [[ -f "$Q" ]]; then
+      now=$(wc -l < "$Q")
+      if (( now > start )); then
+        tail -n +"$((start+1))" "$Q" | while IFS= read -r line; do
+          if echo "$line" | grep -q '"forbidden_hit":true'; then
+            echo "$line"; exit 0
+          fi
+        done && exit 0 || true
+        start=$now
+      fi
+    fi
+    sleep 2
+  done
+fi
+
+exec "$BIN" --root "$ROOT" "$@"

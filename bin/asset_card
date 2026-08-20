@@ -1,0 +1,160 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""asset_card — a DETERMINISTIC SVG spec-card for an asset: completion score · name · description ·
+good-for / bad-for use-cases, plus machine-readable metadata so image/video/3D gen flows route off it
+WITHOUT inference.
+
+Cold signals (blank bg · clarity · subject) → score every use-case in passes/asset_suitability_v0.json
+→ the high scorers are 'good for', the low scorers 'bad for'. The SVG embeds the full spec as JSON in
+<metadata> + as data-* attrs on <svg>, so any downstream flow can grep/parse it and decide: a video
+flow sees bad-for=keyframe and skips; a 3D flow sees good-for=image_to_3d and consumes. No model.
+
+  asset_card of <path|url> [--case NAME] [--cut-depth N]   → writes forge/cards/<cid>.svg + prints spec
+  asset_card svg <path>                                     → emit only the SVG bytes (stdout)
+"""
+from __future__ import annotations
+import argparse, hashlib, html, json, os, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+RULES = json.loads((ATLAS / "passes" / "asset_suitability_v0.json").read_text())
+OUT = ATLAS / "forge" / "cards"
+UPLOADS = ATLAS / "r0" / "uploads"
+
+def _fetch(ref):
+    if ref.startswith(("http://", "https://")):
+        try:
+            raw = urllib.request.urlopen(ref, timeout=10).read()
+            UPLOADS.mkdir(parents=True, exist_ok=True)
+            ext = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png"
+            p = UPLOADS / (hashlib.sha256(raw).hexdigest()[:16] + "." + ext); p.write_bytes(raw); return str(p)
+        except Exception: return None
+    return ref if Path(ref).exists() else None
+
+def _attrs(path):
+    """Cold attributes — pure Pillow, no inference (same signals as cold_triage)."""
+    from PIL import Image, ImageFilter, ImageStat
+    im = Image.open(path).convert("RGB"); W, H = im.size
+    small = im.copy(); small.thumbnail((96, 96)); sw, sh = small.size
+    px = list(small.getdata())
+    border = [px[i] for i, (x, y) in enumerate([(x, y) for y in range(sh) for x in range(sw)]) if x in (0, sw - 1) or y in (0, sh - 1)]
+    def _var(v):
+        if not v: return 0.0
+        m = [sum(c[k] for c in v) / len(v) for k in range(3)]
+        return sum(sum((c[k] - m[k]) ** 2 for k in range(3)) for c in v) / len(v)
+    blank_bg = max(0.0, min(1.0, 1.0 - _var(border) / 2200.0))
+    edges = small.convert("L").filter(ImageFilter.FIND_EDGES)
+    complexity = max(0.0, min(1.0, ImageStat.Stat(edges).mean[0] / 60.0))
+    ed = list(edges.getdata()); ew, eh = edges.size
+    def cell(cx, cy):
+        return sum(ed[y * ew + x] for y in range(eh * cy // 3, eh * (cy + 1) // 3) for x in range(ew * cx // 3, ew * (cx + 1) // 3))
+    centered = max(0.0, min(1.0, (cell(1, 0) + cell(1, 1)) / (sum(ed) or 1) * 2.4))
+    ar = W / max(H, 1)
+    clarity = 1 - complexity
+    a = {"blank_bg": blank_bg, "clarity": clarity, "busy_bg": 1 - blank_bg, "scene": 1 - blank_bg,
+         "portrait": 1.0 if ar < 0.9 else 0.0, "square": 1.0 if 0.9 <= ar <= 1.15 else 0.0,
+         "landscape": 1.0 if ar > 1.15 else 0.0,
+         "headshot": 1.0 if (blank_bg > 0.55 and centered > 0.30 and 0.55 <= ar <= 1.6) else 0.0,
+         "single_subject": max(centered, 1.0 if blank_bg > 0.6 else 0.0),
+         "tight_crop": 0.0, "static": 1.0, "hi_res": 1.0 if min(W, H) >= 512 else round(min(W, H) / 512, 2)}
+    cleanliness = round(0.5 * blank_bg + 0.3 * clarity + 0.2 * centered, 3)
+    return a, {"w": W, "h": H, "ar": round(ar, 2), "blank_bg": round(blank_bg, 3),
+               "clarity": round(clarity, 3), "cleanliness": cleanliness, "centered": round(centered, 3)}
+
+def _suitability(a):
+    good, bad, scores = [], [], {}
+    for uc, spec in RULES["use_cases"].items():
+        s = sum(w * a.get(k, 0) for k, w in spec.get("w", {}).items()) - sum(w * a.get(k, 0) for k, w in spec.get("neg", {}).items())
+        norm = sum(spec.get("w", {}).values()) or 1
+        sc = max(0.0, min(1.0, s / norm)); scores[uc] = round(sc, 3)
+    for uc, sc in sorted(scores.items(), key=lambda x: -x[1]):
+        if sc >= RULES["thresholds"]["good"]: good.append(uc)
+        elif sc <= RULES["thresholds"]["bad"]: bad.append(uc)
+    return good, bad, scores
+
+def _name_desc(a, sig, case):
+    subj = "portrait" if a["headshot"] else "subject" if a["blank_bg"] > 0.6 else "scene" if a["busy_bg"] > 0.6 else "image"
+    bg = "blank background" if a["blank_bg"] > 0.6 else "busy background" if a["busy_bg"] > 0.6 else "plain background"
+    clw = "high-clarity" if sig["clarity"] > 0.65 else "soft" if sig["clarity"] > 0.4 else "busy/noisy"
+    name = (case or subj).strip() or subj
+    desc = f"A {clw} {subj} on a {bg} · {sig['w']}×{sig['h']}."
+    return name, desc
+
+def _completion(sig, cut_depth):
+    return round(100 * (0.5 * sig["cleanliness"] + 0.2 * sig["clarity"] + 0.15 * min((cut_depth or 0) / 4, 1) + 0.15 * min(sig["w"], sig["h"]) / max(sig["w"], sig["h"], 1)))
+
+def _lbl(uc): return RULES["labels"].get(uc, uc.replace("_", " "))
+
+def build_svg(spec):
+    e = html.escape; good = spec["good_for"]; bad = spec["bad_for"]; comp = spec["completion"]
+    ring = "#2ea043" if comp >= 66 else "#d29922" if comp >= 40 else "#f85149"
+    def chips(items, color, y0):
+        out = []; x = 20
+        for it in items[:5]:
+            w = 12 + len(_lbl(it)) * 7.4
+            out.append(f'<rect x="{x}" y="{y0}" rx="9" width="{w:.0f}" height="20" fill="none" stroke="{color}" opacity="0.9"/>'
+                       f'<text x="{x+w/2:.0f}" y="{y0+14}" font-size="11" fill="{color}" text-anchor="middle" font-family="system-ui,sans-serif">{e(_lbl(it))}</text>')
+            x += w + 8
+            if x > 320: break
+        return "".join(out)
+    meta = json.dumps(spec, separators=(",", ":")).replace("]]>", "]]&gt;")  # raw JSON in CDATA (literal); only guard the CDATA terminator
+    routing = ",".join(sorted(set(RULES["flow_routing"].get(g, "?") for g in good)))
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="360" height="216" viewBox="0 0 360 216"
+ data-asset-card="v0" data-cid="{spec['cid']}" data-completion="{comp}"
+ data-good-for="{e(','.join(good))}" data-bad-for="{e(','.join(bad))}" data-route="{e(routing)}">
+<metadata><![CDATA[{meta}]]></metadata>
+<rect width="360" height="216" rx="14" fill="#161b22" stroke="#2a313c"/>
+<text x="20" y="34" font-size="16" font-weight="700" fill="#e6edf3" font-family="system-ui,sans-serif">{e(spec['name'][:34])}</text>
+<circle cx="325" cy="30" r="19" fill="none" stroke="{ring}" stroke-width="4"/>
+<text x="325" y="35" font-size="15" font-weight="700" fill="{ring}" text-anchor="middle" font-family="system-ui,sans-serif">{comp}</text>
+<text x="20" y="56" font-size="11.5" fill="#8b98a8" font-family="system-ui,sans-serif">{e(spec['description'][:60])}</text>
+<text x="20" y="86" font-size="10.5" fill="#2ea043" font-family="system-ui,sans-serif" letter-spacing="0.5">✓ GOOD FOR</text>
+{chips(good, "#2ea043", 94)}
+<text x="20" y="140" font-size="10.5" fill="#f85149" font-family="system-ui,sans-serif" letter-spacing="0.5">✕ NOT FOR</text>
+{chips(bad, "#f85149", 148)}
+<rect x="20" y="184" width="320" height="6" rx="3" fill="#2a313c"/>
+<rect x="20" y="184" width="{max(6,min(320,int(320*spec['signals']['cleanliness'])))}" height="6" rx="3" fill="#3b82f6"/>
+<text x="20" y="206" font-size="9.5" fill="#8b98a8" font-family="system-ui,sans-serif">clarity {int(spec['signals']['clarity']*100)}% · clean {int(spec['signals']['cleanliness']*100)}% · route: {e(routing) or 'none'}</text>
+</svg>'''
+
+def make(ref, case="", cut_depth=None):
+    path = _fetch(ref)
+    if not path: return {"ok": False, "error": f"cannot resolve {ref}"}
+    cid = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    if cut_depth is None:
+        try:
+            c = sqlite3.connect(ATLAS / "stores" / "ingest_labels.sqlite")
+            r = c.execute("SELECT COUNT(*) FROM cuts WHERE parent_cid=?", (cid,)).fetchone(); c.close()
+            cut_depth = r[0] if r else 0
+        except Exception: cut_depth = 0
+    a, sig = _attrs(path)
+    good, bad, scores = _suitability(a)
+    name, desc = _name_desc(a, sig, case)
+    spec = {"cid": cid, "name": name, "description": desc, "completion": _completion(sig, cut_depth),
+            "good_for": good, "bad_for": bad, "scores": scores, "signals": sig, "cut_depth": cut_depth,
+            "flow_routing": {g: RULES["flow_routing"].get(g) for g in good}, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    return spec, path
+
+def main():
+    ap = argparse.ArgumentParser(prog="asset_card")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("of"); o.add_argument("ref"); o.add_argument("--case", default=""); o.add_argument("--cut-depth", type=int, default=None)
+    s = sub.add_parser("svg"); s.add_argument("ref")
+    a = ap.parse_args()
+    if a.cmd in ("of", "svg"):
+        res = make(a.ref, getattr(a, "case", ""), getattr(a, "cut_depth", None))
+        if isinstance(res, dict): print(json.dumps(res)); return
+        spec, path = res
+        svg = build_svg(spec)
+        if a.cmd == "svg": sys.stdout.write(svg); return
+        OUT.mkdir(parents=True, exist_ok=True); p = OUT / f"{spec['cid']}.svg"; p.write_text(svg)
+        try:
+            import atlaslib
+            atlaslib.register_root(f"card:{spec['cid']}", "asset_card",
+                f"asset card {spec['name']} · score {spec['completion']} · good:{','.join(spec['good_for'][:3])}",
+                scope="rlp-atlas", label=f"card · {spec['name']}", dims={"completion": spec["completion"], "good_for": spec["good_for"]})
+        except Exception: pass
+        print(json.dumps({"ok": True, "svg": str(p), "url": f"/api/studio/img?f={p.name}", **{k: spec[k] for k in ("cid", "name", "completion", "good_for", "bad_for", "flow_routing")}}, indent=2))
+
+if __name__ == "__main__":
+    main()

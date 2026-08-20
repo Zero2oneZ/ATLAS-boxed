@@ -1,0 +1,93 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""recap — the auto-injected per-loop context recap. The context-engineered engine.
+
+Every loop regenerates the session prompt with THIS compact recap — never the whole codebase.
+It answers who/what/where/why/when/how + what-for + what-I-did + what-I-need-to-do + whom-I'll-
+delegate-to + the operation order. Claude reasons over the recap to PLAN + ORDER + DELEGATE, and
+pulls specific context on demand (`dig`/`ccu recall`) — the codebase is NOT injected, it's recalled.
+
+USAGE:  recap [--project P]        the compact recap block (markdown, injectable)
+Source: stores/ccu.sqlite (decisions = what/why) · r2 (what-next) · the loop (how).
+"""
+from __future__ import annotations
+import argparse, re, sqlite3
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU = ATLAS / "stores" / "ccu.sqlite"
+
+
+def _ro(p):
+    return sqlite3.connect(f"file:{p}?mode=ro", uri=True) if p.exists() else None
+
+
+def _current_session():
+    js = sorted((Path.home() / ".claude" / "projects" / "-data-Projects-ATLAS").glob("*.jsonl"),
+                key=lambda p: p.stat().st_mtime, reverse=True)
+    return js[0].stem[:16] if js else ""
+
+
+def _delegate(label: str) -> str:
+    l = label.lower()
+    if re.search(r"\b(research|collect|scrape|web|data)\b", l): return "→ dig/web (retrieve)"
+    if re.search(r"\b(function|build|app|code|\.py|\.rs|endpoint)\b", l): return "→ swarm/qwen (build) · act (write)"
+    if re.search(r"\b(describe|summar|report|why)\b", l): return "→ qwen slave (tween)"
+    if re.search(r"\b(secret|key|auth|cap)\b", l): return "→ cap/vault (gated)"
+    return "→ frontier (reason) / aya (decide)"
+
+
+def cmd_recap(a):
+    proj = a.project
+    sid = _current_session()
+    c = _ro(CCU)
+    recent, why = [], ""
+    if c:
+        c.row_factory = sqlite3.Row
+        rows = c.execute("""SELECT ts_iso,file,decision,reason FROM decisions
+                            WHERE session_cid=? AND file NOT LIKE 'path:%'
+                            ORDER BY ts_iso DESC LIMIT 5""", (sid,)).fetchall()
+        if not rows:
+            rows = c.execute("""SELECT ts_iso,file,decision,reason FROM decisions
+                                WHERE file NOT LIKE 'path:%' ORDER BY ts_iso DESC LIMIT 5""").fetchall()
+        recent = [dict(r) for r in rows]
+        why = (recent[0]["reason"] if recent else "") or ""
+    r2 = _ro(ATLAS / "stores" / "r2_stems.sqlite")
+    nxt = []
+    if r2:
+        r2.row_factory = sqlite3.Row
+        nxt = [dict(r) for r in r2.execute(
+            "SELECT label,importance FROM stems WHERE project=? AND status='open' ORDER BY importance DESC LIMIT 5",
+            (proj,)).fetchall()]
+
+    span = (recent[-1]["ts_iso"][:16], recent[0]["ts_iso"][:16]) if recent else ("", "")
+    lines = [
+        "## Recap · auto-injected each loop (the context-engineered engine)\n",
+        f"**WHO**   session `{sid}` · frontier (reasons) + qwen2.5 local (slaves)",
+        f"**WHERE** project `{proj}` · scope `rlp-{proj}`",
+        f"**WHEN**  {span[0]} → {span[1]}",
+        f"**HOW**   the loop: triage → r2 reconcile → ccu route → tween → BRIEF → act",
+        "",
+        "**WHAT I just did** (not the codebase — just the recap):",
+    ]
+    for r in recent[:4]:
+        lines.append(f"- {r['decision']}  _({r['file']})_")
+    lines.append(f"\n**WHY I did it**: {why[:200].strip()}")
+    lines.append("\n**WHAT I need to do next** (open checkpoints, importance-first) + **WHOM I delegate to**:")
+    for r in nxt:
+        lines.append(f"- [{r['importance']:.2f}] {r['label'][:60]}  {_delegate(r['label'])}")
+    if not nxt:
+        lines.append("- (no open checkpoints — reason the next step)")
+    lines.append("\n**ORDER**: reason over THIS recap → plan → order the operations → delegate (above).")
+    lines.append("The full codebase is NOT here. Pull specifics ON DEMAND: `dig \"<condition>\"` · "
+                 "`dig deep` · `ccu recall \"<x>\"`. Recall is a callback — use it when you decide you need it.")
+    print("\n".join(lines))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="recap")
+    ap.add_argument("--project", default="atlas")
+    cmd_recap(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()

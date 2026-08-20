@@ -1,0 +1,93 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/chain_query — XML query CLI over the live chain.
+
+USAGE:
+  chain_query --symbol=file_change --code-output=lennox/server.py
+  chain_query --label=insurance-domain --min-score=0.5
+  chain_query --model=claude-main --scope=lennox/**
+  chain_query --callable-address=nixi://chain/file_change/seq/3
+  chain_query --token=3 --format=xml      # render single token as XML
+  chain_query --export=chain.xml          # export full chain as XML
+  chain_query --top                       # show top labels + models
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS / "BACKEND/logic"))
+from nixi_governor import chain, chain_xml, labels, model_understanding  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="chain query CLI")
+    ap.add_argument("--symbol", help="filter by symbol lane (e.g. file_change)")
+    ap.add_argument("--code-output", help="substring filter on code_output")
+    ap.add_argument("--min-score", type=float, default=0.0, help="min jurisdiction_score")
+    ap.add_argument("--label", help="filter by applied label")
+    ap.add_argument("--model", help="filter by best model_id for the scope")
+    ap.add_argument("--callable-address", help="resolve a nixi://chain/... address")
+    ap.add_argument("--token", type=int, help="render a single token by seq")
+    ap.add_argument("--format", choices=["json", "xml", "summary"], default="json")
+    ap.add_argument("--export", help="export full chain to a file as XML")
+    ap.add_argument("--top", action="store_true", help="show top labels + models")
+    ap.add_argument("--limit", type=int, default=50)
+    args = ap.parse_args()
+
+    if args.top:
+        # show labels + models summary
+        s = {
+            "top_labels": [dict(r) for r in labels.top_labels(min_count=1, limit=10)],
+            "top_models": [dict(r) for r in model_understanding.top_models(min_confidence=0.5, limit=10)],
+            "chain_tokens": chain.count_tokens(),
+        }
+        print(json.dumps(s, indent=2, default=str))
+        return 0
+
+    if args.token is not None:
+        xml_str = chain_xml.render_token_xml(args.token)
+        print(xml_str)
+        return 0
+
+    if args.export:
+        out = Path(args.export)
+        chain_xml.chain_to_xml(output_file=out)
+        print(f"wrote {out} ({chain.count_tokens()} tokens)")
+        return 0
+
+    if args.callable_address:
+        tok = chain_xml.resolve_callable_address(args.callable_address)
+        if tok is None:
+            print(f"no token resolves to {args.callable_address}", file=sys.stderr)
+            return 1
+        print(json.dumps(tok, indent=2, default=str))
+        return 0
+
+    results = chain_xml.query_tokens(
+        symbol=args.symbol,
+        code_output=args.code_output,
+        min_score=args.min_score,
+        label=args.label,
+        model_id=args.model,
+    )[:args.limit]
+    if args.format == "summary":
+        print(f"{len(results)} tokens matched")
+        for r in results:
+            print(f"  seq={r['seq']:4d}  {r['symbol']:14s}  j={r.get('jurisdiction_score', 0):.4f}  {r.get('code_output', '')[:60]}")
+    elif args.format == "xml":
+        # render each token as XML
+        for r in results:
+            print(chain_xml.render_token_xml(r["seq"]))
+            print()
+    else:
+        print(json.dumps(results, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

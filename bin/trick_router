@@ -1,0 +1,501 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""trick_router — the representation router (Phase 3).
+
+Decides WHICH trick in the bag processes a task, upstream of the model-tier
+router (bin/router) and compression router (passes/compression_levels_v0.json).
+Canonical table: passes/trick_routing_v0.json.
+
+Core principle (proven 2026-07-13): every trick is net-negative outside its
+regime, so the router is a REGIME CLASSIFIER that knows when to do nothing (RAW).
+
+  classify "<task>"      signals + chosen lane (pure python, no torch, instant)
+  route "<task>"         classify + dispatch the lane + verify + meter tokens
+  demo                   run a curated mixed set; prove each trick pays only in-lane
+  table                  print the routing table
+
+Lanes: PBB · CODEHASH · CODEBOOK · MID · RAW  (GATE always applied on top).
+"""
+from __future__ import annotations
+import sys, re, json, argparse, importlib.util
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TABLE = json.loads((ATLAS/"passes/trick_routing_v0.json").read_text())
+CL = json.loads((ATLAS/"passes/compression_levels_v0.json").read_text())
+STOP = set(CL.get("stopwords_en_50", []))
+MR = json.loads((ATLAS/"passes/model_routing_v0.json").read_text())
+
+# deterministic vocabulary floor (procedural + vagueness → precision score)
+from importlib.machinery import SourceFileLoader as _SFL
+_pl = _SFL("precision", str(ATLAS/"bin/precision"))
+precision = importlib.util.module_from_spec(importlib.util.spec_from_loader("precision", _pl))
+_pl.exec_module(precision)
+
+# ── learned difficulty gate (LoRA) — the fuzzy layer, ENSEMBLED with the regex ──
+# Opt-in (ATLAS_DIFFICULTY=1) so the default path never imports torch. It can only
+# ESCALATE a cheap-routed query to a strong model — never de-escalate. regex ∪ LoRA.
+import os
+DIFF_ENABLED = os.environ.get("ATLAS_DIFFICULTY", "") not in ("", "0", "off", "false")
+DIFF_THRESHOLD = float(os.environ.get("ATLAS_DIFFICULTY_THRESHOLD", "0.5"))
+CHEAP_KINDS = {"CHAT", "SUMMARIZE", "LABEL", "NAMING", "TRANSLATE", "BACKGROUND", "LOOPS", "SCAN_TREE"}
+_diff = {}
+def difficulty_prob(text):
+    """P(needs_frontier) from bench/difficulty_lora, or None if unavailable."""
+    adapter = ATLAS/"bench/difficulty_lora"
+    if not adapter.exists(): return None
+    try:
+        if "m" not in _diff:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            from peft import PeftModel
+            base = AutoModelForSequenceClassification.from_pretrained(
+                "Qwen/Qwen2.5-0.5B-Instruct", num_labels=2, torch_dtype=torch.bfloat16, device_map={"":0})
+            tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+            if tok.pad_token is None: tok.pad_token = tok.eos_token
+            base.config.pad_token_id = tok.pad_token_id
+            _diff["m"] = PeftModel.from_pretrained(base, str(adapter)).eval()
+            _diff["t"] = tok; _diff["torch"] = torch
+        torch = _diff["torch"]
+        e = _diff["t"](text, return_tensors="pt", truncation=True, max_length=64).to(_diff["m"].device)
+        with torch.no_grad():
+            return torch.softmax(_diff["m"](**e).logits.float(), -1)[0, 1].item()
+    except Exception:
+        return None
+
+# ── GATE: model-tier resolution (bin/router's job — resolved deterministically
+# from .env.router overrides, falling back to model_routing_v0 defaults). No
+# :3456 daemon needed to DECIDE; the daemon is only needed to EXECUTE the call. ─
+def _load_gate_env():
+    env, f = {}, ATLAS/".env.router"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("CLAUDE_MODEL_") and "=" in line and "," in line:
+                k, v = line.split("=", 1); env[k.strip()] = v.strip()
+    return env
+GATE_ENV = _load_gate_env()
+
+def resolve_model(kind):
+    raw = GATE_ENV.get(f"CLAUDE_MODEL_{kind.upper()}")
+    if raw and "," in raw:
+        p, m = raw.split(",", 1); return p.strip(), m.strip()
+    tk = MR.get("task_kinds", {}).get(kind.upper(), {})
+    return tk.get("default_provider", "anthropic"), tk.get("default_model", "claude-sonnet-4-6")
+
+# ── STAKES gate: never quietly hand a serious query to a weak model ───────────
+# Hard technical / complex-code / proof-and-derivation → frontier (THINK→Opus).
+TECHNICAL_RE = re.compile(r"\b("
+    r"prove|proof|deriv\w*|theorem|lemma|conjecture|eigen\w*|quantum|relativ\w*|"
+    r"dilat\w*|black hole|space[- ]?time|entropy|thermodynamic|hamiltonian|schrodinger|"
+    r"manifold|topolog\w*|asymptotic|np-?(hard|complete)|complexity class|halting|"
+    r"lock-?free|concurren\w*|distributed (system|consensus)|byzantine|raft|paxos|"
+    r"cryptograph\w*|zero-?knowledge|elliptic curve|homomorphic|"
+    r"mechanism|stereochem\w*|synthesis|catalys\w*|enzyme|pathophysiolog\w*|"
+    r"differential equation|partial derivative|tensor|eigenvalue|"
+    r"implement a|design a (system|compiler|scheduler|database|allocator|protocol)|"
+    r"compiler|parser|allocator|garbage collect\w*|kernel|consensus|"
+    r"refactor|debug|optimi[sz]e (the|this)|fix (the|this|a|my) (bug|error|issue|race)"
+    r")\b", re.I)
+# Explanation / analysis → needs a real answer, minimum a strong model (DEFAULT→Sonnet).
+# Broadened to catch passive/code-comprehension forms that used to slip to cheap:
+# "how is X handled/done/implemented", "what does X do", "where is", "walk through".
+REASONING_RE = re.compile(r"\b(why (does|is|are|do|did)|how (does|do|can|would) .* work|"
+    r"how (is|are|was|were) .{0,60}?(handled|done|implemented|structured|managed|computed|"
+    r"calculated|organi[sz]ed|built|wired|configured|used|stored|passed|resolved)|"
+    r"what does .{0,40}? do|where (is|are|does)|walk (me )?through|step through|trace (through|the)|"
+    r"what causes|explain|analy[sz]e|compare|evaluate|justify|"
+    r"what is the (difference|relationship|significance|proof))\b", re.I)
+# CONFIDENTLY trivial → cheap local (nano). Tight allowlist — everything else escalates.
+TRIVIAL_RE = re.compile(r"^\s*("
+    r"hi|hello|hey|yo|thanks|thank you|good (morning|night|evening)|"
+    r"what('?s| is) the (capital|time|date|day|weather|population|currency|flag|language) of |"
+    r"who (is|was|are) [a-z .,'-]{1,30}\??$|"
+    r"how do you spell |define [a-z]+\s*\??$|"
+    r"what('?s| is) \d+\s*[-+*/x]\s*\d+)", re.I)
+
+def infer_task_kind(task, sig):
+    t = task.strip()
+    # verifiable computation is handled locally by the PBB/CODEHASH lanes
+    if sig["is_procedural"] or sig["is_pure_function"]:
+        return "CODE"
+    # STAKES: hard/technical/complex-code → Opus; never downgrade these
+    if TECHNICAL_RE.search(t):
+        return "THINK"
+    reasoning = REASONING_RE.search(t)
+    # cheap local ONLY when confidently trivial and not a reasoning question
+    if TRIVIAL_RE.search(t) and not reasoning:
+        return "CHAT"
+    if reasoning:
+        return "DEFAULT"          # a real "why/how/explain" → Sonnet minimum
+    # genuinely light specialized tasks (only reached when NOT hard)
+    if re.search(r"\bsummar\w+", t, re.I):                                   return "SUMMARIZE"
+    if re.search(r"\b(classif\w+|sentiment|\blabel\b|categor\w+|\btag\b)", t, re.I): return "LABEL"
+    if re.search(r"\btranslat\w+", t, re.I):                                 return "TRANSLATE"
+    if re.search(r"\b(rename|short name|suggest a name)", t, re.I):          return "NAMING"
+    if re.search(r"\b(haiku|poem|limerick)\b", t, re.I):                     return "CHAT"
+    # SAFE DEFAULT: an unclassified real request → Sonnet, NEVER nano
+    return "DEFAULT"
+
+def gate(sig):
+    """The model-tier verdict for a routed task. Executable lanes need NO external
+    LLM (local LoRA emits, deterministic executor computes + verifies)."""
+    if sig["lane"] in ("PBB", "CODEHASH"):
+        return {"external_llm": None, "execution": "local 0.5B LoRA + deterministic executor (verified)"}
+    if sig["lane"] == "CODEBOOK":
+        return {"status": "gated: per-customer table"}
+    p, m = resolve_model(sig["task_kind"])
+    return {"task_kind": sig["task_kind"], "provider": p, "model": m, "via": MR.get("router_endpoint")}
+
+def _load(n, p):
+    s = importlib.util.spec_from_file_location(n, p); m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m); return m
+
+# ── classifier (deterministic, cheap) ────────────────────────────────────────
+PROC_RE = re.compile(r"\b(sums?|sum up|counts?|how many|factorial|products?|for each|"
+                     r"every integer|each integer|from \d+ to \d+|loop|nested|grid|"
+                     r"fibonacci|running total|accumulat\w*)\b", re.I)
+PUREFN_RE = re.compile(r"\b(function named|returns? (the )?(minimum|maximum|absolute|sum|difference|product)|"
+                       r"a function that|whether .* (is greater|is less|equals))", re.I)
+LOSSY_KINDS = {"SUMMARIZE", "CRITIQUE", "LABEL", "SCAN_TREE", "AUDIT"}
+LOSSY_RE = re.compile(r"\b(summar\w+|critique|classif\w+|label|categor\w+|tag|sentiment|scan)\b", re.I)
+VERIFIABLE_RE = re.compile(r"\b(sum|count|factorial|product|integer|number|compute|maximum|minimum|"
+                           r"how many|grid|fibonacci)\b", re.I)
+
+def classify(task: str, task_kind: str | None = None, phrase_repeat: bool = False,
+             codebook_table: bool = False) -> dict:
+    t = task.strip()
+    is_proc = bool(PROC_RE.search(t))
+    is_pure = bool(PUREFN_RE.search(t)) and not is_proc
+    is_verif = bool(VERIFIABLE_RE.search(t))
+    lossy = (task_kind in LOSSY_KINDS) or bool(LOSSY_RE.search(t))
+    # crude output-size estimate: tiny if short question, large if procedural
+    words = len(t.split())
+    out_size = "large" if is_proc else ("small" if words < 12 and t.endswith("?") else "medium")
+    pr = precision.score(task)   # deterministic floor: procedural + vagueness
+    sig = {"is_procedural": is_proc, "is_pure_function": is_pure, "is_verifiable": is_verif,
+           "lossy_tolerant": lossy, "phrase_repeat": phrase_repeat,
+           "codebook_table": codebook_table, "output_size_est": out_size,
+           "precision": pr["precision"], "precision_verdict": pr["verdict"],
+           "vague_hits": pr["vague_hits"], "procedural_vocab": pr["procedural"]}
+    sig["lane"] = decide(sig)
+    sig["task_kind"] = task_kind or infer_task_kind(task, sig)
+    # ── ensemble: regex ∪ LoRA. If the query was routed CHEAP but the learned gate
+    # says it needs the frontier, escalate. Union semantics — escalate only, never
+    # de-escalate. Opt-in + graceful (no adapter/torch → regex-only). ──
+    if DIFF_ENABLED and sig["lane"] in ("RAW", "MID") and sig["task_kind"] in CHEAP_KINDS:
+        p = difficulty_prob(task)
+        if p is not None:
+            sig["difficulty_prob"] = round(p, 3)
+            if p >= DIFF_THRESHOLD:
+                sig["task_kind"] = "DEFAULT"; sig["escalated_by"] = "difficulty_lora"
+    sig["gate"] = gate(sig)
+    sig["handling"] = _handling(sig)
+    return sig
+
+def _handling(sig):
+    """Combine the precision floor (vagueness) with the stakes gate (task_kind).
+    This is the logic gate where the vague-but-hard case finally resolves."""
+    if sig["lane"] in ("PBB", "CODEHASH"):
+        return "program-verified — compute locally, no compression risk"
+    important = sig["task_kind"] in ("THINK", "LONGCONTEXT", "DEFAULT")
+    if sig["precision_verdict"] == "VAGUE":
+        return ("clarify + escalate — do NOT compress a vague, important prompt"
+                if important else "rewrite candidate (2-for-1: clarify + compress)")
+    if sig["precision_verdict"] == "PRECISE":
+        return "compress-safe; route by stakes"
+    return "compress conservatively"
+
+def decide(sig: dict) -> str:
+    if sig["is_procedural"] and sig["is_verifiable"]:   return "PBB"
+    if sig["is_pure_function"]:                          return "CODEHASH"
+    if sig["phrase_repeat"] and sig["codebook_table"]:  return "CODEBOOK"
+    if sig["lossy_tolerant"]:                            return "MID"
+    return "RAW"
+
+# ── NOVELTY GATE (spec §6b) — the reason-only-when-novel oracle ───────────────
+# A NEW lane, upstream of the tier gate: key a task against three signals that
+# ALREADY exist in the substrate, in order of cheapness/precision, and branch:
+#   1. identity  — exact provider-agnostic recipe_cid (ai_cache)      → REPLAY ($0)
+#   2. structure — codedag structure_hash (rename/literal-invariant)  → COMPOSE ($0)
+#   3. semantic  — ccu recall cosine over prior answers (JIT nomic)    → COMPOSE ($0)
+#   4. else                                                            → REASON (wake frontier)
+# REPLAY/COMPOSE run with ZERO inference; REASON is the ONLY path that spends a
+# frontier token — and only for a genuinely novel build. Every dependency here is
+# optional and wrapped: a missing store, a down embedder, or an unparsable task
+# NEVER raises — it falls through to the next signal, and ultimately to REASON
+# (fail-OPEN to today's behavior). D7 (2026-07-17, $0 budget): THRESH is tuned
+# conservative — we prefer a slightly-worse $0 COMPOSE over a paid frontier call.
+# This is kept OUT of the pure, hot `decide()` above (which classify() calls on
+# every request with no I/O) — the gate does DB/recall I/O, so it is its own
+# callable that route_api (and any other component) consults explicitly.
+NOVELTY_THRESH = float(os.environ.get("ROUTE_NOVELTY_THRESH", "0.60"))
+
+def _gate_decision(decision, signal, array=None, **extra):
+    """The ONE Decision shape the gate returns (spec §6b)."""
+    return {"decision": decision,                       # REPLAY | COMPOSE | REASON
+            "cost": "frontier" if decision == "REASON" else "$0",
+            "novel": decision == "REASON",
+            "signal": signal, "array": array, **extra}
+
+def _ensure_atlas_on_path():
+    if str(ATLAS) not in sys.path: sys.path.insert(0, str(ATLAS))
+
+def _novelty_identity(task, context):
+    """Signal 1 — exact, provider-agnostic recipe_cid. A hit is a verbatim replay
+    of a prior answer for $0 (no model, no embedder needed)."""
+    try:
+        _ensure_atlas_on_path()
+        import ai_cache
+        rc = ai_cache._recipe_cid("novelty", [task] + list(context or []), {})
+        hit = ai_cache._cache_get(rc)                   # returns the stored answer TEXT, or None
+        if hit:
+            return _gate_decision("REPLAY", "identity", array=hit, recipe_cid=rc)
+    except Exception:
+        pass
+    return None
+
+def novelty_identity_key(task, context=None):
+    """The provider-agnostic recipe_cid used by the identity lane — exposed so a
+    producer (route_api) can WRITE under the same key after a novel frontier answer,
+    closing the loop so the next identical turn replays for $0."""
+    try:
+        _ensure_atlas_on_path()
+        import ai_cache
+        return ai_cache._recipe_cid("novelty", [(task or "").strip()] + list(context or []), {})
+    except Exception:
+        return None
+
+def _novelty_structure(task, project):
+    """Signal 2 — rename/literal-invariant structure_hash. Fires only when the task
+    itself parses as code with the SAME SHAPE as a stored node (cascade lookup)."""
+    try:
+        _ensure_atlas_on_path()
+        from codedag.ingest import structure_hash
+        sh = structure_hash(task)                       # None unless the task parses as Python
+        if not sh: return None
+        from codedag.store import Store
+        import zlib
+        st = Store(project)
+        row = st.db.execute(
+            "SELECT name,path,body_z FROM nodes WHERE structure_hash=? AND kind!='file' "
+            "ORDER BY size DESC LIMIT 1", (sh,)).fetchone()
+        if row:
+            body = ""
+            try:
+                body = zlib.decompress(row["body_z"]).decode("utf-8", "replace") if row["body_z"] else ""
+            except Exception:
+                body = ""
+            return _gate_decision("COMPOSE", "structure",
+                                  array=body or f"{row['name']} @ {row['path']}",
+                                  structure_hash=sh,
+                                  match={"name": row["name"], "path": row["path"]})
+    except Exception:
+        pass
+    return None
+
+def _ccu_body(cid):
+    """Fetch the stored TEXT for a ccu cid (the prior answer body) from ccu_fts."""
+    if not cid: return None
+    try:
+        import sqlite3
+        with sqlite3.connect(str(ATLAS/"stores/ccu.sqlite"), timeout=5) as c:
+            r = c.execute("SELECT body FROM ccu_fts WHERE cid=? LIMIT 1", (cid,)).fetchone()
+            return r[0] if r and r[0] else None
+    except Exception:
+        return None
+
+def _novelty_semantic(task, scope, k):
+    """Signal 3 — semantic proximity via `ccu recall` cosine over PRIOR answers
+    (scoped, so we only ever reuse a real prior answer — never a random code node).
+    ONLY a true cosine hit (embedder up) above THRESH composes; a bm25-only fallback
+    is NOT treated as a semantic match — we never reuse an answer whose closeness we
+    cannot measure. Down embedder → fall through to REASON (safe)."""
+    import subprocess, json as _j
+    try:
+        cmd = [str(ATLAS/"bin/ccu"), "recall", task, "-k", str(int(k))]
+        if scope: cmd += ["--scope", scope]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if out.returncode != 0: return None
+        data = _j.loads(out.stdout or "{}")
+        if not str(data.get("rank_mode", "")).startswith("vector"):   # embedder down → no cosine
+            return None
+        res = data.get("results") or []
+        if not res: return None
+        top = res[0]; score = top.get("relevance")
+        if isinstance(score, (int, float)) and score > NOVELTY_THRESH:
+            body = _ccu_body(top.get("cid"))
+            if body:
+                return _gate_decision("COMPOSE", "semantic", array=body,
+                                      score=round(float(score), 4),
+                                      cid=top.get("cid"), label=top.get("label"))
+    except Exception:
+        pass
+    return None
+
+def novelty_gate(task, context=None, project="default", scope="rlp-browser", k=6):
+    """The reason-only-when-novel oracle (spec §6b). Returns a Decision dict:
+        {decision: REPLAY|COMPOSE|REASON, cost, novel, signal, array, ...}
+    REPLAY/COMPOSE carry `array` = the $0 answer material (a verbatim prior answer
+    for identity/semantic, a shape-matched node body for structure). REASON means
+    the task is genuinely NOVEL — the only path that should spend a frontier token.
+    NEVER raises: any internal failure falls through to the next signal and finally
+    to REASON, so a broken dependency degrades to exactly today's frontier behavior."""
+    task = (task or "").strip()
+    if not task:
+        return _gate_decision("REASON", "novel")
+    for probe in (lambda: _novelty_identity(task, context),
+                  lambda: _novelty_structure(task, project),
+                  lambda: _novelty_semantic(task, scope, k)):
+        try:
+            d = probe()
+        except Exception:
+            d = None
+        if d is not None:
+            return d
+    return _gate_decision("REASON", "novel")
+
+# ── MID compression (deterministic, reuses compression_levels_v0 stopwords) ───
+def mid_compress(text: str) -> str:
+    t = re.sub(r"\s+", " ", text.lower()).strip()
+    t = re.sub(r"(^|\s)[^\w\s]+|[^\w\s]+(\s|$)", r"\1\2", t)  # strip word-edge punctuation
+    out, prev = [], None
+    for w in t.split():
+        if w in STOP: continue
+        if w == prev: continue
+        out.append(w); prev = w
+    return " ".join(out)
+
+def count_tokens(text: str, tok=None) -> int:
+    if tok is not None: return len(tok(text)["input_ids"])
+    return max(1, len(text.split()))   # word proxy when no tokenizer
+
+# ── lazy model lanes (torch loaded only when needed) ─────────────────────────
+_MODELS = {}
+def _get_model(adapter: str):
+    if adapter in _MODELS: return _MODELS[adapter]
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import PeftModel
+    base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct",
+                                                torch_dtype=torch.bfloat16, device_map={"":0})
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    if tok.pad_token is None: tok.pad_token = tok.eos_token
+    model = PeftModel.from_pretrained(base, str(ATLAS/"bench"/adapter)).eval()
+    _MODELS[adapter] = (model, tok)
+    return _MODELS[adapter]
+
+PBB_INSTR = ("Write a compact gently-pbb program for this spec. pbb has: let/emit NAME EXPR, "
+             "loop VAR in A..B { ... } (half-open), if(cond, then, else), and > < >= <= == comparisons. "
+             "Output only the program.\nSpec: ")
+
+def run_pbb(task: str, expect: dict | None = None) -> dict:
+    import torch
+    model, tok = _get_model("pbb_native_lora")
+    pbb = _load("pbb", ATLAS/"bench/pbb.py"); bb = _load("bb_exec", ATLAS/"bench/bb_exec.py")
+    ids = tok.apply_chat_template([{"role":"user","content":PBB_INSTR+task}],
+            return_tensors="pt", add_generation_prompt=True, return_dict=False).to(model.device)
+    with torch.no_grad():
+        out = model.generate(ids, do_sample=False, max_new_tokens=160, pad_token_id=tok.pad_token_id)
+    prog = tok.decode(out[0][ids.shape[1]:], skip_special_tokens=True).strip()
+    res = {"lane":"PBB","emitted":prog}
+    try:
+        bbsrc = pbb.compile(prog); store = bb.execute(bbsrc)
+        # emit variables only — drop the _t* codegen temporaries from if()/unroll
+        named = {k: round(v,4) for k,v in store.items() if not k.startswith("_t")}
+        res["store"] = named
+        res["compiled_ok"] = True
+        res["tokens_emitted"] = count_tokens(prog, tok)
+        res["tokens_unrolled_bb"] = count_tokens(bbsrc, tok)
+        res["compression_pct"] = round(100*(1 - res["tokens_emitted"]/max(1,res["tokens_unrolled_bb"])), 1)
+        if expect is not None:
+            # verify by VALUE — robust to whatever the model named its emit variable
+            vals = list(named.values())
+            res["verified"] = all(any(abs(sv-v) < 1e-6 for sv in vals) for v in expect.values())
+    except Exception as e:
+        res["compiled_ok"] = False; res["error"] = str(e); res["verified"] = False
+    return res
+
+def dispatch(task: str, sig: dict, expect: dict | None = None) -> dict:
+    lane = sig["lane"]
+    if lane == "PBB":      return run_pbb(task, expect)
+    if lane == "MID":
+        c = mid_compress(task)
+        return {"lane":"MID","compressed":c,"tokens_in":count_tokens(task),"tokens_out":count_tokens(c),
+                "compression_pct": round(100*(1-count_tokens(c)/max(1,count_tokens(task))),1)}
+    if lane == "CODEBOOK": return {"lane":"CODEBOOK","status":"gated: needs per-customer mined table"}
+    if lane == "CODEHASH": return {"lane":"CODEHASH","note":"opcode lane (codehash_native_lora) — pure-function spec"}
+    return {"lane":"RAW","action":"passthrough (no representation change — the honest no-op)"}
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+DEMO_TASKS = [
+    ("Sum every integer from 1 to 20 inclusive.", {"?":None}, {"total":210}),
+    ("Count how many integers from 0 to 15 are at least 10.", None, {"cnt":6}),
+    ("Compute the factorial of 6.", None, {"fact":720}),
+    ("For each integer from 1 to 8, add its square to a running total.", None, {"acc":204}),
+    ("Summarize the following quarterly report into three bullet points: revenue grew...", None, None),
+    ("Classify the sentiment of this customer review as positive or negative: ...", None, None),
+    ("What is the capital of France?", None, None),
+    ("Write a haiku about the ocean at dawn.", None, None),
+]
+
+def cmd_demo(args):
+    print("REPRESENTATION ROUTER — mixed task set (each trick pays only in its lane)\n")
+    rows = []
+    for task, _kind, expect in DEMO_TASKS:
+        sig = classify(task)
+        r = dispatch(task, sig, expect)
+        rows.append((task, sig, r))
+    for task, sig, r in rows:
+        lane = sig["lane"]
+        extra = ""
+        if lane == "PBB":
+            v = r.get("verified"); extra = f"verified={v} · compression={r.get('compression_pct')}% · store={r.get('store')}"
+        elif lane == "MID":
+            extra = f"compression={r.get('compression_pct')}% ({r['tokens_in']}→{r['tokens_out']} words)"
+        elif lane == "RAW":
+            extra = "passthrough (answer shorter than any encoding)"
+        elif lane == "CODEBOOK":
+            extra = r.get("status","")
+        g = sig["gate"]
+        tier = "local (no LLM)" if g.get("external_llm", "x") is None else f"{g.get('provider','?')}/{g.get('model','?')} [{g.get('task_kind','')}]"
+        print(f"[{lane:8s} → {tier:34s}] {task[:44]:44s} {extra}")
+    # honest counter-demo: what if we forced PBB on a non-procedural task?
+    print("\ncounter-check — forcing the PBB lane on a prose task (off-regime):")
+    bad = classify("Write a haiku about the ocean at dawn."); bad["lane"]="PBB"
+    r = dispatch("Write a haiku about the ocean at dawn.", bad, None)
+    print(f"  forced PBB → compiled_ok={r.get('compiled_ok')} verified={r.get('verified')}  "
+          f"(routing to RAW was correct)")
+
+def cmd_classify(args):
+    print(json.dumps(classify(args.task, args.kind), indent=2))
+
+def cmd_route(args):
+    sig = classify(args.task, args.kind)
+    print(json.dumps({"signals": sig, "result": dispatch(args.task, sig)}, indent=2, default=str))
+
+def cmd_table(args):
+    for lane, spec in TABLE["lanes"].items():
+        print(f"[{lane}] when: {spec['when']}\n    → {spec.get('measured','')}\n")
+
+def cmd_gate(args):
+    """Consult the novelty gate for a task (spec §6b) — REPLAY/COMPOSE ($0) vs REASON."""
+    d = novelty_gate(args.task, project=args.project, scope=args.scope, k=args.k)
+    # keep the payload readable: truncate the (possibly large) $0 answer material
+    a = d.get("array")
+    if isinstance(a, str) and len(a) > 240:
+        d = dict(d, array=a[:240] + f"… (+{len(a)-240} chars)")
+    print(json.dumps(d, indent=2, default=str))
+
+def main():
+    ap = argparse.ArgumentParser(prog="trick_router")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("classify"); c.add_argument("task"); c.add_argument("--kind", default=None); c.set_defaults(fn=cmd_classify)
+    r = sub.add_parser("route"); r.add_argument("task"); r.add_argument("--kind", default=None); r.set_defaults(fn=cmd_route)
+    sub.add_parser("demo").set_defaults(fn=cmd_demo)
+    sub.add_parser("table").set_defaults(fn=cmd_table)
+    g = sub.add_parser("gate"); g.add_argument("task")
+    g.add_argument("--project", default="default"); g.add_argument("--scope", default="rlp-browser")
+    g.add_argument("--k", type=int, default=6); g.set_defaults(fn=cmd_gate)
+    a = ap.parse_args(); a.fn(a)
+
+if __name__ == "__main__": main()

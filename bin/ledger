@@ -1,0 +1,153 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""ledger — the chat-LOCAL cache of frontier outputs + tween actions, as ordered rows.
+
+Keeps the context window LITE: what was done and WHY lives here as history in the chat
+folder (r0/chats/<cid>/ledger.jsonl), out of active scope but referenceable. The frontier
+sees the cliff-notes ("I did x, y, z") not the whole codebase; it pulls a full row only
+when it needs to. Each row is a burst output — either an instruction (command for a slave)
+or a description (what/why/when).
+
+THE SMART PART — `ledger debug`: walk the decision history deterministically for LOGIC
+contradictions in the vibe-coding — a directive then its violation ("don't save logs" …
+later … "where are my logs"), or a create-then-revert on the same file. This is how the
+user debugs the aia AND the aia debugs the user: the reasoning chain becomes auditable.
+(v0 is a heuristic PRE-FILTER — it flags candidate tensions; semantic confirmation is a
+model's job. It never asserts a contradiction is real, only "look here.")
+
+USAGE:
+  ledger build <chat_cid>     materialize the chat-local ledger from its DAG (+ tween)
+  ledger cliff <chat_cid>     the "I did x, y, z" cliff-notes (window-lite summary)
+  ledger walk  <chat_cid>     the ordered rows
+  ledger debug <chat_cid>     walk for logic contradictions (candidate flags)
+Source: r0/chats/<cid>/dag/dag.json + stores/ccu.sqlite decisions (question/why).
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU_DB = ATLAS / "stores" / "ccu.sqlite"
+
+NEG = ("don't", "dont", "do not", "never", "no ", "not ", "stop", "avoid", "without", "remove", "delete", "revert", "undo")
+ADD = ("add", "save", "create", "write", "restore", "put", "keep", "log", "where", "find", "missing")
+
+
+def _node(chat_cid: str) -> Path:
+    for cls in ("chats", "projects"):
+        p = ATLAS / "r0" / cls / chat_cid
+        if p.exists():
+            return p
+    raise SystemExit(f"no r0 node {chat_cid} — run: r0 chat new <nick>")
+
+
+def _rows(chat_cid: str) -> list[dict]:
+    """The DAG rows enriched with the user directive (question) from the decisions table."""
+    node = _node(chat_cid)
+    dag = json.loads((node / "dag" / "dag.json").read_text()) if (node / "dag" / "dag.json").exists() else []
+    q = {}
+    if CCU_DB.exists():
+        c = sqlite3.connect(f"file:{CCU_DB}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+        for r in c.execute("SELECT decision_cid, question FROM decisions"):
+            q[r["decision_cid"]] = r["question"]
+        c.close()
+    out = []
+    for i, d in enumerate(dag):
+        out.append({"seq": i, "ts": d.get("ts", ""), "actor": "frontier",
+                    "kind": "did", "action": d.get("action", ""), "file": d.get("file", ""),
+                    "why": d.get("why", ""), "directive": q.get(d.get("decision_cid", ""), "")})
+    return out
+
+
+def cmd_build(a):
+    node = _node(a.chat_cid)
+    rows = _rows(a.chat_cid)
+    with (node / "ledger.jsonl").open("w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    print(json.dumps({"chat": a.chat_cid, "ledger": str(node / "ledger.jsonl"),
+                      "rows": len(rows), "note": "cached folder-local · out of window · referenceable"}))
+
+
+def cmd_cliff(a):
+    rows = _rows(a.chat_cid)
+    from collections import Counter
+    files = Counter(r["file"] for r in rows if r["file"])
+    span = (rows[0]["ts"][:19], rows[-1]["ts"][:19]) if rows else ("", "")
+    print(f"cliff-notes · {len(rows)} actions · {span[0]} → {span[1]}")
+    print("did x, y, z on:")
+    for fn, n in files.most_common(8):
+        print(f"  ×{n:<3} {fn}")
+
+
+def cmd_walk(a):
+    for r in _rows(a.chat_cid):
+        print(f"  [{r['seq']:>3}] {r['ts'][:19]} {r['action']}")
+        if r["why"]:
+            print(f"        ∵ {r['why'][:110].replace(chr(10),' ')}")
+
+
+def _polarity(text: str) -> str:
+    t = (text or "").lower()
+    neg = any(k in t for k in NEG); add = any(k in t for k in ADD)
+    return "neg" if neg and not add else "add" if add and not neg else "both" if neg and add else "-"
+
+
+def _tokens_after_neg(text: str) -> set[str]:
+    t = (text or "").lower().replace("'", "")
+    toks = "".join(ch if ch.isalnum() else " " for ch in t).split()
+    out = set()
+    negwords = {"dont", "never", "no", "not", "stop", "avoid", "without", "remove", "delete", "revert", "undo"}
+    for i, w in enumerate(toks):
+        if w in negwords:
+            for nxt in toks[i + 1:i + 4]:            # the object of the negation
+                if len(nxt) > 3 and nxt not in negwords:
+                    out.add(nxt)
+    return out
+
+
+def cmd_debug(a):
+    rows = _rows(a.chat_cid)
+    flags = []
+    # Pattern 1: create-then-revert on the SAME file
+    seen_file = {}
+    for r in rows:
+        f = r["file"]
+        if not f:
+            continue
+        pol = _polarity(r["action"] + " " + r["why"])
+        if f in seen_file and seen_file[f]["pol"] != pol and "-" not in (seen_file[f]["pol"], pol):
+            flags.append({"type": "same-file-flip", "file": f,
+                          "earlier": f"[{seen_file[f]['seq']}] {seen_file[f]['pol']}",
+                          "later": f"[{r['seq']}] {pol}"})
+        seen_file[f] = {"seq": r["seq"], "pol": pol}
+    # Pattern 2: a NEG directive earlier, its object re-appears in a later ADD action
+    neg_dirs = [(r["seq"], _tokens_after_neg(r["directive"] + " " + r["why"])) for r in rows]
+    for r in rows:
+        later_text = (r["directive"] + " " + r["action"] + " " + r["why"]).lower()
+        if _polarity(later_text) != "add":
+            continue
+        for seq0, objs in neg_dirs:
+            if seq0 >= r["seq"]:
+                continue
+            hit = [o for o in objs if o in later_text]
+            if hit:
+                flags.append({"type": "directive-tension", "object": hit[:3],
+                              "said_no_at": seq0, "did_at": r["seq"], "file": r["file"]})
+    # dedup
+    uniq = {json.dumps(f, sort_keys=True): f for f in flags}
+    print(json.dumps({"chat": a.chat_cid, "rows_walked": len(rows),
+                      "candidate_tensions": list(uniq.values())[:12],
+                      "note": "heuristic pre-filter — flags to REVIEW, not proven contradictions"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ledger")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd in ("build", "cliff", "walk", "debug"):
+        sub.add_parser(cmd).add_argument("chat_cid")
+    a = ap.parse_args()
+    {"build": cmd_build, "cliff": cmd_cliff, "walk": cmd_walk, "debug": cmd_debug}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

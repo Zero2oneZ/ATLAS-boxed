@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""seed_lennox_mock — local mock Lennox tenant + rental-housing-quote Case.
+
+Seeds a `lennox` tenant with a published `rental-housing-quote` Case
+that serves at http://localhost:7000/s/rental-housing-quote — the
+intake form a real visitor would hit on lennoxrisk.com once domain ships.
+
+Idempotent: re-running updates the Case spec + republishes baseline.
+Does NOT modify any other tenant.
+
+Run: python3 /data/Projects/ATLAS/bin/seed_lennox_mock
+"""
+import sys, os, json, datetime
+sys.path.insert(0, "/data/Projects/ATLAS")
+
+import case_grammar
+import composition_runtime
+
+TENANT = "lennox"
+SLUG   = "rental-housing-quote"
+
+# ─── The actual Lennox Case spec — based on real lennoxinsurancegroup.com ──
+
+SPEC = {
+    "tenant": TENANT,
+    "slug":   SLUG,
+    "kind":   "insurance-quote",   # vertical signal for Wave 4 workspace refraction
+    "label":  "MA Rental Property Insurance Quote",
+    "tagline":"Get a R.I.S.K. evaluation for your multi-family dwelling.",
+
+    "theme": {
+        "primary":     "#0d3b5c",     # insurance navy
+        "accent":      "#c9a55c",     # brass / gold (advisor brand)
+        "logo_url":    "",            # add when Lennox sends an SVG
+        "font_family": "Inter, system-ui, sans-serif",
+    },
+
+    # Real R.I.S.K. evaluation intake — based on the Rental Housing Program
+    # niches actually listed on lennoxinsurancegroup.com (frame, joisted
+    # masonry, mixed mercantile/apartment, older urban, coastal, rooming
+    # houses, vacant buildings).
+    "intake": [
+        {"field": "owner_name",       "label": "Property owner name",                              "required": True,  "validator": "text"},
+        {"field": "email",            "label": "Email",                                            "required": True,  "validator": "email"},
+        {"field": "phone",            "label": "Phone",                                            "required": True,  "validator": "phone"},
+        {"field": "property_address", "label": "Property address (street, city)",                  "required": True,  "validator": "text"},
+        {"field": "property_zip",     "label": "Property ZIP (MA)",                                "required": True,  "validator": "ma_zip"},
+        {"field": "year_built",       "label": "Year built",                                       "required": True,  "validator": "text"},
+        {"field": "units",            "label": "Number of units",                                  "required": True,  "validator": "text"},
+        {"field": "construction",     "label": "Construction (frame / joisted masonry / brick / other)", "required": True,  "validator": "text"},
+        {"field": "occupancy",        "label": "Occupancy mix (apartments only / mercantile + residential / rooming house / vacant)", "required": True, "validator": "text"},
+        {"field": "current_carrier",  "label": "Current carrier (if any)",                         "required": False, "validator": "text"},
+        {"field": "claims_5yr",       "label": "Any losses or claims in last 5 years?",            "required": False, "validator": "text"},
+    ],
+
+    # Regions for composition_runtime — verbatim disclosures per
+    # docs/architecture/transformer-sites.md §Lock regions
+    "regions": [
+        {"name": "hero",      "mode": "transform",
+         "baseline": "MA Rental Property Insurance Quote"},
+        {"name": "subhero",   "mode": "transform",
+         "baseline": "Get a R.I.S.K. evaluation for your rental property — including coastal, vacant, frame construction, and mixed-use buildings most carriers won't touch."},
+        {"name": "trust",     "mode": "transform",
+         "baseline": "Lennox Insurance Group · MA agency since 1982 · BBB A+ · 99% client retention on rental housing programs"},
+        {"name": "carriers",  "mode": "transform",
+         "baseline": "Direct appointments with MAPFRE, Travelers, and 100+ regional carriers."},
+        {"name": "disclosures", "mode": "verbatim",
+         "content": "Quote offers subject to underwriting. Lennox Insurance Group is a Massachusetts-licensed insurance agency. Coverage availability varies by property characteristics."},
+    ],
+
+    # Operator routing — uses existing insurance flow scaffolding.
+    "routing": {
+        "on_intake_complete": "flow_insurance_extract",
+        "next":               "flow_insurance_send_reply",
+        "fallback":           "flow_insurance_send_reply",
+    },
+
+    # Operator-side lenses auto-spawned on publish (Wave 4 substrate).
+    "operator_lenses": ["leads-this-week", "rental-housing-quotes", "policies-bound"],
+
+    "billing_event": "rental_housing_quote_request",
+}
+
+
+def main():
+    print(f"=== seeding mock tenant={TENANT!r} Case slug={SLUG!r} ===")
+
+    # 1. Create or update the Case (idempotent — find by slug first)
+    existing = case_grammar.case_resolve_by_slug(SLUG)
+    if existing and existing.get("tenant") == TENANT:
+        case_id = existing["case_id"]
+        print(f"  ↻ existing Case {case_id} found — updating")
+        try:
+            case_grammar.case_update(TENANT, case_id, SPEC)
+        except Exception as e:
+            print(f"  ✗ case_update failed: {type(e).__name__}: {e}")
+            sys.exit(1)
+    else:
+        try:
+            case_id = case_grammar.case_create(TENANT, SPEC)
+            print(f"  + new Case created: {case_id}")
+        except Exception as e:
+            print(f"  ✗ case_create failed: {type(e).__name__}: {e}")
+            sys.exit(1)
+
+    # 2. Publish (versioned snapshot)
+    try:
+        entry = case_grammar.case_publish(TENANT, case_id)
+        version = entry.get("version", "?")
+        print(f"  ✓ published version v{version}")
+    except Exception as e:
+        print(f"  ✗ case_publish failed: {type(e).__name__}: {e}")
+        sys.exit(1)
+
+    # 3. Precompute composition_runtime baseline (HTML cached for <100ms serve)
+    snapshot = entry.get("snapshot") or case_grammar.case_read(TENANT, case_id)
+    try:
+        baseline = composition_runtime.precompute_baseline(TENANT, case_id, snapshot)
+        print(f"  ✓ baseline precomputed (mode={baseline.get('schema','?')})")
+    except Exception as e:
+        print(f"  ✗ precompute_baseline failed: {type(e).__name__}: {e}")
+        sys.exit(1)
+
+    # 4. Report URLs
+    print()
+    print("=== READY ===")
+    print(f"  Customer-facing URL (local):   http://localhost:7000/s/{SLUG}")
+    print(f"  Operator preview (auth req):   http://localhost:7000/api/compose/preview?tenant={TENANT}&case_id={case_id}")
+    print(f"  Case spec JSON:                /data/Projects/ATLAS/slugs/{TENANT}.cases.json")
+    print(f"  Baseline cache:                /data/Projects/ATLAS/slugs/{TENANT}.{case_id}.baseline.json")
+    print()
+    print("Try the intake flow:")
+    print(f"  1. Open the customer URL above")
+    print(f"  2. Fill the form as a fake landlord")
+    print(f"  3. Submit → flow_insurance_extract spawns a customer-{TENANT}-* chat")
+    print(f"  4. Operator lens view: http://localhost:7000/c/agency-ops (when Wave 4 lands)")
+    print()
+    print("Re-run this script any time after editing SPEC to update + republish.")
+
+
+if __name__ == "__main__":
+    main()

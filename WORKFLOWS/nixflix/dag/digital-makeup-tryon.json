@@ -1,0 +1,104 @@
+{
+  "__comment": "NIxFlix commerce stage — digital makeup try-on. img2img restyle of an uploaded face photo with a sellable makeup-style prompt bundle. Identity is locked three ways: low-ish denoise (0.5), FLUX union ControlNet on canny edges (geometry), and PuLID-Flux (face identity embeddings from antelopev2 + EVA02). All model names verified against ComfyUI :8188 /models/* on 2026-08-14. Submit via POST http://127.0.0.1:7830/api/jobs/render {job_type:'comfyui', model_id:'flux-dev-makeup', payload:<this graph>} — input image must first be dropped into MEDIA/comfyui_inputs/ and node 4 'image' set to its filename.",
+  "__stage": "commerce",
+  "__kind": "img2img.style_overlay",
+  "__parent_input": "image:face_photo (selfie or product model shot)",
+  "__pass_chips": ["4:image", "8:text", "17:denoise", "11:strength", "15:weight"],
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "flux-dev/flux1-dev.safetensors", "weight_dtype": "fp8_e4m3fn" },
+    "__pass_chip": null,
+    "__note": "fp8 keeps UNET ~12GB so PuLID+EVA clip fit in 24GB alongside T5+controlnet"
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": { "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "flux-schnell/ae.safetensors" }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "INPUT_FACE_PHOTO.jpg", "upload": "image" },
+    "__pass_chip": "input",
+    "__note": "GUI patches 'image' to the MEDIA/comfyui_inputs filename at submit time"
+  },
+  "5": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": { "image": ["4", 0], "upscale_method": "lanczos", "megapixels": 1.0 },
+    "__note": "normalizes any upload to ~1MP — predictable VRAM, FLUX's native resolution band"
+  },
+  "6": {
+    "class_type": "CannyEdgePreprocessor",
+    "inputs": { "image": ["5", 0], "low_threshold": 100, "high_threshold": 200, "resolution": 1024 },
+    "__note": "face-structure edges for the union controlnet"
+  },
+  "7": {
+    "class_type": "ControlNetLoader",
+    "inputs": { "control_net_name": "flux1-dev-controlnet-union.safetensors" }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "professional beauty portrait photograph of the same woman, flawless digital makeup application: soft smokey bronze eyeshadow, precise winged black eyeliner, long defined lashes, warm peach blush on cheekbones, subtle contour and highlight, satin rosewood lipstick, even dewy skin foundation, natural eyebrows filled and shaped, studio softbox lighting, photorealistic, high detail, makeup looks applied to real skin not painted on",
+      "clip": ["2", 0]
+    },
+    "__pass_chip": "style prompt",
+    "__note": "THIS IS THE SELLABLE SKU — one style preset = one prompt bundle; merchant edits, buyer never sees it"
+  },
+  "9": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "different person, changed face shape, plastic skin, airbrushed, blurry, deformed eyes, asymmetric face, makeup outside the face, painted skin, cartoon, 3d render, watermark, text",
+      "clip": ["2", 0]
+    }
+  },
+  "10": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["8", 0], "guidance": 3.5 }
+  },
+  "11": {
+    "class_type": "ControlNetApplyAdvanced",
+    "inputs": { "positive": ["10", 0], "negative": ["9", 0], "control_net": ["7", 0], "image": ["6", 0], "vae": ["3", 0], "strength": 0.6, "start_percent": 0.0, "end_percent": 0.75 },
+    "__pass_chip": "structure lock",
+    "__note": "0.6 + relax at 75% keeps bone structure without hard edge halos"
+  },
+  "12": {
+    "class_type": "PulidFluxModelLoader",
+    "inputs": { "pulid_file": "pulid_flux_v0.9.1.safetensors" }
+  },
+  "13": {
+    "class_type": "PulidFluxEvaClipLoader",
+    "inputs": {}
+  },
+  "14": {
+    "class_type": "PulidFluxInsightFaceLoader",
+    "inputs": { "provider": "CUDA" },
+    "__note": "antelopev2 at models/insightface/models/antelopev2 — throws if no face found in input"
+  },
+  "15": {
+    "class_type": "ApplyPulidFlux",
+    "inputs": { "model": ["1", 0], "pulid_flux": ["12", 0], "eva_clip": ["13", 0], "face_analysis": ["14", 0], "image": ["5", 0], "weight": 0.85, "start_at": 0.0, "end_at": 1.0, "fusion": "mean", "fusion_weight_max": 1.0, "fusion_weight_min": 0.0, "train_step": 1000, "use_gray": true },
+    "__pass_chip": "identity lock",
+    "__note": "identity embeddings from the SAME input photo — keeps the buyer's face theirs"
+  },
+  "16": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["5", 0], "vae": ["3", 0] }
+  },
+  "17": {
+    "class_type": "KSampler",
+    "inputs": { "model": ["15", 0], "positive": ["11", 0], "negative": ["11", 1], "latent_image": ["16", 0], "seed": 810340025719347, "steps": 28, "cfg": 1.0, "sampler_name": "euler", "scheduler": "beta", "denoise": 0.5 },
+    "__pass_chip": "intensity",
+    "__note": "denoise 0.5 = 14 effective steps; 0.35 subtle tint, 0.65 full glam (identity drifts)"
+  },
+  "18": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["17", 0], "vae": ["3", 0] }
+  },
+  "19": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["18", 0], "filename_prefix": "nixflix/makeup_tryon" }
+  }
+}

@@ -1,0 +1,274 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""activation_verify — simulate NTAG 424 DNA SUN tap → render-admissibility predicate.
+
+Per atlas-phys-digital-cpg-craft-wearable + atlas-runtime-fill-deterministic-vector-db.
+The activation gate that makes counterfeit kits inert by construction.
+
+Subcommands:
+  encode <ntag_uid> --kit-template <name> --lot <lot>
+                              mint kit_instance_v0 (simulates co-pack assembly)
+  tap <ntag_uid> --counter <n>  simulate NFC tap → tap_receipt_v0
+  unlock <tap_cid> --look <look_cid>
+                              mint look_admissibility_v0 if tap valid
+  predicate <recipe_cid> --look <look_cid> --frame <ts>
+                              evaluate render_predicate → bool
+  blacklist <kit_instance_cid> mark a kit_instance as RMA/disputed
+  ledger                       dump all minted CIDs + verification states
+  serve [--port 9087]          HTTP /encode /tap /unlock /predicate /ledger
+"""
+from __future__ import annotations
+import argparse, hashlib, hmac, json, sys, time, secrets, sqlite3
+from pathlib import Path
+
+DEFAULT_DB = Path("/data/Projects/ATLAS/.activation/store.sqlite")
+MASTER_AES_KEY = b"DEMO_MASTER_KEY_32B_FOR_TESTING!"   # production: KMS / HSM
+MASTER_EPOCH = "epoch_2026Q3"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §9 (activation).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def blake_hex(data: bytes, n: int = 32) -> str:
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:n]
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=n // 2).hexdigest()
+
+
+def open_db():
+    DEFAULT_DB.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(DEFAULT_DB))
+    _apply_schema(con, sections=["activation"])
+    return con
+
+
+def diversify_key(master: bytes, ntag_uid: str) -> bytes:
+    """Derive per-tag AES key from master + UID (real NTAG 424 DNA uses NXP's KDF)."""
+    return hashlib.sha256(master + ntag_uid.encode()).digest()[:16]
+
+
+def compute_sun_mac(diversified_key: bytes, ntag_uid: str, counter: int, ts: int) -> str:
+    """AES-128 CMAC simulation (production uses pycryptodome AES-CMAC)."""
+    msg = ntag_uid.encode() + counter.to_bytes(4, "big") + ts.to_bytes(8, "big")
+    return hmac.new(diversified_key, msg, hashlib.sha256).hexdigest()[:32]
+
+
+def cmd_encode(args):
+    con = open_db()
+    ntag_uid = args.ntag_uid.lower()
+    dk = diversify_key(MASTER_AES_KEY, ntag_uid)
+    now = int(time.time())
+    physical_sku = args.kit_template
+    canonical = json.dumps({
+        "ntag_uid": ntag_uid, "physical_sku": physical_sku,
+        "kit_template": args.kit_template, "lot": args.lot,
+        "manufactured_at": now, "epoch": MASTER_EPOCH
+    }, sort_keys=True, separators=(",", ":")).encode()
+    cid = blake_hex(canonical)
+    con.execute(
+        "INSERT OR REPLACE INTO kit_instance VALUES (?,?,?,?,?,?,?,?,?)",
+        (cid, ntag_uid, physical_sku, args.kit_template, args.lot, dk, now, MASTER_EPOCH, 0)
+    )
+    con.commit()
+    print(json.dumps({
+        "kit_instance_cid": cid, "ntag_uid": ntag_uid,
+        "kit_template": args.kit_template, "lot": args.lot,
+        "diversified_key_preview": dk[:4].hex() + "...",
+        "manufactured_at": now, "epoch": MASTER_EPOCH
+    }, indent=2))
+
+
+def cmd_tap(args):
+    con = open_db()
+    ntag_uid = args.ntag_uid.lower()
+    counter = int(args.counter)
+    now = int(time.time())
+    row = con.execute(
+        "SELECT cid, diversified_key, blacklisted, epoch FROM kit_instance WHERE ntag_uid = ?",
+        (ntag_uid,)
+    ).fetchone()
+    if not row:
+        receipt = {"verification_status": "unknown_uid", "ntag_uid": ntag_uid,
+                   "sun_counter": counter, "tap_at": now}
+        canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+        receipt["cid"] = blake_hex(canonical)
+        receipt["sun_mac"] = "0x" + "0" * 32
+        con.execute("INSERT OR REPLACE INTO tap_receipt VALUES (?,?,?,?,?,?,?)",
+            (receipt["cid"], ntag_uid, counter, receipt["sun_mac"], now, "unknown_uid", None))
+        con.commit()
+        print(json.dumps(receipt, indent=2)); return
+
+    kit_cid, dk, blacklisted, kit_epoch = row[0], row[1], row[2], row[3]
+    mac = compute_sun_mac(dk, ntag_uid, counter, now)
+    status = "valid"
+    if blacklisted:
+        status = "kit_blacklisted"
+    elif kit_epoch != MASTER_EPOCH:
+        status = "epoch_mismatch"
+    else:
+        last = con.execute(
+            "SELECT MAX(sun_counter) FROM tap_receipt WHERE ntag_uid = ? AND verification_status = 'valid'",
+            (ntag_uid,)
+        ).fetchone()[0]
+        if last is not None and counter <= last:
+            status = "replay_counter"
+
+    receipt = {"ntag_uid": ntag_uid, "sun_counter": counter, "sun_mac": mac,
+               "tap_at": now, "verification_status": status, "kit_instance_cid": kit_cid}
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+    receipt["cid"] = blake_hex(canonical)
+    con.execute("INSERT OR REPLACE INTO tap_receipt VALUES (?,?,?,?,?,?,?)",
+        (receipt["cid"], ntag_uid, counter, mac, now, status, kit_cid))
+    con.commit()
+    print(json.dumps(receipt, indent=2))
+
+
+def cmd_unlock(args):
+    con = open_db()
+    row = con.execute(
+        "SELECT cid, ntag_uid, kit_instance_cid, verification_status FROM tap_receipt WHERE cid = ?",
+        (args.tap_cid,)
+    ).fetchone()
+    if not row:
+        print(json.dumps({"error": "tap_receipt not found"})); sys.exit(2)
+    tap_cid, ntag_uid, kit_cid, status = row
+    if status != "valid":
+        print(json.dumps({"admitted": False, "reason": f"tap_status={status}"})); sys.exit(2)
+    now = int(time.time())
+    window_end = now + 86400  # 24h
+    unlocks = json.loads(args.unlocks) if args.unlocks else ["all"]
+    canonical = json.dumps({
+        "tap_receipt_cid": tap_cid, "look_cid": args.look_cid,
+        "unlocks": unlocks, "frame_window_start": now, "frame_window_end": window_end,
+        "epoch": MASTER_EPOCH
+    }, sort_keys=True, separators=(",", ":")).encode()
+    cid = blake_hex(canonical)
+    con.execute("INSERT OR REPLACE INTO look_admissibility VALUES (?,?,?,?,?,?,?)",
+        (cid, tap_cid, args.look_cid, json.dumps(unlocks), now, window_end, MASTER_EPOCH))
+    con.commit()
+    print(json.dumps({"admissibility_cid": cid, "tap_receipt_cid": tap_cid,
+                       "look_cid": args.look_cid, "unlocks": unlocks,
+                       "valid_for_sec": 86400, "epoch": MASTER_EPOCH}, indent=2))
+
+
+def cmd_predicate(args):
+    con = open_db()
+    frame_ts = int(args.frame)
+    look_cid = args.look_cid
+    recipe = args.recipe_cid
+    rows = con.execute("""
+        SELECT la.cid, la.unlocks_json, la.frame_window_start, la.frame_window_end, la.epoch,
+               tr.verification_status
+        FROM look_admissibility la
+        JOIN tap_receipt tr ON la.tap_receipt_cid = tr.cid
+        WHERE la.look_cid = ? AND tr.verification_status = 'valid'
+    """, (look_cid,)).fetchall()
+    for cid, unlocks_json, ws, we, epoch, tap_status in rows:
+        unlocks = json.loads(unlocks_json)
+        if not (ws <= frame_ts <= we): continue
+        if epoch != MASTER_EPOCH: continue
+        if recipe in unlocks or "all" in unlocks:
+            print(json.dumps({"render_admitted": True,
+                              "admissibility_cid": cid,
+                              "recipe_cid": recipe, "look_cid": look_cid,
+                              "frame_ts": frame_ts,
+                              "reason": "valid tap + look + recipe + frame_window + epoch"}, indent=2))
+            return
+    print(json.dumps({"render_admitted": False,
+                      "look_cid": look_cid, "recipe_cid": recipe, "frame_ts": frame_ts,
+                      "reason": "no valid admissibility found · counterfeit OR expired OR not unlocked"}, indent=2))
+
+
+def cmd_blacklist(args):
+    con = open_db()
+    con.execute("UPDATE kit_instance SET blacklisted = 1 WHERE cid = ?", (args.kit_instance_cid,))
+    n = con.total_changes
+    con.commit()
+    print(json.dumps({"blacklisted_kit_instance_cid": args.kit_instance_cid,
+                      "rows_affected": n}, indent=2))
+
+
+def cmd_ledger(args):
+    con = open_db()
+    kits = con.execute("SELECT cid, ntag_uid, kit_template, lot, blacklisted FROM kit_instance").fetchall()
+    taps = con.execute("SELECT cid, ntag_uid, sun_counter, verification_status FROM tap_receipt").fetchall()
+    adms = con.execute("SELECT cid, look_cid, frame_window_end FROM look_admissibility").fetchall()
+    print(json.dumps({
+        "kit_instances": [{"cid": k[0], "ntag_uid": k[1], "template": k[2], "lot": k[3], "blacklisted": bool(k[4])} for k in kits],
+        "tap_receipts":  [{"cid": t[0], "ntag_uid": t[1], "counter": t[2], "status": t[3]} for t in taps],
+        "admissibilities":[{"cid": a[0], "look_cid": a[1], "expires_at": a[2]} for a in adms],
+        "counts": {"kits": len(kits), "taps": len(taps), "admissibilities": len(adms)}
+    }, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+    open_db().close()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/predicate?recipe=&look=&frame=",
+                            "/ledger", "/tap?uid=&counter=", "/unlock?tap_cid=&look="]})
+                if parts[0] == "ledger":
+                    class A: pass
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf): cmd_ledger(A)
+                    return self._json(200, json.loads(buf.getvalue()))
+                if parts[0] == "predicate":
+                    class A:
+                        recipe_cid = (q.get("recipe") or [""])[0]
+                        look_cid = (q.get("look") or [""])[0]
+                        frame = (q.get("frame") or [str(int(time.time()))])[0]
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf): cmd_predicate(A)
+                    return self._json(200, json.loads(buf.getvalue()))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    print(f"🔐 activation_verify serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("encode"); p.add_argument("ntag_uid"); p.add_argument("--kit-template", required=True); p.add_argument("--lot", required=True); p.set_defaults(func=cmd_encode)
+    p = sub.add_parser("tap"); p.add_argument("ntag_uid"); p.add_argument("--counter", type=int, required=True); p.set_defaults(func=cmd_tap)
+    p = sub.add_parser("unlock"); p.add_argument("tap_cid"); p.add_argument("--look-cid", dest="look_cid", required=True); p.add_argument("--unlocks", help="JSON array of recipe CIDs"); p.set_defaults(func=cmd_unlock)
+    p = sub.add_parser("predicate"); p.add_argument("recipe_cid"); p.add_argument("--look-cid", dest="look_cid", required=True); p.add_argument("--frame", required=True); p.set_defaults(func=cmd_predicate)
+    p = sub.add_parser("blacklist"); p.add_argument("kit_instance_cid"); p.set_defaults(func=cmd_blacklist)
+    sub.add_parser("ledger").set_defaults(func=cmd_ledger)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9087); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

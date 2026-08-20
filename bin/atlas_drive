@@ -1,0 +1,215 @@
+#!/usr/bin/env node
+/*
+ * atlas_drive — the ATLAS session's control surface over the atlas-browser (EXPERIMENTAL_WEBBROSWSER).
+ *
+ * This session launches from /data/Projects/ATLAS and CONTROLS the browser through CDP (:9222)
+ * + the engine (:7900). Replaces throwaway CDP .mjs scripts with one reusable driver.
+ *
+ *   bin/atlas_drive state              # read the live GUI state (scope · category · crumb · auth)
+ *   bin/atlas_drive nav <url|scope>    # navigate the explorer (bare scope → /explorer?scope=…)
+ *   bin/atlas_drive cat <feed|app|apps|profile|appdev|znix>   # click a left-rail category
+ *   bin/atlas_drive eval '<js>'        # evaluate JS in the explorer page, print the value
+ *   bin/atlas_drive shot [path]        # screenshot the explorer (default: scratchpad)
+ *   bin/atlas_drive control <scope> <op> [json]   # POST :7900/api/control (drives + renders in place)
+ *   bin/atlas_drive api <GET-path>     # GET the engine (:7900), e.g. /api/projects
+ *
+ * Requires the browser up (bin/atlas_browser start) — CDP :9222.
+ */
+'use strict';
+const http = require('http');
+const CDP = 'http://127.0.0.1:9222';
+const ENGINE = 7900;
+
+function jget(url) {
+  return new Promise((res, rej) => {
+    http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { res(b); } }); }).on('error', rej);
+  });
+}
+function jput(path) {                                    // CDP /json/new needs PUT on newer Chromium
+  return new Promise((res) => {
+    const req = http.request({ host: '127.0.0.1', port: 9222, path, method: 'PUT' },
+      r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { res(b); } }); });
+    req.on('error', () => res(null)); req.end();
+  });
+}
+function engine(method, path, body) {
+  return new Promise((res) => {
+    const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    const req = http.request({ host: '127.0.0.1', port: ENGINE, path, method, headers: { 'Content-Type': 'application/json', ...(data ? { 'Content-Length': data.length } : {}) } },
+      r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { res(b); } }); });
+    req.on('error', () => res({ error: 'engine :7900 offline — bin/home serve --port 7900' }));
+    if (data) req.write(data); req.end();
+  });
+}
+async function explorerTab() {
+  let tabs;
+  try { tabs = await jget(CDP + '/json'); } catch (e) { return null; }
+  if (!Array.isArray(tabs)) return null;
+  const want = process.env.DRIVE_TARGET;               // DEFINITIVE addressing: exact tab id or url-substring
+  if (want) {
+    const byId = tabs.find(t => t.id === want);
+    if (byId) return byId;
+    const byUrl = tabs.find(t => t.type === 'page' && (t.url || '').includes(want));
+    if (byUrl) return byUrl;
+  }
+  return tabs.find(t => t.type === 'page' && /7900\/explorer/.test(t.url || ''))
+      || tabs.find(t => t.type === 'page' && /7900/.test(t.url || ''))
+      || tabs.find(t => t.type === 'page') || null;
+}
+async function cdp(fn) {
+  const t = await explorerTab();
+  if (!t) { console.error('no atlas-browser page on CDP :9222 — is it up? (bin/atlas_browser start)'); process.exit(2); }
+  const ws = new WebSocket(t.webSocketDebuggerUrl);
+  let id = 0;
+  const send = (m, p = {}) => new Promise(r => { const i = ++id; const h = d => { const j = JSON.parse(d.data); if (j.id === i) { ws.removeEventListener('message', h); r(j.result); } }; ws.addEventListener('message', h); ws.send(JSON.stringify({ id: i, method: m, params: p })); });
+  await new Promise(r => ws.addEventListener('open', r));
+  await send('Runtime.enable'); await send('Page.enable');
+  const out = await fn(send);
+  ws.close();
+  return out;
+}
+const evalJs = (send, expr, awaitP = true) => send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: awaitP }).then(r => (r && r.exceptionDetails) ? { _error: (r.exceptionDetails.exception || {}).description } : (r.result && r.result.value));
+
+// The RECORDER overlay — DevTools-style hover boxes + click-to-pin. Pins accumulate in window.__recPins
+// (read back via CDP, so no cross-origin POST). Injected into the target tab.
+const RECORDER_SRC = `(() => {
+  if (window.__recBox) { window.__recOn = true; return 'resumed'; }
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #7c5cff;background:rgba(124,92,255,.12);border-radius:3px;transition:.03s';
+  const lab = document.createElement('div');
+  lab.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;background:#7c5cff;color:#fff;font:11px system-ui;padding:1px 6px;border-radius:3px;white-space:nowrap';
+  document.documentElement.appendChild(box); document.documentElement.appendChild(lab);
+  window.__recBox = box; window.__recLab = lab; window.__recPins = []; window.__recOn = true;
+  const sel = (el) => { if (!el || !el.tagName) return '';
+    if (el.id) return '#' + el.id;
+    let p = el.tagName.toLowerCase();
+    if (el.className && typeof el.className === 'string') { const c = el.className.trim().split(/\\s+/).filter(Boolean).slice(0,2); if (c.length) p += '.' + c.join('.'); }
+    return p; };
+  document.addEventListener('mousemove', (e) => { const el = e.target; if (!el || el === box || el === lab) return;
+    const r = el.getBoundingClientRect();
+    box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';
+    lab.style.left = r.left + 'px'; lab.style.top = Math.max(0, r.top - 18) + 'px'; lab.textContent = sel(el).slice(0, 46); }, true);
+  document.addEventListener('click', (e) => { if (!window.__recOn) return; e.preventDefault(); e.stopPropagation();
+    const el = e.target;
+    window.__recPins.push({ selector: sel(el), text: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80), tag: el.tagName, href: el.href || null });
+    box.style.borderColor = '#2ea043'; setTimeout(() => { box.style.borderColor = '#7c5cff'; }, 250); }, true);
+  return 'recording';
+})()`;
+
+async function main() {
+  const [verb, ...rest] = process.argv.slice(2);
+  switch (verb) {
+    case 'state': {
+      const s = await cdp(send => evalJs(send, `JSON.stringify({scope:(typeof SEL!=='undefined'&&SEL)?SEL.scope:null, cat:(typeof CAT!=='undefined')?CAT:null, crumb:(document.querySelector('#crumb')||{}).textContent||null, master:(typeof AUTH!=='undefined'&&AUTH)?!!AUTH.master:false, url:location.href})`));
+      console.log(s); break;
+    }
+    case 'nav': {
+      let u = rest[0] || '';
+      if (/^rlp-/.test(u)) u = `http://127.0.0.1:${ENGINE}/explorer?scope=${encodeURIComponent(u)}`;
+      else if (!/^https?:/.test(u)) u = `http://127.0.0.1:${ENGINE}/explorer`;
+      await cdp(async send => { await send('Page.navigate', { url: u }); });
+      console.log('→ ' + u); break;
+    }
+    case 'cat': {
+      const icons = { feed: '📋', app: '🧱', apps: '🚀', profile: '👤', appdev: '🛠', znix: '⧫', notifs: '🔔' };
+      const ic = icons[rest[0]] || rest[0];
+      const r = await cdp(send => evalJs(send, `(()=>{const b=[...document.querySelectorAll('#catrail .crail-ic')].find(x=>x.textContent.includes('${ic}'));if(!b)return 'not found';b.click();return 'clicked '+'${rest[0]}'})()`));
+      console.log(r); break;
+    }
+    case 'eval': {
+      const r = await cdp(send => evalJs(send, rest.join(' ')));
+      console.log(typeof r === 'string' ? r : JSON.stringify(r)); break;
+    }
+    // ── deterministic set-functions: definitive actions on an explicit selector (+ DRIVE_TARGET tab) ──
+    case 'click': {
+      const sel = rest.join(' ');
+      const r = await cdp(send => evalJs(send, `(()=>{const el=document.querySelector(${JSON.stringify(sel)});if(!el)return 'no match: '+${JSON.stringify(sel)};el.scrollIntoView({block:'center'});el.click();return 'clicked '+((el.textContent||el.tagName)+'').trim().slice(0,40)})()`));
+      console.log(typeof r === 'string' ? r : JSON.stringify(r)); break;
+    }
+    case 'type': {
+      const sel = rest[0]; const text = rest.slice(1).join(' ');
+      const r = await cdp(send => evalJs(send, `(()=>{const el=document.querySelector(${JSON.stringify(sel)});if(!el)return 'no match';el.focus();el.value=${JSON.stringify(text)};el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return 'typed'})()`));
+      console.log(typeof r === 'string' ? r : JSON.stringify(r)); break;
+    }
+    case 'read': {
+      const sel = rest.join(' ');
+      const r = await cdp(send => evalJs(send, `(()=>{const el=document.querySelector(${JSON.stringify(sel)});return el?((el.value||el.textContent||'')+'').trim().slice(0,300):'no match'})()`));
+      console.log(typeof r === 'string' ? r : JSON.stringify(r)); break;
+    }
+    case 'readall': {                                    // read an OPTION LIST from the scouted tab (crawl for choices)
+      const sel = rest.join(' ');
+      const r = await cdp(send => evalJs(send, `(()=>[...document.querySelectorAll(${JSON.stringify(sel)})].slice(0,40).map(e=>({t:((e.textContent||'')+'').replace(/\\s+/g,' ').trim().slice(0,90), href:(e.href||(e.getAttribute&&e.getAttribute('href'))||null)})).filter(x=>x.t))()`));
+      console.log(JSON.stringify(r)); break;
+    }
+    // ── ground-up browser control: cookies (read + criss-cross) + real tab spawning via the shell ──
+    case 'cookies': {                                    // read the addressed tab's cookies (DRIVE_TARGET)
+      const r = await cdp(send => send('Network.enable').then(() => send('Network.getCookies', {})).then(x => (x && x.cookies) || []));
+      console.log(JSON.stringify((r || []).map(c => ({ name: c.name, value: (c.value || '').slice(0, 60), domain: c.domain, path: c.path, http: c.httpOnly, secure: c.secure })))); break;
+    }
+    case 'setcookie': {                                  // setcookie <url> <name> <value...> — criss-cross a session onto a tab
+      const [u, name, ...vv] = rest; const value = vv.join(' ');
+      const r = await cdp(send => send('Network.enable').then(() => send('Network.setCookie', { url: u, name, value })));
+      console.log(JSON.stringify({ set: name, on: u, ok: !!(r && r.success !== false) })); break;
+    }
+    case 'tab': {                                        // open a REAL tab through the shell's atlas.tabs (Electron-managed)
+      const u = rest[0] || 'about:blank';
+      const all = await jget(CDP + '/json').catch(() => []);
+      const shell = (Array.isArray(all) ? all : []).find(t => /index\.html|EXPERIMENTAL|^file:/.test(t.url || '') && t.webSocketDebuggerUrl);
+      if (!shell) { console.log(JSON.stringify({ error: 'no shell target' })); break; }
+      const ws = new WebSocket(shell.webSocketDebuggerUrl); let id = 0;
+      const send = (m, p = {}) => new Promise(r => { const i = ++id; const h = d => { const j = JSON.parse(d.data); if (j.id === i) { ws.removeEventListener('message', h); r(j.result); } }; ws.addEventListener('message', h); ws.send(JSON.stringify({ id: i, method: m, params: p })); });
+      await new Promise(r => ws.addEventListener('open', r)); await send('Runtime.enable');
+      const r = await evalJs(send, `(async()=>{try{const t=await atlas.tabs.new(${JSON.stringify(u)});return 'opened '+((t&&t.id)||'')}catch(e){return 'err: '+e.message}})()`);
+      ws.close(); console.log(JSON.stringify({ tab: r })); break;
+    }
+    case 'recorder': {                                   // on = inject overlay · read = pins · off = teardown
+      const sub = rest[0] || 'on';
+      if (sub === 'read') {
+        const r = await cdp(send => evalJs(send, 'JSON.stringify(window.__recPins||[])'));
+        console.log(typeof r === 'string' ? r : JSON.stringify(r || [])); break;
+      }
+      if (sub === 'off') {
+        await cdp(send => evalJs(send, '(()=>{window.__recOn=false;if(window.__recBox){window.__recBox.remove();window.__recLab.remove();window.__recBox=null}return "off"})()'));
+        console.log(JSON.stringify({ recorder: 'off' })); break;
+      }
+      const r = await cdp(send => evalJs(send, RECORDER_SRC));
+      console.log(JSON.stringify({ recorder: r })); break;
+    }
+    case 'targets': {
+      const tabs = await jget(CDP + '/json').catch(() => []);
+      console.log(JSON.stringify((Array.isArray(tabs) ? tabs : []).filter(t => t.type === 'page')
+        .map(t => ({ id: t.id, url: t.url, title: t.title })))); break;
+    }
+    case 'newtab': {                                     // tabs open tabs — a scout tab (CDP /json/new)
+      const u = rest[0] || 'about:blank';
+      let r = await jput(CDP + '/json/new?' + encodeURIComponent(u));
+      if (!r || !r.id) r = await jget(CDP + '/json/new?' + encodeURIComponent(u)).catch(() => null); // older Chromium fallback
+      console.log(JSON.stringify(r && r.id ? { id: r.id, url: r.url || u } : { error: 'newtab failed' })); break;
+    }
+    case 'closetab': {
+      const idp = rest[0] || (process.env.DRIVE_TARGET || '');
+      await jget(CDP + '/json/close/' + encodeURIComponent(idp)).catch(() => null);
+      console.log(JSON.stringify({ closed: idp })); break;
+    }
+    case 'shot': {
+      const fs = require('fs');
+      const path = rest[0] || `/tmp/claude-1000/-data-Projects-ATLAS/atlas_shot_${Date.now()}.png`;
+      const r = await cdp(send => send('Page.captureScreenshot', { format: 'png' }));
+      if (r && r.data) { fs.writeFileSync(path, Buffer.from(r.data, 'base64')); console.log('→ ' + path); }
+      else console.log('screenshot failed'); break;
+    }
+    case 'control': {
+      const [scope, op, ...a] = rest;
+      let args = {}; try { args = a.length ? JSON.parse(a.join(' ')) : {}; } catch (e) {}
+      console.log(JSON.stringify(await engine('POST', '/api/control', { scope, op, args }))); break;
+    }
+    case 'api': {
+      console.log(JSON.stringify(await engine('GET', rest[0] || '/api/projects'))); break;
+    }
+    default:
+      console.log('usage: atlas_drive {state|nav <url|scope>|cat <key>|eval <js>|shot [path]|control <scope> <op> [json]|api <path>}');
+  }
+}
+// safety: force-exit if a CDP/ws handle lingers under a pipe (unref → doesn't delay the fast path).
+setTimeout(() => process.exit(0), 3500).unref();
+main().then(() => process.exit(0)).catch(e => { console.error(String(e)); process.exit(1); });

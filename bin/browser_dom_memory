@@ -1,0 +1,730 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""browser_dom_memory — CDP-driven DOM snapshots → tokenized numeric memory → XML/.bb/SVG runtime.
+
+USAGE:
+  browser_dom_memory start --port 7798            # start control server
+  browser_dom_memory step --intent "goto example.com" [--session CID]
+  browser_dom_memory loop --goal "..." [--max-steps N]
+  browser_dom_memory snapshot [--session CID]
+  browser_dom_memory memory [--session CID]
+  browser_dom_memory reason --addr N [--session CID]
+
+Env:
+  ATLAS                default /data/Projects/ATLAS
+  CLAW_PORT            verb bridge port (default 7799)
+  ATLAS_SESSION_CID    current session id
+  ATLAS_CHAT_JSONL     canonical chat ledger path
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, signal, sqlite3, subprocess, sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+# NixOS libstdc++ note: gigatoken's Rust backend needs numpy C-ext which needs
+# libstdc++.so.6. If the env var is missing, re-exec with the steam-run fhsenv
+# lib64 dir prepended so native extension loading succeeds.
+
+_steam_lib64 = "/nix/store/v6y0r7cx3kfqa220b574fdjslp7swaxg-steam-run-1.0.0.85-fhsenv-rootfs/usr/lib64"
+if "LD_LIBRARY_PATH" not in os.environ and os.path.isdir(_steam_lib64):
+    os.environ["LD_LIBRARY_PATH"] = _steam_lib64
+    os.execve(sys.executable, [sys.executable] + sys.argv, os.environ)
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+STORES = ATLAS / "stores"
+DB_PATH = STORES / "events.sqlite"
+CLAW_PORT = int(os.environ.get("CLAW_PORT", "7799"))
+DEFAULT_PORT = 7798
+
+# ── gigatoken / tokenizer setup with NixOS libstdc++ fallback ─────────────────
+def _ensure_gigatoken():
+    try:
+        import gigatoken as gt
+        try:
+            tok = gt.Tokenizer("Qwen/Qwen2.5-3B")
+            tok.encode("hello")  # exercise numpy/rust backend; may panic on NixOS
+            return tok
+        except Exception as e:
+            # native API may fail if HF model name not supported; fallback to HF compat
+            from transformers import AutoTokenizer
+            hf = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B")
+            tok = gt.Tokenizer(hf).as_hf()
+            tok.encode("hello")
+            return tok
+    except Exception as e:
+        raise RuntimeError(f"gigatoken unavailable: {e}")
+
+
+try:
+    _TOKENIZER = _ensure_gigatoken()
+except Exception as _tok_err:
+    _TOKENIZER = None
+    print(json.dumps({"warn": "gigatoken unavailable", "error": str(_tok_err)}), file=sys.stderr)
+
+
+def _tokenize(text: str, max_len: int = 256) -> list[int]:
+    try:
+        if _TOKENIZER is not None:
+            ids = [int(x) for x in _TOKENIZER.encode(text)]
+            return (ids[:max_len] + [0] * max_len)[:max_len]
+    except Exception as e:
+        # gigatoken can panic on NixOS when numpy/libstdc++ is missing; fall through
+        pass
+    # pure-Python whitespace fallback: hash each word to a 16-bit token id
+    words = re.findall(r"[A-Za-z0-9]+", text)
+    ids = [(hash(w) & 0xFFFF) + 1 for w in words]
+    return (ids[:max_len] + [0] * max_len)[:max_len]
+
+
+# ── memory store (per-session JSON persistence so CLI invocations share state) ─
+MEMORY_DIR = ATLAS / "stores" / "browser_dom_memory"
+
+
+class MemoryStore:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache: dict[str, dict] = {}
+
+    def _path(self, session_cid: str) -> Path:
+        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        return MEMORY_DIR / f"{session_cid}.json"
+
+    def _load(self, session_cid: str) -> dict:
+        if session_cid in self.cache:
+            return self.cache[session_cid]
+        p = self._path(session_cid)
+        if p.exists():
+            try:
+                self.cache[session_cid] = json.loads(p.read_text(encoding="utf-8"))
+                return self.cache[session_cid]
+            except Exception:
+                pass
+        self.cache[session_cid] = {"cells": [], "active_addr": 0, "started_at": _iso()}
+        return self.cache[session_cid]
+
+    def _save(self, session_cid: str):
+        p = self._path(session_cid)
+        s = self.cache.get(session_cid, {"cells": [], "active_addr": 0, "started_at": _iso()})
+        p.write_text(json.dumps(s, default=str), encoding="utf-8")
+
+    def append(self, session_cid: str, dom_text: str, action: str, meta: dict = None) -> dict:
+        with self.lock:
+            s = self._load(session_cid)
+            addr = len(s["cells"])
+            tokens = _tokenize(dom_text)
+            cell = {
+                "addr": addr,
+                "hash": hashlib.sha256(dom_text.encode()).hexdigest()[:32],
+                "tokens": tokens,
+                "token_count": len([t for t in tokens if t != 0]),
+                "dom_text": dom_text[:4000],
+                "action": action,
+                "ts": _iso(),
+            }
+            if meta:
+                cell.update(meta)
+            s["cells"].append(cell)
+            s["active_addr"] = addr
+            self._save(session_cid)
+            _log_event("browser_dom_memory.step", session_cid, cell)
+            return cell
+
+    def get(self, session_cid: str) -> dict:
+        with self.lock:
+            return dict(self._load(session_cid))
+
+    def set_active(self, session_cid: str, addr: int):
+        with self.lock:
+            s = self._load(session_cid)
+            s["active_addr"] = max(0, min(addr, len(s["cells"]) - 1))
+            self._save(session_cid)
+
+    def _ensure(self, session_cid: str):
+        with self.lock:
+            self._load(session_cid)
+            self._save(session_cid)
+
+
+MEMORY = MemoryStore()
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, session_cid: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "browser_dom_memory",
+             "--kind", kind,
+             "--session", session_cid,
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _verb(verb: str, args: dict) -> dict:
+    """Call the browser verb bridge at CLAW_PORT."""
+    url = f"http://127.0.0.1:{CLAW_PORT}/verb"
+    data = json.dumps({"verb": verb, "args": args}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _snapshot_dom(mode: str = "text") -> str:
+    r = _verb("dom.snapshot", {"mode": mode})
+    if r.get("ok") is False:
+        return ""
+    # verb bridge returns either {dom: ...} directly or wrapped in {result: {...}}
+    payload = r.get("result", r) if isinstance(r, dict) else {}
+    if isinstance(payload, dict) and "dom" in payload:
+        dom = payload.get("dom", "")
+        colors = payload.get("colors", [])
+        if colors:
+            return f"DOM:\n{dom}\n\nCOLORS:\n" + "\n".join(colors)
+        return dom
+    return str(payload) if payload else ""
+
+
+def _collect_capture() -> str:
+    """Fetch response headers + cookies from the active browser tab."""
+    r = _verb("capture.headers_cookies", {})
+    if r.get("ok") is False:
+        return ""
+    result = r.get("result", r) if isinstance(r, dict) else {}
+    headers = result.get("headers", "")
+    cookies = result.get("cookies", [])
+    # include cookie names, domains, paths, and values in the hash input
+    cookie_text = "\n".join(
+        f"{c.get('name')}={c.get('value')}; domain={c.get('domain')}; path={c.get('path')}"
+        for c in cookies
+    )
+    return f"HEADERS:\n{headers}\n\nCOOKIES:\n{cookie_text}"
+
+
+def _collect_rgbs() -> str:
+    """Extract all RGB hex values from the active browser tab."""
+    r = _verb("dom.colors", {})
+    if r.get("ok") is False:
+        return ""
+    result = r.get("result", r) if isinstance(r, dict) else {}
+    colors = result.get("colors", []) if isinstance(result, dict) else []
+    return "RGBS:\n" + "\n".join(str(c) for c in colors)
+
+
+def _collect_server_colors() -> str:
+    """Fetch canonical server-side palette from ATLAS home server."""
+    port = int(os.environ.get("ATLAS_HOME_PORT", "7900"))
+    url = f"http://127.0.0.1:{port}/api/server-colors.json"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as e:
+        return f"SERVER_COLORS_ERROR: {e}"
+    colors = data.get("colors", [])
+    return "SERVER_COLORS:\n" + "\n".join(str(c) for c in colors)
+
+
+def _latest_full_dom(session_cid: str) -> str:
+    """Return the raw DOM text from the most recent full snapshot cell."""
+    mem = MEMORY.get(session_cid)
+    for cell in reversed(mem.get("cells", [])):
+        if cell.get("action") in ("snapshot.full", "full"):
+            text = cell.get("dom_text", "")
+            # strip our own COLORS appendix if present
+            if text.startswith("DOM:"):
+                text = text.split("\n\nCOLORS:")[0].replace("DOM:\n", "", 1)
+            return text
+    return ""
+
+
+def _dom_to_binary(session_cid: str) -> str:
+    dom = _latest_full_dom(session_cid)
+    return "BINARY:\n" + " ".join(format(b, "08b") for b in dom.encode("utf-8", errors="ignore"))
+
+
+def _dom_to_ascii(session_cid: str) -> str:
+    dom = _latest_full_dom(session_cid)
+    printable = "".join(chr(b) for b in dom.encode("utf-8", errors="ignore") if 32 <= b < 127)
+    return "ASCII:\n" + printable
+
+
+_HTML_STANDARD = {
+    # HTML tags
+    "a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo",
+    "blockquote", "body", "br", "button", "canvas", "caption", "cite", "code", "col", "colgroup",
+    "data", "datalist", "dd", "del", "details", "dfn", "dialog", "div", "dl", "dt", "em",
+    "embed", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
+    "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "img", "input",
+    "ins", "kbd", "label", "legend", "li", "link", "main", "map", "mark", "math", "menu",
+    "meta", "meter", "nav", "noscript", "object", "ol", "optgroup", "option", "output", "p",
+    "picture", "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "search",
+    "section", "select", "slot", "small", "source", "span", "strong", "style", "sub", "summary",
+    "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead",
+    "time", "title", "tr", "track", "u", "ul", "var", "video", "wbr",
+    # common attributes / JS/CSS keywords
+    "class", "id", "href", "src", "alt", "title", "type", "name", "value", "placeholder",
+    "onclick", "onload", "onchange", "onsubmit", "style", "rel", "target", "role", "aria",
+    "tabindex", "method", "action", "enctype", "charset", "lang", "defer", "async", "crossorigin",
+    "javascript", "function", "const", "let", "var", "return", "if", "else", "for", "while",
+    "document", "window", "console", "log", "true", "false", "null", "undefined", "length",
+    "push", "slice", "split", "join", "map", "filter", "reduce", "queryselector", "addeventlistener",
+    "innerhtml", "innertext", "textcontent", "getelementbyid", "createelement", "appendchild",
+    "css", "color", "background", "margin", "padding", "border", "width", "height", "display",
+    "position", "top", "left", "right", "bottom", "font", "size", "family", "weight", "align",
+    "flex", "grid", "block", "inline", "none", "hidden", "visible", "absolute", "relative",
+    "px", "em", "rem", "vh", "vw", "percent", "auto", "important",
+}
+
+
+def _load_color_wheel() -> list[dict]:
+    p = ATLAS / "passes" / "color_wheel_v0.json"
+    if not p.exists():
+        return []
+    return json.loads(p.read_text(encoding="utf-8")).get("color_wheel_zodiac", [])
+
+
+def _extract_chunks(session_cid: str) -> list[dict]:
+    """Remove HTML/JS/CSS standard words from the DOM, keep text chunks, assign wheel colors."""
+    dom = _latest_full_dom(session_cid)
+    if not dom:
+        return []
+    # discover tags actually present in the DOM
+    tags = set(m.lower() for m in re.findall(r"</?[a-zA-Z][a-zA-Z0-9-]*", dom))
+    # tokenize into words and known tokens
+    tokens = set(_HTML_STANDARD) | tags
+    # replace every token with a delimiter
+    pattern = re.compile(r"\b(" + "|".join(re.escape(t) for t in tokens) + r")\b", re.I)
+    cleaned = pattern.sub("\x1f", dom)
+    # split on delimiter and keep alphabetic chunks
+    wheel = _load_color_wheel()
+    used_colors = set()
+    chunks = []
+    for raw in cleaned.split("\x1f"):
+        for part in re.findall(r"[a-zA-Z]{2,}", raw):
+            chunk = part.lower()
+            if chunk in tokens:
+                continue
+            # assign next unused wheel color, evenly spaced
+            color = None
+            for offset in range(len(wheel)):
+                idx = (len(chunks) + offset) % len(wheel)
+                candidate = wheel[idx]
+                hex_color = candidate.get("hex", "#808080").lower()
+                if hex_color not in used_colors:
+                    color = candidate
+                    used_colors.add(hex_color)
+                    break
+            if color is None:
+                color = {"sign": "neutral", "hex": "#808080"}
+            chunks.append({
+                "chunk": chunk,
+                "wheel_sign": color.get("sign", "?"),
+                "wheel_color": color.get("hex", "#808080").lower(),
+                "wheel_pos_deg": color.get("wheel_pos_deg", 0),
+            })
+    return chunks
+
+
+def _collect_chunks_text(chunks: list[dict]) -> str:
+    lines = ["CHUNKS:"]
+    for c in chunks:
+        lines.append(f"{c['chunk']} :: {c['wheel_sign']} {c['wheel_color']} {c['wheel_pos_deg']}°")
+    return "\n".join(lines)
+
+
+def _navigate(url: str) -> dict:
+    return _verb("nav.goto", {"url": url})
+
+
+def _eval_js(expr: str, await_promise: bool = False) -> dict:
+    return _verb("eval.js", {"expr": expr, "await_promise": await_promise})
+
+
+def _parse_intent(intent: str) -> list[dict]:
+    """Tiny rule-based intent parser. Returns a list of verb calls."""
+    i = intent.lower().strip()
+    steps = []
+    # goto / navigate
+    m = re.search(r'(?:goto|navigate|go to|open)\s+([\w.:/-]+)', i, re.I)
+    if m:
+        url = m.group(1)
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        steps.append({"verb": "nav.goto", "args": {"url": url}})
+    # click
+    m = re.search(r'click\s+(?:on\s+)?(?:the\s+)?([#.]?[\w-]+|[\w\s-]+)', i, re.I)
+    if m:
+        selector = m.group(1).strip()
+        expr = _click_expr(selector)
+        steps.append({"verb": "eval.js", "args": {"expr": expr, "await_promise": True}})
+    # type
+    m = re.search(r'type\s+["\']?([^"\']+)["\']?\s+(?:in|into)\s+(?:the\s+)?([#.]?[\w-]+)', i, re.I)
+    if m:
+        text, selector = m.group(1), m.group(2)
+        expr = _type_expr(selector, text)
+        steps.append({"verb": "eval.js", "args": {"expr": expr, "await_promise": True}})
+    return steps if steps else [{"verb": "dom.snapshot", "args": {"mode": "text"}}]
+
+
+def _click_expr(selector_or_label: str) -> str:
+    s = selector_or_label.replace('"', '\\"')
+    if s.startswith("#") or s.startswith("."):
+        return f"""(() => {{ const el = document.querySelector("{s}"); if (!el) return {{error: 'not found'}}; el.click(); return {{clicked: "{s}"}}; }})()"""
+    # label text match
+    return f"""(() => {{ const xpath = "//*[contains(text(), '{s}')]"; const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; if (!el) return {{error: 'not found'}}; el.click(); return {{clicked: "{s}"}}; }})()"""
+
+
+def _type_expr(selector: str, text: str) -> str:
+    s = selector.replace('"', '\\"')
+    t = text.replace('"', '\\"')
+    return f"""(() => {{ const el = document.querySelector("{s}"); if (!el) return {{error: 'not found'}}; el.focus(); el.value = "{t}"; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{typed: "{s}"}}; }})()"""
+
+
+def _run_intent_steps(intent: str) -> dict:
+    steps = _parse_intent(intent)
+    results = []
+    for step in steps:
+        results.append(_verb(step["verb"], step["args"]))
+        if step["verb"] == "nav.goto":
+            time.sleep(1.5)  # wait for load
+    dom_text = _snapshot_dom("text")
+    return {"steps": results, "dom_text": dom_text}
+
+
+def _route_action(intent: str, dom_text: str, session_cid: str) -> dict:
+    """Use atlas_ollama route to decide the next action from intent + DOM snapshot."""
+    prompt = (
+        f"User intent: {intent}\n"
+        f"Current page text (truncated): {dom_text[:1200]}\n\n"
+        "Suggest the next browser action as JSON: {\"verb\": \"nav.goto|click|type|snapshot\", "
+        "\"args\": {...}, \"why\": \"one sentence\"}"
+    )
+    try:
+        r = subprocess.run(
+            [str(ATLAS / "bin" / "atlas_ollama"), "route", prompt],
+            capture_output=True, text=True, timeout=60
+        )
+        return json.loads(r.stdout) if r.stdout else {"step": 1, "actions": ["snapshot"], "label": "fallback", "why": "no route output"}
+    except Exception as e:
+        return {"error": str(e), "step": 1, "actions": ["snapshot"], "label": "fallback", "why": "route failed"}
+
+
+def _reason_cell(addr: int, session_cid: str) -> dict:
+    mem = MEMORY.get(session_cid)
+    cells = mem.get("cells", [])
+    if not cells or addr < 0 or addr >= len(cells):
+        return {"ok": False, "error": "invalid address"}
+    cell = cells[addr]
+    # route for cheap action decision
+    route = _route_action("what should I do next?", cell["dom_text"], session_cid)
+    # reason_compiler seed on route explanation
+    seed_cid = ""
+    try:
+        r = subprocess.run(
+            [str(ATLAS / "bin" / "reason_compiler"), "seed", route.get("why", "continue")],
+            capture_output=True, text=True, timeout=120
+        )
+        seed_cid = json.loads(r.stdout).get("seed_cid", "")
+    except Exception:
+        pass
+    _log_event("browser_dom_memory.reason", session_cid, {"addr": addr, "route": route, "seed_cid": seed_cid})
+    return {"ok": True, "addr": addr, "route": route, "seed_cid": seed_cid, "cell_hash": cell["hash"]}
+
+
+# ── HTTP server ─────────────────────────────────────────────────────────────
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, obj):
+        b = json.dumps(obj, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _read_body(self) -> dict:
+        n = int(self.headers.get("Content-Length", 0))
+        if n <= 0:
+            return {}
+        return json.loads(self.rfile.read(n).decode())
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        session_cid = os.environ.get("ATLAS_SESSION_CID", "unknown")
+        if path == "/health":
+            return self._send(200, {"ok": True, "session": session_cid, "cells": len(MEMORY.get(session_cid).get("cells", []))})
+        if path == "/memory":
+            return self._send(200, MEMORY.get(session_cid))
+        if path == "/xml":
+            return self._send(200, {"xml": _build_xml(session_cid)})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path
+        body = self._read_body()
+        session_cid = body.get("session") or os.environ.get("ATLAS_SESSION_CID", "unknown")
+        if path == "/start":
+            MEMORY._ensure(session_cid)
+            _log_event("browser_dom_memory.start", session_cid, {"started_at": _iso()})
+            return self._send(200, {"ok": True, "session": session_cid, "claw_port": CLAW_PORT})
+        if path == "/snapshot":
+            mode = body.get("mode", "text")
+            dom_text = _snapshot_dom(mode)
+            cell = MEMORY.append(session_cid, dom_text, f"snapshot.{mode}")
+            return self._send(200, cell)
+        if path == "/full":
+            dom_text = _snapshot_dom("full")
+            cell = MEMORY.append(session_cid, dom_text, "snapshot.full")
+            return self._send(200, cell)
+        if path == "/rgbs":
+            text = _collect_rgbs()
+            cell = MEMORY.append(session_cid, text, "rgbs")
+            return self._send(200, cell)
+        if path == "/server-colors":
+            text = _collect_server_colors()
+            cell = MEMORY.append(session_cid, text, "server_colors")
+            return self._send(200, cell)
+        if path == "/binary":
+            text = _dom_to_binary(session_cid)
+            cell = MEMORY.append(session_cid, text, "binary")
+            return self._send(200, cell)
+        if path == "/ascii":
+            text = _dom_to_ascii(session_cid)
+            cell = MEMORY.append(session_cid, text, "ascii")
+            return self._send(200, cell)
+        if path == "/chunks":
+            chunks = _extract_chunks(session_cid)
+            text = _collect_chunks_text(chunks)
+            cell = MEMORY.append(session_cid, text, "chunks", meta={"chunks": chunks})
+            return self._send(200, {**cell, "chunks": chunks})
+        if path == "/step":
+            intent = body.get("intent", "snapshot")
+            result = _run_intent_steps(intent)
+            cell = MEMORY.append(session_cid, result["dom_text"], intent)
+            return self._send(200, {**cell, "step_results": result["steps"]})
+        if path == "/loop":
+            goal = body.get("goal", "explore")
+            max_steps = int(body.get("max_steps", 3))
+            out = []
+            for i in range(max_steps):
+                route = _route_action(goal, _snapshot_dom("text"), session_cid)
+                action = route.get("actions", ["snapshot"])[0] if isinstance(route.get("actions"), list) else "snapshot"
+                # turn route into a simple intent string for our parser
+                intent = f"{action} {route.get('why', '')}"
+                result = _run_intent_steps(intent)
+                cell = MEMORY.append(session_cid, result["dom_text"], intent)
+                out.append(cell)
+                if action == "snapshot":
+                    break
+                time.sleep(0.5)
+            return self._send(200, {"ok": True, "cells": out})
+        if path == "/reason":
+            addr = int(body.get("addr", MEMORY.get(session_cid).get("active_addr", 0)))
+            return self._send(200, _reason_cell(addr, session_cid))
+        if path == "/select":
+            addr = int(body.get("addr", 0))
+            MEMORY.set_active(session_cid, addr)
+            return self._send(200, {"ok": True, "active_addr": addr})
+        self._send(404, {"error": "not found"})
+
+
+def _build_xml(session_cid: str) -> str:
+    mem = MEMORY.get(session_cid)
+    cells = mem.get("cells", [])
+    count = len(cells)
+    bb_lines = ["let active_addr " + str(mem.get("active_addr", 0)), "let cell_count " + str(count)]
+    for i, c in enumerate(cells[:32]):
+        bb_lines.append(f"let cell_{i}_hash {int(c['hash'][:8], 16)}")
+    bb = "\n".join(bb_lines) + "\n" + "\n".join([f"emit cell_{i}_hash cell_{i}_hash" for i in range(min(count, 32))]) + "\nemit active_addr active_addr\nemit cell_count cell_count\n"
+    return bb
+
+
+# ── CLI subcommands ─────────────────────────────────────────────────────────
+def cmd_start(args):
+    port = int(args.port)
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    print(json.dumps({"ok": True, "port": port, "claw_port": CLAW_PORT, "pid": os.getpid()}))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_step(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    result = _run_intent_steps(args.intent)
+    cell = MEMORY.append(session, result["dom_text"], args.intent)
+    print(json.dumps({"ok": True, **cell, "step_results": result["steps"]}, indent=2))
+
+
+def cmd_loop(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    out = []
+    for i in range(args.max_steps):
+        route = _route_action(args.goal, _snapshot_dom("text"), session)
+        action = route.get("actions", ["snapshot"])[0] if isinstance(route.get("actions"), list) else "snapshot"
+        intent = f"{action} {route.get('why', '')}"
+        result = _run_intent_steps(intent)
+        cell = MEMORY.append(session, result["dom_text"], intent)
+        out.append(cell)
+        print(json.dumps({"loop_step": i, "addr": cell["addr"], "action": intent, "token_count": cell["token_count"]}))
+        if action == "snapshot":
+            break
+        time.sleep(0.5)
+
+
+def cmd_snapshot(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    dom_text = _snapshot_dom(args.mode)
+    cell = MEMORY.append(session, dom_text, "snapshot")
+    print(json.dumps(cell, indent=2))
+
+
+def cmd_memory(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    print(json.dumps(MEMORY.get(session), indent=2))
+
+
+def cmd_capture(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    text = _collect_capture()
+    cell = MEMORY.append(session, text, "capture.headers_cookies")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_full(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    dom_text = _snapshot_dom("full")
+    cell = MEMORY.append(session, dom_text, "snapshot.full")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_rgbs(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    text = _collect_rgbs()
+    cell = MEMORY.append(session, text, "rgbs")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_server_colors(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    text = _collect_server_colors()
+    cell = MEMORY.append(session, text, "server_colors")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_binary(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    text = _dom_to_binary(session)
+    cell = MEMORY.append(session, text, "binary")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_ascii(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    text = _dom_to_ascii(session)
+    cell = MEMORY.append(session, text, "ascii")
+    print(json.dumps({"ok": True, **cell}, indent=2))
+
+
+def cmd_chunks(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    chunks = _extract_chunks(session)
+    text = _collect_chunks_text(chunks)
+    cell = MEMORY.append(session, text, "chunks", meta={"chunks": chunks})
+    _log_event("browser_dom_memory.chunks", session, {"chunk_count": len(chunks)})
+    print(json.dumps({"ok": True, **cell, "chunks": chunks}, indent=2, default=str))
+
+
+def cmd_reason(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    print(json.dumps(_reason_cell(args.addr, session), indent=2))
+
+
+def cmd_xml(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    print(json.dumps({"ok": True, "bb": _build_xml(session)}, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="browser_dom_memory — CDP DOM memory runtime")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("start", help="start HTTP control server")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("step", help="execute one intent and store snapshot")
+    p.add_argument("--intent", required=True)
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_step)
+
+    p = sub.add_parser("loop", help="run a goal-driven loop")
+    p.add_argument("--goal", required=True)
+    p.add_argument("--max-steps", type=int, default=3)
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_loop)
+
+    p = sub.add_parser("snapshot", help="snapshot current tab DOM")
+    p.add_argument("--mode", default="text")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("memory", help="dump memory cells")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_memory)
+
+    p = sub.add_parser("capture", help="collect headers+cookies from active tab")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_capture)
+
+    p = sub.add_parser("full", help="snapshot full rendered DOM + computed colors")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_full)
+
+    p = sub.add_parser("rgbs", help="extract RGB hex values from active tab")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_rgbs)
+
+    p = sub.add_parser("server-colors", help="fetch server-side color palette from ATLAS")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_server_colors)
+
+    p = sub.add_parser("binary", help="convert latest full DOM to binary string")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_binary)
+
+    p = sub.add_parser("ascii", help="convert latest full DOM to printable ASCII")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_ascii)
+
+    p = sub.add_parser("chunks", help="extract text chunks between HTML/JS/CSS standard words")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_chunks)
+
+    p = sub.add_parser("reason", help="reason over a memory cell")
+    p.add_argument("--addr", type=int, default=0)
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_reason)
+
+    p = sub.add_parser("xml", help="emit .bb xml fragment for current memory")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_xml)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

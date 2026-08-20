@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>agent_tui — chain-of-thought roadmap ↔ OURO/DCC</title>
+<style>
+  :root {
+    --bg: #050608; --fg: #c8cce0; --dim: #4b4f6b;
+    --green: #00b894; --red: #ff7675; --yellow: #fdcb6e;
+    --blue: #74b9ff; --magenta: #a29bfe; --cyan: #00d2d3;
+    --lane-bg: #07080f; --grid-bg: #07080f;
+    --panel-bg: #07080f; --panel-border: #1a1c2e;
+    --focus-border: #2d3050;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { min-height: 100vh; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: 'SF Mono','Fira Code',Consolas,monospace; font-size: 13px; overflow: hidden; }
+
+  /* root flex container */
+  #app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    min-height: 100vh;
+    width: 100vw;
+  }
+
+  /* ── header ─────────────────────────────────────────────────────── */
+  #header {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    display: flex; gap: 12px;
+    align-items: center; flex-shrink: 0; flex-wrap: wrap;
+  }
+  #header h1 { font-size: 13px; color: var(--dim); letter-spacing: .5px; }
+  #header .key { color: var(--dim); font-size: 11px; }
+  #header .key span { margin-right: 10px; }
+  #pill { font-size: 11px; color: var(--dim); padding: 3px 8px; border: 1px solid var(--panel-border); border-radius: 10px; }
+  #pill b { color: var(--fg); } #pill .bad { color: var(--red); } #pill .ok { color: var(--green); }
+  #freeze { font-size: 11px; color: var(--yellow); display: none; }
+  .hdr-btn { background: #11121f; border: 1px solid #1e2038; color: var(--dim); padding: 4px 10px;
+    cursor: pointer; font-family: inherit; font-size: 11px; }
+  .hdr-btn:hover { border-color: var(--blue); color: var(--blue); }
+  .hdr-btn.active { border-color: var(--magenta); color: var(--magenta); }
+
+  /* ── roadmap (primary) ──────────────────────────────────────────── */
+  #roadwrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    background: var(--bg);
+  }
+  #roadmap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px 14px 4px;
+    position: relative;
+  }
+  #convsvg {
+    position: absolute; top: 0; left: 0;
+    pointer-events: none;
+    width: 100%; height: 100%;
+    z-index: 0;
+  }
+  #lanes {
+    position: relative;
+    z-index: 1;
+    min-height: 60px;
+  }
+  .lane {
+    display: flex; align-items: center;
+    min-height: 34px; margin-bottom: 4px;
+    position: relative;
+  }
+  .lane .gutter {
+    width: 150px; flex-shrink: 0;
+    color: var(--blue); font-size: 11px;
+    padding-right: 10px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .lane .gutter .head-dot { color: var(--yellow); }
+  .track {
+    display: flex; align-items: center; gap: 0;
+  }
+  .seg {
+    cursor: pointer; padding: 2px 1px; user-select: none; position: relative;
+    display: inline-flex; align-items: center; justify-content: center; min-width: 16px;
+  }
+  .seg::before { content: attr(data-glyph); }
+  .seg.done { color: var(--green); }
+  .seg.run { color: var(--yellow); }
+  .seg.conflict { color: var(--red); animation: pulse 1.1s infinite; }
+  .seg.ghost { color: var(--dim); }
+  .seg.open { color: var(--dim); }
+  .seg.head::after { content: ''; position: absolute; inset: -3px; border: 1px solid var(--yellow);
+    border-radius: 4px; opacity: .55; }
+  .seg.converge { text-decoration: underline dashed var(--magenta); text-underline-offset: 3px; }
+  .seg.selected { background: rgba(162,155,254,0.25); border-radius: 3px; }
+  .sep { color: var(--dim); padding: 0 0px; }
+  .seg .flagbtn { position: absolute; top: -8px; right: -6px; font-size: 9px; color: var(--red);
+    opacity: 0; cursor: pointer; }
+  .seg:hover .flagbtn { opacity: .9; }
+  .axis-tick { color: var(--dim); font-size: 9px; }
+
+  /* visible empty / loading state */
+  #lanes .empty {
+    color: var(--dim);
+    padding: 24px 14px;
+    border: 1px dashed var(--panel-border);
+    border-radius: 6px;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  #lanes .empty b { color: var(--yellow); }
+
+  /* ── target + expand ───────────────────────────────────────────── */
+  #target {
+    padding: 6px 14px;
+    border-top: 1px solid var(--panel-border);
+    border-bottom: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    font-size: 11px; color: var(--dim); flex-shrink: 0;
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+  }
+  #target .t-scope { color: var(--green); }
+  #target .t-burn { color: var(--yellow); }
+
+  /* ── expand card ────────────────────────────────────────────────── */
+  #expand {
+    flex: 0 0 auto;
+    max-height: 38vh;
+    min-height: 120px;
+    overflow: auto;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    display: none;
+  }
+  #expand h3 { font-size: 11px; color: var(--dim); margin-bottom: 6px; letter-spacing: .5px; }
+  #expand .e-row { font-size: 11px; margin-bottom: 4px; color: var(--dim); }
+  #expand .e-row b { color: var(--fg); }
+  #expand .e-block { background: #0b0c15; border: 1px solid #1e2038; padding: 6px 8px;
+    margin: 4px 0; font-size: 11px; white-space: pre-wrap; word-break: break-word; color: var(--fg); }
+  #expand .e-block.prompt { border-left: 2px solid var(--cyan); }
+  #expand .e-block.response { border-left: 2px solid var(--green); }
+  #expand .children { margin-top: 6px; }
+  #expand .children a { color: var(--blue); cursor: pointer; margin-right: 10px; font-size: 11px;
+    text-decoration: underline; }
+  #expand .conflict { color: var(--red); font-size: 11px; margin: 6px 0; }
+  #expand textarea { width: 100%; background: #0b0c15; border: 1px solid #1e2038; color: var(--fg);
+    font-family: inherit; font-size: 11px; padding: 5px 6px; margin-top: 6px; resize: vertical; }
+  #expand button { background: #11121f; border: 1px solid #1e2038; color: var(--fg); padding: 5px 8px;
+    cursor: pointer; font-family: inherit; font-size: 11px; margin-right: 6px; margin-top: 6px; }
+  #expand button:hover { border-color: var(--blue); color: var(--blue); }
+  #expand button.danger { color: var(--red); border-color: #3a2030; }
+  #expand button.go { border-color: var(--green); color: var(--green); }
+
+  /* ── swarm bar ──────────────────────────────────────────────────── */
+  #swarmbar {
+    flex: 0 0 auto;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--panel-border);
+    background: #0a0b16;
+    font-size: 11px; color: var(--dim);
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  #swarmbar.on { display: flex; }
+  #swarmbar input { background: #0b0c15; border: 1px solid #1e2038; color: var(--fg);
+    font-family: inherit; font-size: 11px; padding: 4px 6px; }
+  #swarmbar .pieces { color: var(--magenta); }
+  #swarmbar button { background: #11121f; border: 1px solid var(--magenta); color: var(--magenta);
+    padding: 4px 10px; cursor: pointer; font-family: inherit; font-size: 11px; }
+
+  /* ── folded grid panel ───────────────────────────────────────────── */
+  #grid-panel {
+    flex: 0 0 auto;
+    max-height: 40vh;
+    min-height: 80px;
+    border-bottom: 1px solid var(--panel-border);
+    background: var(--grid-bg);
+    display: none; flex-direction: column;
+  }
+  #grid-panel.on { display: flex; }
+  #grid-panel .gp-head { padding: 4px 14px; font-size: 10px; color: var(--dim); border-bottom: 1px solid var(--panel-border); }
+  #map { flex: 1; overflow: auto; padding: 8px 14px; white-space: pre; line-height: 1.35; }
+  .line { display: block; }
+  .node { cursor: pointer; } .node:hover { background: rgba(116,185,255,0.12); }
+  .chat { color: var(--green); font-weight: bold; } .session { color: var(--cyan); }
+  .claude { color: var(--fg); } .task { color: var(--magenta); } .confusion { color: var(--yellow); }
+  .fork { color: var(--blue); font-weight: bold; } .governor { color: var(--green); font-weight: bold; }
+  .agent { color: var(--blue); } .defcon { color: var(--red); font-weight: bold; }
+  .conflict { color: var(--red); } .block { color: var(--blue); } .out { color: var(--magenta); font-weight: bold; }
+  .edge { color: var(--dim); }
+
+  /* ── prompt bar ─────────────────────────────────────────────────── */
+  #promptbar {
+    flex: 0 0 auto;
+    padding: 8px 14px;
+    border-top: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    display: flex; gap: 8px; flex-shrink: 0;
+  }
+  #promptbar input { flex: 1; background: #0b0c15; border: 1px solid #1e2038; color: var(--fg);
+    font-family: inherit; font-size: 13px; padding: 8px; }
+  #promptbar input:focus { outline: none; border-color: var(--blue); }
+  #promptbar button { background: #11121f; border: 1px solid var(--blue); color: var(--blue);
+    padding: 8px 16px; cursor: pointer; font-family: inherit; font-size: 12px; }
+  #promptbar button:disabled { opacity: .4; cursor: wait; }
+  #promptbar .scope { font-size: 11px; color: var(--dim); padding: 8px 0; white-space: nowrap; }
+
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.55} }
+
+  #toast { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); padding: 6px 12px;
+    background: #11121f; border: 1px solid #1e2038; font-size: 11px; color: var(--dim);
+    opacity: 0; transition: opacity .2s; z-index: 50; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="header">
+    <h1>agent_tui</h1>
+    <div class="key">
+      <span>click &lt;&gt; = target+expand</span><span>shift-click = select piece</span>
+      <span>⚑ = flag red</span><span>r = reload</span>
+    </div>
+    <div id="pill">ouro/dcc…</div>
+    <div id="freeze">⟳ frozen — queued</div>
+    <button class="hdr-btn" id="swarm-toggle" onclick="toggleSwarmMode()">swarm: off</button>
+    <button class="hdr-btn" id="grid-toggle" onclick="toggleGrid()">[grid] fold</button>
+    <button class="hdr-btn" onclick="loadLanes()">reload</button>
+  </div>
+
+  <div id="roadwrap">
+    <div id="roadmap">
+      <svg id="convsvg"></svg>
+      <div id="lanes">
+        <div class="empty">loading roadmap…</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="target">
+    <span>target: <b class="t-scope" id="t-scope">none — click a &lt;&gt; piece</b></span>
+    <span id="t-agent"></span><span id="t-glyph"></span>
+    <span id="t-burn"></span>
+  </div>
+
+  <div id="swarmbar">
+    <span>align swarm:</span>
+    <span class="pieces" id="sw-pieces">0 pieces</span>
+    <span>agents:</span>
+    <input id="sw-agents" type="text" placeholder="agent:db, agent:customer" style="width:220px">
+    <span>goal:</span>
+    <input id="sw-goal" type="text" placeholder="build for new db schema" style="width:260px">
+    <button onclick="actSwarm()">▸ fan out</button>
+    <button onclick="clearSwarmSelect()" style="border-color:#1e2038;color:var(--dim)">clear</button>
+  </div>
+
+  <div id="expand">
+    <h3 id="e-title">focused piece</h3>
+    <div class="e-row" id="e-meta"></div>
+    <div class="e-block prompt" id="e-prompt"></div>
+    <div class="e-block response" id="e-response"></div>
+    <div class="children" id="e-children"></div>
+    <div class="conflict" id="e-conflict"></div>
+    <div id="e-actions"></div>
+    <div id="e-dcc" style="margin-top:10px;border-top:1px solid var(--panel-border);padding-top:8px;">
+      <h3 style="font-size:11px;color:var(--dim);margin-bottom:6px;">DCC loop — claims on scope</h3>
+      <div class="e-row" id="e-dcc-list" style="font-size:10px;color:var(--dim);">click a piece to load DCC claims</div>
+      <textarea id="dcc-claim-body" rows="2" placeholder='{"message":"claim body as JSON"}'></textarea>
+      <button class="go" onclick="postDccClaim()">post claim</button>
+      <button class="danger" onclick="openDccConflict()">open tri-1</button>
+    </div>
+  </div>
+
+  <div id="grid-panel">
+    <div class="gp-head">recursive ASCII identity grid (folded) — the structure map</div>
+    <div id="map"></div>
+  </div>
+
+  <div id="promptbar">
+    <span class="scope" id="promptscope">scope: chat</span>
+    <input id="promptinput" type="text" placeholder="prompt — grows the &lt;&gt;-&lt;&gt;-&lt;&gt; chain. target a piece first = compressed context (rest burned)">
+    <button id="promptsend" onclick="actPrompt()">send ▸</button>
+  </div>
+  <div id="toast"></div>
+</div>
+
+<script>
+const AGENT = 'human-tom';
+let focusedTurn = null, zoneScope = null, zoneOpen = false, frozen = 0;
+let swarmMode = false, selectedPieces = new Set();
+let lastLanes = null, lastConvScopes = new Set(), gridLoaded = false;
+const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function showToast(m){ const t=document.getElementById('toast'); t.textContent=m; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1800); }
+
+// ── header pill (DCC + tape counts) ────────────────────────────────
+async function refreshPill(){
+  try{
+    const d = await fetch('/api/agent_tui/dcc').then(r=>r.json());
+    const t = await fetch('/api/agent_tui/tape').then(r=>r.json());
+    const p = document.getElementById('pill');
+    if(!d || d.online === false){ p.innerHTML='ouro/dcc <span class="bad">offline</span> · tape <b>'+(t.count||0)+'</b>'; return; }
+    const oc = (d.open_conflict_list||[]).length;
+    p.innerHTML = `dcc <b>${d.agents}</b>a · <b>${d.claims}</b>c · <b style="color:${oc?'var(--red)':'var(--green)'}">${oc}</b>open │ tape <b>${t.count||0}</b>`;
+  }catch(e){ document.getElementById('pill').innerHTML='ouro/dcc <span class="bad">offline</span>'; }
+}
+
+// ── roadmap lanes ──────────────────────────────────────────────────
+function loadLanes(){
+  if(zoneOpen){ frozen++; document.getElementById('freeze').style.display='inline'; return; }
+  fetch('/api/agent_tui/lanes').then(r=>r.json()).then(renderLanes).catch(e=>{
+    const wrap = document.getElementById('lanes');
+    wrap.innerHTML = '<div class="empty"><b>roadmap failed to load</b><br>'+esc(e.message)+'<br>press <b>reload</b> or r</div>';
+    showToast('lanes: '+e);
+  });
+}
+function applyQueued(){ if(frozen){ frozen=0; document.getElementById('freeze').style.display='none'; loadLanes(); } }
+
+function renderLanes(d){
+  lastLanes = d;
+  const wrap = document.getElementById('lanes');
+  wrap.innerHTML = '';
+  if(!d.lanes || !d.lanes.length){
+    wrap.innerHTML='<div class="empty"><b>roadmap is empty</b><br>prompt an agent to grow the &lt;&gt;-&lt;&gt;-&lt;&gt; chain</div>';
+    return;
+  }
+  const axis = d.axis_turn_ids || [];
+  const posOf = tid => axis.indexOf(tid);
+  // scopes that appear in >1 lane → convergence
+  const scopeLanes = {};
+  d.lanes.forEach(L => L.segments.forEach(s => { (scopeLanes[s.scope] = scopeLanes[s.scope]||new Set()).add(L.agent_id); }));
+  const convScopes = new Set();
+  for(const k in scopeLanes){ if(scopeLanes[k].size > 1) convScopes.add(k); }
+  lastConvScopes = convScopes;
+
+  d.lanes.forEach(L => {
+    const lane = document.createElement('div'); lane.className='lane'; lane.dataset.agent=L.agent_id;
+    const g = document.createElement('div'); g.className='gutter';
+    g.innerHTML = `<span class="head-dot">▶</span> ${esc(L.agent_id)} <span style="color:var(--dim)">· ${L.segments.length}</span>`;
+    lane.appendChild(g);
+    const track = document.createElement('div'); track.className='track';
+    // lay segments out along the axis using CSS grid columns
+    track.style.display='grid';
+    track.style.gridTemplateColumns = `repeat(${axis.length}, minmax(16px, auto))`;
+    track.style.alignItems = 'center';
+    L.segments.forEach(s => {
+      const idx = posOf(s.turn_id);
+      // fill gaps with separators up to idx
+      while(track.children.length < idx){
+        const sp = document.createElement('span'); sp.className='sep'; sp.textContent=' '; track.appendChild(sp);
+      }
+      const seg = document.createElement('span');
+      seg.className = 'seg ' + s.cls + (s.turn_id===L.head_turn?' head':'')
+                      + (convScopes.has(s.scope)?' converge':'')
+                      + (selectedPieces.has(s.turn_id)?' selected':'');
+      seg.dataset.glyph = s.glyph;
+      seg.dataset.turn = s.turn_id; seg.dataset.scope = s.scope; seg.dataset.agent = s.agent_id;
+      seg.dataset.kind = s.kind; seg.dataset.cls = s.cls;
+      seg.title = `#${s.turn_id} ${s.kind} · ${s.scope} · ${(s.note||'').slice(0,80)}`;
+      seg.onclick = (e) => { if(e.shiftKey){ toggleSelect(s.turn_id); } else { targetPiece(s.turn_id, s); } };
+      // flag button (manual red notification)
+      if(s.cls !== 'conflict'){
+        const fb = document.createElement('span'); fb.className='flagbtn'; fb.textContent='⚑';
+        fb.onclick = (e)=>{ e.stopPropagation(); flagPiece(s.turn_id); };
+        seg.appendChild(fb);
+      }
+      track.appendChild(seg);
+    });
+    lane.appendChild(track);
+    wrap.appendChild(lane);
+  });
+  drawConvergence(d, convScopes);
+  document.getElementById('sw-pieces').textContent = selectedPieces.size + ' pieces';
+}
+
+function drawConvergence(d, convScopes){
+  // faint vertical SVG lines linking same-scope segments across lanes
+  const svg = document.getElementById('convsvg');
+  svg.innerHTML = '';
+  if(!convScopes.size) return;
+  const roadmap = document.getElementById('roadmap');
+  const rb = roadmap.getBoundingClientRect();
+  svg.setAttribute('width', rb.width); svg.setAttribute('height', rb.height);
+  const lanes = document.getElementById('lanes').children;
+  // map scope -> [{x,y}] centers
+  const pts = {};
+  for(const lane of lanes){
+    const segs = lane.querySelectorAll('.seg.converge');
+    segs.forEach(s => {
+      const r = s.getBoundingClientRect();
+      const cx = r.left + r.width/2 - rb.left + roadmap.scrollLeft;
+      const cy = r.top + r.height/2 - rb.top + roadmap.scrollTop;
+      (pts[s.dataset.scope] = pts[s.dataset.scope]||[]).push({x:cx,y:cy});
+    });
+  }
+  const ns = 'http://www.w3.org/2000/svg';
+  for(const scope in pts){
+    const p = pts[scope].sort((a,b)=>a.y-b.y);
+    for(let i=1;i<p.length;i++){
+      const ln = document.createElementNS(ns,'line');
+      ln.setAttribute('x1',p[i-1].x); ln.setAttribute('y1',p[i-1].y);
+      ln.setAttribute('x2',p[i].x);   ln.setAttribute('y2',p[i].y);
+      ln.setAttribute('stroke','rgba(162,155,254,0.28)');
+      ln.setAttribute('stroke-dasharray','2 3'); ln.setAttribute('stroke-width','1');
+      svg.appendChild(ln);
+    }
+  }
+}
+
+// ── swarm multi-select ──────────────────────────────────────────────
+function toggleSwarmMode(){
+  swarmMode = !swarmMode;
+  const b = document.getElementById('swarm-toggle');
+  b.classList.toggle('active', swarmMode);
+  b.textContent = 'swarm: ' + (swarmMode?'on':'off');
+  document.getElementById('swarmbar').classList.toggle('on', swarmMode);
+  if(!swarmMode){ clearSwarmSelect(); }
+}
+function toggleSelect(tid){
+  if(selectedPieces.has(tid)) selectedPieces.delete(tid); else selectedPieces.add(tid);
+  // re-render selection state on existing segs without full reload
+  document.querySelectorAll('.seg').forEach(s => {
+    s.classList.toggle('selected', selectedPieces.has(parseInt(s.dataset.turn)));
+  });
+  document.getElementById('sw-pieces').textContent = selectedPieces.size + ' pieces';
+}
+function clearSwarmSelect(){ selectedPieces.clear(); document.querySelectorAll('.seg.selected').forEach(s=>s.classList.remove('selected')); document.getElementById('sw-pieces').textContent='0 pieces'; }
+async function actSwarm(){
+  const agents = document.getElementById('sw-agents').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const goal = document.getElementById('sw-goal').value.trim();
+  if(!selectedPieces.size || !agents.length || !goal){ showToast('need pieces + agents + goal'); return; }
+  const r = await fetch('/api/agent_tui/swarm',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({piece_ids:[...selectedPieces], to_agents:agents, goal, from_agent:AGENT})}).then(r=>r.json());
+  if(r.error){ showToast('swarm failed: '+r.error); return; }
+  showToast(`swarm ${r.cid.slice(0,8)} → ${r.to_agents.length} lanes${r.routed?' (xmlc routed)':' (xmlc local)'}`);
+  clearSwarmSelect(); document.getElementById('sw-goal').value=''; loadLanes(); refreshPill();
+}
+
+// ── target a piece + expand (targeting = the context window) ───────
+async function targetPiece(tid, s){
+  focusedTurn = tid;
+  zoneScope = s.scope;
+  document.getElementById('t-scope').textContent = s.scope || '(no scope)';
+  document.getElementById('t-agent').textContent = s.agent_id ? '· '+s.agent_id : '';
+  document.getElementById('t-glyph').textContent = s.glyph;
+  document.getElementById('t-burn').innerHTML = focusedTurn ? '· <span class="t-burn">only this piece in context · rest burned</span>' : '';
+  document.getElementById('promptscope').textContent = 'scope: '+(s.scope||'chat')+(focusedTurn?(' · piece #'+tid):'');
+  await renderExpand(tid);
+}
+async function renderExpand(tid){
+  const ex = document.getElementById('expand'); ex.style.display='block';
+  zoneOpen = true;
+  try{
+    const d = await fetch('/api/agent_tui/turn?id='+tid).then(r=>r.json());
+    if(d.error){ ex.querySelector('#e-title').textContent='piece #'+tid+' · '+d.error; return; }
+    const r = d.record, b = d.body||{};
+    document.getElementById('e-title').textContent = 'piece #'+tid+' · '+r.kind+' · '+r.state;
+    document.getElementById('e-meta').innerHTML =
+      `scope: <b>${esc(r.scope)}</b> · agent: <b>${esc(r.agent_id)}</b> · parent: <b>${r.parent_id}</b>` +
+      (r.codie_ref?` · manifest: <b>${esc(r.codie_ref.slice(0,12))}</b>`:'') +
+      (d.flag?` · <b style="color:var(--red)">FLAGGED</b>`:'');
+    document.getElementById('e-prompt').textContent = b.prompt || ('(no body — note: '+(r.note||'')+')');
+    document.getElementById('e-response').textContent = b.response || '(no response body)';
+    // children
+    const ch = document.getElementById('e-children');
+    ch.innerHTML = '';
+    if(d.children && d.children.length){
+      ch.innerHTML = '<span style="color:var(--dim);font-size:11px">children (work forked from this piece):</span><br>';
+      d.children.forEach(c => {
+        const a = document.createElement('a'); a.textContent = '#'+c.turn_id+' '+c.kind;
+        a.onclick = ()=>{ const fake = {turn_id:c.turn_id, scope:c.scope, agent_id:c.agent_id, glyph:'<>', cls:'done', kind:c.kind};
+          targetPiece(c.turn_id, fake); };
+        ch.appendChild(a);
+      });
+    }
+    // conflict + actions
+    const cf = document.getElementById('e-conflict');
+    const ac = document.getElementById('e-actions');
+    cf.innerHTML = d.conflict ? `⚠ tri-1 #${d.conflict.id} open on ${esc(d.conflict.scope||'')} — ${esc((d.conflict.summary||'').slice(0,80))}` : '';
+    const isRed = (r.state==='FLAG') || r.kind==='conflict' || r.kind==='swarm' || r.kind==='tri1_open' || d.flag;
+    ac.innerHTML = '';
+    if(isRed){
+      ac.innerHTML += `<textarea id="resolve-body" rows="2" placeholder="address the conflict — type your resolution, then go"></textarea>`;
+      ac.innerHTML += `<button class="go" onclick="resolvePiece(${tid})">✓ resolve + go</button>`;
+    }
+    // zone actions (reuse §4 EditZone) — per piece
+    ac.innerHTML += `<button onclick="actOpen()">↗ open zone (DCC intent)</button>`;
+    ac.innerHTML += `<button onclick="actConcurrent()">⚠ simulate agent collision (tri-1)</button>`;
+    ac.innerHTML += `<div style="color:var(--dim);font-size:10px;margin-top:6px">flag = red notification · resolve = green + chain grows resolution node · zone open = soft lock · collision = tri-1</div>`;
+    // DCC loop: show live claims on this scope + post form
+    loadDccForScope(r.scope);
+  }catch(e){ showToast('expand: '+e); }
+}
+
+async function loadDccForScope(scope){
+  const list = document.getElementById('e-dcc-list');
+  if(!scope){ list.textContent='no scope'; return; }
+  try{
+    const d = await fetch('/api/agent_snake/node_claims?scope='+encodeURIComponent(scope)).then(r=>r.json());
+    if(!d.claims || !d.claims.length){ list.textContent='no DCC claims for '+scope; return; }
+    list.innerHTML = d.claims.map(c =>
+      `<div>${esc(c.kind)} · ${esc(c.agent_id||'')} · ${esc(JSON.stringify(c.body).slice(0,80))}</div>`
+    ).join('');
+  }catch(e){ list.textContent='DCC read failed: '+e.message; }
+}
+
+async function postDccClaim(){
+  if(!zoneScope){ showToast('target a piece first'); return; }
+  const body = document.getElementById('dcc-claim-body').value.trim() || '{}';
+  const r = await fetch('/api/agent_snake/claim',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({kind:'intent',scope:zoneScope,body:JSON.parse(body),agent:AGENT})}).then(r=>r.json());
+  showToast(r.ok ? 'claim posted to DCC' : ('claim failed: '+(r.output||'').slice(0,80)));
+  refreshPill(); loadDccForScope(zoneScope);
+}
+
+async function openDccConflict(){
+  if(!zoneScope){ showToast('target a piece first'); return; }
+  const r = await fetch('/api/agent_snake/open-conflict',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({scope:zoneScope,summary:'tri-1 from agent_tui',agent:AGENT})}).then(r=>r.json());
+  showToast(r.ok ? 'tri-1 opened in DCC' : ('conflict failed: '+(r.output||'').slice(0,80)));
+  refreshPill(); loadDccForScope(zoneScope); if(focusedTurn) renderExpand(focusedTurn);
+}
+
+function closeExpand(){ document.getElementById('expand').style.display='none'; zoneOpen=false; applyQueued(); }
+
+async function flagPiece(tid){
+  const r = await fetch('/api/agent_tui/flag',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({turn_id:tid, agent:AGENT, reason:'manual flag from roadmap'})}).then(r=>r.json());
+  showToast(r.ok ? 'piece #'+tid+' flagged red' : ('flag failed: '+(r.error||'')));
+  loadLanes(); refreshPill();
+}
+async function resolvePiece(tid){
+  const note = document.getElementById('resolve-body')?.value || 'resolved from roadmap';
+  const r = await fetch('/api/agent_tui/resolve',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({turn_id:tid, agent:AGENT, note})}).then(r=>r.json());
+  showToast(r.ok ? 'resolved — chain grew a green ✓' : ('resolve failed: '+(r.error||'')));
+  loadLanes(); refreshPill(); if(focusedTurn) renderExpand(focusedTurn);
+}
+async function actOpen(){
+  if(!zoneScope) return;
+  const r = await fetch('/api/agent_tui/edit/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scope:zoneScope,agent:AGENT,zone:'PATCH'})}).then(r=>r.json());
+  showToast(r.ok ? 'zone opened (DCC intent)' : ('open failed: '+(r.output||'').slice(0,80)));
+  refreshPill();
+}
+async function actConcurrent(){
+  if(!zoneScope) return;
+  const r = await fetch('/api/agent_tui/edit/concurrent',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scope:zoneScope,agent:'agent:builder',file:zoneScope})}).then(r=>r.json());
+  showToast(r.ok ? 'tri-1 opened (agent:builder collided)' : ('failed: '+(r.output||'').slice(0,80)));
+  loadLanes(); refreshPill();
+}
+
+// ── prompt bar — grows the chain (piece-compressed if targeted) ─────
+async function actPrompt(){
+  const inp = document.getElementById('promptinput'); const btn = document.getElementById('promptsend');
+  const msg = inp.value.trim(); if(!msg) return;
+  btn.disabled = true; btn.textContent='thinking…'; inp.value='';
+  try{
+    let r;
+    if(focusedTurn){
+      r = await fetch('/api/agent_tui/prompt_piece',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({turn_id:focusedTurn, message:msg, agent:'agent:ouro', route:'ollama'})}).then(r=>r.json());
+    } else {
+      const scope = zoneScope || 'chat';
+      r = await fetch('/api/agent_tui/prompt',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({scope, message:msg, agent:'agent:ouro', route:'ollama'})}).then(r=>r.json());
+    }
+    if(r.error){ showToast('prompt failed: '+r.error); }
+    else { showToast('agent replied in '+(r.dt_s||'?')+'s — chain grew '+(focusedTurn?'(piece-compressed)':'')); }
+  }catch(e){ showToast('prompt error: '+e.message); }
+  btn.disabled=false; btn.textContent='send ▸';
+  loadLanes(); refreshPill(); if(focusedTurn) renderExpand(focusedTurn);
+}
+document.getElementById('promptinput').addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ e.preventDefault(); actPrompt(); } });
+
+// ── folded ASCII grid (existing, reused) ───────────────────────────
+function toggleGrid(){
+  const p = document.getElementById('grid-panel'); const b = document.getElementById('grid-toggle');
+  const on = !p.classList.contains('on');
+  p.classList.toggle('on', on); b.classList.toggle('active', on);
+  b.textContent = '[grid] ' + (on?'open':'fold');
+  if(on && !gridLoaded){ gridLoaded = true; loadGrid(); }
+}
+function loadGrid(){
+  fetch('/api/agent_tui/grid?demo=true&width=100').then(r=>r.json()).then(renderGrid).catch(e=>showToast('grid: '+e));
+}
+function renderGrid(data){
+  const map = document.getElementById('map'); map.innerHTML = '';
+  data.lines.forEach((rawLine, rowIdx) => {
+    const rowClicks = (data.click_map[rowIdx] && data.click_map[rowIdx].cells) ? data.click_map[rowIdx].cells : [];
+    const div = document.createElement('div'); div.className='line';
+    let last = 0; const safe = esc(rawLine); const segments = [];
+    for(const c of rowClicks){ if(c.start>last) segments.push({text:safe.slice(last,c.start)}); segments.push({...c, text:safe.slice(c.start,c.end)}); last = c.end; }
+    if(last < safe.length) segments.push({text:safe.slice(last)});
+    if(!segments.length) segments.push({text:safe});
+    segments.forEach(seg => {
+      const span = document.createElement('span');
+      if(seg.id){ span.className = seg.kind+' node'; span.textContent = seg.text; span.onclick=()=>focusGridNode(seg.id, seg.kind); }
+      else { span.className='edge'; span.textContent = seg.text; }
+      div.appendChild(span);
+    });
+    map.appendChild(div);
+  });
+}
+
+async function focusGridNode(id, kind){
+  // Show a minimal expand panel with DCC claims for this grid node.
+  document.getElementById('expand').style.display='block';
+  document.getElementById('e-title').textContent = 'grid node: '+id+' · '+kind;
+  document.getElementById('e-meta').innerHTML = `id: <b>${esc(id)}</b> · kind: <b>${esc(kind)}</b>`;
+  document.getElementById('e-prompt').textContent = '(from recursive ASCII identity grid)';
+  document.getElementById('e-response').textContent = '';
+  document.getElementById('e-children').innerHTML = '';
+  document.getElementById('e-conflict').innerHTML = '';
+  document.getElementById('e-actions').innerHTML = '';
+  zoneScope = id; focusedTurn = null;
+  document.getElementById('t-scope').textContent = id;
+  loadDccForScope(id);
+}
+
+let gridOpen = false;
+function toggleGrid(){
+  const p = document.getElementById('grid-panel'); const b = document.getElementById('grid-toggle');
+  gridOpen = !p.classList.contains('on');
+  p.classList.toggle('on', gridOpen); b.classList.toggle('active', gridOpen);
+  b.textContent = '[grid] ' + (gridOpen?'open':'fold');
+  if(gridOpen){ gridLoaded = true; loadGrid(); }
+}
+
+document.addEventListener('keydown',(e)=>{ if((e.key==='r'||e.key==='R') && !zoneOpen && e.target.tagName!=='INPUT' && e.target.tagName!=='TEXTAREA'){ loadLanes(); if(gridOpen) loadGrid(); } });
+
+loadLanes(); refreshPill();
+setInterval(()=>{ refreshPill(); loadLanes(); if(gridOpen) loadGrid(); }, 5000);
+window.addEventListener('resize', ()=>{ if(lastLanes) drawConvergence(lastLanes, lastConvScopes); });
+</script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""ctx — the cascading prompt-builder (context engine).
+
+Keeps the model's context window SMALL while the full append-only history (CCU pins +
+contextd + decisions) stays intact. `ctx build` scores every candidate on
+RELEVANCE × SCOPE × RELATIONSHIP, assembles only what fits a token budget into a compact
+window, and emits EXPAND HANDLES. `ctx expand` is the model's SECOND QUERY back into the
+engine — it widens one handle in place (its pin neighborhood, optionally 2 hops).
+
+Reuses the engine's own scoring: `ccu recall` (cosine/BM25 relevance + pin neighborhood),
+`ccu digest` (ambient focus). The combined score + token-aware budget + in-place expand are
+the pieces the engine lacked (relevance/scope/relationship were three separate mechanisms
+that never multiplied — see the scan). Free/$0: pure retrieval + scoring, no LLM.
+
+  ctx build  <query> [--scope S] [--current-scope S] [--pool N] [--window TOKENS] [--json]
+  ctx expand <cid>   [--depth 1|2] [--limit N] [--json]
+"""
+from __future__ import annotations
+import argparse, json, os, subprocess, sqlite3, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU_BIN = ATLAS / "bin" / "ccu"
+CCU_DB = ATLAS / "stores" / "ccu.sqlite"
+
+
+def _sh(args, timeout=30):
+    try:
+        r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _trim(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _scope_boost(sc, current):
+    sc = sc or "rl1"
+    if current and sc == current: return 1.35          # the active project wins
+    if current and sc.startswith("rlp-"): return 1.12  # some project
+    if sc.startswith("rlp-"): return 1.10
+    if sc == "rl1": return 1.0
+    if sc == "rl0": return 0.85                          # global/ambient, lower
+    return 1.0
+
+
+# ── ctx build — the cascade: score → assemble small window + handles ────
+def build(query, scope=None, current=None, pool=16, window_tokens=1200):
+    args = [CCU_BIN, "recall", query, "-k", str(pool)]
+    if scope: args += ["--scope", scope]
+    try:
+        rc = json.loads(_sh(args, timeout=30))
+        results = rc.get("results", [])
+    except Exception:
+        results = []
+    n = len(results)
+    scored = []
+    for i, r in enumerate(results):
+        st = r.get("sixtuple") or {}
+        # RELEVANCE: recall already returns results best-first → rank-normalize (robust to
+        # cosine vs bm25 scale). Blend in raw relevance if numeric.
+        rel_norm = 1.0 - (i / max(n, 1))
+        raw = st.get("relevance")
+        if isinstance(raw, (int, float)):
+            rel_norm = max(rel_norm, min(1.0, abs(float(raw))))
+        sc = r.get("scope") or "rl1"
+        boost = _scope_boost(sc, current)
+        pins = r.get("pins") or []
+        # RELATIONSHIP: connectivity × accrued weight (capped) — well-linked nodes rank up
+        relw = 1.0 + 0.12 * sum(min(float(p.get("w", 1) or 1), 3.0) for p in pins[:8])
+        score = rel_norm * boost * relw
+        scored.append({
+            "cid": r.get("cid"), "scope": sc, "score": round(score, 4),
+            "context": st.get("context") or r.get("label") or r.get("cid"),
+            "code": st.get("code"), "reasoning": st.get("reasoning"),
+            "expand": [p.get("rel") for p in pins if p.get("rel")][:6],
+        })
+    scored.sort(key=lambda x: -x["score"])
+
+    # token-aware assembly — the small window (the engine had no token budget)
+    lines, handles, toks = [], [], 0
+    for x in scored:
+        line = f"· [{x['score']}·{x['scope']}] {_trim(x['context'], 120)}"
+        if x["reasoning"]: line += f"  ⟶ {_trim(x['reasoning'], 90)}"
+        t = max(1, len(line) // 4)
+        if toks + t > window_tokens: break
+        toks += t; lines.append(line)
+        handles.append({"cid": x["cid"], "scope": x["scope"], "score": x["score"],
+                        "label": _trim(x["context"], 120), "expand": x["expand"]})
+
+    digest = ""
+    proj = (current or scope or "")
+    if proj:
+        d = _sh([CCU_BIN, "digest", "--project", proj.replace("rlp-", ""), "--top", "5"], timeout=20)
+        if d and "__ERR__" not in d: digest = d
+    window = ""
+    if digest: window += "FOCUS:\n" + _trim(digest, 480) + "\n\n"
+    window += "RELEVANT HISTORY (scored · relevance×scope×relationship):\n" + ("\n".join(lines) if lines else "  (none)")
+    return {"query": query, "scope": scope, "current": current,
+            "window": window, "handles": handles, "tokens": toks,
+            "candidates": n, "included": len(handles), "dropped": n - len(handles),
+            "hint": "call `ctx expand <cid>` on any handle to widen it (the model's second query)"}
+
+
+# ── ctx expand — the SECOND QUERY: widen one handle in place ─────────────
+def expand(cid, depth=1, limit=12):
+    if not CCU_DB.exists(): return {"error": "ccu.sqlite not found"}
+    c = sqlite3.connect(f"file:{CCU_DB}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+    def label_of(x):
+        try:
+            row = c.execute("SELECT label FROM ccu_fts WHERE cid=? LIMIT 1", (x,)).fetchone()
+            return row["label"] if row else None
+        except Exception: return None
+    def neigh(x, lim):
+        try:
+            rows = c.execute(
+                "SELECT from_cid,to_cid,rel_kind,weight,dims_json FROM pins "
+                "WHERE from_cid=? OR to_cid=? ORDER BY weight DESC LIMIT ?", (x, x, lim)).fetchall()
+        except Exception:
+            rows = []
+        out = []
+        for r in rows:
+            other = r["to_cid"] if r["from_cid"] == x else r["from_cid"]
+            dims = {}
+            try: dims = json.loads(r["dims_json"] or "{}")
+            except Exception: pass
+            out.append({"cid": other, "rel": r["rel_kind"], "weight": round(float(r["weight"] or 1), 3),
+                        "label": label_of(other) or other,
+                        "why": (dims.get("reasoning") or dims.get("case_use") or "")[:120]})
+        return out
+    node = None
+    try:
+        row = c.execute("SELECT label,body,scope FROM ccu_fts WHERE cid=? LIMIT 1", (cid,)).fetchone()
+        if row: node = {"label": row["label"], "body": (row["body"] or "")[:700], "scope": row["scope"]}
+    except Exception: pass
+    ns = neigh(cid, limit)
+    if depth >= 2:
+        for nn in ns[:5]:
+            nn["neighbors"] = neigh(nn["cid"], 5)
+    c.close()
+    return {"cid": cid, "label": (node or {}).get("label"), "scope": (node or {}).get("scope"),
+            "body": (node or {}).get("body"), "neighbors": ns, "count": len(ns),
+            "hint": "expand deeper with `ctx expand <neighbor-cid>`"}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ctx")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); b.add_argument("query"); b.add_argument("--scope")
+    b.add_argument("--current-scope", dest="current"); b.add_argument("--pool", type=int, default=16)
+    b.add_argument("--window", type=int, default=1200); b.add_argument("--json", action="store_true")
+    e = sub.add_parser("expand"); e.add_argument("cid"); e.add_argument("--depth", type=int, default=1)
+    e.add_argument("--limit", type=int, default=12); e.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    if a.cmd == "build":
+        r = build(a.query, scope=a.scope, current=a.current, pool=a.pool, window_tokens=a.window)
+        if a.json: print(json.dumps(r, indent=1)); return
+        print(r["window"])
+        print(f"\n── handles ({r['included']}/{r['candidates']} · ~{r['tokens']} tok · {r['dropped']} dropped) ──")
+        for h in r["handles"]:
+            print(f"  {h['cid']}  [{h['score']}]  expand:{','.join(h['expand']) or '—'}")
+        print(f"\n{r['hint']}")
+    elif a.cmd == "expand":
+        r = expand(a.cid, depth=a.depth, limit=a.limit)
+        if a.json: print(json.dumps(r, indent=1)); return
+        if r.get("error"): print("error:", r["error"]); return
+        print(f"● {r.get('label') or r['cid']}  ({r.get('scope') or '?'})")
+        if r.get("body"): print("  " + _trim(r["body"], 300))
+        print(f"\n  neighbors ({r['count']}):")
+        for nb in r["neighbors"]:
+            print(f"   ─{nb['rel']}(w{nb['weight']})→ {_trim(nb['label'], 70)}  [{nb['cid']}]")
+            for nn in nb.get("neighbors", []) or []:
+                print(f"       └─{nn['rel']}→ {_trim(nn['label'], 56)}")
+        print(f"\n  {r['hint']}")
+
+
+if __name__ == "__main__":
+    main()

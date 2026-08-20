@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""scenehash — canonical positional serializer for scene_merged_v0.
+
+CANONICAL ORDERING IS FROZEN. See /data/Projects/ATLAS/passes/scene_hash_v0.schema.json
+"""
+from __future__ import annotations
+import json, sys, os, hashlib, re
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+SCHEMA_PATH = ROOT / "passes" / "scene_hash_v0.schema.json"
+HASH_DIR = ROOT / "hashes"
+SEP = "·"     # middle dot
+SUB = ":"
+GAP = "_"
+
+# Fixed head positions 0..10
+HEAD_KEYS = [
+    "scene_class", "canvas_aspect",
+    "camera_pos_xyz", "camera_lookat_xyz", "camera_fov_deg",
+    "bg_band_z_range", "bg_far_plane_class",
+    "mid_band_z_range", "mid_floor_class",
+    "fg_band_z_range", "fg_subject_main",
+]
+
+PROV_TAGS = {"c", "w", "l", "h", "d"}
+
+# Tag regex: value followed by [tag]; value may be empty for `_[d]`
+TAG_RE = re.compile(r"^(?P<val>.*?)\[(?P<tag>[cwlhd])\]$")
+
+
+def fmt_vec(v):
+    if v is None: return GAP
+    return ",".join(str(x) for x in v)
+
+
+def parse_vec(s):
+    if s == GAP: return None
+    return [float(x) if "." in x or "e" in x.lower() else (float(x) if x not in ("", GAP) else 0) for x in s.split(",")]
+
+
+def tagged(val, tag):
+    if val is None or val == "":
+        return f"{GAP}[{tag}]"
+    return f"{val}[{tag}]"
+
+
+def strip_tag(slot):
+    m = TAG_RE.match(slot)
+    if not m:
+        # no tag — treat as gap or untagged
+        return slot, None
+    return m.group("val"), m.group("tag")
+
+
+# ----- encode ------------------------------------------------------------
+
+def encode(scene: dict) -> str:
+    ents = scene.get("entities", [])
+    cam  = scene.get("camera", {})
+    lr   = scene.get("light_rig", {}) or {}
+
+    # head slots --------------------------------------------------------
+    # scene_class: portrait if subject is creature/person, else interior
+    subj = next((e for e in ents if e.get("slot") == "subject_main"), None)
+    scene_class = "portrait" if subj else "interior"
+
+    # canvas aspect: derived from screen_bbox (assume 3:2 from template)
+    canvas_aspect = "3:2"
+
+    cam_pos    = fmt_vec(cam.get("position"))
+    cam_lookat = fmt_vec(cam.get("look_at"))
+    cam_fov    = str(cam.get("fov_deg")) if cam.get("fov_deg") is not None else GAP
+
+    bg = [e for e in ents if e.get("depth_band") == "background"]
+    mg = [e for e in ents if e.get("depth_band") == "midground"]
+    fg = [e for e in ents if e.get("depth_band") == "foreground"]
+
+    def z_range(group):
+        if not group: return GAP
+        zs = [e.get("world_pos", [0,0,0])[2] for e in group]
+        return f"{min(zs):g},{max(zs):g}"
+
+    bg_z = z_range(bg)
+    mg_z = z_range(mg)
+    fg_z = z_range(fg)
+
+    # bg far-plane class: pick a wall_plane / sky / forest
+    far_plane = next((e for e in bg if "wall" in (e.get("name") or "") or e.get("class") == "structural_wall"), None)
+    bg_class = "wall" if far_plane else GAP
+
+    # mid floor class: floor_plane / ground / water
+    floor_e = next((e for e in mg if "floor" in (e.get("name") or "")), None)
+    mid_class = "floor" if floor_e else GAP
+
+    # fg subject main noun
+    fg_subj = subj.get("name") if subj else GAP
+
+    head_vals = [
+        scene_class, canvas_aspect, cam_pos, cam_lookat, cam_fov,
+        bg_z, bg_class, mg_z, mid_class, fg_z, fg_subj,
+    ]
+    # Provenance: head slots come from cold-template (c); subject from warm-diff (w)
+    head_tags = ["c","c","c","c","c","c","c","c","c","c","w"]
+    head_slots = [tagged(v, t) for v, t in zip(head_vals, head_tags)]
+
+    # prop slots --------------------------------------------------------
+    # extra props = entities that aren't subject_main and aren't pure plane templates we already encoded
+    # Encode every entity except subject_main, wall_plane, floor_plane (already in head)
+    prop_ents = [e for e in ents
+                 if e.get("slot") != "subject_main"
+                 and (e.get("name") or "") not in ("wall_plane", "floor_plane")]
+
+    prop_slots = []
+    for e in prop_ents:
+        sz = e.get("size_m") or [0,0,0]
+        cubed = round(sz[0] * sz[1] * sz[2], 4)
+        adjs = ",".join(e.get("adjectives") or []) or GAP
+        rank = GAP          # filled by S025
+        phys = GAP          # filled by S027
+        coll = GAP          # filled later
+        hooks = GAP         # filled by S025
+        sub = SUB.join([
+            e.get("name", GAP),
+            f"{cubed:g}",
+            f"[{adjs}]" if adjs != GAP else GAP,
+            rank, phys, coll, hooks,
+        ])
+        prov = "w" if (e.get("adjectives") or e.get("spatial_relation") not in (None, "template_default")) else "c"
+        prop_slots.append(tagged(sub, prov))
+
+    # relationships ----------------------------------------------------
+    # All props with spatial_relation other than template_default
+    rel_slots = []
+    name_to_idx = {e.get("name"): i for i, e in enumerate(prop_ents)}
+    subj_name = subj.get("name") if subj else None
+    for i, e in enumerate(prop_ents):
+        rel = e.get("spatial_relation")
+        tgt = e.get("spatial_target")
+        if not rel or rel == "template_default":
+            continue
+        if rel not in ("under","behind","inside","on","beside","facing","touching"):
+            continue
+        if tgt == "subject_main":
+            tgt_idx = "S"
+        elif tgt == "scene":
+            tgt_idx = "X"
+        else:
+            tgt_idx = str(name_to_idx.get(tgt, "X"))
+        rel_slots.append(tagged(f"{i}>{tgt_idx}:{rel}", "w"))
+
+    # light_rig --------------------------------------------------------
+    key = lr.get("key", {}) or {}
+    fill = lr.get("fill", {}) or {}
+    rim = lr.get("rim", {}) or {}
+    emi = lr.get("emission", {}) or {}
+    fog = lr.get("fog", {}) or {}
+    light_sub = SUB.join([
+        fmt_vec(key.get("dir")) if key.get("dir") else GAP,
+        f"{key.get('intensity', 0):g}" if key.get("intensity") is not None else GAP,
+        f"{fill.get('intensity', 0):g}" if fill.get("intensity") is not None else GAP,
+        f"{rim.get('intensity', 0):g}" if rim.get("intensity") is not None else GAP,
+        f"{fill.get('intensity', 0):g}" if fill.get("type") == "ambient" else GAP,
+        emi.get("color_palette", GAP) or GAP,
+    ])
+    light_slot = tagged(light_sub, "w")
+
+    # style_overrides --------------------------------------------------
+    sty = scene.get("applied_style_overrides", {}) or {}
+    moods = [k for k in sty.keys() if k in ("moody","bright","dark","cheerful","tense")]
+    grades = [k for k in sty.keys() if k in ("cyberpunk","noir","pastel","vintage")]
+    mood_val = moods[0] if moods else GAP
+    grade_val = grades[0] if grades else GAP
+    fog_val = f"{fog.get('intensity'):g}" if fog.get("intensity") is not None else GAP
+    style_sub = SUB.join([mood_val, grade_val, fog_val])
+    style_slot = tagged(style_sub, "w") if any(v != GAP for v in (mood_val, grade_val, fog_val)) else tagged(None, "d")
+
+    all_slots = head_slots + prop_slots + rel_slots + [light_slot, style_slot]
+    return SEP.join(all_slots)
+
+
+# ----- decode ------------------------------------------------------------
+
+def decode(h: str) -> dict:
+    slots = h.split(SEP)
+    out = {"_schema": "scene_merged_v0", "_from_hash": True, "entities": [],
+           "camera": {}, "light_rig": {}, "applied_style_overrides": {}}
+
+    head_count = len(HEAD_KEYS)
+    head = slots[:head_count]
+    tail = slots[head_count:]
+
+    head_vals = {}
+    for k, slot in zip(HEAD_KEYS, head):
+        v, _t = strip_tag(slot)
+        head_vals[k] = v
+
+    out["camera"]["position"]  = parse_vec(head_vals["camera_pos_xyz"])
+    out["camera"]["look_at"]   = parse_vec(head_vals["camera_lookat_xyz"])
+    cfov = head_vals["camera_fov_deg"]
+    out["camera"]["fov_deg"]   = float(cfov) if cfov not in (GAP, "", None) else None
+    out["_scene_class"]        = head_vals["scene_class"]
+    out["_canvas_aspect"]      = head_vals["canvas_aspect"]
+    out["_bg_band_z_range"]    = head_vals["bg_band_z_range"]
+    out["_bg_far_plane_class"] = head_vals["bg_far_plane_class"]
+    out["_mid_band_z_range"]   = head_vals["mid_band_z_range"]
+    out["_mid_floor_class"]    = head_vals["mid_floor_class"]
+    out["_fg_band_z_range"]    = head_vals["fg_band_z_range"]
+
+    # Subject (fg_subject_main) — first entity
+    subj_name = head_vals["fg_subject_main"]
+    if subj_name and subj_name != GAP:
+        out["entities"].append({"name": subj_name, "slot": "subject_main",
+                                "depth_band": "foreground"})
+    # Reconstruct the implicit template planes that the head encoded:
+    #   bg_far_plane_class → wall_plane entity (depth_band=background)
+    #   mid_floor_class    → floor_plane entity (depth_band=midground)
+    if head_vals.get("bg_far_plane_class") not in (GAP, "", None):
+        out["entities"].append({"name": "wall_plane",
+                                "depth_band": "background",
+                                "_class": head_vals["bg_far_plane_class"],
+                                "spatial_relation": "template_default"})
+    if head_vals.get("mid_floor_class") not in (GAP, "", None):
+        out["entities"].append({"name": "floor_plane",
+                                "depth_band": "midground",
+                                "_class": head_vals["mid_floor_class"],
+                                "spatial_relation": "template_default"})
+
+    # tail: props, rels, light, style. Detect rels by `>` and `:` in stripped value.
+    # Last two slots (after rels) are light_rig and style_overrides.
+    # Strategy: walk from end — last is style, second-to-last is light_rig.
+    if len(tail) >= 2:
+        style_slot = tail[-1]
+        light_slot = tail[-2]
+        middle = tail[:-2]
+    else:
+        style_slot = None
+        light_slot = None
+        middle = tail
+
+    # Rels: slot value contains `>` AND `:`; props contain `:` but no `>` at start
+    prop_slots, rel_slots = [], []
+    for s in middle:
+        v, _t = strip_tag(s)
+        if ">" in v and ":" in v:
+            rel_slots.append(s)
+        else:
+            prop_slots.append(s)
+
+    for ps in prop_slots:
+        v, _t = strip_tag(ps)
+        parts = v.split(SUB)
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        try: cubed = float(parts[1])
+        except: cubed = 0.0
+        adjs_raw = parts[2] if len(parts) > 2 else GAP
+        adjs = []
+        if adjs_raw not in (GAP, ""):
+            inner = adjs_raw.strip("[]")
+            if inner:
+                adjs = inner.split(",")
+        # approximate size from cubed root
+        side = round(cubed ** (1.0/3.0), 3) if cubed > 0 else 0
+        out["entities"].append({
+            "name": name,
+            "adjectives": adjs,
+            "size_m": [side, side, side],
+            "_cubed_size_m3": cubed,
+            "_rank":              parts[3] if len(parts) > 3 else GAP,
+            "_physics_material":  parts[4] if len(parts) > 4 else GAP,
+            "_collision_shape":   parts[5] if len(parts) > 5 else GAP,
+            "_interactivity":     parts[6] if len(parts) > 6 else GAP,
+        })
+
+    out["_relationships"] = []
+    for rs in rel_slots:
+        v, _t = strip_tag(rs)
+        out["_relationships"].append(v)
+
+    if light_slot:
+        v, _t = strip_tag(light_slot)
+        if v != GAP:
+            ps = v.split(SUB)
+            out["light_rig"] = {
+                "key":  {"dir": parse_vec(ps[0]) if len(ps) > 0 else None,
+                         "intensity": float(ps[1]) if len(ps) > 1 and ps[1] not in (GAP,"") else None},
+                "fill": {"intensity": float(ps[2]) if len(ps) > 2 and ps[2] not in (GAP,"") else None},
+                "rim":  {"intensity": float(ps[3]) if len(ps) > 3 and ps[3] not in (GAP,"") else None},
+                "emission": {"color_palette": ps[5] if len(ps) > 5 else None},
+            }
+    if style_slot:
+        v, _t = strip_tag(style_slot)
+        if v != GAP:
+            ps = v.split(SUB)
+            sty = {}
+            if len(ps) > 0 and ps[0] not in (GAP,""): sty[ps[0]] = []
+            if len(ps) > 1 and ps[1] not in (GAP,""): sty[ps[1]] = []
+            out["applied_style_overrides"] = sty
+            if len(ps) > 2 and ps[2] not in (GAP, ""):
+                out["light_rig"].setdefault("fog", {})["intensity"] = float(ps[2])
+
+    return out
+
+
+# ----- gaps / fill_ratio / cid ------------------------------------------
+
+def position_labels(schema, slot_count):
+    """Return list of (idx, label) covering all slots in a hash."""
+    labels = list(HEAD_KEYS)
+    extra = slot_count - len(HEAD_KEYS)
+    # last two are light_rig + style_overrides
+    n_tail = 2 if extra >= 2 else extra
+    n_middle = max(0, extra - n_tail)
+    for i in range(n_middle):
+        labels.append(f"prop_or_relationship[{i}]")
+    if n_tail >= 1: labels.append("light_rig" if n_tail == 2 else "style_overrides")
+    if n_tail >= 2: labels.append("style_overrides")
+    # Also append the reserved downstream sub-slots (per-prop) as gaps
+    return labels
+
+
+def gaps(h: str):
+    slots = h.split(SEP)
+    out = []
+    labels = position_labels(None, len(slots))
+    for i, s in enumerate(slots):
+        v, _t = strip_tag(s)
+        label = labels[i] if i < len(labels) else f"pos[{i}]"
+        if v == GAP or v == "":
+            out.append({"pos": i, "label": label})
+        else:
+            # Per-prop reserved sub-slots: positions 4,5,6 of the prop sub-hash
+            parts = v.split(SUB)
+            if len(parts) >= 7 and labels[i].startswith("prop"):
+                for sub_i, sub_key in [(3,"rank"),(4,"physics_material"),
+                                       (5,"collision_shape_hint"),(6,"interactivity_hooks")]:
+                    if parts[sub_i] == GAP:
+                        out.append({"pos": i, "sub": sub_i,
+                                    "label": f"{labels[i]}.{sub_key}"})
+    return out
+
+
+def fill_ratio(h: str) -> float:
+    slots = h.split(SEP)
+    total = 0
+    filled = 0
+    for i, s in enumerate(slots):
+        v, _t = strip_tag(s)
+        # Count parent slot
+        total += 1
+        if v != GAP and v != "":
+            filled += 1
+            parts = v.split(SUB)
+            # For props (have >=7 sub parts), count sub-slots too
+            if len(parts) >= 7:
+                for sub_i in range(len(parts)):
+                    total += 1
+                    if parts[sub_i] not in (GAP, ""):
+                        filled += 1
+    return round(filled / total, 6) if total else 0.0
+
+
+def cid(h: str) -> str:
+    return hashlib.sha256(h.encode("utf-8")).hexdigest()[:16]
+
+
+# ----- CLI --------------------------------------------------------------
+
+def _load(p):
+    return json.loads(Path(p).read_text())
+
+
+def main(argv):
+    if len(argv) < 2:
+        print("usage: scenehash {encode|decode|gaps|fill_ratio|cid} <arg>", file=sys.stderr)
+        return 2
+    cmd, arg = argv[1], argv[2] if len(argv) > 2 else ""
+    if cmd == "encode":
+        scene = _load(arg)
+        h = encode(scene)
+        HASH_DIR.mkdir(parents=True, exist_ok=True)
+        scene_cid = scene.get("cid") or cid(h)
+        (HASH_DIR / f"{scene_cid}.hash").write_text(h + "\n")
+        print(h)
+        return 0
+    if cmd == "decode":
+        # arg may be a path or the literal hash. If it has SEP, treat as hash.
+        h = arg if SEP in arg else Path(arg).read_text().strip()
+        print(json.dumps(decode(h), indent=2, sort_keys=True))
+        return 0
+    if cmd == "gaps":
+        h = arg if SEP in arg else Path(arg).read_text().strip()
+        print(json.dumps(gaps(h), indent=2))
+        return 0
+    if cmd == "fill_ratio":
+        h = arg if SEP in arg else Path(arg).read_text().strip()
+        print(fill_ratio(h))
+        return 0
+    if cmd == "cid":
+        h = arg if SEP in arg else Path(arg).read_text().strip()
+        print(cid(h))
+        return 0
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""scribe_docx — DOCX renderer for the Scribe document agent.
+
+Reads a Scribe state file (.scribe/<chat_id>/state.json) and emits a .docx using
+python-docx. Honors the color-marker vocab:
+
+  RED      → Heading 1 (title — at most one per page)
+  ORANGE   → Heading 2 (section header)
+  BLUE     → body paragraph (default)
+  GREEN    → body paragraph (confirmed — no extra style; just signals locked)
+  TEAL     → "[TABLE: <text>]" placeholder (renderer pending — TODO bin/scribe_table)
+  PINK     → "[CHART: <text>]" placeholder (renderer pending — TODO bin/scribe_chart)
+  YELLOW   → footnote-style inline citation (renders as superscript [N] + endnote)
+  PURPLE   → italic "[TODO: <text>]" marker (unresolved · highlighted yellow)
+  GRAY     → footer-style sidenote (small, italic)
+  MAGENTA  → "[ASSET: <text>]" placeholder OR embedded image if asset_path is set
+
+Per-page rendering:
+  - Page 1 starts with the doc title (from state.title) as Heading 1 unless a RED
+    fragment already exists in page 1's sections (avoid double title).
+  - Other pages get an auto-inserted page break.
+  - "notes" page (if present) gets a horizontal rule + "Notes" header before its content.
+
+Usage:
+  scribe_docx <chat_id> [--out PATH]
+
+Exit codes:
+  0 success · 1 missing state · 2 missing python-docx · 3 render error
+"""
+from __future__ import annotations
+import argparse, json, os, sys
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+STATE_DIR = ROOT / ".scribe"
+
+# auto-reexec under venv if python-docx is missing here
+_VENV_PY = ROOT / ".venv" / "bin" / "python3"
+if _VENV_PY.exists() and sys.executable != str(_VENV_PY):
+    try: import docx  # noqa: F401
+    except ImportError:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
+
+try:
+    from docx import Document
+    from docx.shared import Pt, Inches, RGBColor
+    from docx.enum.text import WD_BREAK
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+except ImportError:
+    sys.stderr.write("scribe_docx: python-docx not installed in venv\n"); sys.exit(2)
+
+
+# ── theme styling (kept synced with workflow manifest) ─────────────────────
+THEME_STYLE = {
+    "novel":          {"font": "Garamond",          "body_pt": 12, "title_rgb": (90, 50, 30)},
+    "comic_book":     {"font": "Comic Sans MS",     "body_pt": 12, "title_rgb": (220, 30, 30)},
+    "research_paper": {"font": "Times New Roman",   "body_pt": 12, "title_rgb": (20, 20, 20)},
+    "game_design":    {"font": "Verdana",           "body_pt": 11, "title_rgb": (40, 80, 120)},
+    "lesson_plan":    {"font": "Calibri",           "body_pt": 12, "title_rgb": (60, 120, 60)},
+    "letter":         {"font": "Georgia",           "body_pt": 12, "title_rgb": (30, 30, 30)},
+    "proposal":       {"font": "Arial",             "body_pt": 11, "title_rgb": (40, 60, 100)},
+    "custom":         {"font": "Calibri",           "body_pt": 12, "title_rgb": (0, 0, 0)},
+}
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+def add_horizontal_rule(paragraph):
+    """Insert a horizontal rule below a paragraph."""
+    p = paragraph._p
+    pPr = p.get_or_add_pPr()
+    pBdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), "6")
+    bottom.set(qn("w:color"), "808080")
+    pBdr.append(bottom)
+    pPr.append(pBdr)
+
+
+def shade_paragraph(paragraph, hex_color: str):
+    """Apply a background shade to a paragraph (e.g. for PURPLE highlight)."""
+    pPr = paragraph._p.get_or_add_pPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), hex_color)
+    pPr.append(shd)
+
+
+def load_state(chat_id: str) -> dict:
+    p = STATE_DIR / chat_id / "state.json"
+    if not p.exists():
+        sys.stderr.write(f"scribe_docx: no state at {p}\n"); sys.exit(1)
+    return json.loads(p.read_text())
+
+
+# ── fragment rendering ─────────────────────────────────────────────────────
+def render_fragment(doc: Document, frag: dict, theme: dict, endnotes: list, asset_dir: Path):
+    color = frag.get("color", "BLUE")
+    text = frag.get("text", "")
+
+    if color == "RED":  # title
+        h = doc.add_heading(text, level=1)
+        for run in h.runs:
+            run.font.color.rgb = RGBColor(*theme["title_rgb"])
+            run.font.name = theme["font"]
+
+    elif color == "ORANGE":  # section header
+        h = doc.add_heading(text, level=2)
+        for run in h.runs:
+            run.font.color.rgb = RGBColor(*theme["title_rgb"])
+            run.font.name = theme["font"]
+
+    elif color in ("BLUE", "GREEN"):  # body / confirmed body
+        p = doc.add_paragraph()
+        run = p.add_run(text)
+        run.font.name = theme["font"]
+        run.font.size = Pt(theme["body_pt"])
+
+    elif color == "TEAL":  # table placeholder
+        p = doc.add_paragraph()
+        run = p.add_run(f"[TABLE: {text}]")
+        run.italic = True; run.font.size = Pt(theme["body_pt"])
+        run.font.color.rgb = RGBColor(0, 128, 128)
+
+    elif color == "PINK":  # chart placeholder
+        p = doc.add_paragraph()
+        run = p.add_run(f"[CHART: {text}]")
+        run.italic = True; run.font.size = Pt(theme["body_pt"])
+        run.font.color.rgb = RGBColor(200, 50, 130)
+
+    elif color == "YELLOW":  # citation
+        endnotes.append(text)
+        n = len(endnotes)
+        p = doc.add_paragraph()
+        run = p.add_run(text)
+        run.font.name = theme["font"]; run.font.size = Pt(theme["body_pt"])
+        sup = p.add_run(f" [{n}]")
+        sup.font.superscript = True
+        sup.font.color.rgb = RGBColor(180, 140, 0)
+
+    elif color == "PURPLE":  # unresolved TODO
+        p = doc.add_paragraph()
+        run = p.add_run(f"[TODO: {text}]")
+        run.italic = True; run.font.size = Pt(theme["body_pt"])
+        run.font.color.rgb = RGBColor(120, 50, 150)
+        shade_paragraph(p, "FFF4A3")  # soft yellow highlight
+
+    elif color == "GRAY":  # sidenote
+        p = doc.add_paragraph()
+        run = p.add_run(f"  — {text}")
+        run.italic = True; run.font.size = Pt(max(8, theme["body_pt"] - 2))
+        run.font.color.rgb = RGBColor(100, 100, 100)
+
+    elif color == "MAGENTA":  # asset
+        asset_path = frag.get("asset_path")
+        if asset_path and Path(asset_path).exists():
+            try:
+                doc.add_picture(asset_path, width=Inches(5))
+                cap = doc.add_paragraph()
+                cap_run = cap.add_run(text)
+                cap_run.italic = True; cap_run.font.size = Pt(max(8, theme["body_pt"] - 2))
+            except Exception as e:
+                p = doc.add_paragraph()
+                p.add_run(f"[ASSET (render failed: {e}): {text}]").italic = True
+        else:
+            p = doc.add_paragraph()
+            run = p.add_run(f"[ASSET: {text}]")
+            run.italic = True; run.font.size = Pt(theme["body_pt"])
+            run.font.color.rgb = RGBColor(200, 50, 200)
+
+    else:
+        # unknown color → fall back to plain body
+        p = doc.add_paragraph()
+        p.add_run(text).font.name = theme["font"]
+
+
+# ── doc assembly ───────────────────────────────────────────────────────────
+def render_doc(state: dict, out_path: Path):
+    theme = THEME_STYLE.get(state.get("theme", "custom"), THEME_STYLE["custom"])
+    doc = Document()
+    endnotes: list[str] = []
+
+    # cover art if it was rendered + path stashed in state
+    if state.get("cover_art_path"):
+        cap = Path(state["cover_art_path"])
+        if cap.exists():
+            try: doc.add_picture(str(cap), width=Inches(6))
+            except Exception: pass
+
+    pages = state.get("pages", [])
+    title_already_rendered = any(
+        s.get("color") == "RED" for s in (pages[0]["sections"] if pages else [])
+    )
+    if not title_already_rendered:
+        h = doc.add_heading(state.get("title", "Untitled"), level=0)
+        for run in h.runs:
+            run.font.color.rgb = RGBColor(*theme["title_rgb"])
+            run.font.name = theme["font"]
+
+    # metadata block under title (theme/mode/restraint)
+    meta = doc.add_paragraph()
+    meta_run = meta.add_run(
+        f"theme: {state.get('theme', '?')}   ·   "
+        f"mode: {state.get('mode', '?')}   ·   "
+        f"restraint: {state.get('restraint', '?')}"
+    )
+    meta_run.italic = True; meta_run.font.size = Pt(9)
+    meta_run.font.color.rgb = RGBColor(120, 120, 120)
+    add_horizontal_rule(meta)
+
+    asset_dir = STATE_DIR / state["chat_id"] / "assets"
+
+    for i, page in enumerate(pages):
+        if i > 0:
+            # page break between pages (except notes which gets a horizontal rule)
+            if page.get("page_id") == "notes":
+                hr = doc.add_paragraph(); add_horizontal_rule(hr)
+                notes_h = doc.add_heading("Notes", level=1)
+            else:
+                doc.paragraphs[-1].add_run().add_break(WD_BREAK.PAGE)
+                if page.get("title"):
+                    doc.add_heading(page["title"], level=1)
+
+        for frag in page.get("sections", []):
+            render_fragment(doc, frag, theme, endnotes, asset_dir)
+
+    # endnotes section
+    if endnotes:
+        hr = doc.add_paragraph(); add_horizontal_rule(hr)
+        doc.add_heading("Notes & Citations", level=2)
+        for i, note in enumerate(endnotes, 1):
+            p = doc.add_paragraph()
+            num = p.add_run(f"[{i}] ")
+            num.bold = True; num.font.size = Pt(10)
+            body = p.add_run(note)
+            body.font.size = Pt(10)
+
+    # footer block: PoT score if minted
+    if state.get("minted"):
+        hr = doc.add_paragraph(); add_horizontal_rule(hr)
+        m = state["minted"]
+        p = doc.add_paragraph()
+        run = p.add_run(
+            f"Proof-of-Thought score: {m.get('score', 0):.1f}   ·   "
+            f"restraint: {state.get('restraint')}   ·   "
+            f"chat_id: {state['chat_id']}"
+        )
+        run.italic = True; run.font.size = Pt(8)
+        run.font.color.rgb = RGBColor(150, 150, 150)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out_path))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="scribe_docx", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("chat_id")
+    ap.add_argument("--out", help="output path (default: .scribe/<chat_id>/out/<chat_id>.docx)")
+    args = ap.parse_args(argv)
+
+    state = load_state(args.chat_id)
+    out = Path(args.out) if args.out else (STATE_DIR / args.chat_id / "out" / f"{args.chat_id}.docx")
+    try:
+        render_doc(state, out)
+    except Exception as e:
+        sys.stderr.write(f"scribe_docx: render failed: {type(e).__name__}: {e}\n"); sys.exit(3)
+    print(f"DOCX → {out}  ({out.stat().st_size:,} bytes)")
+
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except KeyboardInterrupt: sys.stderr.write("\nscribe_docx: interrupted\n"); sys.exit(130)

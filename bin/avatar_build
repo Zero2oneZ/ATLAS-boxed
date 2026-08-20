@@ -1,0 +1,203 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""avatar_build — manage the 10-layer avatar build per case.
+
+Reads docs/avatar-build-order.md as doctrine. Stamps each case's
+`loras/<case>/avatar/` directory + writes `build_manifest.json` so any
+caller can ask "which layers exist, which are stale, where are the files?"
+
+Usage:
+  bin/avatar_build init     <case>      # create the layer dirs
+  bin/avatar_build status   <case>      # show per-layer state
+  bin/avatar_build manifest <case>      # rewrite build_manifest.json
+  bin/avatar_build stale    <case>      # list stale layers only
+  bin/avatar_build paths    <case>      # path-per-layer index (for scripts)
+
+A LAYER is stale if any of its parent layers' content hashes have changed
+since the layer was built. Dependency edges defined below.
+
+RECREATE NOTES:
+  - 10 canonical layers; see docs/avatar-build-order.md
+  - Each layer entry: { path, sha256_16, ts, depends_on[] }
+  - Manifest path: loras/<case>/avatar/build_manifest.json
+  - `paths` output is JSON, intended for the chain executor to read.
+"""
+import argparse, hashlib, json, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+
+LAYERS = [
+    {"id": "layer1_identity",  "kind": "lora",   "depends_on": []},
+    {"id": "layer2_biped",     "kind": "dir",    "depends_on": ["layer1_identity"]},
+    {"id": "layer3_rig",       "kind": "blend",  "depends_on": []},
+    {"id": "layer4_mesh_raw",  "kind": "glb",    "depends_on": ["layer2_biped"]},
+    {"id": "layer5_mesh_smoothed","kind":"glb",  "depends_on": ["layer4_mesh_raw"]},
+    {"id": "layer6_rigged",    "kind": "glb",    "depends_on": ["layer3_rig", "layer5_mesh_smoothed"]},
+    {"id": "layer7_textures",  "kind": "dir",    "depends_on": ["layer2_biped", "layer6_rigged"]},
+    {"id": "layer8_animations","kind": "dir",    "depends_on": ["layer6_rigged"]},
+    {"id": "layer9_wardrobe",  "kind": "dir",    "depends_on": ["layer1_identity"]},
+    {"id": "layer10_settings", "kind": "dir",    "depends_on": ["layer1_identity"]},
+]
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _avatar_dir(case):
+    # Put avatar artifacts under the dataset dir so each case is self-contained:
+    #   loras/datasets/<case>/avatar/layerN_*
+    return ATLAS / "loras" / "datasets" / case / "avatar"
+def _manifest_path(case): return _avatar_dir(case) / "build_manifest.json"
+
+
+def _sha16_file(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except Exception:
+        return None
+
+
+def _sha16_dir(d):
+    """Rollup hash: sha256 of sorted (name, sha16_file) pairs in the dir."""
+    if not Path(d).is_dir(): return None
+    items = []
+    for p in sorted(Path(d).rglob("*")):
+        if p.is_file():
+            s = _sha16_file(p)
+            if s: items.append(f"{p.name}:{s}")
+    if not items: return None
+    return hashlib.sha256("|".join(items).encode()).hexdigest()[:16]
+
+
+def _layer_state(case, layer):
+    ad = _avatar_dir(case)
+    lid = layer["id"]
+    kind = layer["kind"]
+    # heuristic: locate the layer artifact
+    if kind == "lora":
+        # layer1: identity LoRA from loras/<case>/<case>_v*.safetensors
+        lora_dir = ATLAS / "loras" / case
+        cands = sorted(lora_dir.glob(f"{case}_v*.safetensors"))
+        p = cands[-1] if cands else None
+    elif kind == "dir":
+        p = ad / lid
+    elif kind == "blend":
+        p = ad / f"{lid}.blend"
+    elif kind == "glb":
+        p = ad / f"{lid}.glb"
+    else:
+        p = None
+
+    if p is None or (kind != "dir" and not p.exists()):
+        return {"id": lid, "kind": kind, "present": False, "path": str(p) if p else None}
+    if kind == "dir":
+        if not p.is_dir():
+            return {"id": lid, "kind": kind, "present": False, "path": str(p)}
+        files = list(p.rglob("*"))
+        n_files = sum(1 for f in files if f.is_file())
+        sha = _sha16_dir(p)
+        ts = max((f.stat().st_mtime for f in files if f.is_file()), default=0)
+        return {"id": lid, "kind": kind, "present": n_files > 0,
+                "path": str(p), "n_files": n_files, "sha256_16": sha,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+                      if ts else None}
+    return {"id": lid, "kind": kind, "present": True, "path": str(p),
+            "sha256_16": _sha16_file(p),
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                               time.gmtime(p.stat().st_mtime))}
+
+
+def _compute(case):
+    layers = []
+    by_id = {}
+    for L in LAYERS:
+        s = _layer_state(case, L)
+        s["depends_on"] = L["depends_on"]
+        layers.append(s); by_id[s["id"]] = s
+
+    # stale-check: a layer is stale if any parent's ts is newer than its own
+    def _ts(x): return x.get("ts") or ""
+    stale = []
+    for L in layers:
+        if not L["present"]: continue
+        for parent_id in L["depends_on"]:
+            parent = by_id.get(parent_id)
+            if parent and parent.get("present") and _ts(parent) > _ts(L):
+                stale.append(L["id"]); break
+    return {"case": case, "updated_at": _now(),
+            "layers": {L["id"]: L for L in layers},
+            "stale_layers": stale}
+
+
+def cmd_init(case):
+    ad = _avatar_dir(case)
+    dataset = ATLAS / "loras" / "datasets" / case
+    if not dataset.is_dir():
+        sys.exit(f"case dataset missing: {dataset}  (run bin/lora_new_case {case} first)")
+    ad.mkdir(parents=True, exist_ok=True)
+    for L in LAYERS:
+        if L["kind"] == "dir":
+            (ad / L["id"]).mkdir(exist_ok=True)
+    print(f"  ✓ initialized {ad}")
+    cmd_manifest(case)
+
+
+def cmd_status(case):
+    m = _compute(case)
+    print(f"case: {case}")
+    print(f"avatar dir: {_avatar_dir(case)}")
+    print(f"manifest:   {_manifest_path(case)}")
+    print()
+    print("─ layers ─")
+    for L in m["layers"].values():
+        mark = "✓" if L["present"] else "·"
+        s = "stale" if L["id"] in m["stale_layers"] else "ok"
+        details = ""
+        if L.get("n_files") is not None:
+            details = f" ({L['n_files']} files)"
+        elif L.get("sha256_16"):
+            details = f" [{L['sha256_16']}]"
+        print(f"   {mark}  {L['id']:24s}  {s:5s}{details}")
+    if m["stale_layers"]:
+        print()
+        print(f"  STALE: {m['stale_layers']}")
+
+
+def cmd_manifest(case):
+    ad = _avatar_dir(case)
+    if not ad.is_dir():
+        ad.mkdir(parents=True, exist_ok=True)
+    m = _compute(case)
+    mp = _manifest_path(case)
+    mp.write_text(json.dumps(m, indent=2))
+    print(f"  ✓ {mp}")
+
+
+def cmd_stale(case):
+    m = _compute(case)
+    print(json.dumps(m["stale_layers"], indent=2))
+
+
+def cmd_paths(case):
+    m = _compute(case)
+    out = {L["id"]: L.get("path") for L in m["layers"].values()}
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+    for name in ("init", "status", "manifest", "stale", "paths"):
+        sp = sub.add_parser(name); sp.add_argument("case")
+    args = ap.parse_args()
+    if not args.cmd: ap.print_help(); return
+    {"init": cmd_init, "status": cmd_status, "manifest": cmd_manifest,
+     "stale": cmd_stale, "paths": cmd_paths}[args.cmd](args.case)
+
+
+if __name__ == "__main__":
+    main()

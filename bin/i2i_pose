@@ -1,0 +1,157 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_pose — extract a pose skeleton from an input image via DWPose.
+
+Uses the DWPreprocessor node from comfyui_controlnet_aux. The output is a
+black-background pose skeleton PNG suitable for FLUX Union ControlNet
+pose conditioning (in bin/i2i_repose).
+
+Usage:
+  bin/i2i_pose <input.png>                 # output to i2i/pose/<hash>.png
+  bin/i2i_pose <input.png> --out <path>    # explicit out path
+  bin/i2i_pose <input.png> --resolution 1024
+  bin/i2i_pose --batch <dir>               # all images in dir
+
+RECREATE NOTES:
+  - Backend = ComfyUI :8188 with comfyui_controlnet_aux node DWPreprocessor.
+    bbox_detector="yolox_l.onnx", pose_estimator="dw-ll_ucoco_384_bs5.torchscript.pt".
+    First run auto-pulls these (~400 MB) into the aux node's ckpts/.
+  - We pass through PreviewImage + SaveImage so the result lands at
+    out_dir/<hash>.png via the ComfyUI /view endpoint.
+  - DWPose is faster + more accurate than OpenPose for full-body single subjects.
+"""
+import argparse, hashlib, json, os, sys, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+OUT_D = ATLAS / "i2i" / "pose"
+LOG_P = ATLAS / "logs" / "i2i_pose.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _hash(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def upload_image(png_path):
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(COMFY + "/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read().decode())
+    return d.get("name") or Path(png_path).name
+
+
+def workflow_dwpose(image_filename, resolution=1024):
+    """DWPose extraction graph. Returns the skeleton PNG."""
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "2": {"class_type": "DWPreprocessor", "inputs": {
+            "image": ["1", 0],
+            "detect_hand": "enable",
+            "detect_body": "enable",
+            "detect_face": "enable",
+            "resolution": int(resolution),
+            "bbox_detector": "yolox_l.onnx",
+            "pose_estimator": "dw-ll_ucoco_384_bs5.torchscript.pt",
+        }},
+        "3": {"class_type": "SaveImage", "inputs": {
+            "images": ["2", 0], "filename_prefix": "atlas_dwpose"}},
+    }
+
+
+def submit(workflow):
+    payload = {"prompt": workflow, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=180):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h:
+            return h[prompt_id]
+        time.sleep(1.0)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def extract_one(input_p, out_path=None, resolution=1024):
+    if not Path(input_p).exists():
+        sys.exit(f"no such file: {input_p}")
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_path) if out_path else (OUT_D / f"{_hash(input_p)}.png")
+    if out_path.exists():
+        print(f"  · {out_path} already exists; skipping (delete to re-run)")
+        return out_path
+    uploaded = upload_image(input_p)
+    wf = workflow_dwpose(uploaded, resolution=resolution)
+    t0 = time.time()
+    r = submit(wf); pid = r["prompt_id"]
+    h = poll_history(pid)
+    dt = time.time() - t0
+    info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            info = out["images"][0]; break
+    if not info:
+        sys.exit("no skeleton image in history — DWPose may not be installed")
+    img_bytes = fetch_image(info["filename"], info.get("subfolder", ""))
+    out_path.write_bytes(img_bytes)
+    print(f"  ✓ {input_p}  →  {out_path}   {dt:.1f}s")
+    _log("pose_extracted", src=str(input_p), out=str(out_path),
+         elapsed_s=round(dt, 2), resolution=resolution)
+    return out_path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("input", nargs="?", help="image file (or use --batch)")
+    ap.add_argument("--out", help="explicit output path")
+    ap.add_argument("--resolution", type=int, default=1024)
+    ap.add_argument("--batch", help="directory of images to process")
+    args = ap.parse_args()
+
+    if args.batch:
+        d = Path(args.batch)
+        if not d.is_dir(): sys.exit(f"no such dir: {d}")
+        files = sorted(p for p in d.iterdir()
+                       if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
+        if not files: sys.exit(f"no images in {d}")
+        for f in files:
+            extract_one(str(f), resolution=args.resolution)
+        return
+    if not args.input:
+        ap.error("provide an image path or --batch <dir>")
+    extract_one(args.input, out_path=args.out, resolution=args.resolution)
+
+
+if __name__ == "__main__":
+    main()

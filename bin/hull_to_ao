@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""hull_to_ao — bake ambient occlusion from orbital alphas → labels.surface_layers entry.
+
+Cheap-but-honest AO from the silhouette set. For each orbital view, compute
+distance-from-edge via Euclidean distance transform: edges/crevices → dark,
+interior plumb regions → bright. Average across views. Output one AO PNG
+per scene and auto-attach as a surface_layer (channel=ao, blend=multiply,
+z_order=-10 so it bakes BEFORE any gear/swag layers).
+
+Future upgrade: real 3D AO via hemisphere raycast against voxel hull
+(more accurate but ~100× slower). The 2D distance-transform approximation
+is good enough to drive 80% of the visual benefit.
+
+USAGE:
+  bin/hull_to_ao --scene <cid>                    # bake + auto-add layer
+  bin/hull_to_ao --scene <cid> --strength 0.5     # softer AO multiplier
+  bin/hull_to_ao --scene <cid> --no-add-layer     # bake the PNG, skip the label
+  bin/hull_to_ao --scene <cid> --size 1024        # higher-res atlas
+"""
+import os, sys
+if not os.environ.get("ATLAS_HULL_AO_BOOTSTRAPPED"):
+    try:
+        import numpy, PIL, scipy  # noqa
+    except ImportError:
+        os.environ["ATLAS_HULL_AO_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.pillow",
+                                "python3Packages.scipy",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, json, time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+Z123_VIEWS = ["front", "right", "back", "left", "top", "bottom"]
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def extract_alpha(img_path):
+    """Background-distance silhouette extraction (same as hull_to_mesh).
+    Returns float (H,W) in [0,1] where 1 = subject, 0 = background."""
+    arr = np.array(Image.open(img_path).convert("RGB")).astype(np.float32)
+    H, W = arr.shape[:2]
+    corners = np.array([arr[0, 0], arr[0, W-1], arr[H-1, 0], arr[H-1, W-1]])
+    bg = corners.mean(axis=0)
+    diff = np.linalg.norm(arr - bg, axis=-1)
+    return np.clip(diff / 60.0, 0.0, 1.0)
+
+def bake_ao_view(alpha, max_dist, smooth_radius, gamma=0.6):
+    """Distance-transform AO for a single silhouette.
+    Edges → 0 (occluded), interior centers → ~1 (no occlusion)."""
+    binary = (alpha > 0.5).astype(np.uint8)
+    if binary.sum() == 0:
+        return None
+    dist = distance_transform_edt(binary).astype(np.float32)
+    dist = gaussian_filter(dist, smooth_radius)
+    ao = np.clip(dist / max_dist, 0.0, 1.0)
+    return np.power(ao, gamma)  # gamma curve emphasises crevices
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--strength", type=float, default=0.7,
+                    help="layer strength when auto-added (0=no AO, 1=full)")
+    ap.add_argument("--max-dist-pct", type=float, default=0.15,
+                    help="max distance as fraction of image size")
+    ap.add_argument("--smooth", type=float, default=4.0,
+                    help="gaussian smoothing radius after distance transform")
+    ap.add_argument("--gamma", type=float, default=0.6)
+    ap.add_argument("--no-add-layer", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    cid = args.scene
+    alphas = {}
+    for view in Z123_VIEWS:
+        p = ATLAS / "previews" / f"{cid}_orbit_{view}.png"
+        if p.exists():
+            alphas[view] = extract_alpha(p)
+    if not alphas:
+        sys.exit(f"  ✗ no orbital views for {cid}; run bin/scene_to_orbit --zero123 first")
+
+    if not args.quiet:
+        print(f"  ▶ baking AO from {len(alphas)} view alphas...")
+
+    sample = next(iter(alphas.values()))
+    H, W = sample.shape
+    max_dist = max(H, W) * args.max_dist_pct
+
+    t0 = time.time()
+    ao_sum = np.zeros((H, W), dtype=np.float32)
+    count = 0
+    for view, alpha in alphas.items():
+        ao_view = bake_ao_view(alpha, max_dist, args.smooth, gamma=args.gamma)
+        if ao_view is None: continue
+        ao_sum += ao_view
+        count += 1
+        if not args.quiet:
+            print(f"      {view:6s}  mean_ao={ao_view.mean():.3f}")
+    if count == 0:
+        sys.exit("  ✗ all alphas empty — check Zero123 quality")
+    ao = ao_sum / count
+    dt = time.time() - t0
+
+    # Resize to target output size + RGBA pack
+    ao_img = Image.fromarray((ao * 255).astype(np.uint8))
+    ao_resized = np.array(ao_img.resize((args.size, args.size), Image.LANCZOS),
+                           dtype=np.float32) / 255.0
+    ao_rgba = np.dstack([ao_resized, ao_resized, ao_resized,
+                          np.ones_like(ao_resized)])
+    out_dir = TEXTURES_DIR / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "_hull_ao.png"
+    Image.fromarray((ao_rgba * 255).astype(np.uint8)).save(out_path)
+
+    if not args.quiet:
+        print(f"\n  ✓ {dt:.2f}s · mean_ao={ao_resized.mean():.3f} · "
+              f"{out_path}  ({out_path.stat().st_size:,} bytes)")
+
+    # Auto-add as a surface_layer to every entity (broadcast).
+    n_added = 0
+    if not args.no_add_layer:
+        sp = ATLAS / "scenes" / f"{cid}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            now = _now()
+            for entity in (scene.get("entities") or []):
+                entity.setdefault("labels", {}).setdefault(
+                    "surface_layers", {"value": [], "by": "hull_to_ao", "at": now})
+                stack = entity["labels"]["surface_layers"]["value"]
+                # Replace any existing hull_ao layer
+                stack = [l for l in stack if l.get("name") != "hull_ao"]
+                stack.append({
+                    "name": "hull_ao",
+                    "source": str(out_path),
+                    "channel": "ao",
+                    "blend": "multiply",
+                    "strength": args.strength,
+                    "region": "everywhere",
+                    "z_order": -10,
+                    "by": "hull_to_ao",
+                    "added_at": now,
+                })
+                stack.sort(key=lambda l: l.get("z_order", 0))
+                entity["labels"]["surface_layers"]["value"] = stack
+                entity["labels"]["surface_layers"]["at"] = now
+                n_added += 1
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(scene, indent=2))
+            tmp.replace(sp)
+            if not args.quiet:
+                print(f"  ✓ added hull_ao layer to {n_added} entit{'y' if n_added==1 else 'ies'}")
+
+    _log("hull_to_ao_run", scene_cid=cid, png=str(out_path),
+         n_views=count, mean_ao=float(ao_resized.mean()),
+         strength=args.strength, n_entities_labeled=n_added,
+         elapsed_s=round(dt, 2))
+
+if __name__ == "__main__":
+    main()

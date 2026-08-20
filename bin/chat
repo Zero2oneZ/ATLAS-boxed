@@ -1,0 +1,187 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""chat — a chat is a named, worktree-backed, embedded UNISON CHAIN. Russian dolls.
+
+Every chat launched here gets:
+  * a NAMING CONVENTION           <project>~<topic-slug>~<YYYYMMDD>~<cid6>
+  * its OWN git WORKTREE           the chat walks/edits in isolation (optional --worktree)
+  * a UNIFORM r0 node              dag/context/db/media/children/x — the uniform mirror
+  * a UNISON CHAIN link            content-addressed: chat → prev-chat → project → rl0 (nested dolls)
+  * EMBEDDED history               noted + queued for nomic vectors (history stays searchable)
+
+The chat IS its history of edits: the dag rearranges → instructions back to the local model.
+Context is treated like a GC harness — relevance decays (relevance_tick), the digest keeps the
+window lite, and deeper history is pull-on-demand (dig/recall). Large or small model both read
+the chain, assemble the order between layer/loop/graph, and update the main loop.
+
+USAGE:
+  chat new <topic> [--project P] [--worktree]    launch a chat (name + node + chain + embed)
+  chat list [--project P]                          the nested dolls (project → chats)
+  chat walk <cid>                                  the chat's edit history (dag) + worktree
+Store: r0/chats/ nodes + CCU pins (the chain).  Naming is deterministic per (project, topic, day).
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, re, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:32] or "chat"
+
+
+def _run(*argv):
+    try:
+        return subprocess.run([str(ATLAS / "bin" / argv[0])] + list(argv[1:]),
+                              capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        return ""
+
+
+def cmd_new(a):
+    proj = a.project
+    slug = _slug(a.topic)
+    day = time.strftime("%Y%m%d", time.gmtime())
+    cid = ccu._cid(proj, slug, day)[:6]
+    name = f"{proj}~{slug}~{day}~{cid}"                  # the NAMING CONVENTION
+    out = {"chat": name, "project": proj, "naming": "<project>~<topic>~<YYYYMMDD>~<cid6>"}
+
+    # its own WORKTREE (the chat walks its own edits in isolation).
+    # git refnames can't contain '~', so the branch/worktree uses the '-' safe form.
+    if a.worktree:
+        safe = name.replace("~", "-")
+        wt = _run("gitops", "worktree", "new", safe)
+        try:
+            out["worktree"] = json.loads(wt).get("worktree")
+            out["worktree_ok"] = json.loads(wt).get("ok")
+        except Exception:
+            out["worktree"] = wt[:80]
+
+    # the UNIFORM r0 node (the unison-chain node)
+    node = _run("r0", "chat", "new", name)
+    try:
+        out["node"] = json.loads(node).get("node", "").split("/r0/")[-1]
+    except Exception:
+        out["node"] = node[:60]
+
+    # the UNISON CHAIN: pin chat → project, and chat → prev-chat (nested dolls, content-addressed)
+    c = ccu.db()
+    chat_addr = f"chat:{name}"
+    ccu.note(c, chat_addr, "chat", f"chat {a.topic} · {proj}", scope=f"rlp-{proj}", label=f"chat:{a.topic}")
+    ccu.pin(c, chat_addr, f"r0:global", "part_of_idea", from_kind="chat", to_kind="rl0",
+            scope=f"rlp-{proj}", dims={"application": proj, "case_use": "chat_launch", "reasoning": a.topic})
+    prev = c.execute("""SELECT cid FROM ccu_fts WHERE kind='chat' AND scope=? AND cid<>?
+                        ORDER BY rowid DESC LIMIT 1""", (f"rlp-{proj}", chat_addr)).fetchone()
+    if prev:
+        ccu.pin(c, chat_addr, prev["cid"], "reasons_from", from_kind="chat", to_kind="chat",
+                scope=f"rlp-{proj}", dims={"case_use": "chain_link"})
+        out["chain_prev"] = prev["cid"]
+    ccu.enqueue(c, chat_addr, "chat")                    # embed history (vectors)
+    c.commit()
+    out["nested"] = f"chat ⊂ session ⊂ {proj} ⊂ rl0(app)"
+    out["embedded"] = "queued for nomic vectors (ccu drain / JIT on recall)"
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def cmd_list(a):
+    c = ccu.db()
+    q = "SELECT cid,label,scope FROM ccu_fts WHERE kind='chat'"
+    args = []
+    if a.project:
+        q += " AND scope=?"; args = [f"rlp-{a.project}"]
+    rows = c.execute(q + " ORDER BY rowid DESC LIMIT 20", args).fetchall()
+    print("── chats (nested dolls: chat ⊂ project ⊂ rl0) ──")
+    for r in rows:
+        print(f"  [{r['scope']}] {r['cid']}  {r['label']}")
+
+
+def cmd_walk(a):
+    node = None
+    for cls in ("chats", "projects"):
+        p = ATLAS / "r0" / cls
+        for d in (p.glob(f"*{a.cid}*") if p.exists() else []):
+            node = d; break
+    if node and (node / "dag" / "dag.json").exists():
+        import json as _j
+        dag = _j.loads((node / "dag" / "dag.json").read_text())
+        print(f"chat {node.name} · {len(dag)} edit-history nodes:")
+        for d in dag[-10:]:
+            print(f"  {d.get('ts','')[:19]}  {d.get('action','')}")
+    else:
+        print(f"chat {a.cid}: pins →")
+        c = ccu.db()
+        for r in c.execute("SELECT rel_kind,to_cid FROM pins WHERE from_cid LIKE ? LIMIT 8", (f"%{a.cid}%",)):
+            print(f"  {r['rel_kind']} → {r['to_cid']}")
+
+
+def cmd_companion(a):
+    """A COMPANION chat: a forked side agentic task, scoped to a goal, linked to the MAIN chat's
+    history. Usually info-gathering / data-collection that feeds the main. The reasoning model
+    decides when to spawn one; its results link back to the parent chain."""
+    parent = a.parent
+    proj = parent.split("~")[0] if "~" in parent else "atlas"
+    slug = _slug(a.goal)
+    cid = ccu._cid(parent, slug)[:6]
+    name = f"{parent}+{slug}~{cid}"                       # companion naming: parent + goal
+    node = _run("r0", "chat", "new", name)
+    c = ccu.db()
+    comp, par = f"chat:{name}", f"chat:{parent}"
+    ccu.note(c, comp, "companion", f"companion: {a.goal} (of {parent})", scope=f"rlp-{proj}",
+             label=f"companion:{a.goal}")
+    # link the companion to the MAIN chat (its history + current step) — a side process
+    ccu.pin(c, comp, par, "reasons_from", from_kind="companion", to_kind="chat", scope=f"rlp-{proj}",
+            dims={"case_use": "companion", "reasoning": a.goal, "kind": a.kind, "application": proj})
+    ccu.enqueue(c, comp, "companion")
+    out = {"companion": name, "of_main": parent, "goal": a.goal, "kind": a.kind,
+           "linked": "shares the main chat's history + current step"}
+    if a.run:                                            # AUTO-RUN the agentic task, report back
+        try:
+            dig = json.loads(_run("dig", a.goal))
+        except Exception:
+            dig = {}
+        found = dig.get("found", "")
+        chats = [h.get("sample", "") for h in dig.get("chats", [])][:3]
+        summary = f"companion '{a.goal}' ({a.kind}) → {found}"
+        # report back: a finding pinned to the MAIN chain (context grows without main doing the work)
+        res = comp + ":result"
+        ccu.note(c, res, "companion_result", summary + " · " + " | ".join(chats), scope=f"rlp-{proj}",
+                 label=f"found:{a.goal}")
+        ccu.pin(c, res, par, "reasons_from", from_kind="companion_result", to_kind="chat",
+                scope=f"rlp-{proj}", dims={"case_use": "companion_report", "reasoning": summary})
+        out["autorun"] = {"dig": found, "top": chats, "reported_to_main": parent,
+                          "note": "web-driving is deep-dive; history dig ran live"}
+    c.commit()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_companions(a):
+    c = ccu.db()
+    rows = c.execute("""SELECT p.from_cid, f.label FROM pins p JOIN ccu_fts f ON f.cid=p.from_cid
+                        WHERE p.to_cid=? AND p.from_kind='companion'""", (f"chat:{a.parent}",)).fetchall()
+    print(f"── companions of {a.parent} ({len(rows)}) ──")
+    for r in rows:
+        print(f"  {r['label']}  ({r['from_cid'][5:]})")
+    if not rows:
+        print("  (none — spawn with: chat companion <goal> --parent " + a.parent + ")")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="chat")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("topic"); n.add_argument("--project", default="atlas")
+    n.add_argument("--worktree", action="store_true")
+    co = sub.add_parser("companion"); co.add_argument("goal"); co.add_argument("--parent", required=True)
+    co.add_argument("--kind", default="research"); co.add_argument("--run", action="store_true")
+    cs = sub.add_parser("companions"); cs.add_argument("parent")
+    ls = sub.add_parser("list"); ls.add_argument("--project")
+    w = sub.add_parser("walk"); w.add_argument("cid")
+    a = ap.parse_args()
+    {"new": cmd_new, "companion": cmd_companion, "companions": cmd_companions,
+     "list": cmd_list, "walk": cmd_walk}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

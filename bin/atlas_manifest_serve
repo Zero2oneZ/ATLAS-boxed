@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# atlas_manifest_serve — Quick preview server for manifested HTML files
+# Serves /data/Projects/gym and /home/tom/Projects/gym on a local port
+# with an index of all _manifest.html files.
+#
+# Usage: python3 atlas_manifest_serve [port]
+
+import sys, os, json
+from pathlib import Path
+from urllib.parse import quote, unquote
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7997
+ROOTS = [Path("/data/Projects/gym"), Path("/home/tom/Projects/gym")]
+DIRS = ROOTS  # backward-compatible alias
+
+# Injected pages, newest tool first. dominject outputs may sit in a subdir.
+PATTERNS = ["dominject/*_dominject.html", "*_dominject.html",
+            "*_probe.html", "*_manifest.html"]
+
+
+def _sidecar(f: Path) -> dict:
+    """Read the dom_inject JSON report beside an injected page, if present."""
+    for cand in (f.with_name(f.stem + ".dominject.json"),
+                 f.with_suffix(".dominject.json")):
+        if cand.exists():
+            try:
+                return json.loads(cand.read_text())
+            except Exception:
+                return {}
+    return {}
+
+
+def _discover():
+    """Find injected pages under the gym roots.
+
+    Dedupe on the *resolved* path: /home/tom/Projects/gym and
+    /data/Projects/gym are the same directory reached two ways, so matching on
+    the literal Path would list every file twice.
+    """
+    seen, out, seen_roots = set(), [], set()
+    for root in ROOTS:
+        if not root.exists():
+            continue
+        rr = root.resolve()
+        if rr in seen_roots:
+            continue
+        seen_roots.add(rr)
+        for pat in PATTERNS:
+            for f in sorted(root.glob(pat)):
+                key = f.resolve()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((root, f))
+    return out
+
+class Handler(SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # quiet
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            rows = ""
+            for d, f in _discover():
+                # Absolute, URL-quoted href: the server chdir's to "/" and
+                # translate_path maps these back onto the gym roots.
+                href = quote(str(f))
+                svg = f.with_name(f.stem + "_overlay.svg")
+                svg_link = (f' <a href="{quote(str(svg))}" target="_blank"'
+                            f' style="color:#8cebf8;font-size:10px;">[SVG·bb]</a>'
+                            if svg.exists() else '')
+                meta = _sidecar(f)
+                profile = meta.get("profile", "manifest")
+                nodes = meta.get("nodes_injected", "")
+                depth = meta.get("max_depth", "")
+                top = ", ".join(f"{k}:{v}" for k, v in
+                                list(meta.get("roles", {}).items())[:4])
+                rows += (
+                    f'<tr><td><a href="{href}" target="_blank">{f.name[:64]}</a>{svg_link}'
+                    f'<div class="roles">{top}</div></td>'
+                    f'<td>{profile}</td><td>{nodes}</td><td>{depth}</td>'
+                    f'<td>{f.stat().st_size:,}</td><td>{d.name}</td></tr>\n'
+                )
+            if not rows:
+                rows = ('<tr><td colspan="6">no injected pages found — run '
+                        '<code>bin/dom_inject inject &lt;page.html&gt;</code></td></tr>')
+            html = f"""<!doctype html>
+<html>
+<head><title>ATLAS Manifest Gallery</title>
+<style>
+body {{ font-family: system-ui; background:#0b0f14; color:#c0d6e4; margin:20px; }}
+h2 {{ color:#8cebf8; }} a {{ color:#4ade80; text-decoration:none; }}
+table {{ border-collapse:collapse; width:100%; margin-top:10px; }}
+th,td {{ padding:6px 10px; text-align:left; border-bottom:1px solid #1a2330; }}
+th {{ color:#8cebf8; }}
+td {{ vertical-align:top; }}
+.roles {{ color:#6b8fa3; font-size:10px; margin-top:2px; }}
+code {{ color:#e8c07d; }}
+</style>
+</head>
+<body>
+<h2>ATLAS Manifest Gallery</h2>
+<p>Pages carrying the CL layer — semantic role + z-depth + OKLCH color per element.
+Produced by <code>bin/dom_inject</code> (<code>_dominject</code>) or the older
+<code>bin/atlas_manifest_html</code> (<code>_manifest</code>).</p>
+<table>
+<tr><th>File</th><th>Profile</th><th>Nodes</th><th>Depth</th><th>Size</th><th>Dir</th></tr>
+{rows}
+</table>
+<p style="margin-top:20px; font-size:11px; color:#6b8fa3;">
+Open any file, then in the browser console:<br>
+<code>atlasDomInject.filter("form")</code> · <code>atlasDomInject.reanimate()</code> ·
+<code>atlasDomInject.state()</code> — probe pages: <code>atlasDomInject.outline()</code><br>
+Legacy <code>_manifest</code> pages still expose <code>atlasManifest.*</code>.
+</p>
+</body>
+</html>"""
+            self.wfile.write(html.encode())
+            return
+        return super().do_GET()
+
+    def translate_path(self, path):
+        # Links are absolute + URL-quoted; unquote and drop any query/fragment
+        # before matching, then confine the result to a gym root.
+        clean = unquote(path.split("?", 1)[0].split("#", 1)[0])
+        for root in ROOTS:
+            prefix = str(root) + "/"
+            if clean.startswith(prefix):
+                target = (root / clean[len(prefix):]).resolve()
+                try:
+                    target.relative_to(root.resolve())
+                except ValueError:
+                    return str(root)  # traversal attempt — refuse to escape
+                return str(target)
+        return super().translate_path(path)
+
+if __name__ == "__main__":
+    os.chdir("/")
+    srv = HTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"[manifest_serve] gallery at http://127.0.0.1:{PORT}/")
+    srv.serve_forever()

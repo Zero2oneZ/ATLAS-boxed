@@ -1,0 +1,154 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""build — the FINALIZED build system.
+
+Spend tokens ONCE on the plan; then route every node to the cheapest competent EXPERT and execute
+COLD. The plan graph becomes a sparse MIXTURE-OF-EXPERTS: nodes = tokens · a gate routes each to ONE
+expert · recipe_cid = the transposition (KV) cache · completeness = accumulating weight. Maximizes
+inference savings, minimizes prompt I/O. Reuses bin/planner (the plan), bin/runtime (reason→array→
+cold→shards, recipe_cid-cached), and the trick-router regime idea (the gate).
+
+  build moe   <scope>              gate every node → an expert (stamps the graph = the MoE layout)
+  build plan  <scope> [--n N]      the ONE up-front pass: reason+cache the frontier's action arrays (SPEND)
+  build run   <scope> [--n N]      the cheap swarm: cold-execute cached arrays, routed by expert ($0)
+  build swarm <scope> [--n N]      run + measure (speed · cost · cache hits) — the swarm test
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+PRE = ATLAS / "r0" / "preplan"
+
+# ── the experts (sparse MoE) · cheapest competent one per node ────────────────────────────────────
+EXPERTS = {
+    "pbb-cold":    "procedure → .bb program, cold-executed + verifiable · $0",
+    "opcode-cold": "pure function → codehash opcode, cold-decompiled · $0",
+    "cold":        "deterministic handler (read/render/wire), no model · $0",
+    "tiny-local":  "qwen2.5:3b free-local reasoning pass · $0",
+    "frontier":    "the ONE expensive hard-reasoning pass · plan-time / unresolved hard nodes only",
+}
+
+
+def _gate(node):
+    """The MoE gating network: route a node to ONE expert (sparse). Regime by kind + keywords
+    (mirrors trick_router PBB/CODEHASH/RAW). Deterministic, $0."""
+    k = node.get("kind")
+    if k in ("root", "area"):
+        return ("group", 0.0)
+    t = (node.get("title", "") + " " + node.get("reason", "")).lower()
+    if any(w in t for w in ("loop", "pipeline", "workflow", "execute", "dag", "automation", "runner")):
+        return ("pbb-cold", 0.9)
+    if any(w in t for w in ("hash", "opcode", "function", "score", "compute", "transform", "contract", "correlation")):
+        return ("opcode-cold", 0.85)
+    if any(w in t for w in ("read", "list", "render", "port", "css", "form", "tab", "card", "emit", "wire", "bind", "browse")):
+        return ("cold", 0.8)
+    if any(w in t for w in ("reason", "analyze", "design", "architecture", "spec", "decide", "plan", "graph")):
+        return ("frontier", 0.7)
+    return ("tiny-local", 0.6)
+
+
+def _sh(args, timeout=200):
+    try:
+        return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _load(scope):
+    f = PRE / f"{scope}.json"
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def _ready(scope):
+    """The parallel ready frontier, from the planner."""
+    out = _sh([BIN / "planner", "scan", scope, "--json"], timeout=60)
+    try:
+        return json.loads(out).get("next", [])
+    except Exception:
+        return []
+
+
+# ── moe · gate every node, stamp the graph (the MoE layout) ───────────────────────────────────────
+def moe(scope):
+    d = _load(scope)
+    if not d:
+        _sh([BIN / "planner", "seed", scope]); d = _load(scope)
+    nodes = d.get("graph", {}).get("nodes", [])
+    dist = {}
+    for n in nodes:
+        exp, w = _gate(n)
+        n["expert"] = exp; n["route_w"] = w
+        dist[exp] = dist.get(exp, 0) + 1
+    (PRE / f"{scope}.json").write_text(json.dumps(d, indent=1))
+    return {"scope": scope, "nodes": len(nodes), "experts": dist,
+            "note": "the graph is now a sparse MoE — each node gated to one expert; recipe_cid = the KV cache"}
+
+
+# ── plan · the ONE up-front pass: reason + cache the frontier's action arrays (SPEND once) ─────────
+def plan(scope, n=6):
+    ready = _ready(scope)[:n]
+    spent, hits, cost = 0, 0, 0.0
+    for it in ready:
+        r = _sh([BIN / "runtime", "run", scope, it["id"]], timeout=180)
+        try:
+            j = json.loads(r)
+            cost += j.get("cost_usd", 0.0)
+            hits += 1 if j.get("cached") else 0
+            spent += 0 if j.get("cached") else 1
+        except Exception:
+            pass
+    return {"scope": scope, "planned": len(ready), "reasoned(spent)": spent, "cache_hits($0)": hits,
+            "cost_usd": round(cost, 6), "note": "arrays cached by recipe_cid — the tokens are spent HERE, once"}
+
+
+# ── run · the cheap swarm: cold-execute cached arrays, routed by expert ($0 after plan) ────────────
+def run(scope, n=6):
+    d = _load(scope) or {}
+    by = {x["id"]: x for x in d.get("graph", {}).get("nodes", [])}
+    ready = _ready(scope)[:n]
+    out, cost, hits = [], 0.0, 0
+    for it in ready:
+        node = by.get(it["id"], {})
+        exp, w = _gate(node)
+        r = _sh([BIN / "runtime", "run", scope, it["id"]], timeout=180)
+        try:
+            j = json.loads(r)
+            cost += j.get("cost_usd", 0.0); hits += 1 if j.get("cached") else 0
+            out.append({"node": it["id"], "expert": exp, "cached": j.get("cached"),
+                        "shards": len(j.get("shards", []))})
+        except Exception:
+            out.append({"node": it["id"], "expert": exp, "err": True})
+    return {"scope": scope, "ran": len(out), "cache_hits": hits, "cost_usd": round(cost, 6),
+            "swarm": out, "note": "cold swarm · cached arrays → $0; only cache misses cost a tiny local pass"}
+
+
+def swarm(scope, n=6):
+    import time as _t  # noqa — only for wall-clock; ok at CLI
+    t0 = __import__("time").time()
+    r = run(scope, n)
+    r["wall_s"] = round(__import__("time").time() - t0, 2)
+    r["throughput_nodes_per_s"] = round(r["ran"] / max(r["wall_s"], 0.01), 2)
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="build")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("moe",):
+        p = sub.add_parser(c); p.add_argument("scope")
+    for c in ("plan", "run", "swarm"):
+        p = sub.add_parser(c); p.add_argument("scope"); p.add_argument("--n", type=int, default=6)
+    a = ap.parse_args()
+    if a.cmd == "moe":
+        print(json.dumps(moe(a.scope), indent=1))
+    elif a.cmd == "plan":
+        print(json.dumps(plan(a.scope, a.n), indent=1))
+    elif a.cmd == "run":
+        print(json.dumps(run(a.scope, a.n), indent=1))
+    elif a.cmd == "swarm":
+        print(json.dumps(swarm(a.scope, a.n), indent=1))
+
+
+if __name__ == "__main__":
+    main()

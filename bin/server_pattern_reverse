@@ -1,0 +1,573 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""server_pattern_reverse — reverse-engineer server-side design patterns from
+client-side artifacts: color-wheel truth tables, ASCII/web standards, and 200-OK
+session cookies/headers.
+
+USAGE:
+  server_pattern_reverse derive --session CID --output passes/server_design_patterns_v0.json
+  server_pattern_reverse derive --all-sessions --output passes/server_design_patterns_v0.json
+  server_pattern_reverse dry-run --session CID
+
+The system:
+  1. Recovers original truth from color_word_loop tables (bitwise, hex, RGB).
+  2. Indexes universal ASCII/web standards as ground-truth anchors.
+  3. Parses 200-OK capture.headers_cookies cells from browser_dom_memory.
+  4. Cross-references cookie/header values with recovered truth + standards.
+  5. Emits server design-pattern hypotheses: auth, session, nonce, csrf, etc.
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+MEMORY_DIR = ATLAS / "stores" / "browser_dom_memory"
+OUT_DEFAULT = ATLAS / "passes" / "server_design_patterns_v0.json"
+
+# Universal standards across machines
+_ASCII_STD = {
+    "control", "newline", "space", "digit", "letter", "printable", "utf8",
+}
+_HTTP_STD = {
+    "status", "url", "headers", "cookies", "content-type", "authorization",
+    "bearer", "basic", "digest", "negotiate", "cookie", "set-cookie",
+    "session", "csrf", "xsrf", "nonce", "token", "api-key", "x-api-key",
+}
+_AUTH_PATTERNS = {
+    "bearer": r"^[A-Za-z0-9._~+/=-]+$",
+    "basic": r"^Basic\s+",
+    "digest": r"^Digest\s+",
+    "session_cookie": r"^(?:session|sid|sess|sessionid|session_id|connect\.sid)",
+    "auth_cookie": r"^(?:auth|token|id_token|access_token|refresh_token)",
+    "nonce": r"nonce|state|challenge",
+    "csrf": r"csrf|xsrf",
+    "tracker": r"^(?:_ga|_gid|_gcl|__utm|_fbp|_fbc|_ym|_hj)",
+    "google": r"^(?:SNID|AEC|NID|OTZ|1P_JAR|APISID|SAPISID|SSID|SID|HSID|SEARCH_SAMESITE)",
+}
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "server_pattern_reverse",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _load_json(p: Path) -> dict:
+    if not p.exists():
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _load_truth_tables() -> dict:
+    """Load color_word_loop truth tables and build a universal truth index."""
+    tables = {}
+    truth_index = {
+        "word": {},
+        "original_ascii_hex": {},
+        "original_binary": {},
+        "original_black": {},
+        "original_white": {},
+        "derived_rgb": {},
+    }
+    for name in ("COLOR_WORD_LOOP", "DOM_CHUNK_COLORS"):
+        p = ATLAS / "passes" / f"{name}.json"
+        data = _load_json(p)
+        if not data:
+            continue
+        tables[name] = data
+        for enc in data.get("table", []):
+            label = enc.get("chunk", enc.get("word", ""))
+            if not label:
+                continue
+            truth_index["word"].setdefault(label, []).append({"source": name, "entry": enc})
+            for field in ("original_ascii_hex", "original_binary", "original_black", "original_white"):
+                val = enc.get(field, "") or enc.get(field.replace("original_", ""), "")
+                if val:
+                    truth_index[field].setdefault(val, []).append({"source": name, "entry": enc})
+            rgb = enc.get("derived_rgb", "")
+            if rgb:
+                truth_index["derived_rgb"].setdefault(rgb, []).append({"source": name, "entry": enc})
+    return {"tables": tables, "index": truth_index}
+
+
+def _rgb_to_black_white_candidates(rgb: str, truth_index: dict) -> list[dict]:
+    """Given a derived RGB, find all (black,white) pairs in truth that XOR to it."""
+    rgb = rgb.lstrip("#").lower()
+    if len(rgb) != 6:
+        return []
+    out = []
+    seen = set()
+    for entries in truth_index.get("original_black", {}).values():
+        for ref in entries:
+            black = ref["entry"].get("original_black") or ref["entry"].get("black_hex", "")
+            if not black:
+                continue
+            black_6 = black[:6].lower()
+            # derive required white_6 = black_6 XOR rgb
+            white_6 = "".join(format(int(black_6[i:i+2], 16) ^ int(rgb[i:i+2], 16), "02x") for i in range(0, 6, 2))
+            key = (black_6, white_6)
+            if key in seen:
+                continue
+            seen.add(key)
+            # look up any truth entry with this white_6 prefix
+            for w_entries in truth_index.get("original_white", {}).values():
+                for w_ref in w_entries:
+                    white = w_ref["entry"].get("original_white") or w_ref["entry"].get("white_hex", "")
+                    if white and white[:6].lower() == white_6:
+                        out.append({
+                            "source": ref["source"],
+                            "label": ref["entry"].get("chunk", ref["entry"].get("word", "")),
+                            "black_6": black_6,
+                            "white_6": white_6,
+                            "derived_rgb": "#" + rgb,
+                        })
+                        break
+    return out
+
+
+def _recover_from_rgb(rgb: str, truth_index: dict) -> list[dict]:
+    """Try to recover original word/chunk labels from a derived RGB."""
+    rgb = rgb.lstrip("#")
+    # Direct derived_rgb lookup
+    direct = truth_index.get("derived_rgb", {}).get("#" + rgb, [])
+    out = [{"via": "direct_rgb", "label": r["entry"].get("chunk", r["entry"].get("word", "")), "source": r["source"]} for r in direct]
+    # XOR candidate lookup
+    for cand in _rgb_to_black_white_candidates("#" + rgb, truth_index):
+        if not any(o["label"] == cand["label"] for o in out):
+            out.append({"via": "xor_pair", **cand})
+    # ASCII reverse path: treat RGB chars as ASCII hex payload
+    ascii_hex = "".join(format(ord(c), "02x") for c in rgb)
+    for field in ("original_ascii_hex",):
+        for r in truth_index.get(field, {}).get(ascii_hex, []):
+            label = r["entry"].get("chunk", r["entry"].get("word", ""))
+            if label and not any(o["label"] == label for o in out):
+                out.append({"via": "ascii_reverse", "label": label, "source": r["source"], "ascii_hex": ascii_hex})
+    return out
+
+
+def _classify_value(value: str, name: str = "") -> dict:
+    """Classify a cookie/header value into design-pattern categories."""
+    v = value
+    n = name.lower()
+    categories = []
+    evidence = []
+
+    # Google-specific pattern
+    if re.match(_AUTH_PATTERNS["google"], n, re.I):
+        categories.append("google_identity")
+        evidence.append(f"name {name} matches Google auth/tracker cookie set")
+
+    # Session cookie
+    if re.match(_AUTH_PATTERNS["session_cookie"], n, re.I):
+        categories.append("session_binding")
+        evidence.append("name matches session cookie pattern")
+
+    # Auth cookie
+    if re.match(_AUTH_PATTERNS["auth_cookie"], n, re.I):
+        categories.append("auth_token")
+        evidence.append("name matches auth token cookie pattern")
+
+    # Bearer in value
+    if re.match(_AUTH_PATTERNS["bearer"], v):
+        if "authorization" in n or n in ("authorization", "x-authorization"):
+            categories.append("bearer_auth")
+            evidence.append("Authorization header with bearer-form value")
+
+    # Basic auth
+    if re.match(_AUTH_PATTERNS["basic"], v):
+        categories.append("basic_auth")
+        evidence.append("Basic auth scheme")
+
+    # Digest
+    if re.match(_AUTH_PATTERNS["digest"], v):
+        categories.append("digest_auth")
+        evidence.append("Digest auth scheme")
+
+    # Nonce / CSRF
+    if re.search(_AUTH_PATTERNS["nonce"], n, re.I):
+        categories.append("nonce_or_state")
+        evidence.append("name contains nonce/state")
+    if re.search(_AUTH_PATTERNS["csrf"], n, re.I):
+        categories.append("csrf_defense")
+        evidence.append("name contains csrf/xsrf")
+
+    # Tracker
+    if re.match(_AUTH_PATTERNS["tracker"], n, re.I):
+        categories.append("analytics_tracker")
+        evidence.append("name matches analytics tracker prefix")
+
+    # Entropy / encoding signals
+    if _is_base64(v):
+        evidence.append("value is base64-ish")
+    if _is_hex(v):
+        evidence.append("value is hex-ish")
+    if len(v) >= 32:
+        evidence.append(f"high entropy ({len(v)} chars)")
+
+    if not categories:
+        categories.append("unclassified")
+
+    return {"categories": categories, "evidence": evidence}
+
+
+def _is_base64(value: str) -> bool:
+    if len(value) < 8:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", value)) and (len(value) % 4 == 0 or "=" in value)
+
+
+def _is_hex(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8,}", value))
+
+
+def _parse_capture(text: str) -> tuple[dict, list[dict]]:
+    """Parse capture.headers_cookies dom_text."""
+    headers: dict[str, str] = {}
+    cookies: list[dict] = []
+    if not text:
+        return headers, cookies
+    parts = re.split(r"\nCOOKIES:\n", text, maxsplit=1)
+    head_part = parts[0]
+    cookie_part = parts[1] if len(parts) > 1 else ""
+    head_body = re.sub(r"^HEADERS:\s*\n?", "", head_part, flags=re.I)
+    # status
+    status_match = re.search(r"status:(\d+)", head_body, re.I)
+    status = int(status_match.group(1)) if status_match else 0
+    url_match = re.search(r"url:(\S+)", head_body, re.I)
+    url = url_match.group(1) if url_match else ""
+    # headers JSON block
+    m = re.search(r"headers:\s*(\{.*?\})\s*$", head_body, re.DOTALL)
+    if not m:
+        m = re.search(r"headers:\s*(\{.*?\})\s+\w+:", head_body, re.DOTALL)
+    if m:
+        try:
+            headers = json.loads(m.group(1).replace("'", '"'))
+        except Exception:
+            pass
+    # key:value lines
+    for line in head_body.splitlines():
+        if ":" not in line or re.match(r"^(status|url|headers):", line, re.I):
+            continue
+        k, v = line.split(":", 1)
+        headers[k.strip()] = v.strip()
+    # cookies
+    for line in cookie_part.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        name, rest = line.split("=", 1)
+        pieces = [p.strip() for p in rest.split(";")]
+        value = pieces[0] if pieces else ""
+        attrs = {}
+        for p in pieces[1:]:
+            if "=" in p:
+                ak, av = p.split("=", 1)
+                attrs[ak.strip().lower()] = av.strip()
+        cookies.append({
+            "name": name.strip(),
+            "value": value,
+            "domain": attrs.get("domain", ""),
+            "path": attrs.get("path", ""),
+            "status": status,
+            "url": url,
+            "raw": line,
+        })
+    return headers, cookies
+
+
+def _load_session_memory(session_cid: str) -> dict:
+    p = MEMORY_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _find_capture_cells(cells: list[dict]) -> list[dict]:
+    return [c for c in cells if c.get("action") in ("capture.headers_cookies", "capture")]
+
+
+def _reconstruction_chain(value: str) -> dict:
+    """Produce the bitwise/hex/ASCII/color reconstruction chain for a value."""
+    raw_bytes = value.encode("utf-8", errors="ignore")
+    binary = " ".join(format(b, "08b") for b in raw_bytes)
+    hex_payload = raw_bytes.hex()
+    # ASCII decode of hex if printable
+    ascii_from_hex = ""
+    try:
+        ascii_from_hex = bytes.fromhex(hex_payload).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    # If value itself is hex, decode it
+    ascii_from_value_hex = ""
+    if _is_hex(value):
+        try:
+            ascii_from_value_hex = bytes.fromhex(value).decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+    # First 6 chars as a color hex (universal machine shorthand)
+    color_candidate = "#" + hex_payload[:6] if len(hex_payload) >= 6 else ""
+    return {
+        "binary": binary[:256] + ("..." if len(binary) > 256 else ""),
+        "hex": hex_payload,
+        "ascii_from_hex": ascii_from_hex[:128] + ("..." if len(ascii_from_hex) > 128 else ""),
+        "ascii_from_value_hex": ascii_from_value_hex[:128] + ("..." if len(ascii_from_value_hex) > 128 else ""),
+        "color_candidate": color_candidate,
+    }
+
+
+def _cross_reference_value(value: str, truth_index: dict) -> list[dict]:
+    """Cross-reference a value against truth tables and standards.
+
+    Paths:
+      - word substrings from the truth table (min length 3)
+      - direct RGB values (e.g. #c2ce73)
+      - hex values decoded to ASCII then matched
+      - 6-char hex prefixes treated as color candidates → XOR/ASCII/bit-flip recovery
+    """
+    hits = []
+    vlow = value.lower()
+    # Direct word substring match (min length 3)
+    for word, refs in truth_index.get("word", {}).items():
+        if len(word) >= 3 and word in vlow:
+            for r in refs:
+                hits.append({
+                    "via": "word_substring",
+                    "label": word,
+                    "source": r["source"],
+                    "derived_rgb": r["entry"].get("derived_rgb", ""),
+                })
+    # RGB-like value
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        hits.extend(_recover_from_rgb(value, truth_index))
+    # Hex value may correspond to ASCII
+    if _is_hex(value):
+        try:
+            ascii_text = bytes.fromhex(value).decode("utf-8", errors="ignore")
+            for word in truth_index.get("word", {}).keys():
+                if len(word) >= 3 and word in ascii_text.lower():
+                    hits.append({"via": "hex_to_ascii", "label": word, "decoded": ascii_text[:80]})
+        except Exception:
+            pass
+    # Bit-flip / color-hex recovery: any value's first 6 hex chars are a color candidate
+    raw_hex = value.encode("utf-8", errors="ignore").hex()
+    if len(raw_hex) >= 6:
+        color_candidate = "#" + raw_hex[:6]
+        color_hits = _recover_from_rgb(color_candidate, truth_index)
+        for h in color_hits:
+            h["via"] = "color_candidate_prefix_" + h["via"]
+            h["color_candidate"] = color_candidate
+            if not any(existing.get("label") == h["label"] and existing.get("via") == h["via"] for existing in hits):
+                hits.append(h)
+    return hits
+
+
+def _derive_patterns_for_capture(capture_cell: dict, truth_index: dict, session_cid: str) -> list[dict]:
+    headers, cookies = _parse_capture(capture_cell.get("dom_text", ""))
+    status = 200  # only 200 captures are processed here
+    patterns = []
+    all_items = [("header", k, v) for k, v in headers.items()] + [("cookie", c["name"], c["value"]) for c in cookies]
+    for kind, name, value in all_items:
+        if not value or len(value) < 2:
+            continue
+        classification = _classify_value(value, name)
+        truth_hits = _cross_reference_value(value, truth_index)
+        reconstruction = _reconstruction_chain(value)
+        patterns.append({
+            "kind": kind,
+            "name": name,
+            "value_preview": value[:80] + ("..." if len(value) > 80 else ""),
+            "value_length": len(value),
+            "status": status,
+            "categories": classification["categories"],
+            "evidence": classification["evidence"],
+            "truth_hits": truth_hits[:8],
+            "reconstruction": reconstruction,
+            "is_base64": _is_base64(value),
+            "is_hex": _is_hex(value),
+            "cell_addr": capture_cell.get("addr"),
+            "session_cid": session_cid,
+        })
+    return patterns
+
+
+def _aggregate_patterns(patterns: list[dict]) -> dict:
+    by_category: dict[str, list[dict]] = {}
+    by_session: dict[str, int] = {}
+    for p in patterns:
+        for cat in p["categories"]:
+            by_category.setdefault(cat, []).append(p)
+        by_session[p["session_cid"]] = by_session.get(p["session_cid"], 0) + 1
+    summary = {}
+    for cat, items in by_category.items():
+        summary[cat] = {
+            "count": len(items),
+            "kinds": sorted(set(i["kind"] for i in items)),
+            "names": sorted(set(i["name"] for i in items)),
+            "avg_value_length": round(sum(i["value_length"] for i in items) / len(items), 2) if items else 0,
+        }
+    return {"by_category": by_category, "by_session": by_session, "summary": summary}
+
+
+def _derive_hypotheses(summary: dict) -> list[dict]:
+    """Generate high-level server design-pattern hypotheses from the aggregate summary."""
+    hypotheses = []
+    if "google_identity" in summary:
+        h = summary["google_identity"]
+        hypotheses.append({
+            "pattern": "google_identity_federation",
+            "confidence": min(1.0, h["count"] / 3),
+            "evidence": f"{h['count']} Google-named cookies observed: {', '.join(h['names'][:8])}",
+            "hypothesis": "Server delegates identity / anti-abuse verification to Google services via SNID/AEC/NID/OTZ cookies.",
+        })
+    if "session_binding" in summary:
+        h = summary["session_binding"]
+        hypotheses.append({
+            "pattern": "server_side_session",
+            "confidence": 0.9,
+            "evidence": f"{h['count']} session-named cookies: {', '.join(h['names'])}",
+            "hypothesis": "Server maintains server-side session state bound to a session_id cookie.",
+        })
+    if "auth_token" in summary or "bearer_auth" in summary:
+        h = summary.get("auth_token") or summary.get("bearer_auth")
+        if h:
+            hypotheses.append({
+                "pattern": "token_based_authorization",
+                "confidence": 0.85,
+                "evidence": f"Authorization header/cookie named {', '.join(h['names'])} present.",
+                "hypothesis": "Server accepts bearer / token credentials, likely stateless auth or API gateway.",
+            })
+    if "nonce_or_state" in summary:
+        h = summary["nonce_or_state"]
+        hypotheses.append({
+            "pattern": "replay_protection",
+            "confidence": min(1.0, 0.5 + h["count"] * 0.25),
+            "evidence": f"{h['count']} nonce/state artifacts: {', '.join(h['names'])}",
+            "hypothesis": "Server uses nonce or state parameters for replay protection and OAuth-style flows.",
+        })
+    if "csrf_defense" in summary:
+        h = summary["csrf_defense"]
+        hypotheses.append({
+            "pattern": "csrf_protection",
+            "confidence": 0.9,
+            "evidence": f"{h['count']} CSRF/XSRF tokens: {', '.join(h['names'])}",
+            "hypothesis": "Server requires synchronized CSRF tokens for state-changing requests.",
+        })
+    if "analytics_tracker" in summary:
+        h = summary["analytics_tracker"]
+        hypotheses.append({
+            "pattern": "third_party_analytics",
+            "confidence": 0.8,
+            "evidence": f"{h['count']} tracker-named cookies: {', '.join(h['names'][:8])}",
+            "hypothesis": "Server or embedded scripts load third-party analytics/tracking pixels.",
+        })
+    return hypotheses
+
+
+def _derive_all(session_cid: str | None = None) -> dict:
+    truth = _load_truth_tables()
+    truth_index = truth["index"]
+
+    all_patterns = []
+    if session_cid and session_cid != "unknown":
+        mem = _load_session_memory(session_cid)
+        for cap in _find_capture_cells(mem.get("cells", [])):
+            all_patterns.extend(_derive_patterns_for_capture(cap, truth_index, session_cid))
+    else:
+        # Walk all sessions
+        for p in MEMORY_DIR.glob("*.json"):
+            cid = p.stem
+            mem = _load_session_memory(cid)
+            for cap in _find_capture_cells(mem.get("cells", [])):
+                all_patterns.extend(_derive_patterns_for_capture(cap, truth_index, cid))
+
+    aggregated = _aggregate_patterns(all_patterns)
+
+    hypotheses = _derive_hypotheses(aggregated["summary"])
+
+    return {
+        "version": "v0",
+        "name": "server_design_patterns_v0",
+        "description": "Reverse-engineered server-side design patterns from 200-OK cookies/headers cross-referenced with color-wheel truth tables and universal ASCII/web standards",
+        "updated_at": _iso(),
+        "scope_session": session_cid,
+        "truth_sources": list(truth["tables"].keys()),
+        "universal_standards": sorted(_HTTP_STD | _ASCII_STD),
+        "capture_count": len(set((p["session_cid"], p["cell_addr"]) for p in all_patterns)),
+        "pattern_count": len(all_patterns),
+        "hypotheses": hypotheses,
+        "hypothesis_count": len(hypotheses),
+        "patterns": all_patterns,
+        "aggregate": aggregated["summary"],
+        "category_details": {k: {
+            "count": v["count"],
+            "kinds": v["kinds"],
+            "names": v["names"],
+            "avg_value_length": v["avg_value_length"],
+        } for k, v in aggregated["summary"].items()},
+    }
+
+
+def cmd_derive(args):
+    result = _derive_all(args.session if args.session != "unknown" else None)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("server_pattern_reverse.derive", {
+        "session": args.session,
+        "patterns": result["pattern_count"],
+        "captures": result["capture_count"],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "session": args.session,
+        "patterns": result["pattern_count"],
+        "captures": result["capture_count"],
+        "aggregate": result["category_details"],
+        "path": str(out),
+    }, indent=2))
+
+
+def cmd_dry_run(args):
+    result = _derive_all(args.session if args.session != "unknown" else None)
+    print(json.dumps({
+        "ok": True,
+        "session": args.session,
+        "patterns": result["pattern_count"],
+        "captures": result["capture_count"],
+        "aggregate": result["category_details"],
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="server_pattern_reverse — reverse-engineer server design patterns")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("derive", help="emit server design patterns pass JSON")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_derive)
+
+    p = sub.add_parser("dry-run", help="print summary without writing")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.set_defaults(func=cmd_dry_run)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

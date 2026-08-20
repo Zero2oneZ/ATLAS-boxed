@@ -1,0 +1,116 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""dig — condition-of-retrieval chat-history RAG. Shallow walk → deep CALLBACK → dispatch.
+
+The recursive-retrieval primitive. A retrieval CONDITION (e.g. "our chats on the solar system")
+drives a walk over the mined chat history (genesis decisions + CCU FTS). The frontier is NOT
+one-shot: it can `dig` shallow, see the matched set, and if it needs more, issue a CALLBACK —
+`dig deep` — to compile FULL context on that set and RETURN before answering. Results can be
+dispatched to a todo (r2), a focus (casc), or a tween op (small-model sub-task) — so retrieval
+becomes scripts/loops linked to the literal condition.
+
+  dig "<condition>"                shallow WALK — which chats/sessions match, hit counts, samples
+  dig deep "<condition>" [--session S]   the CALLBACK — compile the FULL question→reason history
+  dig "<condition>" --todo "…"     dispatch: add an r2 checkpoint from the retrieval
+  dig "<condition>" --focus P      dispatch: freeze the matched set as a .casc focus for P
+
+This is the smart back-and-forth: reason → realize you need context → dig/callback → return →
+continue. Source: stores/ccu.sqlite (decisions + ccu_fts). $0, FTS today; vectors later.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, re, sqlite3, subprocess, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU = ATLAS / "stores" / "ccu.sqlite"
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _ro():
+    c = sqlite3.connect(f"file:{CCU}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+    return c
+
+
+def _match(cond: str) -> str:
+    toks = [t for t in re.findall(r"[a-z0-9]+", cond.lower()) if len(t) > 2]
+    return " OR ".join(toks) if toks else cond
+
+
+def _hits(c, cond, limit=200):
+    try:
+        return c.execute("""SELECT f.cid, f.label FROM ccu_fts f WHERE ccu_fts MATCH ?
+                            ORDER BY bm25(ccu_fts) LIMIT ?""", (_match(cond), limit)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def cmd_dig(a):
+    """Shallow WALK — group matches by session/chat, with counts + a sample."""
+    c = _ro()
+    hits = _hits(c, a.condition)
+    by_session = {}
+    for h in hits:
+        d = c.execute("SELECT session_cid, question FROM decisions WHERE decision_cid=?", (h["cid"],)).fetchone()
+        if not d:
+            continue
+        s = d["session_cid"] or "?"
+        by_session.setdefault(s, {"n": 0, "sample": d["question"]})
+        by_session[s]["n"] += 1
+    ranked = sorted(by_session.items(), key=lambda kv: -kv[1]["n"])
+    # optional dispatch
+    dispatched = None
+    if a.todo:
+        subprocess.run([str(ATLAS / "bin" / "r2"), "stem", "atlas", a.todo, "--kind", "todo"], capture_output=True)
+        dispatched = f"r2 todo: {a.todo}"
+    print(json.dumps({
+        "condition": a.condition,
+        "found": f"{len(hits)} hits across {len(by_session)} chats/sessions",
+        "chats": [{"session": s[:16], "hits": v["n"], "sample": (v["sample"] or "")[:60]} for s, v in ranked[:8]],
+        "dispatched": dispatched,
+        "callback_available": f'dig deep "{a.condition}"  →  compile FULL context on this set and RETURN',
+    }, indent=2))
+
+
+def cmd_deep(a):
+    """The CALLBACK — compile the full question→reason history for the matched set, and return."""
+    c = _ro()
+    if a.session:
+        rows = c.execute("""SELECT ts_iso,question,reason,file FROM decisions WHERE session_cid LIKE ?
+                            ORDER BY ts_iso LIMIT ?""", (a.session + "%", a.k)).fetchall()
+        scope = f"session {a.session}"
+    else:
+        hits = _hits(c, a.condition)
+        cids = [h["cid"] for h in hits][: a.k]
+        rows = []
+        for cid in cids:
+            d = c.execute("SELECT ts_iso,question,reason,file FROM decisions WHERE decision_cid=?", (cid,)).fetchone()
+            if d:
+                rows.append(d)
+        scope = f'condition "{a.condition}"'
+    print(f"# FULL CONTEXT (callback return) · {scope} · {len(rows)} entries\n")
+    for r in rows:
+        print(f"[{(r['ts_iso'] or '')[:19]}] {r['file']}")
+        if r["question"]:
+            print(f"   Q: {r['question'][:100]}")
+        if r["reason"]:
+            print(f"   ∵ {(r['reason'] or '')[:200].replace(chr(10),' ')}")
+    print(f"\n— compiled {len(rows)} entries · RETURN to the frontier to continue reasoning —")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "deep":                       # dig deep "<cond>"  — the callback
+        ap = argparse.ArgumentParser(prog="dig deep")
+        ap.add_argument("condition", nargs="?", default="")
+        ap.add_argument("--session"); ap.add_argument("-k", type=int, default=40)
+        cmd_deep(ap.parse_args(argv[1:]))
+    else:                                                 # dig "<cond>"  — the shallow walk
+        ap = argparse.ArgumentParser(prog="dig")
+        ap.add_argument("condition")
+        ap.add_argument("--todo"); ap.add_argument("--focus")
+        cmd_dig(ap.parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()

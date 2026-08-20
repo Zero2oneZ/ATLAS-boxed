@@ -1,0 +1,423 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_dcode_algorithms · pass over scraped dCode tools, write algorithm.json for matches
+
+For each scraped tool (meta.scrape_status=='scraped'):
+  1. Try to match its slug/name/category against algorithm_taxonomy_v0 entries
+  2. If matched · write algorithm.json with: family + status + op_language_ref + generator_bin (if exists)
+  3. If unmatched · upgrade algorithm_pending.json with: likely_family (best-guess) + match_score + reason
+  4. Optionally re-embed tool_catalog.rules_text with the README body (semantic search jumps)
+
+Subcommands:
+  scan [--limit N]            walk all scraped · classify · write algorithm.json or upgrade pending
+  status                      summary: by-family · by-status (ready/planned/covered/pending)
+  show <slug>                 inspect one tool's algorithm spec
+  reembed-tools               update calliope.sqlite tool_catalog embeddings from README content
+
+Matching strategy (highest confidence first):
+  1. exact dcode_ref match in algorithm_taxonomy (English slug)
+  2. French slug → known French→English mapping (chiffre-* → cipher_*, solveur-* → solver_*, etc)
+  3. category keyword match (Cryptographie · Mathématiques · Géographie · Date et Temps)
+  4. subcategory keyword match (Arithmétique → arithmetic_base_conversion, etc)
+  5. unmatched · stays pending
+"""
+import argparse, hashlib, json, re, sqlite3, struct, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = ATLAS / "passes" / "dcode_tools"
+MANIFEST = ROOT / "manifest.jsonl"
+TAXONOMY_PATH = ATLAS / "passes" / "algorithm_taxonomy_v0.json"
+OP_LANG_PATH = ATLAS / "passes" / "algorithm_op_language_v0.json"
+DB = ATLAS / ".shared" / "rag" / "word_substrate" / "calliope.sqlite"
+
+# Phase F1: canonical schema loader (writer · calliope_ingest section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+# French → English slug fragments observed in dCode
+FR_EN_FRAGMENTS = {
+    "chiffre-": "cipher_",
+    "solveur-": "solver_",
+    "calcul-": "calc_",
+    "convertisseur-": "converter_",
+    "generateur-": "generator_",
+    "extraction-": "extract_",
+    "verification-": "verify_",
+    "code-": "code_",
+    "notation-": "notation_",
+    "langue-": "language_",
+    "langage-": "language_",
+    "police-": "font_",
+    "alphabet-": "alphabet_",
+    "nombre-": "number_",
+    "nombres-": "numbers_",
+    "racine-": "root_",
+    "vigenere": "vigenere",
+    "atbash": "atbash",
+    "cesar": "caesar",
+    "affine": "affine",
+    "playfair": "playfair",
+    "bifid": "bifid",
+    "vernam": "vernam",
+    "beaufort": "beaufort",
+    "polybe": "polybius",
+    "polybius": "polybius",
+    "rail-fence": "rail_fence",
+    "rot": "rot",
+    "morse": "morse",
+    "base64": "base64",
+    "base58": "base58",
+    "base32": "base32",
+    "base16": "base16",
+    "binaire": "binary",
+    "hexadecimal": "hexadecimal",
+    "octal": "octal",
+    "haversine": "haversine",
+    "geohash": "geohash",
+    "azimut": "azimuth",
+    "luhn": "luhn",
+    "sha256": "sha256",
+    "sha512": "sha512",
+    "md5": "md5",
+    "rsa": "rsa",
+    "boggle": "boggle",
+    "scrabble": "scrabble",
+    "sudoku": "sudoku",
+    "anagramme": "anagram",
+    "palindrome": "palindrome",
+    "matrice": "matrix",
+    "factorielle": "factorial",
+    "premier": "prime",
+    "pgcd": "gcd",
+    "ppcm": "lcm",
+    "modulo": "modular",
+    "exponentielle": "exponential",
+    "fibonacci": "fibonacci",
+    "zodiaque": "zodiac",
+    "signe-astrologique": "zodiac_sign",
+}
+
+CATEGORY_HINTS = {
+    "Cryptographie": ["classical_cipher", "compression_encoding"],
+    "Mathématiques": ["number_theory_arithmetic", "arithmetic_base_conversion"],
+    "Informatique": ["compression_encoding", "checksum_hashing", "bitwise_logic"],
+    "Géographie": ["geographic_geometric"],
+    "Date et Temps": ["temporal_zodiac"],
+    "Jeux et Solveurs": ["word_game_solver"],
+    "Physique-Chimie": ["color_physics"],
+    "Electronique": ["bitwise_logic"],
+    "Système de Communication": ["compression_encoding"],
+    "Traitement de Données": ["data_processing"],
+    "Stéganographie": ["data_processing"],
+    "Histoire": ["temporal_zodiac"],
+    "Fun/Divers": ["data_processing"],
+    "Musique": ["data_processing"],
+    "Biologie": ["data_processing"],
+}
+
+SUBCATEGORY_HINTS = {
+    "Arithmétique": "arithmetic_base_conversion",
+    "Combinatoire": "number_theory_arithmetic",
+    "Fonctions": "number_theory_arithmetic",
+    "Matrice": "number_theory_arithmetic",
+    "Géométrie": "geographic_geometric",
+    "Statistiques": "data_processing",
+    "Codage de Caractères": "compression_encoding",
+    "Hachage": "checksum_hashing",
+    "Compression": "compression_encoding",
+    "Substitution par Symboles": "classical_cipher",
+    "Chiffre Poly-Alphabétique": "classical_cipher",
+    "Chiffre par Transposition": "classical_cipher",
+    "Chiffre par Substitution": "classical_cipher",
+    "Chiffre Polygrammique": "classical_cipher",
+    "Chiffre par Grille": "classical_cipher",
+    "Cryptographie Moderne": "checksum_hashing",
+    "Cryptanalyse": "data_processing",
+    "Jeux de Société": "word_game_solver",
+    "Jeux sur Mobile": "word_game_solver",
+    "Jeux de Lettres": "word_game_solver",
+    "Jeux de Nombres": "number_theory_arithmetic",
+    "Recherche de Mot": "word_game_solver",
+}
+
+# common French slug → English slug rewrites (best-effort · suffix-form swap)
+def slug_candidates(fr_slug: str) -> list[str]:
+    out = [fr_slug]
+    s = fr_slug
+    # prefix→suffix swaps
+    swaps = [
+        ("solveur-", "-solver"),
+        ("chiffre-", "-cipher"),
+        ("code-", "-code"),
+        ("convertisseur-", "-converter"),
+        ("generateur-", "-generator"),
+        ("notation-", "-notation"),
+        ("calcul-", "-calc"),
+        ("recherche-", "-search"),
+    ]
+    for pfx, sfx in swaps:
+        if s.startswith(pfx):
+            stem = s[len(pfx):]
+            out.append(stem + sfx)
+            out.append(stem)
+    # single-word translations (just throw the english stem in)
+    word_subs = {
+        "cesar": "caesar", "césar": "caesar",
+        "polybe": "polybius",
+        "anagrammes": "anagram", "anagramme": "anagram",
+        "palindromes": "palindromes",
+        "matrice": "matrix",
+        "premier": "prime", "premiers": "primes",
+        "pgcd": "gcd", "ppcm": "lcm",
+        "modulo": "modular",
+        "factorielle": "factorial",
+        "zodiaque": "zodiac",
+        "signe-astrologique": "zodiac-sign",
+        "distance-haversine": "haversine-distance",
+        "distance-geographique": "geographic-distance",
+        "azimut": "azimuth",
+    }
+    for fr, en in word_subs.items():
+        if fr in s:
+            out.append(s.replace(fr, en))
+    return list(dict.fromkeys(out))
+
+
+def _vec_to_blob(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def load_taxonomy() -> dict:
+    return json.loads(TAXONOMY_PATH.read_text())
+
+
+def build_taxonomy_index(tax: dict) -> dict:
+    """Returns dict keyed by dcode_ref (English slug) AND by tool_id → (category_id, tool_id, tool_meta)"""
+    idx = {}
+    for cat_id, cat in tax["categories"].items():
+        for tool_id, t in cat["tools"].items():
+            entry = {"category_id": cat_id, "tool_id": tool_id, "meta": t}
+            idx[tool_id] = entry
+            if t.get("dcode_ref"):
+                idx[t["dcode_ref"]] = entry
+    return idx
+
+
+def fr_slug_to_english_hint(slug: str) -> str:
+    """Returns a likely English-ish slug for matching · best-effort"""
+    s = slug
+    for fr, en in FR_EN_FRAGMENTS.items():
+        s = s.replace(fr, en)
+    return s
+
+
+def classify_tool(meta: dict, tax_idx: dict, tax: dict) -> dict:
+    """Returns {match_strategy, family_category, tool_id, confidence, generator_bin?, op_language_ref?}"""
+    slug = meta["slug_fr"]
+    # 1. exact dcode_ref match (French slug literally matches an English one)
+    if slug in tax_idx:
+        e = tax_idx[slug]
+        return {
+            "match_strategy": "exact_dcode_ref", "confidence": 1.0,
+            "family_category": e["category_id"], "tool_id": e["tool_id"],
+            "taxonomy_status": e["meta"]["status"], "generator_bin": e["meta"].get("bin"),
+            "op_language_ref": "passes/algorithm_op_language_v0.json",
+        }
+    # 2. slug-candidate rewrites (prefix→suffix swap · single-word translation)
+    for cand in slug_candidates(slug):
+        if cand != slug and cand in tax_idx:
+            e = tax_idx[cand]
+            return {
+                "match_strategy": f"slug_candidate({cand})", "confidence": 0.85,
+                "family_category": e["category_id"], "tool_id": e["tool_id"],
+                "taxonomy_status": e["meta"]["status"], "generator_bin": e["meta"].get("bin"),
+                "op_language_ref": "passes/algorithm_op_language_v0.json",
+            }
+    # 3. fuzzy contains
+    for ref, e in tax_idx.items():
+        if isinstance(ref, str) and len(ref) > 5 and ref in slug:
+            return {
+                "match_strategy": "substring_dcode_ref", "confidence": 0.6,
+                "family_category": e["category_id"], "tool_id": e["tool_id"],
+                "taxonomy_status": e["meta"]["status"], "generator_bin": e["meta"].get("bin"),
+                "op_language_ref": "passes/algorithm_op_language_v0.json",
+            }
+    # 4. subcategory hint (more specific than category)
+    sub_fam = SUBCATEGORY_HINTS.get(meta.get("subcategory") or "")
+    if sub_fam:
+        return {
+            "match_strategy": "subcategory_hint", "confidence": 0.45,
+            "family_category": sub_fam, "tool_id": None,
+            "taxonomy_status": "needs_taxonomy_entry", "generator_bin": None,
+            "op_language_ref": "passes/algorithm_op_language_v0.json",
+        }
+    # 5. category fallback
+    cat_hints = CATEGORY_HINTS.get(meta["category"], [])
+    if cat_hints:
+        return {
+            "match_strategy": "category_hint", "confidence": 0.3,
+            "family_category": cat_hints[0], "tool_id": None,
+            "taxonomy_status": "needs_taxonomy_entry", "generator_bin": None,
+            "op_language_ref": "passes/algorithm_op_language_v0.json",
+        }
+    return {"match_strategy": "no_match", "confidence": 0.0, "family_category": None, "tool_id": None, "taxonomy_status": "no_taxonomy_match"}
+
+
+def iter_scraped_tools():
+    for line in MANIFEST.read_text().splitlines():
+        e = json.loads(line)
+        td = ATLAS / e["tool_dir"]
+        meta_p = td / "meta.json"
+        if not meta_p.exists():
+            continue
+        m = json.loads(meta_p.read_text())
+        if m.get("scrape_status") != "scraped":
+            continue
+        yield e, td, m
+
+
+def cmd_scan(args):
+    tax = load_taxonomy()
+    tax_idx = build_taxonomy_index(tax)
+    matched = upgraded = 0
+    by_strategy = {}
+    by_status = {}
+    seen = 0
+    for entry, td, meta in iter_scraped_tools():
+        if args.limit and seen >= args.limit:
+            break
+        seen += 1
+        cls = classify_tool(meta, tax_idx, tax)
+        by_strategy[cls["match_strategy"]] = by_strategy.get(cls["match_strategy"], 0) + 1
+        by_status[cls.get("taxonomy_status", "?")] = by_status.get(cls.get("taxonomy_status", "?"), 0) + 1
+        if cls["confidence"] >= 0.3:
+            algo = {
+                "slug_fr": entry["slug_fr"],
+                "name_fr": entry["name_fr"],
+                "match": cls,
+                "ready_for_corpus_mint": cls.get("generator_bin") is not None,
+                "computed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            (td / "algorithm.json").write_text(json.dumps(algo, indent=2, ensure_ascii=False))
+            pend = td / "algorithm_pending.json"
+            if pend.exists():
+                pend.unlink()
+            matched += 1
+        else:
+            pend = td / "algorithm_pending.json"
+            existing = json.loads(pend.read_text()) if pend.exists() else {}
+            existing.update({
+                "best_guess": cls,
+                "needs_human_assignment": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            pend.write_text(json.dumps(existing, indent=2, ensure_ascii=False))
+            upgraded += 1
+    print(f"  scanned: {seen}")
+    print(f"  matched (algorithm.json written): {matched}")
+    print(f"  upgraded pending (best-guess only): {upgraded}")
+    print(f"\n  by match strategy:")
+    for s, n in sorted(by_strategy.items(), key=lambda x: -x[1]):
+        print(f"    {s:30s} {n:>5}")
+    print(f"\n  by taxonomy status:")
+    for s, n in sorted(by_status.items(), key=lambda x: -x[1]):
+        print(f"    {s:30s} {n:>5}")
+
+
+def cmd_status(args):
+    matched = pending = 0
+    by_family = {}
+    by_strategy = {}
+    for e, td, meta in iter_scraped_tools():
+        algo_p = td / "algorithm.json"
+        pend_p = td / "algorithm_pending.json"
+        if algo_p.exists():
+            matched += 1
+            a = json.loads(algo_p.read_text())
+            fam = a["match"].get("family_category") or "unknown"
+            by_family[fam] = by_family.get(fam, 0) + 1
+            by_strategy[a["match"]["match_strategy"]] = by_strategy.get(a["match"]["match_strategy"], 0) + 1
+        elif pend_p.exists():
+            pending += 1
+    print(f"  algorithm.json present: {matched}")
+    print(f"  pending: {pending}")
+    print(f"  total scraped: {matched + pending}")
+    print(f"\n  matched by family:")
+    for f, n in sorted(by_family.items(), key=lambda x: -x[1]):
+        print(f"    {f:35s} {n:>4}")
+    print(f"\n  matched by strategy:")
+    for s, n in sorted(by_strategy.items(), key=lambda x: -x[1]):
+        print(f"    {s:30s} {n:>4}")
+
+
+def cmd_show(args):
+    for e, td, meta in iter_scraped_tools():
+        if e["slug_fr"] == args.slug:
+            algo_p = td / "algorithm.json"
+            pend_p = td / "algorithm_pending.json"
+            print(f"  tool: {e['name_fr']}  ({e['slug_fr']})")
+            print(f"  dir:  {td.relative_to(ATLAS)}")
+            print(f"  scrape_status: {meta.get('scrape_status')}  · desc_chars: {meta.get('description_chars', 0)}")
+            if algo_p.exists():
+                print(f"\n  algorithm.json:")
+                print("  " + json.dumps(json.loads(algo_p.read_text()), indent=2, ensure_ascii=False).replace("\n", "\n  "))
+            elif pend_p.exists():
+                print(f"\n  algorithm_pending.json:")
+                print("  " + json.dumps(json.loads(pend_p.read_text()), indent=2, ensure_ascii=False).replace("\n", "\n  "))
+            return
+    sys.exit(f"  slug not found or not scraped: {args.slug}")
+
+
+def cmd_reembed_tools(args):
+    import requests
+    conn = sqlite3.connect(DB)
+    _apply_schema(conn, sections=["calliope_ingest"])
+    conn.row_factory = sqlite3.Row
+    # collect README content per tool and update tool_catalog.rules_text + embedding
+    by_slug = {}
+    for e, td, meta in iter_scraped_tools():
+        readme_p = td / "README.md"
+        if not readme_p.exists():
+            continue
+        content = readme_p.read_text()
+        m = re.search(r"## Description\s*\n(.+?)(?=\n## |\Z)", content, re.S)
+        rules_text = (m.group(1).strip() if m else content[:2000]).strip()
+        by_slug[e["slug_fr"]] = rules_text
+    done = err = 0
+    for slug, rules_text in list(by_slug.items())[: args.limit or len(by_slug)]:
+        row = conn.execute("SELECT row_id, title, category, subcategory FROM tool_catalog WHERE tool_slug = ?", (slug,)).fetchone()
+        if not row:
+            continue
+        body = f"{row['title']} · {row['category']} · {row['subcategory'] or ''} · {rules_text[:2000]}"
+        try:
+            r = requests.post("http://localhost:11434/api/embeddings", json={"model": "nomic-embed-text", "prompt": body}, timeout=30)
+            r.raise_for_status()
+            vec = r.json().get("embedding")
+            if vec:
+                conn.execute("UPDATE tool_catalog SET rules_text = ?, embedding_768d = ? WHERE row_id = ?", (rules_text, _vec_to_blob(vec), row["row_id"]))
+                done += 1
+                if done % 25 == 0:
+                    conn.commit()
+                    print(f"  ... {done}/{len(by_slug)}", file=sys.stderr)
+        except Exception as ex:
+            err += 1
+            print(f"  ERR {slug}: {ex}", file=sys.stderr)
+    conn.commit()
+    conn.close()
+    print(json.dumps({"reembedded": done, "errors": err, "available_scraped": len(by_slug)}))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scan"); p.add_argument("--limit", type=int, default=None)
+    sub.add_parser("status")
+    p = sub.add_parser("show"); p.add_argument("slug")
+    p = sub.add_parser("reembed-tools"); p.add_argument("--limit", type=int, default=None)
+    args = ap.parse_args()
+    {"scan": cmd_scan, "status": cmd_status, "show": cmd_show, "reembed-tools": cmd_reembed_tools}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

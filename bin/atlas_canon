@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""
+atlas_canon — query / validate the canon JSONs under /data/Projects/ATLAS/canon/.
+
+Subcommands:
+  list                       JSON of all canon files + sizes + version
+  show <name>                pretty-print one canon
+  get  <name> <jsonpath>     extract field (dot/bracket path)
+  validate                   schema-check every canon (top-level version + updated_at)
+  diff <name> <other_path>   diff a canon vs another file
+  publish <path>             copy a new canon into canon/ + update INDEX
+
+Naming:
+  <name> may be:
+    - the stem ("token"  → token_canon_v0.json)
+    - the full filename ("token_canon_v0.json")
+    - the full path
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+CANON_DIR = Path("/data/Projects/ATLAS/canon")
+ORCS_CANON_DIR = Path("/data/Projects/ATLAS/intelligence/orcs/canon")
+INDEX_PATH = CANON_DIR / "INDEX.json"
+
+# Files in canon/ that are not JSON canon docs (skip during validate)
+NON_CANON_FILES = {"INDEX.json", "filetree.jsonl", "filetree.cursor"}
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _blake16(path: Path) -> str:
+    """blake3[:16] file digest if blake3 available, else sha256[:16]."""
+    try:
+        import blake3  # type: ignore
+        h = blake3.blake3()
+    except Exception:
+        import hashlib
+        h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _list_canon_files() -> list[Path]:
+    """All canon files in canon/ (skip non-canon) + orcs canon dir."""
+    out: list[Path] = []
+    if CANON_DIR.exists():
+        for p in sorted(CANON_DIR.iterdir()):
+            if p.is_file() and p.name not in NON_CANON_FILES and p.suffix == ".json":
+                out.append(p)
+    if ORCS_CANON_DIR.exists():
+        for p in sorted(ORCS_CANON_DIR.iterdir()):
+            if p.is_file() and p.suffix == ".json":
+                out.append(p)
+    return out
+
+
+def _resolve_name(name: str) -> Path:
+    """Resolve <name> to a canon file path."""
+    p = Path(name)
+    if p.is_absolute() and p.exists():
+        return p
+    # Try direct in canon dir
+    direct = CANON_DIR / name
+    if direct.exists():
+        return direct
+    direct_orcs = ORCS_CANON_DIR / name
+    if direct_orcs.exists():
+        return direct_orcs
+    # Try with _canon_v0.json suffix
+    candidates = [
+        CANON_DIR / f"{name}_canon_v0.json",
+        CANON_DIR / f"{name}.json",
+        ORCS_CANON_DIR / f"{name}_taxonomy_v0.json",
+        ORCS_CANON_DIR / f"{name}.json",
+    ]
+    # Fuzzy: any file whose stem starts with <name>
+    for cand in _list_canon_files():
+        if cand.stem == name or cand.stem.startswith(f"{name}_"):
+            candidates.insert(0, cand)
+            break
+    for c in candidates:
+        if c.exists():
+            return c
+    raise FileNotFoundError(f"no canon matches '{name}' (looked in {CANON_DIR} and {ORCS_CANON_DIR})")
+
+
+def _load_json(p: Path) -> Any:
+    with p.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------- jsonpath ----------
+
+def _jpath_split(path: str) -> list[Any]:
+    """Tokenize a simple jsonpath like 'a.b[0].c' into ['a','b',0,'c']."""
+    tokens: list[Any] = []
+    buf = ""
+    i = 0
+    while i < len(path):
+        ch = path[i]
+        if ch == ".":
+            if buf:
+                tokens.append(buf)
+                buf = ""
+        elif ch == "[":
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            j = path.index("]", i)
+            inner = path[i + 1 : j]
+            inner = inner.strip().strip("'").strip('"')
+            try:
+                tokens.append(int(inner))
+            except ValueError:
+                tokens.append(inner)
+            i = j
+        else:
+            buf += ch
+        i += 1
+    if buf:
+        tokens.append(buf)
+    return tokens
+
+
+def _jpath_get(doc: Any, path: str) -> Any:
+    if not path or path == ".":
+        return doc
+    cur = doc
+    for tok in _jpath_split(path):
+        if isinstance(tok, int):
+            if not isinstance(cur, list):
+                raise KeyError(f"expected list at token [{tok}] got {type(cur).__name__}")
+            cur = cur[tok]
+        else:
+            if isinstance(cur, dict):
+                if tok not in cur:
+                    raise KeyError(f"missing key '{tok}' (have: {sorted(cur.keys())[:10]})")
+                cur = cur[tok]
+            else:
+                raise KeyError(f"cannot descend into {type(cur).__name__} at '{tok}'")
+    return cur
+
+
+# ---------- subcommands ----------
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    entries = []
+    for p in _list_canon_files():
+        try:
+            doc = _load_json(p)
+            version = doc.get("version") if isinstance(doc, dict) else None
+            updated_at = doc.get("updated_at") if isinstance(doc, dict) else None
+        except Exception as e:
+            version = None
+            updated_at = None
+            doc = {"_load_error": str(e)}
+        entries.append({
+            "name": p.stem,
+            "file": p.name,
+            "path": str(p),
+            "size_bytes": p.stat().st_size,
+            "version": version,
+            "updated_at": updated_at,
+        })
+    out = {
+        "canon_dir": str(CANON_DIR),
+        "orcs_canon_dir": str(ORCS_CANON_DIR),
+        "n_entries": len(entries),
+        "entries": entries,
+        "generated_at": _iso_now(),
+    }
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    p = _resolve_name(args.name)
+    doc = _load_json(p)
+    print(json.dumps(doc, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    p = _resolve_name(args.name)
+    doc = _load_json(p)
+    try:
+        val = _jpath_get(doc, args.jsonpath)
+    except (KeyError, IndexError, TypeError) as e:
+        print(f"ERROR: jsonpath '{args.jsonpath}' failed: {e}", file=sys.stderr)
+        return 2
+    if isinstance(val, (dict, list)):
+        print(json.dumps(val, indent=2, sort_keys=True))
+    elif isinstance(val, str):
+        print(val)
+    else:
+        print(json.dumps(val))
+    return 0
+
+
+def cmd_validate(_args: argparse.Namespace) -> int:
+    results = []
+    ok_count = 0
+    fail_count = 0
+    for p in _list_canon_files():
+        record: dict[str, Any] = {"file": p.name, "path": str(p)}
+        try:
+            doc = _load_json(p)
+        except Exception as e:
+            record.update(ok=False, error=f"json_parse: {e}")
+            results.append(record)
+            fail_count += 1
+            continue
+        if not isinstance(doc, dict):
+            record.update(ok=False, error=f"top-level not object (got {type(doc).__name__})")
+            results.append(record)
+            fail_count += 1
+            continue
+        missing = [k for k in ("version", "updated_at") if k not in doc]
+        if missing:
+            record.update(ok=False, error=f"missing keys: {missing}", version=doc.get("version"), updated_at=doc.get("updated_at"))
+            fail_count += 1
+        else:
+            record.update(ok=True, version=doc["version"], updated_at=doc["updated_at"])
+            ok_count += 1
+        results.append(record)
+    out = {
+        "canon_dir": str(CANON_DIR),
+        "n_total": len(results),
+        "n_ok": ok_count,
+        "n_fail": fail_count,
+        "results": results,
+        "generated_at": _iso_now(),
+    }
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if fail_count == 0 else 1
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    p1 = _resolve_name(args.name)
+    p2 = Path(args.other_path)
+    if not p2.exists():
+        print(f"ERROR: other_path not found: {p2}", file=sys.stderr)
+        return 2
+    # Normalize via JSON load if possible (stable diff), else raw text.
+    def _norm(path: Path) -> list[str]:
+        try:
+            d = _load_json(path)
+            return json.dumps(d, indent=2, sort_keys=True).splitlines(keepends=True)
+        except Exception:
+            return path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+
+    a = _norm(p1)
+    b = _norm(p2)
+    diff = difflib.unified_diff(a, b, fromfile=str(p1), tofile=str(p2), n=3)
+    n = 0
+    for line in diff:
+        sys.stdout.write(line)
+        n += 1
+    if n == 0:
+        print(f"# identical (normalized): {p1.name} == {p2.name}")
+    return 0
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    src = Path(args.path)
+    if not src.exists():
+        print(f"ERROR: src not found: {src}", file=sys.stderr)
+        return 2
+    if src.suffix != ".json":
+        print(f"ERROR: only .json canon files supported (got {src.suffix})", file=sys.stderr)
+        return 2
+    # Validate as canon before publishing
+    try:
+        doc = _load_json(src)
+    except Exception as e:
+        print(f"ERROR: src not valid JSON: {e}", file=sys.stderr)
+        return 2
+    if not isinstance(doc, dict) or "version" not in doc or "updated_at" not in doc:
+        print("ERROR: canon must be JSON object with 'version' and 'updated_at'", file=sys.stderr)
+        return 2
+
+    CANON_DIR.mkdir(parents=True, exist_ok=True)
+    dest = CANON_DIR / src.name
+    shutil.copy2(src, dest)
+    cid = _blake16(dest)
+    size = dest.stat().st_size
+    mtime = datetime.fromtimestamp(dest.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    # Update INDEX
+    index: dict[str, Any]
+    if INDEX_PATH.exists():
+        try:
+            index = _load_json(INDEX_PATH)
+        except Exception:
+            index = {}
+    else:
+        index = {}
+
+    entries = index.get("entries", [])
+    rel = str(dest.relative_to(CANON_DIR.parent))
+    new_entry = {
+        "cid_blake16": cid,
+        "mtime": mtime,
+        "path": str(dest),
+        "rel": rel,
+        "size_bytes": size,
+    }
+    entries = [e for e in entries if e.get("path") != str(dest)]
+    entries.append(new_entry)
+    entries.sort(key=lambda e: e["path"])
+
+    index.update({
+        "canon_dir": str(CANON_DIR),
+        "orcs_canon_dir": str(ORCS_CANON_DIR),
+        "entries": entries,
+        "n_entries": len(entries),
+        "last_updated": _iso_now(),
+        "version": index.get("version", "v0"),
+    })
+
+    INDEX_PATH.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({
+        "ok": True,
+        "published": str(dest),
+        "cid_blake16": cid,
+        "size_bytes": size,
+        "index_entries": len(entries),
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="atlas_canon",
+        description="query / validate the canon JSONs under /data/Projects/ATLAS/canon/",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("list", help="JSON of all canon files + sizes + version")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("show", help="pretty-print one canon")
+    sp.add_argument("name", help="canon name (e.g. 'token' or 'token_canon_v0.json')")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("get", help="extract field via dot/bracket jsonpath")
+    sp.add_argument("name", help="canon name")
+    sp.add_argument("jsonpath", help="e.g. canonical_token.name  or  deprecated_tokens[0].name")
+    sp.set_defaults(func=cmd_get)
+
+    sp = sub.add_parser("validate", help="schema-check every canon")
+    sp.set_defaults(func=cmd_validate)
+
+    sp = sub.add_parser("diff", help="diff a canon vs another file")
+    sp.add_argument("name", help="canon name")
+    sp.add_argument("other_path", help="path to other file")
+    sp.set_defaults(func=cmd_diff)
+
+    sp = sub.add_parser("publish", help="copy a new canon into canon/ + update INDEX")
+    sp.add_argument("path", help="source canon .json path")
+    sp.set_defaults(func=cmd_publish)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except FileNotFoundError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

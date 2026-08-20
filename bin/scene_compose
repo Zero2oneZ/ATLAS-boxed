@@ -1,0 +1,409 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""scene_compose — the cascade · (text, time) → scene_compose_v0 record.
+
+Per memory `perfect-prompting-cascade`: prompts are COMPOSED not written. This
+bin runs the 11-layer cascade through the merged substrate, emits a scene
+specification with EVERY downstream layer pre-derived. The output IS the
+perfect prompt — drop into any workflow_dag flow.
+
+Chess-engine pattern:
+  recipe_cid    = transposition table key (cached forever in events.sqlite:recipes)
+  cascade fn    = NNUE (fast deterministic eval · ~50 dict lookups)
+  substrate.merged.json = Syzygy (precomputed truth)
+  workflow_dag branches = alpha-beta (prune at user-choice gates)
+
+USAGE:
+  bin/scene_compose "leo warrior bronze weathered"
+  bin/scene_compose "moxy_bar_punk" --camera-distance 5.0
+  bin/scene_compose "..." --sex female --at-time 2026-11-07T18:00
+  bin/scene_compose "..." --prompt-only          # just the FLUX positive+negative
+  bin/scene_compose "..." --flows                # what workflow_dag flows can consume this
+  bin/scene_compose "..." --json                 # full record as JSON (default · pretty)
+"""
+import argparse, hashlib, importlib.machinery, importlib.util, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASS  = ATLAS / "passes"
+SUBSTRATE = json.loads((PASS / "substrate.merged.json").read_text())
+SCHEMA    = json.loads((PASS / "scene_compose_v0.json").read_text())
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+
+PIF = _load("place_in_field", ATLAS / "bin" / "place_in_field")
+FTS = _load("field_to_scene", ATLAS / "bin" / "field_to_scene")
+
+PHI = 1.6180339887
+
+
+# ── L01: subject_class ──
+def derive_subject_class(coord: dict) -> str:
+    nc = coord.get("noun_class")
+    if nc in ("humanoid", "creature_small", "creature_large"): return "biped"
+    if nc and (nc.startswith("structural") or nc.startswith("furniture") or nc.startswith("fixture")):
+        return "scene"
+    if nc and (nc.startswith("vehicle") or nc.startswith("object") or nc.startswith("natural") or nc.startswith("clothing")):
+        return "prop"
+    if coord.get("scene_seed"): return "scene"
+    return "abstract"
+
+
+# ── L02: size_m3 ──
+def derive_size_m3(coord: dict, cls: str, sex_override: str | None,
+                    camera_distance: float | None) -> dict:
+    if cls == "biped":
+        base = 0.07  # ~70L adult human body volume
+        sex = sex_override or "nb"
+        mult = {"male": 1.15, "female": 0.95, "nb": 1.0}.get(sex, 1.0)
+        return {"value_m3": round(base * mult, 4), "from": f"biped:sex={sex}", "sex": sex}
+    if cls == "scene":
+        # scenes derive from camera distance × FOV cone
+        d = camera_distance or 5.0
+        vol = round((d ** 3) * 0.3, 3)  # rough proxy
+        return {"value_m3": vol, "from": f"scene:camera_d={d}m"}
+    if cls == "prop":
+        nc = coord.get("noun_class") or ""
+        nt = SUBSTRATE["passes"]["noun_taxonomy_v0"].get(nc) or {}
+        size = nt.get("cubed_size_m3", 0.01)
+        return {"value_m3": size, "from": f"prop:noun_taxonomy_v0[{nc}]"}
+    return {"value_m3": 0.005, "from": "abstract:default"}
+
+
+# ── L03: proportions (biped only) ──
+def derive_proportions(cls: str) -> dict | None:
+    if cls != "biped": return None
+    return {
+        "phi":                    PHI,
+        "head_height_units":      1.0,
+        "body_height_units":      7.5,    # ~7.5 head-heights (Vitruvian)
+        "shoulder_width_units":   2.0,
+        "hip_width_units":        1.5,
+        "arm_length_units":       3.0,
+        "leg_length_units":       4.0,
+        "torso_length_units":     2.5,
+        "head_to_navel_units":    3.5,    # navel at golden ratio
+        "navel_to_feet_units":    4.5,
+        "ratio_check":            round(3.5 + 4.5 / PHI, 3),  # ≈ 6.28
+        "source":                 "fibonacci_proportions_v0",
+    }
+
+
+# ── L04: hair (humanoid only) ──
+def derive_hair(coord: dict, cls: str) -> dict | None:
+    if cls != "biped" or coord.get("noun_class") != "humanoid": return None
+    return {
+        "region_count":           12,
+        "physics_chain_length":   8,
+        "default_collision_with": ["scalp", "shoulders"],
+        "color_source":           "field.color OR explicit",
+        "source":                 "hair_regions_v0",
+    }
+
+
+# ── L05: collision ──
+def derive_collision(cls: str, size: dict) -> dict:
+    vol = size["value_m3"]
+    if cls == "biped":
+        return {"primitive": "capsule", "height_m": 1.75, "radius_m": 0.30, "volume_m3": vol}
+    if cls == "prop":
+        edge = round(vol ** (1 / 3), 3)
+        return {"primitive": "box", "edge_m": edge, "volume_m3": vol}
+    if cls == "scene":
+        return {"primitive": "mesh", "volume_m3": vol, "mesh_source": "environment"}
+    return {"primitive": "none", "volume_m3": vol}
+
+
+# ── L06: physics ──
+def derive_physics(coord: dict) -> dict:
+    chem = derive_chemistry_inline(coord)
+    if not chem.get("material"):
+        return {"rigid_body": True, "density_g_ml": 1.0, "phase": "solid",
+                "transitions": [], "source": "default"}
+    mat = chem["material"]
+    m = SUBSTRATE["passes"]["chemistry_v0"][mat]
+    return {
+        "material":     mat,
+        "density_g_ml": m.get("density_g_ml", 1.0),
+        "phase":        m.get("phase_default"),
+        "transitions":  [t for t in (m.get("transitions") or [])[:3]],
+        "source":       "chemistry_v0",
+    }
+
+
+def derive_chemistry_inline(coord: dict) -> dict:
+    tokens = (coord.get("_inputs") or {}).get("tokens") or []
+    for t in tokens:
+        c = SUBSTRATE["passes"]["chemistry_v0"].get(t)
+        if isinstance(c, dict):
+            return {"material": t}
+    return {"material": None}
+
+
+# ── L07: dirtmap (weathering as renderable layers) ──
+def derive_dirtmap(coord: dict) -> dict:
+    w = coord.get("weathering") or {}
+    layers = {k: float(v) for k, v in w.items() if v > 0}
+    return {
+        "rust_t":     w.get("rust_t", 0),
+        "rip_t":      w.get("rip_t", 0),
+        "patina_t":   w.get("patina_t", 0),
+        "fade_t":     w.get("fade_t", 0),
+        "dust_t":     w.get("dust_t", 0),
+        "wear_t":     w.get("wear_t", 0),
+        "active_layers": layers,
+        "blend_mode": "multiply",
+        "applies_to": "all_surfaces",
+    }
+
+
+# ── L08: camera ──
+def derive_camera(cls: str, camera_distance: float | None) -> dict:
+    presets = {
+        "biped":    {"d": 2.4, "fov": 40, "lookat_y": 1.5, "cam_y": 1.6},
+        "scene":    {"d": 5.0, "fov": 60, "lookat_y": 1.4, "cam_y": 1.6},
+        "prop":     {"d": 1.2, "fov": 45, "lookat_y": 0.5, "cam_y": 0.8},
+        "abstract": {"d": 3.0, "fov": 50, "lookat_y": 1.0, "cam_y": 1.2},
+    }
+    p = presets.get(cls, presets["abstract"])
+    d = camera_distance or p["d"]
+    return {
+        "pos_xyz":     f"0,{p['cam_y']},{d}",
+        "lookat_xyz":  f"0,{p['lookat_y']},0",
+        "fov_deg":     p["fov"],
+        "distance_m":  d,
+        "source":      f"preset:{cls}" + ("" if camera_distance is None else "+user"),
+    }
+
+
+# ── L09: lighting ──
+def derive_lighting(coord: dict) -> dict:
+    bp = coord.get("bundle_pulls") or {}
+    moon = ((coord.get("zodiac") or {}).get("temporal") or {}).get("lunar", {})
+    sun_s    = bp.get("sun", 0.0)
+    saturn_s = bp.get("saturn", 0.0)
+    moon_s   = bp.get("moon", 0.0)
+    mars_s   = bp.get("mars", 0.0)
+
+    key_intensity = round(0.6 + 0.4 * max(sun_s, 0.4), 2)
+    fill_ratio    = 0.8 if moon_s > 0.5 else (0.25 if saturn_s > 0.5 else 0.5)
+    rim_intensity = round(0.3 + 0.5 * mars_s, 2)
+    ambient       = round(0.05 if saturn_s > 0.5 else (0.15 + 0.25 * bp.get("jupiter", 0.0)), 2)
+    emis = []
+    if sun_s    > 0.5: emis.append("sun")
+    if mars_s   > 0.5: emis.append("torch")
+    if moon_s   > 0.5: emis.append("moon")
+    if not emis: emis.append("ambient")
+
+    return {
+        "key_dir":          "0.3,1,0.5",
+        "key_intensity":    key_intensity,
+        "fill_ratio":       round(fill_ratio, 2),
+        "rim":              rim_intensity,
+        "ambient":          ambient,
+        "emission_sources": emis,
+        "color_temperature_K": 5500 if sun_s > 0.5 else 3500 if mars_s > 0.5 else 4500,
+        "lunar_phase":      moon.get("name"),
+        "source":           "polar_bundles_v0 + substrate_clock",
+    }
+
+
+# ── L10: mood ──
+def derive_mood(coord: dict) -> dict:
+    o = coord.get("ontology_12") or {}
+    bp = coord.get("bundle_pulls") or {}
+    tp = coord.get("tree_path") or {}
+    tarot_mood = {
+        "The Sun": ("joyful", "warm_gold"),       "The Moon": ("mysterious", "silver_cool"),
+        "Death": ("transformative", "cool_dark"), "Strength": ("triumphant", "scarlet"),
+        "The Tower": ("shaken", "scarlet"),       "The Star": ("hopeful", "azure"),
+        "Justice": ("balanced", "emerald"),       "The Devil": ("tempted", "magenta"),
+        "The Empress": ("abundant", "emerald"),   "The Emperor": ("commanding", "royal_blue"),
+        "The Lovers": ("yearning", "magenta"),    "The Chariot": ("driven", "scarlet"),
+        "The Hermit": ("introspective", "cool_dark"), "Wheel of Fortune": ("turning", "royal_blue"),
+        "The Hanged Man": ("suspended", "silver_cool"), "Temperance": ("harmonized", "emerald"),
+        "The Hierophant": ("traditional", "cool_dark"), "The Magician": ("creative", "warm_gold"),
+        "The High Priestess": ("intuitive", "silver_cool"), "The World": ("complete", "emerald"),
+    }
+    arch, grade = tarot_mood.get(tp.get("tarot") or "", ("neutral", "neutral"))
+    return {
+        "valence":          round(o.get("brightness", 0.0) - o.get("danger", 0.0), 3),
+        "arousal":          round(min(1.0, o.get("intensity", 0.0) + sum(bp.values()) / 4), 3),
+        "archetype":        arch,
+        "color_grade":      grade,
+        "atmospheric_fog":  0.5 if bp.get("saturn", 0) > 0.7 else 0.35 if (((coord.get("zodiac") or {}).get("temporal") or {}).get("lunar", {}).get("name") == "full_moon") else 0.15,
+        "source":           "liber777 + field.mood",
+    }
+
+
+# ── L11: prompt clauses (composed) ──
+def derive_prompt_clauses(coord: dict, cls: str, size: dict, prop: dict | None,
+                           dirt: dict, light: dict, mood: dict, chem: dict) -> dict:
+    text = (coord.get("_inputs") or {}).get("text") or ""
+    pos = [text]
+    # subject scaffold
+    if cls == "biped":
+        pos.append(f"full-figure biped subject · {size.get('sex', 'nb')}")
+        if prop:
+            pos.append(f"fibonacci-proportioned anatomy (1:{PHI:.3f} golden ratio)")
+    elif cls == "scene":
+        pos.append("wide environment shot")
+    elif cls == "prop":
+        pos.append("isolated prop · centered")
+    # zodiac flourish
+    z = coord.get("zodiac") or {}
+    if z.get("western_sun"):
+        pos.append(f"{z['western_sun']} archetype")
+    # tree-of-codie archetype
+    tp = coord.get("tree_path") or {}
+    if tp.get("tarot"):
+        pos.append(f"{tp['tarot']} mythic resonance")
+    # weathering as clauses
+    if dirt.get("active_layers"):
+        active = [k.replace("_t", "") for k, v in dirt["active_layers"].items() if v > 0.4]
+        if active: pos.append(", ".join(active) + " surface treatment")
+    # material
+    if chem.get("material"):
+        pos.append(f"{chem['material']} material · {chem.get('phase', 'solid')} phase")
+    # lighting
+    emis = ", ".join(light.get("emission_sources", []))
+    pos.append(f"key {light['key_intensity']} · fill {light['fill_ratio']} · rim {light['rim']} · ambient {light['ambient']} · emission: {emis}")
+    pos.append(f"{light['color_temperature_K']}K color temperature")
+    # mood
+    if mood["archetype"] != "neutral":
+        pos.append(f"{mood['archetype']} mood · {mood['color_grade']} color grade")
+    if mood["atmospheric_fog"] > 0.2:
+        pos.append(f"atmospheric fog {mood['atmospheric_fog']}")
+    # substrate clock for pre-trained temporal context
+    clk = PIF._substrate_clock(datetime.now(timezone.utc))
+    pos.append(f"[substrate-clock: sun={clk['sun_sign']} day={clk['weekday_planet']} hour={clk['hour_planet']} moon={clk['lunar']['name']}]")
+
+    negative = [
+        "blurry", "deformed", "bad anatomy", "extra fingers", "extra limbs",
+        "text", "watermark", "logo", "ui", "low quality", "jpeg artifacts",
+    ]
+    if coord.get("ontology_12", {}).get("brightness", 0) > 0.7: negative.append("dim flat unlit")
+    if coord.get("ontology_12", {}).get("intensity", 0)  > 0.7: negative.append("muted dull lifeless")
+    if cls == "biped": negative += ["multiple subjects", "duplicate person"]
+
+    return {
+        "positive": ", ".join(pos),
+        "negative": ", ".join(negative),
+        "clauses_count": len(pos),
+    }
+
+
+# ── workflow targets ──
+def workflow_targets(cls: str) -> list[str]:
+    return SCHEMA["workflow_targets_by_subject_class"].get(cls, ["FLOW_avatar_image_only"])
+
+
+# ── compose ──
+def compose(text: str, *, at_time: datetime | None = None,
+            sex_override: str | None = None,
+            camera_distance: float | None = None,
+            entry_box: str | None = None) -> dict:
+    when = at_time or datetime.now(timezone.utc)
+    coord = PIF.place(text=text, at_time=when)
+    cls   = derive_subject_class(coord)
+    size  = derive_size_m3(coord, cls, sex_override, camera_distance)
+    prop  = derive_proportions(cls)
+    hair  = derive_hair(coord, cls)
+    coll  = derive_collision(cls, size)
+    chem  = derive_chemistry_inline(coord)
+    phys  = derive_physics(coord)
+    dirt  = derive_dirtmap(coord)
+    cam   = derive_camera(cls, camera_distance)
+    light = derive_lighting(coord)
+    mood  = derive_mood(coord)
+    prompt= derive_prompt_clauses(coord, cls, size, prop, dirt, light, mood, chem)
+    scene = FTS.to_scene_hash(coord)
+
+    # recipe_cid for cache
+    substrate_hash = SUBSTRATE["_substrate_hash"]
+    time_bucket = when.strftime("%Y-%m-%d")
+    cache_key = json.dumps({
+        "text": text, "time_bucket": time_bucket, "substrate_hash": substrate_hash,
+        "sex_override": sex_override, "camera_distance": camera_distance,
+    }, sort_keys=True, separators=(",", ":"))
+    recipe_cid = hashlib.blake2b(cache_key.encode(), digest_size=16).hexdigest()
+    compose_cid = recipe_cid  # alias
+
+    return {
+        "_schema":          "scene_compose_v0",
+        "compose_cid":      compose_cid,
+        "recipe_cid":       recipe_cid,
+        "entry_box":        entry_box,
+        "input": {
+            "text":            text,
+            "at_time":         when.isoformat(),
+            "sex_override":    sex_override,
+            "camera_distance": camera_distance,
+            "entry_box":       entry_box,
+        },
+        "field_coord":      coord,
+        "layers": {
+            "L01_subject_class":  cls,
+            "L02_size_m3":        size,
+            "L03_proportions":    prop,
+            "L04_hair":           hair,
+            "L05_collision":      coll,
+            "L06_physics":        phys,
+            "L07_dirtmap":        dirt,
+            "L08_camera":         cam,
+            "L09_lighting":       light,
+            "L10_mood":           mood,
+            "L11_prompt_clauses": prompt,
+        },
+        "scene_hash":       scene["scene_hash"],
+        "scene_positions":  scene["positions"],
+        "workflow_targets": workflow_targets(cls),
+        "substrate_hash":   substrate_hash,
+        "_compiled_at":     when.isoformat(),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("text", nargs="+")
+    ap.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now)")
+    ap.add_argument("--sex", choices=["male", "female", "nb"])
+    ap.add_argument("--camera-distance", type=float)
+    ap.add_argument("--entry-box", choices=["solbox", "boxsol"],
+                    help="per memory solbox-boxsol-entry-points · tag intake source "
+                         "(chats/app → solbox · media/render → boxsol). Default: null (legacy/unspecified).")
+    ap.add_argument("--prompt-only", action="store_true", help="just emit FLUX positive+negative")
+    ap.add_argument("--flows", action="store_true", help="just list reachable workflow_dag flows")
+    ap.add_argument("--scene-hash-only", action="store_true")
+    args = ap.parse_args()
+
+    text = " ".join(args.text)
+    when = PIF._parse_at_time(args.at_time)
+    rec = compose(text, at_time=when, sex_override=args.sex,
+                   camera_distance=args.camera_distance,
+                   entry_box=args.entry_box)
+
+    if args.prompt_only:
+        prompt = rec["layers"]["L11_prompt_clauses"]
+        print("POSITIVE:")
+        print("  " + prompt["positive"])
+        print("\nNEGATIVE:")
+        print("  " + prompt["negative"])
+        return
+    if args.flows:
+        print(json.dumps({"subject_class": rec["layers"]["L01_subject_class"],
+                           "workflow_targets": rec["workflow_targets"]}, indent=2))
+        return
+    if args.scene_hash_only:
+        print(rec["scene_hash"]); return
+    print(json.dumps(rec, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,294 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""svg_stamp_mint — compile a stamp event → REAL SVG file with embedded ledger data.
+
+Per atlas-svg-stamp-v0 + atlas-party-account-v0. Stamp is a carnival token:
+visible/printable SVG artifact AND machine-readable ledger update (NOT a
+tradeable currency).
+
+Each SVG carries:
+  - Visible carnival-ticket-style design (perforations, wax seal, party marks)
+  - Embedded <atlas:metadata> RDF block with stamp_kind, parties, ledger_seq,
+    compute_value_ratio, urls, instructions
+  - data-atlas-* attributes on root for quick parse
+
+Subcommands:
+  mint <stamp_kind> --party-a <cid> --party-b <cid> [--venue --image --seed]
+                              compile a real SVG stamp
+  parse <stamp.svg>           extract embedded metadata from a stamp SVG
+  catalog                     list 8 stamp kinds with color schemes
+  serve [--port 9089]         HTTP /mint/<kind>?party_a=&party_b=
+"""
+from __future__ import annotations
+import argparse, base64, hashlib, json, math, sys, time
+from pathlib import Path
+
+OUT_DIR = Path("/data/Projects/ATLAS/.stamps")
+
+STAMP_PALETTE = {
+    "encounter_mutual": {"primary": "#3A86FF", "accent": "#FFBE0B", "seal": "#06FFA5", "label": "ENCOUNTER • MUTUAL"},
+    "encounter_one_way": {"primary": "#8338EC", "accent": "#FFBE0B", "seal": "#FF006E", "label": "ENCOUNTER • ONE-WAY"},
+    "image_share": {"primary": "#FB5607", "accent": "#FFBE0B", "seal": "#3A86FF", "label": "IMAGE SHARE"},
+    "nft_transfer": {"primary": "#FF006E", "accent": "#06FFA5", "seal": "#FFBE0B", "label": "NFT TRANSFER"},
+    "kit_unlock": {"primary": "#FFD60A", "accent": "#003566", "seal": "#E63946", "label": "★ KIT UNLOCK ★"},
+    "group_join": {"primary": "#06FFA5", "accent": "#003566", "seal": "#FFBE0B", "label": "GROUP JOIN"},
+    "livestream_milestone": {"primary": "#FF006E", "accent": "#FFBE0B", "seal": "#06FFA5", "label": "✦ LIVESTREAM ✦"},
+    "venue_proof": {"primary": "#0077B6", "accent": "#FFBE0B", "seal": "#9D4EDD", "label": "VENUE PROOF"},
+}
+
+ZNIX_ISSUE = {
+    "encounter_mutual": 1.0, "encounter_one_way": 0.5,
+    "image_share": 0.5, "nft_transfer": 2.0,
+    "kit_unlock": 5.0, "group_join": 0.3,
+    "livestream_milestone": 1.0, "venue_proof": 0.5,
+}
+
+
+def blake_hex(data: bytes, n: int = 32) -> str:
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:n]
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=n // 2).hexdigest()
+
+
+def mint_svg(stamp_kind: str, party_a: str, party_b: str = None,
+              venue: str = None, image_cid: str = None,
+              compute_value_ratio: float = 1.0, ledger_seq: int = 1,
+              epoch_hash: str = "epoch_2026Q3", seed: int = 42) -> tuple[str, str]:
+    """Compile a stamp event into deterministic SVG + return (svg_text, stamp_cid)."""
+    pal = STAMP_PALETTE.get(stamp_kind, STAMP_PALETTE["encounter_mutual"])
+    znix_value = ZNIX_ISSUE.get(stamp_kind, 1.0)
+    ts = int(time.time())
+    ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    metadata = {
+        "stamp_kind": stamp_kind,
+        "party_a_cid": party_a,
+        "party_b_cid": party_b,
+        "venue_cid": venue,
+        "image_cid": image_cid,
+        "ledger_seq": ledger_seq,
+        "epoch_hash": epoch_hash,
+        "compute_value_ratio": round(compute_value_ratio, 6),
+        "znix_issued": znix_value,
+        "data_bytes_recorded": 0,
+        "timestamp_iso": ts_iso,
+        "urls": [],
+        "instructions": ["redeemable_for: render_quota"],
+        "anti_swap": "carnival_token__not_currency"
+    }
+    metadata_json = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+    metadata_b64 = base64.b64encode(metadata_json.encode()).decode()
+
+    canonical_for_cid = json.dumps({
+        "stamp_kind": stamp_kind, "party_a": party_a, "party_b": party_b,
+        "venue": venue, "image_cid": image_cid, "ledger_seq": ledger_seq,
+        "epoch_hash": epoch_hash, "timestamp": ts
+    }, sort_keys=True, separators=(",", ":")).encode()
+    stamp_cid = blake_hex(canonical_for_cid)
+
+    # Party mark short labels
+    pa = party_a[:6] if party_a else "ANON-A"
+    pb = party_b[:6] if party_b else "—"
+
+    svg = f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     xmlns:atlas="https://nixstring.com/atlas/svg-stamp/v0"
+     viewBox="0 0 480 280"
+     width="480" height="280"
+     data-atlas-stamp-cid="{stamp_cid}"
+     data-atlas-stamp-kind="{stamp_kind}"
+     data-atlas-epoch-hash="{epoch_hash}"
+     data-atlas-ledger-seq="{ledger_seq}"
+     data-atlas-znix="{znix_value}">
+  <defs>
+    <radialGradient id="bg-grad" cx="50%" cy="40%" r="80%">
+      <stop offset="0%" stop-color="{pal["primary"]}" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="{pal["accent"]}" stop-opacity="0.6"/>
+    </radialGradient>
+    <filter id="seal-shadow">
+      <feGaussianBlur stdDeviation="2"/>
+      <feOffset dx="2" dy="2"/>
+    </filter>
+  </defs>
+
+  <atlas:metadata>{metadata_b64}</atlas:metadata>
+
+  <!-- ticket background w/ perforation -->
+  <rect x="6" y="6" width="468" height="268" rx="14" ry="14"
+        fill="url(#bg-grad)" stroke="#000" stroke-width="2"/>
+  <g stroke="#000" stroke-width="1" stroke-dasharray="4 4" opacity="0.4">
+    <line x1="340" y1="14" x2="340" y2="266"/>
+  </g>
+  <g fill="#000" opacity="0.25">
+    {"".join(f'<circle cx="340" cy="{30 + i*20}" r="2"/>' for i in range(13))}
+  </g>
+
+  <!-- header band -->
+  <rect x="20" y="20" width="300" height="40" rx="6" ry="6"
+        fill="#000" opacity="0.65"/>
+  <text x="170" y="46" font-family="Bricolage Grotesque, Arial Black, sans-serif"
+        font-size="20" font-weight="900" fill="#FFF"
+        text-anchor="middle" letter-spacing="2">{pal["label"]}</text>
+
+  <!-- party marks -->
+  <g transform="translate(50, 130)">
+    <circle cx="0" cy="0" r="34" fill="#FFF" stroke="#000" stroke-width="2"/>
+    <text x="0" y="-3" font-family="Outfit, sans-serif" font-size="10"
+          fill="#666" text-anchor="middle">PARTY-A</text>
+    <text x="0" y="13" font-family="Space Mono, monospace" font-size="12"
+          font-weight="700" fill="#000" text-anchor="middle">{pa}</text>
+  </g>
+
+  {("" if not party_b else f'''<g transform="translate(150, 130)">
+    <circle cx="0" cy="0" r="34" fill="#FFF" stroke="#000" stroke-width="2"/>
+    <text x="0" y="-3" font-family="Outfit, sans-serif" font-size="10"
+          fill="#666" text-anchor="middle">PARTY-B</text>
+    <text x="0" y="13" font-family="Space Mono, monospace" font-size="12"
+          font-weight="700" fill="#000" text-anchor="middle">{pb}</text>
+  </g>
+  <path d="M 84 130 L 116 130" stroke="#000" stroke-width="3" stroke-dasharray="3 3" opacity="0.6"/>''')}
+
+  <!-- rarity wax seal (right of perforation) -->
+  <g transform="translate(395, 130)" filter="url(#seal-shadow)">
+    <circle cx="0" cy="0" r="42" fill="{pal["seal"]}" stroke="#000" stroke-width="2.5"/>
+    <circle cx="0" cy="0" r="32" fill="none" stroke="#000" stroke-width="1" opacity="0.5"/>
+    <text x="0" y="-2" font-family="Bricolage Grotesque, sans-serif"
+          font-size="11" font-weight="700" fill="#000" text-anchor="middle">znix</text>
+    <text x="0" y="14" font-family="Outfit, sans-serif" font-size="22"
+          font-weight="900" fill="#000" text-anchor="middle">{znix_value}</text>
+  </g>
+
+  <!-- footer: compute_value_ratio + ledger_seq -->
+  <text x="40" y="240" font-family="Space Mono, monospace" font-size="11"
+        fill="#000" opacity="0.7">SEQ #{ledger_seq:08d} · EPOCH {epoch_hash}</text>
+  <text x="40" y="258" font-family="Space Mono, monospace" font-size="10"
+        fill="#000" opacity="0.6">CID {stamp_cid[:24]}...</text>
+  <text x="40" y="274" font-family="Outfit, sans-serif" font-size="9"
+        fill="#000" opacity="0.5">compute_value_ratio: {compute_value_ratio:.4f} GPU-sec ratio · {ts_iso}</text>
+
+  <text x="467" y="270" font-family="Outfit, sans-serif" font-size="8"
+        fill="#000" opacity="0.4" text-anchor="end">carnival.utility.not.currency</text>
+</svg>'''
+    return svg, stamp_cid
+
+
+def cmd_mint(args):
+    svg, cid = mint_svg(
+        stamp_kind=args.stamp_kind,
+        party_a=args.party_a,
+        party_b=args.party_b,
+        venue=args.venue, image_cid=args.image,
+        compute_value_ratio=args.compute_value_ratio,
+        ledger_seq=args.ledger_seq, seed=args.seed
+    )
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / f"{cid[:16]}.svg"
+    out.write_text(svg)
+    print(json.dumps({
+        "stamp_cid": cid,
+        "svg_path": str(out),
+        "svg_bytes": len(svg.encode()),
+        "stamp_kind": args.stamp_kind,
+        "znix_issued": ZNIX_ISSUE.get(args.stamp_kind, 1.0)
+    }, indent=2))
+
+
+def cmd_parse(args):
+    p = Path(args.svg_path)
+    if not p.exists(): print(json.dumps({"error": "file not found"})); sys.exit(2)
+    text = p.read_text()
+    # quick attribute extraction
+    out = {"path": str(p), "bytes": p.stat().st_size}
+    import re
+    for attr in ["stamp-cid", "stamp-kind", "epoch-hash", "ledger-seq", "znix"]:
+        m = re.search(rf'data-atlas-{attr}="([^"]+)"', text)
+        if m: out[attr.replace("-","_")] = m.group(1)
+    # embedded metadata
+    m = re.search(r'<atlas:metadata>([^<]+)</atlas:metadata>', text)
+    if m:
+        try:
+            out["embedded_metadata"] = json.loads(base64.b64decode(m.group(1)).decode())
+        except Exception as e:
+            out["embedded_decode_error"] = str(e)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_catalog(args):
+    out = {}
+    for kind, pal in STAMP_PALETTE.items():
+        out[kind] = {"znix_issued": ZNIX_ISSUE.get(kind), "color_primary": pal["primary"],
+                     "label": pal["label"]}
+    print(json.dumps({"count": len(out), "stamp_kinds": out}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _send(self, code, body, ctype="application/json"):
+            b = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._send(200, json.dumps({"endpoints":
+                        ["/mint/<kind>?party_a=&party_b=&venue=&image=", "/catalog"]}))
+                if parts[0] == "catalog":
+                    out = {k: {"znix": ZNIX_ISSUE.get(k), "label": v["label"]} for k, v in STAMP_PALETTE.items()}
+                    return self._send(200, json.dumps(out))
+                if parts[0] == "mint" and len(parts) == 2:
+                    svg, cid = mint_svg(
+                        stamp_kind=parts[1],
+                        party_a=(q.get("party_a") or ["anon_a"])[0],
+                        party_b=(q.get("party_b") or [None])[0],
+                        venue=(q.get("venue") or [None])[0],
+                        image_cid=(q.get("image") or [None])[0],
+                        ledger_seq=int((q.get("seq") or ["1"])[0])
+                    )
+                    return self._send(200, svg, "image/svg+xml")
+                return self._send(404, json.dumps({"error": "unknown route"}))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}))
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    print(f"🎫 svg_stamp_mint serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("mint"); p.add_argument("stamp_kind")
+    p.add_argument("--party-a", required=True)
+    p.add_argument("--party-b")
+    p.add_argument("--venue")
+    p.add_argument("--image")
+    p.add_argument("--compute-value-ratio", type=float, default=1.0)
+    p.add_argument("--ledger-seq", type=int, default=1)
+    p.add_argument("--seed", type=int, default=42)
+    p.set_defaults(func=cmd_mint)
+    p = sub.add_parser("parse"); p.add_argument("svg_path"); p.set_defaults(func=cmd_parse)
+    sub.add_parser("catalog").set_defaults(func=cmd_catalog)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9089); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

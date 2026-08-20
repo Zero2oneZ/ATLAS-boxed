@@ -1,0 +1,816 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""claude_watcher — watch .claude/ chat history, hash turns, inject memory into CLAUDE.svg + PLAN.svg.
+
+USAGE:
+  claude_watcher once                # single scan + process, then exit
+  claude_watcher start               # fork daemon, write pid to .claude/watcher.pid
+  claude_watcher stop                # kill daemon
+  claude_watcher status              # show last seen turn, session count, active plan step
+  claude_watcher inject              # force-inject current history into SVGs now
+  claude_watcher plan [svg_path]     # activate PLAN.svg for current session (default passes/PLAN.svg)
+  claude_watcher watch               # foreground loop (used by daemon)
+
+Env:
+  ATLAS_SESSION_CID                 # session to attribute activity to; falls back to env/cc session
+  ATLAS_PLAN_SVG                    # default plan svg path (default: passes/PLAN.svg)
+  ROUTE_LOCAL_ONLY=1                # use local ollama for summarization/embedding
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+HOME_CLAUDE = Path.home() / ".claude"
+PROJ_CLAUDE = HOME_CLAUDE / "projects" / "-data-Projects-ATLAS"
+HISTORY_DB = ATLAS / "stores" / "claude_history.sqlite"
+MEMORY_DB = ATLAS / "stores" / "memory_layers.sqlite"
+DVH_DIR = ATLAS / "stores" / "dvh"
+PID_FILE = ATLAS / ".claude" / "watcher.pid"
+TRIGGER_FILE = ATLAS / ".claude" / "watcher.trigger"
+DEFAULT_PLAN_SVG = ATLAS / "passes" / "PLAN.svg"
+SCHEMA_FILE = ATLAS / "stores" / "schema_history.sql"
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _blake3_b16(text: str | bytes) -> str:
+    """First 16 bytes of blake3 → 32 hex chars."""
+    data = text if isinstance(text, bytes) else text.encode("utf-8")
+    try:
+        import blake3 as _b
+        return _b.blake3(data).hexdigest()[:32]
+    except Exception:
+        return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+def _session_cid() -> str:
+    return os.environ.get("ATLAS_SESSION_CID") or os.environ.get("CC_SESSION_ID") or "unknown"
+
+def _plan_svg() -> Path:
+    return Path(os.environ.get("ATLAS_PLAN_SVG", DEFAULT_PLAN_SVG))
+
+# ── DB ───────────────────────────────────────────────────────────────────────
+def _conn(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path), timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+def _init_db():
+    for db_path in (HISTORY_DB, MEMORY_DB):
+        c = _conn(db_path)
+        if SCHEMA_FILE.exists():
+            c.executescript(SCHEMA_FILE.read_text())
+        c.commit(); c.close()
+
+# ── transcript parsing ─────────────────────────────────────────────────────────
+def _extract_text(obj) -> str:
+    """Flatten content string/array/dict to plain text."""
+    if obj is None: return ""
+    if isinstance(obj, str): return obj
+    if isinstance(obj, list):
+        parts = []
+        for item in obj:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("type")
+                if t == "text" and "text" in item:
+                    parts.append(item["text"])
+                elif t in ("tool_use", "tool_result") and "input" in item and isinstance(item["input"], dict):
+                    # user's tool-use directive: capture the prompt argument
+                    prompt = item["input"].get("prompt") or item["input"].get("description") or ""
+                    if prompt: parts.append(f"[tool_use {item.get('name','')}]: {prompt}")
+                elif "content" in item:
+                    parts.append(_extract_text(item["content"]))
+        return "\n".join(parts)
+    if isinstance(obj, dict):
+        return obj.get("text") or obj.get("content") or ""
+    return str(obj)
+
+def _jsonl_turns(path: Path) -> list[dict]:
+    """Parse a Claude Code JSONL transcript."""
+    out = []
+    if not path.exists(): return out
+    for i, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 0):
+        line = line.strip()
+        if not line: continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        rec_type = rec.get("type", "")
+        msg = rec.get("message") or {}
+        role = ""
+        text = ""
+        ts = rec.get("timestamp") or rec.get("ts") or _iso()
+
+        if rec_type == "user":
+            role = "user"
+            text = _extract_text(msg.get("content") or rec.get("content"))
+        elif rec_type == "assistant":
+            role = "assistant"
+            text = _extract_text(msg.get("content") or rec.get("content"))
+        elif rec_type == "direct":
+            # Usually a tool_use initiated by the user/director; treat as user intent.
+            role = "user"
+            text = _extract_text(msg.get("content") or rec.get("content"))
+        elif rec_type == "tool" or rec_type == "tool_result":
+            role = "tool"
+            text = _extract_text(msg.get("content") or rec.get("content") or msg.get("output") or rec.get("output"))
+        else:
+            continue
+
+        if not text.strip(): continue
+        out.append({
+            "turn_index": i,
+            "role": role,
+            "ts": ts,
+            "text": text.strip(),
+        })
+    return out
+
+def _source_session_cid(source_file: Path) -> str:
+    """Derive session cid from filename: xxxxxx.jsonl -> xxxxxx."""
+    stem = source_file.stem
+    if re.fullmatch(r"[0-9a-fA-F-]{8,}", stem):
+        return stem
+    return _session_cid()
+
+# ── DB writes ────────────────────────────────────────────────────────────────
+def _record_turns(session_cid: str, source: Path, turns: list[dict]) -> int:
+    c = _conn(HISTORY_DB)
+    existing = {r[0] for r in c.execute(
+        "SELECT turn_index FROM history_turns WHERE session_cid=? AND source_file=?",
+        (session_cid, str(source))).fetchall()}
+    added = 0
+    for t in turns:
+        idx = t["turn_index"]
+        if idx in existing: continue
+        text = t["text"]
+        c.execute("""INSERT INTO history_turns
+          (session_cid, source_file, turn_index, role, ts_iso, text_preview, text_hash, full_text, plan_step)
+          VALUES (?,?,?,?,?,?,?,?,?)""",
+          (session_cid, str(source), idx, t["role"], t["ts"], text[:240], _blake3_b16(text), text, None))
+        added += 1
+    c.commit(); c.close()
+    return added
+
+def _route_last_prompts(session_cid: str, limit: int = 5, plan_cid: str = ""):
+    """Route the most recent un-routed user prompts through the Ollama brain."""
+    c = _conn(HISTORY_DB)
+    rows = [dict(r) for r in c.execute("""SELECT turn_index, full_text, ts_iso FROM history_turns
+                        WHERE session_cid=? AND role='user' AND plan_step IS NULL
+                        ORDER BY turn_index DESC LIMIT ?""", (session_cid, limit)).fetchall()]
+    c.close()
+    n = 0
+    for r in reversed(rows):
+        decision = _route_user_prompt(session_cid, r["turn_index"], r["full_text"] or "")
+        c2 = _conn(HISTORY_DB)
+        c2.execute("UPDATE history_turns SET plan_step=? WHERE session_cid=? AND turn_index=?",
+                   (decision.get("target_step", 1), session_cid, r["turn_index"]))
+        c2.commit(); c2.close()
+        n += 1
+    return n
+
+def _count_user_prompts(session_cid: str) -> int:
+    c = _conn(HISTORY_DB)
+    n = c.execute("SELECT COUNT(*) FROM history_turns WHERE session_cid=? AND role='user'",
+                  (session_cid,)).fetchone()[0]
+    c.close(); return n
+
+# ── DVH XML ──────────────────────────────────────────────────────────────────
+def _dvh_path(session_cid: str) -> Path:
+    DVH_DIR.mkdir(parents=True, exist_ok=True)
+    return DVH_DIR / f"{session_cid}.xml"
+
+def _ensure_dvh_session(session_cid: str, plan_cid: str = ""):
+    p = _dvh_path(session_cid)
+    if p.exists(): return
+    p.write_text(f'''<?xml version="1.0" encoding="UTF-8"?>
+<dvh:session xmlns:dvh="https://nixstring/atlas/dvh"
+             session_cid="{session_cid}"
+             plan_cid="{plan_cid}"
+             created="{_iso()}"
+             last_turn="{_iso()}">
+</dvh:session>
+''')
+
+def _append_dvh_turns(session_cid: str, turns: list[dict], plan_cid: str = ""):
+    _ensure_dvh_session(session_cid, plan_cid)
+    p = _dvh_path(session_cid)
+    text = p.read_text(encoding="utf-8")
+    body = ""
+    for t in turns:
+        role = t["role"]
+        tag = "prompt" if role == "user" else ("response" if role in ("assistant", "system") else "turn")
+        body += f'  <dvh:{tag} turn="{t["turn_index"]}" ts="{t["ts"]}" hash="{_blake3_b16(t["text"])}" role="{role}">\n'
+        body += f'    <![CDATA[{t["text"][:2000]}]]>\n'
+        body += f'  </dvh:{tag}>\n'
+    if body:
+        text = re.sub(r'last_turn="[^"]*"', f'last_turn="{_iso()}"', text)
+        text = text.rstrip().replace("</dvh:session>", body + "</dvh:session>")
+        p.write_text(text, encoding="utf-8")
+
+def _append_dvh_plan_step(session_cid: str, step: int, step_hash: str, status: str, change_hash: str = ""):
+    _ensure_dvh_session(session_cid)
+    p = _dvh_path(session_cid)
+    text = p.read_text(encoding="utf-8")
+    body = f'  <dvh:plan_step step="{step}" step_hash="{step_hash}" status="{status}" change_hash="{change_hash}" ts="{_iso()}"/>\n'
+    text = text.rstrip().replace("</dvh:session>", body + "</dvh:session>")
+    p.write_text(text, encoding="utf-8")
+
+# ── plan activation / SVG injection ──────────────────────────────────────────
+def _step_texts(plan_svg: Path) -> dict[int, str]:
+    """Extract canonical step text from PLAN.svg render layer."""
+    out = {}
+    if not plan_svg.exists(): return out
+    text = plan_svg.read_text(encoding="utf-8")
+    # match step cards: <text class="step-title" ...>N. TITLE</text>
+    for m in re.finditer(r'<text class="step-title"[^>]*>(\d+)\.\s*([^<]+)</text>', text):
+        out[int(m.group(1))] = m.group(2).strip()
+    return out
+
+def _compute_step_hashes(session_cid: str, plan_cid: str, steps: dict[int, str]) -> dict[int, str]:
+    return {
+        i: _blake3_b16(f"{session_cid}|{plan_cid}|{i}|{txt}")
+        for i, txt in sorted(steps.items())
+    }
+
+def _activate_plan(session_cid: str, plan_svg: Path):
+    plan_cid = _blake3_b16(plan_svg.read_bytes()) if plan_svg.exists() else _blake3_b16(str(plan_svg))
+    steps = _step_texts(plan_svg)
+    hashes = _compute_step_hashes(session_cid, plan_cid, steps)
+    c = _conn(HISTORY_DB)  # plan_activations lives in history db per schema
+    c.execute("""INSERT OR REPLACE INTO plan_activations
+      (session_cid, plan_cid, active_step, status, blocked_step, verified_count,
+       step_1_hash, step_2_hash, step_3_hash, step_4_hash, step_5_hash,
+       step_6_hash, step_7_hash, step_8_hash, step_9_hash, activated_at, updated_at)
+      VALUES (?,?,1,'active',0,0,?,?,?,?,?,?,?,?,?,?,?)""",
+      (session_cid, plan_cid,
+       hashes.get(1, ""), hashes.get(2, ""), hashes.get(3, ""), hashes.get(4, ""),
+       hashes.get(5, ""), hashes.get(6, ""), hashes.get(7, ""), hashes.get(8, ""),
+       hashes.get(9, ""), _iso(), _iso()))
+    c.commit(); c.close()
+    _emit_bb_chain("plan", session_cid, plan_cid, "active", f"{session_cid}:{plan_cid}:active", 1, 0)
+    return plan_cid, hashes
+
+def _inject_svg_state(session_cid: str, plan_svg: Path = None, claude_svg: Path = None):
+    """Rewrite the typed state layer in CLAUDE.svg to show active history + plan hashes.
+       PLAN.svg stays canonical; its live state is fetched by JS from /api/plan/status."""
+    plan_svg = plan_svg or _plan_svg()
+    c = _conn(HISTORY_DB)
+    row = c.execute("SELECT * FROM plan_activations WHERE session_cid=?", (session_cid,)).fetchone()
+    if not row:
+        c.close(); return
+    act = dict(row)
+    c.close()
+
+    # rewrite CLAUDE.svg history state layer if requested
+    if claude_svg and claude_svg.exists():
+        text = claude_svg.read_text(encoding="utf-8")
+        # find or create <history_state ... /> in a state layer id="history"
+        cht = _conn(HISTORY_DB)
+        last = cht.execute("""SELECT text_hash FROM history_turns
+                              WHERE session_cid=? ORDER BY turn_index DESC LIMIT 1""",
+                           (session_cid,)).fetchone()
+        last_hash = (last or ("",))[0]
+        turn_count = cht.execute("SELECT COUNT(*) FROM history_turns WHERE session_cid=?",
+                                 (session_cid,)).fetchone()[0]
+        cht.close()
+        mem = _conn(MEMORY_DB)
+        mrow = mem.execute("SELECT layer_cid, label FROM memory_layers WHERE session_cid=? ORDER BY turn_end DESC LIMIT 1",
+                           (session_cid,)).fetchone()
+        mem.close()
+        active_layer = (mrow or ("", ""))
+        hist_attrs = [
+            f'current_session_cid="{session_cid}"',
+            f'history_turn_count="{turn_count}"',
+            f'last_turn_hash="{last_hash}"',
+            f'active_layer_cid="{active_layer[0]}"',
+            f'active_layer_label="{active_layer[1]}"',
+            f'active_plan_cid="{act["plan_cid"]}"',
+            f'active_plan_step="{act["active_step"]}"',
+            f'plan_step_status="{act["status"]}"',
+        ]
+        new_hist = f'<history_state\n          {"\n          ".join(hist_attrs)}\n        />'
+        new_layer = f'''    <!-- STATE LAYER: chat-history + plan activation state (injected by claude_watcher) -->
+    <atlas:layer type="state" id="history" z="4">
+      {new_hist}
+    </atlas:layer>
+'''
+        if re.search(r'<atlas:layer[^>]*id="history"', text):
+            # replace inner history_state of existing history layer
+            text = re.sub(r'(<atlas:layer[^>]*id="history"[^>]*>\s*)<history_state\s+[^/]*/?>(\s*</atlas:layer>)',
+                          r'\1' + new_hist + r'\2', text, count=1, flags=re.DOTALL)
+        else:
+            # insert before the ui state layer
+            text = text.replace('    <!-- STATE LAYER: after-mount JavaScript',
+                                new_layer + '\n    <!-- STATE LAYER: after-mount JavaScript', 1)
+        claude_svg.write_text(text, encoding="utf-8")
+
+# ── summarization / embedding ───────────────────────────────────────────────
+def _summarize(texts: list[str]) -> tuple[str, bytes | None]:
+    """Return (label, embedding_blob). Uses local ollama if ROUTE_LOCAL_ONLY set."""
+    joined = " | ".join(t[:500] for t in texts)
+    label = ""
+    emb = None
+    if os.environ.get("ROUTE_LOCAL_ONLY") == "1":
+        try:
+            import urllib.request
+            prompt = f"Summarize this conversation in exactly 4-8 words:\n{joined[:1500]}"
+            data = json.dumps({"model": "glm-5.2", "prompt": prompt, "stream": False}).encode()
+            req = urllib.request.Request("http://127.0.0.1:11434/api/generate", data=data,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                res = json.loads(r.read().decode())
+                label = (res.get("response") or "").strip().strip('"').strip()
+        except Exception:
+            pass
+    if not label:
+        label = "unlabeled-turns"
+    return label, emb
+
+def _pack_memory_layer(session_cid: str, turns: list[dict], plan_cid: str = "", plan_step: int = 0):
+    """Create a memory layer from a group of turns."""
+    if len(turns) < 1: return
+    label, emb = _summarize([t["text"] for t in turns])
+    label_hash = _blake3_b16(label)
+    xml = [f'<?xml version="1.0" encoding="UTF-8"?>',
+           f'<dvh:layer xmlns:dvh="https://nixstring/atlas/dvh" layer_cid="" label="{label}"',
+           f'           session_cid="{session_cid}" plan_cid="{plan_cid}" plan_step="{plan_step}"',
+           f'           turn_start="{turns[0]["turn_index"]}" turn_end="{turns[-1]["turn_index"]}" created="{_iso()}">']
+    for t in turns:
+        xml.append(f'  <dvh:turn role="{t["role"]}" ts="{t["ts"]}" hash="{_blake3_b16(t["text"])}">')
+        xml.append(f'    <![CDATA[{t["text"][:2000]}]]>')
+        xml.append(f'  </dvh:turn>')
+    xml.append('</dvh:layer>')
+    xml_text = "\n".join(xml)
+    layer_cid = _blake3_b16(xml_text)
+    xml = [x.replace('layer_cid=""', f'layer_cid="{layer_cid}"') for x in xml]
+    xml_text = "\n".join(xml)
+    rag = f"{session_cid}:{layer_cid}:{label_hash}"
+    c = _conn(MEMORY_DB)
+    try:
+        c.execute("""INSERT OR REPLACE INTO memory_layers
+          (layer_cid, session_cid, plan_cid, plan_step, turn_start, turn_end, label, label_hash,
+           xml_bytes, embedding, rag_address, created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+          (layer_cid, session_cid, plan_cid, plan_step, turns[0]["turn_index"], turns[-1]["turn_index"],
+           label, label_hash, xml_text.encode("utf-8"), emb, rag, _iso()))
+        c.commit()
+    finally:
+        c.close()
+    _emit_bb_chain("history", session_cid, layer_cid, label, rag, turns[0]["turn_index"], turns[-1]["turn_index"])
+    return layer_cid, label, rag
+
+
+def _emit_bb_chain(kind: str, session_cid: str, layer_cid: str, label: str, rag_address: str,
+                   turn_start: int = 0, turn_end: int = 0):
+    """Write a tiny .bb file for a memory layer / plan step and append to bb/MANIFEST.json.
+       Only emits files/entries for the active session to keep bb/ clean."""
+    active_session = _session_cid()
+    if session_cid != active_session:
+        return
+    bb_dir = ATLAS / "bb"
+    bb_dir.mkdir(parents=True, exist_ok=True)
+    safe_label = re.sub(r"[^A-Za-z0-9_-]", "_", label)[:32]
+    if kind == "history":
+        fname = f"history_{session_cid}_{layer_cid}.bb"
+        body = f"""# history layer · {rag_address}
+let session_cid {session_cid}
+let layer_cid {layer_cid}
+let label {safe_label}
+let turn_start {turn_start}
+let turn_end {turn_end}
+let label_hash {_blake3_b16(label)}
+emit rag_address {rag_address}
+emit ready 1
+"""
+    elif kind == "plan":
+        fname = f"plan_{session_cid}_{layer_cid}.bb"
+        body = f"""# plan activation · {rag_address}
+let session_cid {session_cid}
+let plan_cid {layer_cid}
+let active_step {turn_start}
+let status {turn_end}
+let step_hash {label}
+emit ready 1
+"""
+    else:
+        return
+    fpath = bb_dir / fname
+    fpath.write_text(body, encoding="utf-8")
+    manifest_path = bb_dir / "MANIFEST.json"
+    entry = {"path": str(fpath), "cid": _blake3_b16(body), "bytes": len(body)}
+    if manifest_path.exists():
+        try:
+            m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            m = {}
+    else:
+        m = {}
+    section = {"history": "history_layers", "plan": "plan_activations", "router": "router_decisions"}.get(kind, "history_layers")
+    m.setdefault(section, {})[layer_cid] = entry
+    manifest_path.write_text(json.dumps(m, indent=2), encoding="utf-8")
+
+
+def _pack_missing_layers(session_cid: str, plan_cid: str = ""):
+    """Pack every group of 5 user prompts that is not already a memory layer."""
+    c = _conn(HISTORY_DB)
+    rows = c.execute("""SELECT turn_index, ts_iso, full_text
+                        FROM history_turns WHERE session_cid=? AND role='user'
+                        ORDER BY turn_index""", (session_cid,)).fetchall()
+    c.close()
+    if not rows: return
+    # group into chunks of 5
+    chunks = [rows[i:i+5] for i in range(0, len(rows), 5)]
+    for chunk in chunks:
+        if len(chunk) < 5: continue  # only complete groups
+        start_idx = chunk[0]["turn_index"]
+        end_idx = chunk[-1]["turn_index"]
+        mem = _conn(MEMORY_DB)
+        existing = mem.execute("""SELECT 1 FROM memory_layers
+                                 WHERE session_cid=? AND turn_start=? AND turn_end=?""",
+                               (session_cid, start_idx, end_idx)).fetchone()
+        mem.close()
+        if existing: continue
+        turns = [{"turn_index": r["turn_index"], "role": "user", "ts": r["ts_iso"],
+                  "text": r["full_text"] or r["turn_index"]} for r in chunk]
+        _pack_memory_layer(session_cid, turns, plan_cid, 0)
+
+# ── Ollama router brain ──────────────────────────────────────────────────────
+def _ollama_route(prompt: str, timeout: int = 120) -> dict:
+    """Call bin/atlas_ollama route for a structured routing decision."""
+    import subprocess
+    try:
+        env = os.environ.copy()
+        # ensure atlas_router model is installed; install is idempotent and fast once present
+        subprocess.run([str(ATLAS / "bin" / "atlas_ollama"), "install"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=300)
+        result = subprocess.run([str(ATLAS / "bin" / "atlas_ollama"), "route", prompt],
+                                capture_output=True, text=True, env=env, timeout=timeout)
+        return json.loads(result.stdout) if result.stdout else {"error": "empty output"}
+    except Exception as e:
+        return {"error": str(e)}
+
+def _expand_classifier(classifier: dict, session_cid: str, turn_index: int, text: str) -> dict:
+    """Turn the tiny classifier JSON into a full routing decision."""
+    step = int(classifier.get("step", 1))
+    actions = classifier.get("actions") or ["cache"]
+    label = classifier.get("label", "unlabeled")
+    why = classifier.get("why", "")
+    label_hash = _blake3_b16(label)
+    layer_cid = _blake3_b16(f"{session_cid}|{turn_index}|{label}|{text[:80]}")
+    locked = []
+    unlocked = []
+    if "lock" in actions: locked.append("history")
+    if "unlock" in actions: unlocked.append("ui")
+    return {
+        "reasoning": why,
+        "target_step": step,
+        "actions": actions,
+        "bb_snippet": f"let router_step {step}\nlet router_turn {turn_index}\nemit router_step router_step\nemit router_turn router_turn",
+        "bb_file": f"bb/router_{session_cid}_{turn_index}.bb",
+        "locked_layers": locked,
+        "unlocked_layers": unlocked,
+        "rag_address": f"{session_cid}:{layer_cid}:{label_hash}",
+        "recall_labels": [label] if "recall" in actions else [],
+        "context_inject": [layer_cid] if "recall" in actions else [],
+        "classifier": classifier
+    }
+
+def _execute_router_decision(session_cid: str, turn_index: int, decision: dict):
+    """Execute the structured actions returned by atlas_router."""
+    actions = decision.get("actions") or []
+    if isinstance(actions, str): actions = [actions]
+    bb_file = decision.get("bb_file", f"bb/router_{session_cid}_{turn_index}.bb")
+    bb_snippet = decision.get("bb_snippet", "let routed 1\nemit routed 1")
+
+    # 1. always emit a router .bb file so every prompt has a hash-addressed chain entry
+    if bb_file:
+        fpath = ATLAS / bb_file
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        body = f"# router decision · {session_cid} turn {turn_index}\n{bb_snippet}\n"
+        fpath.write_text(body, encoding="utf-8")
+        _emit_bb_chain("router", session_cid, _blake3_b16(body), f"step{decision.get('target_step',1)}",
+                       decision.get("rag_address", ""), turn_index, 0)
+
+    # 2. lock / unlock layers
+    locked = decision.get("locked_layers") or []
+    unlocked = decision.get("unlocked_layers") or []
+    if "lock" in actions or "unlock" in actions:
+        _update_layer_locks(session_cid, locked, unlocked, decision.get("reasoning", ""))
+
+    # 3. cache the prompt
+    if "cache" in actions:
+        _cache_prompt(session_cid, turn_index, decision)
+
+    # 4. recall relevant memory layers and inject into CLAUDE.svg context layer
+    if "recall" in actions:
+        labels = decision.get("recall_labels") or []
+        cids = decision.get("context_inject") or []
+        _recall_and_inject(session_cid, labels, cids)
+
+def _update_layer_locks(session_cid: str, locked: list, unlocked: list, reason: str):
+    c = _conn(HISTORY_DB)
+    for lid in locked:
+        c.execute("""INSERT OR REPLACE INTO layer_locks (layer_id, session_cid, locked, reason, changed_at)
+                     VALUES (?,?,?,?,?)""", (lid, session_cid, 1, reason[:240], _iso()))
+    for lid in unlocked:
+        c.execute("""INSERT OR REPLACE INTO layer_locks (layer_id, session_cid, locked, reason, changed_at)
+                     VALUES (?,?,?,?,?)""", (lid, session_cid, 0, reason[:240], _iso()))
+    c.commit(); c.close()
+    _inject_lock_state(session_cid)
+    _inject_context_injection(session_cid)  # re-render because locks changed
+
+def _inject_lock_state(session_cid: str, claude_svg: Path = None):
+    claude_svg = claude_svg or (ATLAS / "passes" / "CLAUDE.svg")
+    if not claude_svg.exists(): return
+    c = _conn(HISTORY_DB)
+    rows = c.execute("SELECT layer_id, locked, reason FROM layer_locks WHERE session_cid=?", (session_cid,)).fetchall()
+    c.close()
+    lock_map = {r["layer_id"]: (r["locked"], r["reason"]) for r in rows}
+    attrs = [f'session_cid="{session_cid}"']
+    for layer in ("history", "plan_activation", "ui", "router", "context_injection"):
+        locked, reason = lock_map.get(layer, (0, ""))
+        attrs.append(f'{layer}="{"locked" if locked else "unlocked"}"')
+        attrs.append(f'{layer}_reason="{reason}"')
+    new_tag = f'<layer_locks\n          {"\n          ".join(attrs)}\n        />'
+    text = claude_svg.read_text(encoding="utf-8")
+    if re.search(r'<layer_locks\s+[^/]*/?>', text):
+        text = re.sub(r'<layer_locks\s+[^/]*/?>', new_tag, text, count=1)
+    else:
+        # insert before context_injection or history layer
+        text = text.replace('    <atlas:layer type="state" id="history" z="4">',
+                            '    <!-- STATE LAYER: SVG layer locks (router-controlled) -->\n    <atlas:layer type="state" id="locks" z="3">\n      ' + new_tag + '\n    </atlas:layer>\n\n    <atlas:layer type="state" id="history" z="4">', 1)
+    claude_svg.write_text(text, encoding="utf-8")
+
+def _cache_prompt(session_cid: str, turn_index: int, decision: dict):
+    c = _conn(HISTORY_DB)
+    c.execute("""INSERT INTO prompt_cache
+      (session_cid, turn_index, prompt_hash, prompt_preview, target_step, reasoning, rag_address,
+       bb_file, locked_layers, unlocked_layers, ts_iso)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+      (session_cid, turn_index, _blake3_b16(decision.get("rag_address", "")),
+       str(decision.get("reasoning", ""))[:240],
+       decision.get("target_step", 1), decision.get("reasoning", ""),
+       decision.get("rag_address", ""), decision.get("bb_file", ""),
+       json.dumps(decision.get("locked_layers") or []),
+       json.dumps(decision.get("unlocked_layers") or []), _iso()))
+    c.commit(); c.close()
+
+def _recall_and_inject(session_cid: str, labels: list[str], cids: list[str]):
+    mc = _conn(MEMORY_DB)
+    layers = []
+    if cids:
+        rows = mc.execute("""SELECT layer_cid, label, rag_address FROM memory_layers
+                             WHERE session_cid=? AND layer_cid IN ({})""".format(",".join("?"*len(cids))), (session_cid, *cids)).fetchall()
+        layers.extend(rows)
+    if labels and mc:
+        for label in labels:
+            lh = _blake3_b16(label)
+            rows = mc.execute("""SELECT layer_cid, label, rag_address FROM memory_layers
+                                 WHERE session_cid=? AND label_hash=? ORDER BY turn_end DESC LIMIT 3""",
+                              (session_cid, lh)).fetchall()
+            layers.extend(rows)
+    if mc: mc.close()
+    _inject_context_injection(session_cid, layers)
+
+def _inject_context_injection(session_cid: str, layers: list = None, claude_svg: Path = None):
+    claude_svg = claude_svg or (ATLAS / "passes" / "CLAUDE.svg")
+    if not claude_svg.exists(): return
+    if layers is None:
+        c = _conn(HISTORY_DB)
+        rows = c.execute("""SELECT rag_address FROM prompt_cache WHERE session_cid=? ORDER BY ts_iso DESC LIMIT 10""",
+                         (session_cid,)).fetchall()
+        c.close()
+        addresses = [r["rag_address"] for r in rows if r["rag_address"]]
+        # resolve addresses to layers
+        mc = _conn(MEMORY_DB)
+        layers = []
+        for addr in addresses[:3]:
+            cid = addr.split(":")[1] if ":" in addr else ""
+            if not cid: continue
+            row = mc.execute("SELECT layer_cid, label, rag_address FROM memory_layers WHERE layer_cid=?", (cid,)).fetchone()
+            if row: layers.append(row)
+        if mc: mc.close()
+    attrs = [f'session_cid="{session_cid}"']
+    attrs.append(f'injected_layer_cids="{",".join(r["layer_cid"] for r in layers)}"')
+    attrs.append(f'active_labels="{",".join(r["label"] for r in layers)}"')
+    attrs.append(f'rag_addresses="{",".join(r["rag_address"] for r in layers)}"')
+    attrs.append(f'count="{len(layers)}"')
+    new_tag = f'<context_injection\n          {"\n          ".join(attrs)}\n        />'
+    text = claude_svg.read_text(encoding="utf-8")
+    if re.search(r'<context_injection\s+[^/]*/?>', text):
+        text = re.sub(r'<context_injection\s+[^/]*/?>', new_tag, text, count=1)
+    else:
+        text = text.replace('    <atlas:layer type="state" id="history" z="4">',
+                            '    <!-- STATE LAYER: context injection (recalled memory layers) -->\n    <atlas:layer type="state" id="context_injection" z="5">\n      ' + new_tag + '\n    </atlas:layer>\n\n    <atlas:layer type="state" id="history" z="4">', 1)
+    claude_svg.write_text(text, encoding="utf-8")
+
+def _route_user_prompt(session_cid: str, turn_index: int, text: str) -> dict:
+    """Route a user prompt through the Ollama router and execute its decision."""
+    classifier = _ollama_route(text)
+    if "error" in classifier:
+        classifier = {
+            "step": 1, "actions": ["cache"], "label": "unlabeled",
+            "why": f"ollama router failed: {classifier['error']}; using fallback",
+            "_fallback": True
+        }
+    decision = _expand_classifier(classifier, session_cid, turn_index, text)
+    decision["turn_index"] = turn_index
+    _execute_router_decision(session_cid, turn_index, decision)
+    return decision
+
+# ── file change guard ─────────────────────────────────────────────────────────
+def _change_hash(session_cid: str, file_path: str, preview: bytes, step: int) -> str:
+    return _blake3_b16(f"{session_cid}|{file_path}|{step}|{preview[:1024].decode('utf-8','ignore')}")
+
+def _check_file_change(session_cid: str, file_path: Path, plan_svg: Path = None):
+    """When a file changes, compare its change hash against the active plan step hash."""
+    plan_svg = plan_svg or _plan_svg()
+    c = _conn(HISTORY_DB)
+    act = c.execute("SELECT * FROM plan_activations WHERE session_cid=?", (session_cid,)).fetchone()
+    if not act: c.close(); return None
+    act = dict(act)
+    step = act["active_step"]
+    step_hash = act.get(f"step_{step}_hash", "") or ""
+    try:
+        preview = file_path.read_bytes()
+    except Exception:
+        preview = b""
+    ch = _change_hash(session_cid, str(file_path), preview, step)
+    matched = 1 if (step_hash and ch == step_hash) else 0
+    if not matched:
+        c.execute("""UPDATE plan_activations SET status='blocked', blocked_step=?, updated_at=?
+                     WHERE session_cid=?""", (step, _iso(), session_cid))
+    else:
+        c.execute("""UPDATE plan_activations SET verified_count=verified_count+1, status='verified', updated_at=?
+                     WHERE session_cid=?""", (_iso(), session_cid))
+    c.execute("""INSERT INTO change_guard_log (session_cid, plan_step, file_path, change_hash, step_hash, matched, ts_iso)
+                 VALUES (?,?,?,?,?,?,?)""",
+              (session_cid, step, str(file_path), ch, step_hash, matched, _iso()))
+    c.commit(); c.close()
+    _append_dvh_plan_step(session_cid, step, step_hash, "verified" if matched else "blocked", ch)
+    return matched
+
+# ── scan loop ────────────────────────────────────────────────────────────────
+def _scan_once(session_cid: str, plan_svg: Path = None):
+    plan_svg = plan_svg or _plan_svg()
+    _init_db()
+    plan_cid, _ = _activate_plan(session_cid, plan_svg)
+    files = sorted(PROJ_CLAUDE.glob("*.jsonl")) if PROJ_CLAUDE.exists() else []
+    total_added = 0
+    for src in files:
+        scid = _source_session_cid(src)
+        turns = _jsonl_turns(src)
+        added = _record_turns(scid, src, turns)
+        if added:
+            _append_dvh_turns(scid, turns, plan_cid)
+        total_added += added
+    # after all files, pack memory layers for every session; route only the active session
+    c = _conn(HISTORY_DB)
+    sessions = {r[0] for r in c.execute("SELECT DISTINCT session_cid FROM history_turns").fetchall()}
+    c.close()
+    for scid in sessions:
+        _pack_missing_layers(scid, plan_cid)
+    # route the most recent 5 un-routed user prompts of the active session
+    _route_last_prompts(session_cid, 5, plan_cid)
+    _inject_svg_state(session_cid, plan_svg, ATLAS / "passes" / "CLAUDE.svg")
+    return total_added
+
+# ── daemon ───────────────────────────────────────────────────────────────────
+def _watch_foreground(session_cid: str, plan_svg: Path = None, interval: float = 3.0):
+    plan_svg = plan_svg or _plan_svg()
+    _init_db()
+    _activate_plan(session_cid, plan_svg)
+    last_mtime: dict[Path, float] = {}
+    print(f"[claude_watcher] watching {PROJ_CLAUDE} every {interval}s · session={session_cid}")
+    while True:
+        added = _scan_once(session_cid, plan_svg)
+        if added:
+            print(f"[claude_watcher] {added} new turns")
+        time.sleep(interval)
+
+def _start_daemon(session_cid: str, plan_svg: Path = None):
+    import subprocess
+    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if PID_FILE.exists():
+        try:
+            os.kill(int(PID_FILE.read_text().strip()), 0)
+            print("[claude_watcher] already running")
+            return
+        except Exception:
+            pass
+    env = os.environ.copy()
+    env["ATLAS_SESSION_CID"] = session_cid
+    if plan_svg: env["ATLAS_PLAN_SVG"] = str(plan_svg)
+    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"],
+                         stdout=open(str(ATLAS/".claude"/"watcher.log"), "a"),
+                         stderr=subprocess.STDOUT, cwd=str(ATLAS), env=env)
+    PID_FILE.write_text(str(p.pid))
+    print(f"[claude_watcher] started pid={p.pid}")
+
+def _stop_daemon():
+    if not PID_FILE.exists():
+        print("[claude_watcher] not running")
+        return
+    pid = int(PID_FILE.read_text().strip())
+    try:
+        os.kill(pid, 15)
+        print(f"[claude_watcher] stopped pid={pid}")
+    except Exception as e:
+        print(f"[claude_watcher] kill failed: {e}")
+    PID_FILE.unlink(missing_ok=True)
+
+def _status():
+    _init_db()
+    session_cid = _session_cid()
+    c = _conn(HISTORY_DB)
+    act = c.execute("SELECT * FROM plan_activations WHERE session_cid=?", (session_cid,)).fetchone()
+    turns = c.execute("SELECT COUNT(*) FROM history_turns WHERE session_cid=?", (session_cid,)).fetchone()[0]
+    last = c.execute("SELECT ts_iso, text_hash, role FROM history_turns WHERE session_cid=? ORDER BY turn_index DESC LIMIT 1",
+                     (session_cid,)).fetchone()
+    guard = c.execute("SELECT COUNT(*) FROM change_guard_log WHERE session_cid=? AND matched=0", (session_cid,)).fetchone()[0]
+    c.close()
+    mem = _conn(MEMORY_DB)
+    mrow = mem.execute("""SELECT layer_cid, label, rag_address, turn_start, turn_end
+                          FROM memory_layers WHERE session_cid=? ORDER BY turn_end DESC LIMIT 1""",
+                       (session_cid,)).fetchone()
+    mem_count = mem.execute("SELECT COUNT(*) FROM memory_layers WHERE session_cid=?", (session_cid,)).fetchone()[0]
+    mem.close()
+    out = {
+        "session_cid": session_cid,
+        "turns": turns,
+        "last_turn": dict(last) if last else None,
+        "memory": {"active_layer": dict(mrow) if mrow else None, "count": mem_count},
+        "plan": dict(act) if act else None,
+        "blocked_events": guard,
+        "ts": _iso(),
+    }
+    print(json.dumps(out, indent=2, default=str))
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(description="claude_watcher — chat history → memory layers → SVG brain")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("once", help="single scan + process")
+    sub.add_parser("start", help="fork daemon")
+    sub.add_parser("stop", help="kill daemon")
+    sub.add_parser("status", help="show status")
+    sub.add_parser("inject", help="force SVG injection")
+    p_plan = sub.add_parser("plan", help="activate PLAN.svg")
+    p_plan.add_argument("path", nargs="?", default=str(DEFAULT_PLAN_SVG))
+    p_check = sub.add_parser("check-change", help="test a file change against the active plan step")
+    p_check.add_argument("file", help="path to the changed file")
+    p_route = sub.add_parser("route", help="route a single prompt through the Ollama brain")
+    p_route.add_argument("prompt", nargs="+")
+    p_loop = sub.add_parser("route-loop", help="daemon: route each new user prompt")
+    sub.add_parser("watch", help="foreground watch loop (internal)")
+    args = parser.parse_args()
+
+    session_cid = _session_cid()
+    plan_svg = Path(args.path) if args.cmd == "plan" else _plan_svg()
+
+    if args.cmd == "once":
+        n = _scan_once(session_cid, plan_svg)
+        print(f"[claude_watcher] processed {n} new turns")
+    elif args.cmd == "start":
+        _start_daemon(session_cid, plan_svg)
+    elif args.cmd == "stop":
+        _stop_daemon()
+    elif args.cmd == "status":
+        _status()
+    elif args.cmd == "inject":
+        _init_db()
+        _activate_plan(session_cid, plan_svg)
+        _inject_svg_state(session_cid, plan_svg, ATLAS / "passes" / "CLAUDE.svg")
+        print("[claude_watcher] SVG state injected")
+    elif args.cmd == "plan":
+        _init_db()
+        plan_cid, hashes = _activate_plan(session_cid, plan_svg)
+        print(f"[claude_watcher] activated plan {plan_cid} for {session_cid}")
+        for i, h in sorted(hashes.items()):
+            print(f"  step {i}: {h}")
+    elif args.cmd == "check-change":
+        _init_db()
+        fp = Path(args.file)
+        matched = _check_file_change(session_cid, fp, plan_svg)
+        print(f"[claude_watcher] check-change {fp}: {'VERIFIED' if matched else 'BLOCKED'}")
+    elif args.cmd == "route":
+        _init_db()
+        text = " ".join(args.prompt)
+        decision = _route_user_prompt(session_cid, -1, text)
+        print(json.dumps(decision, indent=2))
+    elif args.cmd == "route-loop":
+        _init_db()
+        _activate_plan(session_cid, plan_svg)
+        _watch_foreground(session_cid, plan_svg)
+    elif args.cmd == "watch":
+        _watch_foreground(session_cid, plan_svg)
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()

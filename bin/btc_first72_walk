@@ -1,0 +1,303 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/btc_first72_walk · the first 72 BTC blocks → tarot majors → 3 anchored walks
+
+Pipeline:
+  1. Fetch blocks 0-71 from mempool.space (5 API calls · 3s rate limit)
+  2. For each block: nonce mod 22 → which Major Arcana that block "is"
+  3. Find the 3 TOP-VALUE majors (those with highest Hebrew gematria · path):
+       World (21 · tav · 400) · Judgement (20 · shin · 300) · Sun (19 · resh · 200)
+     These are the 3 'mother' base-of-Tree letters · the Earth/Fire/Sun trinity
+  4. Identify which of those 3 are present in blocks 0-71 + their first-occurrence
+  5. Anchor 3 separate color walks at those 3 blocks · each walker rotates a seed
+     through the SUBSEQUENT blocks in the 72-range using nonce-derived (axis, angle)
+  6. Compare the 3 walker trajectories · output their landing colors
+
+Plus: report the HALF point (block 36) — does the major distribution shift after
+the midpoint? Find the breakpoint in the major-frequency distribution.
+
+Usage:
+  bin/btc_first72_walk walk [--seed-color HEX]
+  bin/btc_first72_walk distribution        # major arcana frequencies across all 72
+  bin/btc_first72_walk top-values          # blocks where Sun · Judgement · World land
+"""
+import argparse, json, math, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-btc-first72/1.0 (research · contact: tomlee3ddesign@gmail.com)"
+
+TOP_VALUE_MAJORS = {21: "The World", 20: "Judgement", 19: "The Sun"}
+ZODIAC = [("Aries", 1, 21, 4, 19), ("Taurus", 4, 20, 5, 20), ("Gemini", 5, 21, 6, 20),
+          ("Cancer", 6, 21, 7, 22), ("Leo", 7, 23, 8, 22), ("Virgo", 8, 23, 9, 22),
+          ("Libra", 9, 23, 10, 22), ("Scorpio", 10, 23, 11, 21), ("Sagittarius", 11, 22, 12, 21),
+          ("Capricorn", 12, 22, 1, 19), ("Aquarius", 1, 20, 2, 18), ("Pisces", 2, 19, 3, 20)]
+PLANET_DAY = {0: "Moon", 1: "Mars", 2: "Mercury", 3: "Jupiter", 4: "Venus", 5: "Saturn", 6: "Sun"}
+PLANET_Z = {"Moon": -0.3, "Mars": 0.6, "Mercury": 0.2, "Jupiter": 0.8, "Venus": 0.4, "Saturn": -0.5, "Sun": 0.7}
+
+
+def hex_to_oklab(hex_color):
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    def linear(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = linear(r), linear(g), linear(b)
+    l_ = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_ = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_ = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = l_ ** (1 / 3), m_ ** (1 / 3), s_ ** (1 / 3)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def oklab_to_hex(L, a, b):
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b_lin = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    def srgb(c): return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    r, g, b_lin = srgb(r), srgb(g), srgb(b_lin)
+    r, g, b_lin = max(0, min(1, r)), max(0, min(1, g)), max(0, min(1, b_lin))
+    return "#{:02X}{:02X}{:02X}".format(int(round(r * 255)), int(round(g * 255)), int(round(b_lin * 255)))
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg); cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis; n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0: return v
+    ax, ay, az = ax / n, ay / n, az / n; vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+            vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+            vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t))
+
+
+def zodiac_sign(month, day):
+    for i, (name, sm, sd, em, ed) in enumerate(ZODIAC):
+        if (month == sm and day >= sd) or (month == em and day <= ed):
+            return name, i
+    return "Capricorn", 9
+
+
+def fetch_first_72():
+    """Fetch blocks 0-71 in chronological order"""
+    blocks = []
+    cur = 71
+    print(f"  fetching blocks 0-71 (5 API calls · 3s rate)…", file=sys.stderr)
+    while len(blocks) < 72 and cur >= 0:
+        r = requests.get(f"{MEMPOOL}/v1/blocks/{cur}", headers={"User-Agent": UA}, timeout=20)
+        r.raise_for_status()
+        batch = r.json()
+        blocks.extend([b for b in batch if b["height"] <= 71])
+        cur = batch[-1]["height"] - 1
+        time.sleep(3)
+        if cur < 0: break
+    blocks.sort(key=lambda b: b["height"])
+    return blocks[:72]
+
+
+def block_to_major(block):
+    """Map a block to a Major Arcana via nonce mod 22"""
+    return int(block.get("nonce", 0)) % 22
+
+
+def block_to_axis_angle(block):
+    """Same primitive as bin/rubix_color_btc"""
+    ts = block["timestamp"]; dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    sign_name, sign_idx = zodiac_sign(dt.month, dt.day)
+    sign_rad = math.radians(sign_idx * 30)
+    ax = math.cos(sign_rad); ay = math.sin(sign_rad)
+    weekday = dt.weekday(); planet = PLANET_DAY[weekday]
+    az = PLANET_Z[planet]
+    nonce = int(block.get("nonce", 0))
+    angle = 1.0 + (nonce % 60)
+    return (ax, ay, az), angle, sign_name, planet, nonce
+
+
+def major_name(idx):
+    return TAROT["MAJOR_ARCANA"][str(idx)]["name"]
+
+
+def cmd_distribution(args):
+    blocks = fetch_first_72()
+    from collections import Counter
+    majors = [block_to_major(b) for b in blocks]
+    counts = Counter(majors)
+    print(f"  total blocks: {len(blocks)} · half = block {len(blocks)//2}\n")
+    print(f"  MAJOR ARCANA DISTRIBUTION across blocks 0-71 (nonce mod 22):\n")
+    print(f"  {'MAJOR':<25s} {'VALUE':>5} {'COUNT':>5} {'FREQ':>6}")
+    print(f"  {'-'*25} {'-'*5} {'-'*5} {'-'*6}")
+    for m_idx in range(22):
+        n = counts.get(m_idx, 0)
+        pct = 100 * n / len(blocks)
+        marker = "★" if m_idx in TOP_VALUE_MAJORS else " "
+        print(f"  {marker}{major_name(m_idx):<24s} {m_idx:>5} {n:>5} {pct:>5.1f}%")
+
+
+def cmd_top_values(args):
+    blocks = fetch_first_72()
+    print(f"  THE 3 TOP-VALUE MAJORS (highest Hebrew gematria letters tav/shin/resh):\n")
+    found = {}
+    for b in blocks:
+        m = block_to_major(b)
+        if m in TOP_VALUE_MAJORS and m not in found:
+            found[m] = b
+    half = 36
+    for m_idx in (21, 20, 19):
+        b = found.get(m_idx)
+        if b:
+            ts_iso = datetime.fromtimestamp(b["timestamp"], tz=timezone.utc).isoformat()
+            half_marker = "FIRST HALF" if b["height"] < half else "SECOND HALF"
+            print(f"  {major_name(m_idx):<14s} (value {m_idx})  first lands at block {b['height']:>2}  ·  {ts_iso[:19]}  ·  nonce={b['nonce']:>10}  ·  {half_marker}")
+        else:
+            print(f"  {major_name(m_idx):<14s} (value {m_idx})  NOT FOUND in blocks 0-71  (skipped to fallback anchor)")
+    return found, blocks
+
+
+def cmd_walk(args):
+    found, blocks = cmd_top_values(args)
+    print()
+    if len(found) < 3:
+        print(f"  only {len(found)} top-value majors found in blocks 0-71 · using available + fallback anchors")
+        # fallback: use first 3 blocks if top-values are missing
+        for m in (21, 20, 19):
+            if m not in found:
+                fallback = next((b for b in blocks if block_to_major(b) in TOP_VALUE_MAJORS or block_to_major(b) == max(set(block_to_major(b) for b in blocks))), blocks[0])
+                found[m] = fallback
+
+    seed = args.seed_color
+    L0, a0, b0 = hex_to_oklab(seed); cx = 0.5
+
+    print(f"  ═══ 3 ANCHORED COLOR WALKS · seed={seed} ═══\n")
+    walker_results = []
+    for target_m in (21, 20, 19):
+        anchor = found.get(target_m)
+        if not anchor: continue
+        anchor_idx = blocks.index(anchor)
+        # walker rotates through blocks from anchor_idx through end of 72-range
+        v = (L0 - cx, a0, b0)
+        steps = []; total_angle = 0.0
+        for b in blocks[anchor_idx:]:
+            axis, angle, sign, planet, nonce = block_to_axis_angle(b)
+            v = rodrigues_rotate(v, axis, angle)
+            total_angle += angle
+            steps.append({"height": b["height"], "major": major_name(block_to_major(b)), "color": oklab_to_hex(v[0] + cx, v[1], v[2])})
+        final_color = steps[-1]["color"] if steps else seed
+        walker_results.append({
+            "anchor_major": major_name(target_m), "anchor_value": target_m,
+            "anchor_block": anchor["height"], "steps_walked": len(steps),
+            "total_angle_deg": round(total_angle, 2),
+            "approx_revolutions": round(total_angle / 360, 3),
+            "final_color": final_color,
+        })
+
+    print(f"  {'ANCHOR MAJOR':<14s} {'VAL':>3s} {'BLOCK':>5s} {'STEPS':>5s} {'∠ total':>10s} {'revs':>6s}   FINAL")
+    print(f"  {'-'*14} {'-'*3} {'-'*5} {'-'*5} {'-'*10} {'-'*6}   {'-'*8}")
+    for w in walker_results:
+        print(f"  {w['anchor_major']:<14s} {w['anchor_value']:>3} {w['anchor_block']:>5} {w['steps_walked']:>5} {w['total_angle_deg']:>10.2f}° {w['approx_revolutions']:>6.3f}   {w['final_color']}")
+
+    print(f"\n  HALF POINT analysis (block 36 cut):")
+    first_half = [b for b in blocks if b["height"] < 36]
+    second_half = [b for b in blocks if b["height"] >= 36]
+    from collections import Counter
+    c1 = Counter(block_to_major(b) for b in first_half)
+    c2 = Counter(block_to_major(b) for b in second_half)
+    print(f"    first half  (blocks 0-35):  {len(first_half)} blocks · top-value majors present: {sorted(set(c1) & set(TOP_VALUE_MAJORS))}")
+    print(f"    second half (blocks 36-71): {len(second_half)} blocks · top-value majors present: {sorted(set(c2) & set(TOP_VALUE_MAJORS))}")
+    print(f"    distinct majors in first half:  {len(c1)} / 22")
+    print(f"    distinct majors in second half: {len(c2)} / 22")
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def card_kind(pos):
+    pos = int(pos) % 78
+    if pos < 22: return "Major"
+    return ["Wands", "Cups", "Swords", "Disks"][(pos - 22) // 14]
+
+
+def cmd_every_card(args):
+    blocks = fetch_first_72()
+    print(f"\n  EVERY ONE OF THE 72 BLOCKS → A TAROT CARD")
+    print(f"  two mappings · NONCE-mod-78 (random per proof-of-work) · HEIGHT-mod-78 (sequential)\n")
+    print(f"  {'BLK':>3} {'TIMESTAMP':<19} {'NONCE':>11} | {'NONCE→CARD':<30s} {'KIND':<6} | {'HGT→CARD':<30s} {'KIND':<6} | self?")
+    print(f"  {'-'*3} {'-'*19} {'-'*11}-+-{'-'*30} {'-'*6}-+-{'-'*30} {'-'*6}-+-{'-'*5}")
+    from collections import Counter
+    nonce_cards = Counter()
+    height_cards = Counter()
+    self_refs = []
+    for b in blocks:
+        h = b["height"]
+        nonce = int(b.get("nonce", 0))
+        nonce_pos = nonce % 78
+        height_pos = h % 78
+        nonce_card = card_at(nonce_pos)
+        height_card = card_at(height_pos)
+        nonce_cards[nonce_card] += 1
+        height_cards[height_card] += 1
+        ts = datetime.fromtimestamp(b["timestamp"], tz=timezone.utc).isoformat()
+        self_marker = ""
+        if nonce_pos == h:
+            self_marker = "★NONCE"; self_refs.append((h, "nonce", nonce_card))
+        if height_pos == nonce_pos:
+            self_marker += " ✓BOTH" if self_marker else "✓BOTH"
+        print(f"  {h:>3} {ts[:19]} {nonce:>11} | {nonce_card:<30s} {card_kind(nonce_pos):<6} | {height_card:<30s} {card_kind(height_pos):<6} | {self_marker}")
+
+    print(f"\n  SELF-REFERENTIAL events (nonce mod 78 == block height):")
+    if self_refs:
+        for h, k, c in self_refs:
+            print(f"    block {h:>3}  {k:<7}  →  {c}")
+    else:
+        print(f"    none (nonces randomly distributed · no block where nonce%78==height)")
+
+    print(f"\n  COVERAGE · 78-deck hits via nonce mod 78:")
+    distinct_nonce = len(nonce_cards)
+    print(f"    {distinct_nonce} of 78 cards hit · {78 - distinct_nonce} unreached")
+    print(f"    most-hit: {nonce_cards.most_common(5)}")
+
+    print(f"\n  COVERAGE · 78-deck hits via height mod 78:")
+    distinct_height = len(height_cards)
+    print(f"    {distinct_height} of 78 cards hit · expected {min(72, 78)} sequential (blocks 0-71)")
+    print(f"    sample: {list(height_cards.items())[:5]}")
+
+    by_kind = Counter()
+    for b in blocks:
+        by_kind[card_kind(int(b.get("nonce", 0)) % 78)] += 1
+    print(f"\n  NONCE mapping by kind:")
+    for k, n in by_kind.most_common():
+        pct = 100 * n / 72
+        print(f"    {k:<8s} {n:>3} blocks  {pct:>5.1f}%")
+    expected_majors = 72 * 22 / 78  # 20.3
+    expected_per_suit = 72 * 14 / 78  # 12.9
+    print(f"  (expected uniform: Major ≈ {expected_majors:.1f} · each suit ≈ {expected_per_suit:.1f})")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("walk"); p.add_argument("--seed-color", default="#FFD700")
+    sub.add_parser("distribution")
+    sub.add_parser("top-values")
+    sub.add_parser("every-card")
+    args = ap.parse_args()
+    {"walk": cmd_walk, "distribution": cmd_distribution, "top-values": cmd_top_values, "every-card": cmd_every_card}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,142 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""r2 — the project-local checkpoint/stem cache. The anti-vibe-coding gate.
+
+Multi-tree stems (open TODOs · checkpoints · goals) live in an r2 project-local DB, each
+scored by importance. BEFORE the tween launches an action, `r2 reconcile` runs a SECOND
+PASS: it compares the incoming prompt against the cached stems.
+
+  * no new steps/checkpoints/goals + no reorder  → PASS (2nd prompt is a no-op, proceed)
+  * new items or reprioritization               → RECONCILE: the compressed cache + the
+      new prompt are handed back to reason on (reorder by importance) → then tween → launch
+
+Purpose: so vibe-coding TODOs and major things DON'T get powered through, leaving huge holes
+in orchestration/functionality. Every stem is routed: a logical/deterministic one → dumb code;
+a judgment one → aya (todo orchestration). Reasoning is FIRST, then the cache updates, then
+the multi-prompt process acts.
+
+USAGE:
+  r2 stem <project> "<label>" --kind checkpoint|todo|goal [--importance 0..1]
+  r2 list <project>                       stems, importance-sorted (the current cache)
+  r2 reconcile <project> "<prompt>"       the second-pass gate (PASS vs RECONCILE)
+  r2 done <cid>                           close a stem
+Store: stores/r2_stems.sqlite.
+"""
+from __future__ import annotations
+import argparse, hashlib, json, re, sqlite3, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "r2_stems.sqlite"
+
+_ACTION = re.compile(r"\b(add|build|make|fix|create|write|wire|ensure|handle|test|verify|checkpoint|"
+                     r"don'?t forget|make sure|need to|also|then|goal|must|remember to|implement)\b", re.I)
+_HIGH = re.compile(r"\b(must|critical|important|don'?t forget|make sure|never|always|security|before)\b", re.I)
+_LOW = re.compile(r"\b(maybe|consider|could|nice to have|later|eventually|minor)\b", re.I)
+_STOP = {"the", "a", "an", "to", "and", "then", "also", "of", "for", "in", "on", "is", "it", "this", "that"}
+
+
+def _db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS stems(cid TEXT PRIMARY KEY, project TEXT, kind TEXT,
+                 label TEXT, importance REAL, status TEXT DEFAULT 'open', source TEXT, ts TEXT)""")
+    return c
+
+
+def _toks(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in _STOP and len(w) > 2}
+
+
+def _score(text: str) -> float:
+    if _HIGH.search(text): return 0.85
+    if _LOW.search(text): return 0.3
+    return 0.55
+
+
+def _extract(prompt: str) -> list[str]:
+    """Candidate stems in a prompt: clauses that carry an action/goal signal."""
+    clauses = re.split(r"[.;\n]|\band\b|\balso\b|\bthen\b|\bplus\b", prompt, flags=re.I)
+    return [c.strip()[:100] for c in clauses if c.strip() and _ACTION.search(c)]
+
+
+def _add(c, project, label, kind, importance, source):
+    cid = hashlib.blake2b((project + label).encode(), digest_size=6).hexdigest()
+    c.execute("""INSERT OR IGNORE INTO stems(cid,project,kind,label,importance,status,source,ts)
+                 VALUES(?,?,?,?,?,'open',?,?)""",
+              (cid, project, kind, label, importance, source,
+               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    return cid
+
+
+def cmd_stem(a):
+    c = _db(); cid = _add(c, a.project, a.label, a.kind, a.importance if a.importance is not None else _score(a.label), "manual")
+    c.commit(); print(json.dumps({"stem": cid, "project": a.project, "kind": a.kind, "label": a.label[:60]}))
+
+
+def cmd_list(a):
+    c = _db()
+    rows = c.execute("SELECT * FROM stems WHERE project=? AND status='open' ORDER BY importance DESC", (a.project,)).fetchall()
+    for r in rows:
+        print(f"  [{r['importance']:.2f} {r['kind']:10}] {r['label'][:70]}")
+    if not rows:
+        print("  (no open stems)")
+
+
+def _route(label: str) -> str:
+    # a concrete deterministic task (file/command/verb+object) → dumb code; else judgment → aya
+    return "dumb_code" if re.search(r"\b(bin/|\.py|\.rs|test|verify|run|commit|file|db)\b", label, re.I) else "aya"
+
+
+def cmd_reconcile(a):
+    c = _db()
+    existing = c.execute("SELECT cid,label,importance,kind FROM stems WHERE project=? AND status='open'", (a.project,)).fetchall()
+    ex_toks = [(r, _toks(r["label"])) for r in existing]
+    items = _extract(a.prompt)
+    added = []
+    for it in items:
+        it_t = _toks(it)
+        # matches an existing stem? (token overlap)
+        match = any(it_t & t and len(it_t & t) / max(1, len(it_t | t)) > 0.4 for _, t in ex_toks)
+        if not match and it_t:
+            imp = _score(it)
+            cid = _add(c, a.project, it, "todo", imp, "prompt")
+            added.append({"label": it, "importance": imp, "route": _route(it)})
+    c.commit()
+    reordered = c.execute("SELECT label,importance,kind FROM stems WHERE project=? AND status='open' ORDER BY importance DESC", (a.project,)).fetchall()
+    if not added:
+        print(json.dumps({"action": "PASS", "project": a.project,
+                          "reason": "no new steps/checkpoints/goals · order stable — 2nd prompt passes through",
+                          "open_stems": len(reordered)}, indent=2))
+    else:
+        print(json.dumps({
+            "action": "RECONCILE",
+            "project": a.project,
+            "added": added,
+            "reason": "new steps/goals detected — reconcile BEFORE launching (no powering-through)",
+            "compressed_cache": [f"{r['importance']:.2f} {r['kind']}: {r['label'][:50]}" for r in reordered],
+            "route_summary": {"dumb_code": sum(1 for x in added if x["route"] == "dumb_code"),
+                              "aya": sum(1 for x in added if x["route"] == "aya")},
+            "next": "reason on reconciled cache → update → tween → launch",
+        }, indent=2))
+
+
+def cmd_done(a):
+    c = _db(); c.execute("UPDATE stems SET status='done' WHERE cid=?", (a.cid,)); c.commit()
+    print(json.dumps({"closed": a.cid}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="r2")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("stem"); s.add_argument("project"); s.add_argument("label")
+    s.add_argument("--kind", default="todo", choices=["checkpoint", "todo", "goal"])
+    s.add_argument("--importance", type=float)
+    ls = sub.add_parser("list"); ls.add_argument("project")
+    rc = sub.add_parser("reconcile"); rc.add_argument("project"); rc.add_argument("prompt")
+    dn = sub.add_parser("done"); dn.add_argument("cid")
+    a = ap.parse_args()
+    {"stem": cmd_stem, "list": cmd_list, "reconcile": cmd_reconcile, "done": cmd_done}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

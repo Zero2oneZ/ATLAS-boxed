@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# bin/substrate_wallet · generate a 12-word recovery phrase from substrate values
+#
+# This generates a NEW wallet · deterministically seeded from substrate inputs.
+# Same inputs → same wallet · forever. Different inputs → different wallet.
+#
+# USAGE:
+#   bin/substrate_wallet                              # default substrate seed (FINNEY+block 170+Genesis 1:1)
+#   bin/substrate_wallet --seed "any custom string"   # your own substrate input
+#   bin/substrate_wallet --bytes <32-hex-chars>       # raw 16 bytes you provide
+#   bin/substrate_wallet --preset finney              # FINNEY-based
+#   bin/substrate_wallet --preset block170            # block 170 hash-based
+#   bin/substrate_wallet --preset genesis             # Genesis 1:1 (2701) based
+#
+# IMPORTANT: this creates a NEW wallet. It does NOT recover an existing one.
+# Whatever 12 words come out · WRITE THEM DOWN before funding.
+
+set -uo pipefail
+
+PRESET=""
+CUSTOM_SEED=""
+CUSTOM_BYTES=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --seed)      CUSTOM_SEED="$2"; shift 2 ;;
+        --bytes)     CUSTOM_BYTES="$2"; shift 2 ;;
+        --preset)    PRESET="$2"; shift 2 ;;
+        --help|-h)   sed -n '2,20p' "$0"; exit 0 ;;
+        *)           shift ;;
+    esac
+done
+
+export PRESET CUSTOM_SEED CUSTOM_BYTES
+
+/data/Projects/ATLAS/.venv/bin/python3 <<'PYEOF'
+import os, hashlib, json, time
+from mnemonic import Mnemonic
+from bip_utils import Bip39SeedGenerator, Bip44, Bip44Coins, Bip44Changes, Bip84, Bip84Coins
+
+preset = os.environ.get("PRESET", "").strip()
+custom_seed = os.environ.get("CUSTOM_SEED", "").strip()
+custom_bytes = os.environ.get("CUSTOM_BYTES", "").strip()
+
+# Substrate constants
+HAL_ORD = 21
+FINNEY_ORD = 73
+GENESIS_VERSE_GEMATRIA = 2701          # = 37 × 73
+BLOCK_170_HASH = "00000000d1145790a8694403d4063f323d499e655c83426834d4ce2f8dd4a2ee"
+BLOCK_0_HASH   = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+PSZ_TIMESTAMP  = b"The Times 03/Jan/2009 Chancellor on brink of second bailout for banks"
+
+# Decide which substrate combination to use
+if custom_bytes:
+    try:
+        entropy = bytes.fromhex(custom_bytes)
+        if len(entropy) != 16:
+            raise ValueError(f"need 32 hex chars (16 bytes) · got {len(entropy)}")
+        seed_label = f"custom hex bytes ({custom_bytes})"
+    except Exception as e:
+        print(f"  ✗ bad --bytes: {e}"); raise SystemExit(1)
+
+elif custom_seed:
+    entropy = hashlib.sha256(custom_seed.encode()).digest()[:16]
+    seed_label = f"SHA-256('{custom_seed}')[:16]"
+
+elif preset == "finney":
+    payload = f"HAL FINNEY · 21 × 73 · Wisdom turns the Wheel".encode()
+    entropy = hashlib.sha256(payload).digest()[:16]
+    seed_label = "FINNEY preset (HAL × FINNEY × Wisdom × Wheel)"
+
+elif preset == "block170":
+    payload = bytes.fromhex(BLOCK_170_HASH) + b"first transfer"
+    entropy = hashlib.sha256(payload).digest()[:16]
+    seed_label = "BLOCK170 preset (block 170 hash · first transfer)"
+
+elif preset == "genesis":
+    payload = bytes.fromhex(BLOCK_0_HASH) + PSZ_TIMESTAMP + str(GENESIS_VERSE_GEMATRIA).encode()
+    entropy = hashlib.sha256(payload).digest()[:16]
+    seed_label = "GENESIS preset (block 0 hash · bailout headline · 2701)"
+
+else:
+    # DEFAULT · the unified substrate combination
+    payload = (
+        bytes.fromhex(BLOCK_0_HASH) +
+        bytes.fromhex(BLOCK_170_HASH) +
+        PSZ_TIMESTAMP +
+        b"HAL FINNEY" +
+        str(GENESIS_VERSE_GEMATRIA).encode() +
+        bytes([HAL_ORD, FINNEY_ORD, 170, 85, 37, 73])
+    )
+    entropy = hashlib.sha256(payload).digest()[:16]
+    seed_label = "FULL substrate (genesis + block 170 + bailout + Hal Finney + 2701 + bytes)"
+
+# Generate the wallet
+mnemo = Mnemonic("english")
+phrase = mnemo.to_mnemonic(entropy)
+seed = mnemo.to_seed(phrase)
+
+# Derive the first address on each path
+def derive(mod, coin):
+    bip = mod.FromSeed(seed, coin).Purpose().Coin().Account(0).Change(Bip44Changes.CHAIN_EXT)
+    return bip.AddressIndex(0).PublicKey().ToAddress()
+
+addr_p2pkh = derive(Bip44, Bip44Coins.BITCOIN)
+addr_segwit = derive(Bip84, Bip84Coins.BITCOIN)
+
+print()
+print(f"  ═══════════════════════════════════════════════════════════════════")
+print(f"  SUBSTRATE WALLET · generated from {seed_label}")
+print(f"  ═══════════════════════════════════════════════════════════════════")
+print()
+print(f"  STEP 1 · entropy (16 bytes · 128 bits):")
+print(f"    hex:    {entropy.hex()}")
+print()
+print(f"  STEP 2 · BIP39 12-word recovery phrase:")
+words = phrase.split()
+for i in range(0, 12, 3):
+    print(f"    {i+1:>2}. {words[i]:<12s}  {i+2:>2}. {words[i+1]:<12s}  {i+3:>2}. {words[i+2]:<12s}")
+print()
+print(f"  STEP 3 · BIP32 master seed (64 bytes · PBKDF2 output):")
+print(f"    {seed.hex()}")
+print()
+print(f"  STEP 4 · first addresses (derived from this seed):")
+print(f"    legacy (BIP44):  {addr_p2pkh}")
+print(f"    SegWit (BIP84):  {addr_segwit}")
+print()
+print(f"  ─── BACK UP YOUR 12 WORDS ──────────────────────────────────────────")
+print(f"  · Write them on PAPER · sealed envelope · fireproof safe")
+print(f"  · Whoever has these 12 words controls the wallet · keep them PRIVATE")
+print(f"  · This generation is DETERMINISTIC · same input → same wallet · forever")
+print(f"  · You can ALWAYS re-generate by re-running: bin/substrate_wallet {('--seed \"'+custom_seed+'\"') if custom_seed else ('--preset '+preset) if preset else '(default)'}")
+print(f"  · But if anyone else can guess your input · they get the wallet too")
+print(f"  · For SAFETY: regenerate with --seed using a phrase only you know")
+print()
+print(f"  ─── HOW TO LOAD THIS WALLET INTO ELECTRUM/SPARROW ─────────────────")
+print(f"  1. Install Electrum (https://electrum.org) or Sparrow (https://sparrowwallet.com)")
+print(f"  2. New wallet → 'I already have a seed' → paste the 12 words above")
+print(f"  3. Wallet opens · shows balance (0 until you fund it)")
+print(f"  4. To FUND: send BTC from any source to the address shown")
+print(f"  5. Then you can spend from this wallet through that software")
+PYEOF

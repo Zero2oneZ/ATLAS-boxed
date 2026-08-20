@@ -1,0 +1,222 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codedag_lineage — bridge the codedag call-graph into the ATLAS event log.
+
+codedag computes a `calls` DAG per corpus (codedag/corpus/<project>.sqlite) whose
+node_cid = sha256(body)[:16] — the SAME cid namespace as ATLAS events/assets. Until
+now those edges lived only in codedag's own db, so `atlas_where` couldn't see them and
+the events table had 0 rows with a parent_cid (the "walk back to root" doctrine had
+nothing to walk). This tool copies each `calls` edge into events as an append-only row:
+
+    events(cid=CALLER, parent_cid=CALLEE, bin='codedag', kind='code.calls', session=CID)
+
+That single wire lights up existing readers for free:
+  * `atlas_where cid <symbol_cid>`   → callers + callees (WHERE cid=? OR parent_cid=?)
+  * `atlas_where lineage <cid>`       → single-spine walk up the call chain
+  * the cross-join below              → which sessions touched code that calls X
+
+Append-only + idempotent: edges already logged for the project are skipped, never
+deleted (respects the ops_events append-only doctrine).
+
+USAGE:
+  codedag_lineage emit --project <p> [--session CID]   log new code.calls edges
+  codedag_lineage stat --project <p>                   corpus edges vs logged edges
+  codedag_lineage sym  <name> --project <p>            resolve a symbol name → node_cid(s)
+  codedag_lineage touched-by <name> --project <p>      PRIZE: sessions whose events hit
+                                                        the file(s) defining <name>
+Schema: reuses passes/event_log_schema_v0.json (no new schema).
+Write side: bin/atlas_log log_event.  Query side: bin/atlas_where.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, sqlite3, subprocess, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+sys.path.insert(0, str(ATLAS))
+from codedag.store import Store                        # codedag corpus reader
+from codedag.ingest import ingest_one                   # partial single-file refresh
+from codedag.edges import build_edges                   # (re)build the calls DAG
+
+# bin/atlas_log is extensionless — load the writer by path (explicit source loader)
+_loader = SourceFileLoader("atlas_log", str(ATLAS / "bin" / "atlas_log"))
+_spec = importlib.util.spec_from_loader("atlas_log", _loader)
+_al = importlib.util.module_from_spec(_spec); _loader.exec_module(_al)
+log_event = _al.log_event                             # writer (enforces VALID_KINDS)
+
+
+def _current_session() -> str | None:
+    """Resolve the current session_cid without relying on inherited env — a detached
+    hook subprocess doesn't get ATLAS_SESSION_CID. Priority:
+      1. ATLAS_SESSION_CID env (interactive callers that DID eval atlas_session env)
+      2. the claude_inst/current.md symlink → CLAUDE_<cid>.md  (the canonical pointer,
+         set once at session start, readable by any process — the reliable path)
+    """
+    env = os.environ.get("ATLAS_SESSION_CID", "").strip()
+    if env:
+        return env
+    # canonical identity = the current CC transcript UUID[:16] — the SAME key genesis
+    # stamps on decisions, so edges/pins/decisions all share one session namespace.
+    # The active session's transcript is the most-recently-written .jsonl.
+    try:
+        tdir = Path.home() / ".claude" / "projects" / "-data-Projects-ATLAS"
+        js = sorted(tdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if js:
+            return js[0].stem[:16]
+    except OSError:
+        pass
+    try:                                                 # fallback: the atlas symlink pointer
+        link = ATLAS / "claude_inst" / "current.md"
+        if link.is_symlink():
+            name = Path(os.readlink(link)).name
+            if name.startswith("CLAUDE_") and name.endswith(".md"):
+                return name[len("CLAUDE_"):-len(".md")] or None
+    except OSError:
+        pass
+    return None
+
+
+def _corpus(project: str) -> Store:
+    st = Store(project)
+    if st.edge_count() == 0:
+        sys.exit(f"corpus '{project}' has 0 edges — run: python3 -m codedag.cli build <path> --project {project}")
+    return st
+
+
+def _names(st: Store) -> dict[str, dict]:
+    """node_cid → {name, path, kind} for the whole corpus (one pass)."""
+    return {r["node_cid"]: {"name": r["name"], "path": r["path"], "kind": r["kind"]}
+            for r in st.iter_nodes()}
+
+
+def _already_logged(project: str) -> set[tuple[str, str]]:
+    if not EVENTS_DB.exists():
+        return set()
+    c = sqlite3.connect(f"file:{EVENTS_DB}?mode=ro", uri=True)
+    try:
+        rows = c.execute(
+            "SELECT cid, parent_cid FROM events WHERE bin='codedag' AND kind='code.calls' AND chain_id=?",
+            (project,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    c.close()
+    return {(a, b) for a, b in rows}
+
+
+def _emit(st: Store, project: str, session: str | None, marker: bool = True) -> dict:
+    """Append every calls-edge not already logged as an events row. Idempotent."""
+    meta = _names(st)
+    edges = st.db.execute("SELECT src_cid, dst_cid FROM edges WHERE kind='calls'").fetchall()
+    seen = _already_logged(project)
+    root = st.stats().get("root_cid")
+    if marker:                                # provenance the corpus ingest itself
+        log_event(bin="codedag", kind="code.ingested", cid=root, session=session,
+                  chain_id=project, meta={"project": project, "n_edges_in_corpus": len(edges)})
+    added = skipped = 0
+    for src, dst in edges:
+        if (src, dst) in seen:
+            skipped += 1; continue
+        s, d = meta.get(src, {}), meta.get(dst, {})
+        log_event(bin="codedag", kind="code.calls", cid=src, parent_cid=dst,
+                  path=s.get("path"), session=session, chain_id=project,
+                  meta={"caller": s.get("name"), "callee": d.get("name"),
+                        "callee_path": d.get("path")})
+        added += 1
+    return {"project": project, "root_cid": root, "corpus_edges": len(edges),
+            "added": added, "skipped_existing": skipped, "session": session}
+
+
+def cmd_emit(a):
+    st = _corpus(a.project)
+    session = a.session or _current_session()
+    print(json.dumps(_emit(st, a.project, session), indent=2))
+
+
+def cmd_sync(a):
+    """PostToolUse entrypoint: refresh ONE file's nodes → rebuild edges → emit new.
+    Fails soft (never raises) so a code edit is never blocked by the hook."""
+    session = _current_session()
+    try:
+        st = Store(a.project)
+        ing = ingest_one(a.repo, a.file, a.project, store=st)
+        if ing.get("status") in ("skipped", "unchanged"):
+            print(json.dumps({"synced": a.file, **ing})); return
+        build_edges(st)                       # rebuild the calls DAG for the corpus
+        res = _emit(st, a.project, session, marker=False)
+        _pin_ccu(st, ing["path"], session)    # grow the CCU pin DAG (auto)
+        print(json.dumps({"synced": ing["path"], "nodes": ing.get("nodes"),
+                          "edges_added": res["added"]}))
+    except Exception as e:                     # hook must not break the tool call
+        print(json.dumps({"synced": a.file, "status": "error", "error": str(e)}))
+
+
+def _pin_ccu(st: Store, rel: str, session: str | None):
+    """Auto-pin this edit into the CCU substrate: note the file + pin code→session +
+    enqueue for lazy embedding. Fire-and-forget; a CCU failure never breaks sync."""
+    try:
+        row = st.db.execute("SELECT node_cid FROM nodes WHERE path=? AND kind='file'", (rel,)).fetchone()
+        if not row:
+            return
+        subprocess.run([str(ATLAS / "bin" / "ccu"), "ingest-edit", "--cid", row["node_cid"],
+                        "--file", rel, "--session", session or "", "--project", "atlas"],
+                       timeout=6, capture_output=True)
+    except Exception:
+        pass
+
+
+def cmd_stat(a):
+    st = _corpus(a.project)
+    logged = len(_already_logged(a.project))
+    corpus = st.db.execute("SELECT COUNT(*) c FROM edges WHERE kind='calls'").fetchone()["c"]
+    print(json.dumps({"project": a.project, "corpus_calls_edges": corpus,
+                      "logged_code.calls": logged,
+                      "unlogged": max(0, corpus - logged)}, indent=2))
+
+
+def cmd_sym(a):
+    st = Store(a.project)                 # name→cid resolution needs nodes only, not edges
+    hits = [{"node_cid": r["node_cid"], "kind": r["kind"], "path": r["path"],
+             "lines": f'{r["start_line"]}-{r["end_line"]}'}
+            for r in st.iter_nodes() if r["name"] == a.name]
+    print(json.dumps({"name": a.name, "matches": hits}, indent=2))
+
+
+def cmd_touched_by(a):
+    """Cross-join neither codedag nor Graphify can do alone: the code graph knows
+    which file defines <name>; the ATLAS session spine knows which sessions emitted
+    events against that file. Join them → 'which sessions touched code defining X'."""
+    st = Store(a.project)                 # resolves name→file via nodes; edges not needed here
+    files = sorted({r["path"] for r in st.iter_nodes() if r["name"] == a.name})
+    if not files:
+        sys.exit(f"no symbol named {a.name!r} in corpus '{a.project}'")
+    c = sqlite3.connect(f"file:{EVENTS_DB}?mode=ro", uri=True)
+    c.row_factory = sqlite3.Row
+    out = []
+    for f in files:
+        rows = c.execute(
+            "SELECT session, COUNT(*) n, MIN(ts_iso) first, MAX(ts_iso) last, "
+            "GROUP_CONCAT(DISTINCT bin) bins FROM events "
+            "WHERE (path=? OR path LIKE ?) AND session IS NOT NULL AND session<>'' "
+            "GROUP BY session ORDER BY n DESC LIMIT 20",
+            (f, f"%{Path(f).name}")).fetchall()
+        out.append({"file": f, "sessions": [dict(r) for r in rows]})
+    c.close()
+    print(json.dumps({"symbol": a.name, "defined_in": files, "touched_by": out}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="codedag_lineage")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pe = sub.add_parser("emit"); pe.add_argument("--project", default="default"); pe.add_argument("--session")
+    ps = sub.add_parser("stat"); ps.add_argument("--project", default="default")
+    py = sub.add_parser("sym"); py.add_argument("name"); py.add_argument("--project", default="default")
+    pt = sub.add_parser("touched-by"); pt.add_argument("name"); pt.add_argument("--project", default="default")
+    pn = sub.add_parser("sync", help="refresh one file → rebuild edges → emit (PostToolUse hook)")
+    pn.add_argument("file"); pn.add_argument("--repo", default=str(ATLAS)); pn.add_argument("--project", default="atlas")
+    a = ap.parse_args()
+    {"emit": cmd_emit, "stat": cmd_stat, "sym": cmd_sym,
+     "touched-by": cmd_touched_by, "sync": cmd_sync}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

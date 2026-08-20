@@ -1,0 +1,293 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""devgraph — the developer-relationship graph of the ATLAS browser/context engine.
+
+Cold (no-inference) extraction of the code's structure into the unison graph: which tool imports
+which lib, calls which tool, reads/writes which store, invokes which browser verb, which verb fires
+which event, and who consumes it. Nodes + edges land in stores/devgraph.sqlite AND pin into CCU
+(scope rlp-devgraph) — the codebase itself becomes queryable alongside annotations/links/sites.
+Mirrors coldcrawl: deterministic map first; agentic semantics can enrich later.
+
+  devgraph scan                 extract the graph from the source → sqlite + CCU
+  devgraph show [--node N]      text adjacency (who depends on what)
+  devgraph mermaid              emit a mermaid flowchart of the relationships
+  devgraph render               self-contained HTML (mermaid inlined-free: adjacency view)
+
+Store: stores/devgraph.sqlite. Node ids: tool:x store:x verb:x event:x lib:x.
+"""
+from __future__ import annotations
+import argparse, json, re, sys
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import atlaslib
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "devgraph.sqlite"
+SHELL = ATLAS / "EXPERIMENTAL_WEBBROSWSER" / "shell"
+
+PY_BINS = ["canvas", "glean", "site", "contextd", "set", "coldcrawl", "claw", "ccu", "atlaslib"]
+LIBS = {"atlaslib", "ccu", "rag_bridge"}
+CLAW_SUBCMD = {"goto": "nav.goto", "dom": "dom.snapshot", "click": "input.click",
+               "shot": "capture.screenshot", "events": "(events)", "tabs": "tabs.list",
+               "newtab": "tabs.new"}
+
+
+def db():
+    return atlaslib.connect(DB, """
+    CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, type TEXT, name TEXT);
+    CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT, rel TEXT, UNIQUE(src,dst,rel));
+    """)
+
+
+def _read(p):
+    try: return p.read_text("utf-8", "replace")
+    except Exception: return ""
+
+
+def scan_graph():
+    N, E = {}, set()
+    def node(t, name): nid = f"{t}:{name}"; N[nid] = (t, name); return nid
+    def edge(s, d, rel): E.add((s, d, rel))
+
+    # ── Python bins ────────────────────────────────────────────────────
+    for name in PY_BINS:
+        f = ATLAS / "bin" / name
+        if not f.exists(): continue
+        src = _read(f); me = node("lib" if name in LIBS else "tool", name)
+        # imports / _load / load_bin  → depends-on lib or tool
+        for dep in set(re.findall(r'_load\(["\']([a-z_]+)["\']\)|load_bin\(["\']([a-z_]+)["\']\)', src)):
+            d = dep[0] or dep[1]
+            if d and d != name: edge(me, node("lib" if d in LIBS else "tool", d), "loads")
+        if re.search(r'^\s*import atlaslib', src, re.M): edge(me, node("lib", "atlaslib"), "imports")
+        if re.search(r'import rag_bridge', src): edge(me, node("lib", "rag_bridge"), "imports")
+        # subprocess to sibling bins:  ATLAS / "bin" / "X"   or   bin/X
+        for d in set(re.findall(r'"bin"\s*/\s*"([a-z_]+)"|/\s*"bin"\s*/\s*"([a-z_]+)"', src)):
+            dd = d[0] or d[1]
+            if dd and dd != name: edge(me, node("tool", dd), "calls")
+        # store ownership / access:  DB = ... stores / "X.sqlite"  or literal stores/X.sqlite
+        owns = re.search(r'DB\s*=\s*ATLAS\s*/\s*"stores"\s*/\s*"([a-z_]+)\.sqlite"', src)
+        if owns: edge(me, node("store", owns.group(1)), "owns")
+        for st in set(re.findall(r'stores"\s*/\s*"([a-z_]+)\.sqlite"|stores/([a-z_]+)\.sqlite', src)):
+            s = st[0] or st[1]
+            if s and (not owns or s != owns.group(1)): edge(me, node("store", s), "reads")
+        # CCU pin kinds via register_root(key, "KIND" ... )
+        for k in set(re.findall(r'register_root\([^,]+,\s*f?["\']([a-z_]+)', src)):
+            edge(me, node("event", "ccu:" + k), "pins")
+        # browser verbs invoked via claw
+        for v in set(re.findall(r'"call",\s*"([a-z.]+)"', src)):
+            edge(me, node("verb", v), "invokes")
+        for sub, verb in CLAW_SUBCMD.items():
+            if re.search(r'"' + sub + r'"', src) and name != "claw":  # crude, but catches glean/site/etc via claw wrappers
+                pass
+
+    # ── browser verbs.js:  verb → event it fires ───────────────────────
+    vsrc = _read(SHELL / "src" / "verbs.js")
+    # split into verb blocks by `async 'name'(`
+    parts = re.split(r"async '([a-z.]+)'\(", vsrc)
+    for i in range(1, len(parts), 2):
+        vname, body = parts[i], parts[i + 1]
+        vn = node("verb", vname)
+        for ev in set(re.findall(r"fire\(['\"]([a-z.]+)['\"]|__atlas\.fire\(['\"]([a-z.]+)['\"]", body)):
+            e = ev[0] or ev[1]
+            if e: edge(vn, node("event", e), "fires")
+
+    # ── main.js: which page events are forwarded to the ring/dock ──────
+    msrc = _read(SHELL / "src" / "main.js")
+    fwd = re.search(r"handlePageEvent[\s\S]{0,60}?\{([\s\S]*?)\n\}\n", msrc)
+    scope = msrc  # forward list is an if-chain of msg.t === '...'
+    for e in set(re.findall(r"msg\.t === ['\"]([a-z.]+)['\"]", scope)):
+        edge(node("tool", "main.js"), node("event", e), "forwards")
+    for e in set(re.findall(r"coreEmit\(['\"]([a-z._]+)['\"]", msrc)):     # page.navigated, tab.*, page.click …
+        edge(node("tool", "main.js"), node("event", e), "emits")
+    N.setdefault("tool:main.js", ("tool", "main.js"))
+
+    # ── chrome.js dock: which signals it handles ───────────────────────
+    csrc = _read(SHELL / "renderer" / "chrome.js")
+    for e in set(re.findall(r"ev\.kind === ['\"]([a-z.]+)['\"]", csrc)):
+        edge(node("tool", "chrome.js(dock)"), node("event", e), "handles")
+    for v in set(re.findall(r"atlas\.verb\(['\"]([a-z.]+)['\"]", csrc)):      # ribbon → active-tab verbs
+        edge(node("tool", "chrome.js(dock)"), node("verb", v), "invokes")
+
+    # ── contextd tick: which ring events it consumes ───────────────────
+    ctx = _read(ATLAS / "bin" / "contextd")
+    for e in set(re.findall(r'kind == ["\']([a-z._]+)["\']', ctx)):
+        edge(node("tool", "contextd"), node("event", e), "consumes")
+
+    return N, E
+
+
+def cmd_scan(a):
+    N, E = scan_graph()
+    c = db()
+    # re-extract only the COLD layer; preserve the agent-enriched semantic nodes/edges
+    c.execute("DELETE FROM nodes WHERE type IN ('tool','lib','store','verb','event')")
+    c.execute("DELETE FROM edges WHERE rel NOT IN ('pipeline','same_role','redundant_with','alternative_to','orphan')")
+    for nid, (t, name) in N.items():
+        c.execute("INSERT OR REPLACE INTO nodes(id,type,name) VALUES(?,?,?)", (nid, t, name))
+    for s, d, rel in E:
+        c.execute("INSERT OR IGNORE INTO edges(src,dst,rel) VALUES(?,?,?)", (s, d, rel))
+    c.commit()
+    # pin the code graph INTO the unison CCU graph (scope rlp-devgraph)
+    pinned = 0
+    try:
+        ccu, cc = atlaslib._ccu_conn()
+        for s, d, rel in E:
+            ccu.pin(cc, s, d, rel, from_kind=s.split(":")[0], to_kind=d.split(":")[0],
+                    scope="rlp-devgraph", dims={"rel": rel})
+            pinned += 1
+        cc.commit()
+    except Exception as e:
+        print(f"(ccu pin skipped: {e})", file=sys.stderr)
+    from collections import Counter
+    print(json.dumps({"nodes": len(N), "edges": len(E), "pinned_to_ccu": pinned,
+                      "by_type": dict(Counter(t for t, _ in N.values())),
+                      "by_rel": dict(Counter(r for _, _, r in E))}, indent=2))
+
+
+def cmd_show(a):
+    c = db()
+    q = "SELECT src,rel,dst FROM edges"
+    args = []
+    if a.node:
+        q += " WHERE src LIKE ? OR dst LIKE ?"; args = [f"%{a.node}%", f"%{a.node}%"]
+    rows = c.execute(q + " ORDER BY src", args).fetchall()
+    cur = None
+    for r in rows:
+        if r["src"] != cur: cur = r["src"]; print(f"\n  {cur}")
+        print(f"      —{r['rel']}→ {r['dst']}")
+    print(f"\n  ({len(rows)} edges)")
+
+
+def _san(nid): return re.sub(r"[^a-zA-Z0-9]", "_", nid)
+
+
+def cmd_mermaid(a):
+    c = db()
+    nodes = c.execute("SELECT * FROM nodes").fetchall()
+    edges = c.execute("SELECT * FROM edges").fetchall()
+    SHAPE = {"tool": ("[", "]"), "store": ("[(", ")]"), "verb": ("([", "])"),
+             "event": (">", "]"), "lib": ("{{", "}}")}
+    print("```mermaid\nflowchart LR")
+    by_type = {}
+    for n in nodes: by_type.setdefault(n["type"], []).append(n)
+    for t, ns in by_type.items():
+        print(f"  subgraph {t}s")
+        for n in ns:
+            o, cl = SHAPE.get(t, ("[", "]")); print(f"    {_san(n['id'])}{o}\"{n['name']}\"{cl}")
+        print("  end")
+    for e in edges:
+        print(f"  {_san(e['src'])} -->|{e['rel']}| {_san(e['dst'])}")
+    print("```")
+
+
+def cmd_render(a):
+    """Self-contained HTML: grouped adjacency (no external mermaid lib needed)."""
+    import html as H
+    c = db()
+    nodes = {n["id"]: n for n in c.execute("SELECT * FROM nodes")}
+    edges = c.execute("SELECT * FROM edges ORDER BY src").fetchall()
+    HUE = {"tool": 296, "store": 30, "verb": 190, "event": 145, "lib": 50}
+    outadj = {}
+    for e in edges: outadj.setdefault(e["src"], []).append((e["rel"], e["dst"]))
+    cards = []
+    for nid in sorted(outadj, key=lambda x: (nodes[x]["type"] if x in nodes else "z", x)):
+        n = nodes.get(nid); t = n["type"] if n else "?"; nm = n["name"] if n else nid
+        rows = "".join(f'<div class=e><span class=rel>{H.escape(r)}</span> → <span class=dst>{H.escape((nodes[d]["name"] if d in nodes else d))}</span> '
+                       f'<span class=dt style="--h:{HUE.get(nodes[d]["type"],265) if d in nodes else 265}">{nodes[d]["type"] if d in nodes else "?"}</span></div>'
+                       for r, d in outadj[nid])
+        cards.append(f'<article class=card style="--h:{HUE.get(t,265)}"><header><b>{H.escape(nm)}</b><span class=ty>{t}</span></header>{rows}</article>')
+    doc = f"""<!doctype html><meta charset=utf-8><title>ATLAS · developer-relationship graph</title><style>
+:root{{--bg:oklch(15% .02 265);--bg2:oklch(20% .025 265);--ln:oklch(30% .03 265);--fg:oklch(93% .02 265);--fg2:oklch(64% .03 265)}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 ui-monospace,Menlo,monospace}}
+header.top{{padding:18px 20px;border-bottom:1px solid var(--ln)}}header.top h1{{margin:0;font-size:18px}}
+main{{padding:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}}
+.card{{background:var(--bg2);border:1px solid var(--ln);border-left:3px solid oklch(70% .16 var(--h));border-radius:11px;padding:10px 12px}}
+.card header{{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;border:0;padding:0}}
+.card b{{color:oklch(78% .15 var(--h))}}.ty{{font-size:10px;color:var(--fg2);text-transform:uppercase;letter-spacing:.08em}}
+.e{{font-size:12px;padding:1px 0}}.rel{{color:var(--fg2)}}.dst{{color:var(--fg)}}
+.dt{{font-size:9px;color:oklch(72% .14 var(--h));text-transform:uppercase;margin-left:4px}}
+</style><header class=top><h1>◆ ATLAS · developer-relationship graph</h1>
+<div style="color:var(--fg2)">{len(nodes)} nodes · {len(edges)} edges · cold-extracted from source</div></header>
+<main>{''.join(cards)}</main>"""
+    out = ATLAS / "r0" / "devgraph"; out.mkdir(parents=True, exist_ok=True)
+    fp = out / "devgraph.html"; fp.write_text(doc)
+    print(json.dumps({"rendered": str(fp.relative_to(ATLAS)), "nodes": len(nodes), "edges": len(edges)}))
+
+
+def cmd_analyze(a):
+    """Cold graph analysis — orphans, hotspots, and event producer/consumer gaps."""
+    c = db()
+    nodes = {n["id"]: n["type"] for n in c.execute("SELECT id,type FROM nodes")}
+    edges = c.execute("SELECT src,dst,rel FROM edges").fetchall()
+    indeg, outdeg = Counter(), Counter()
+    for e in edges: outdeg[e["src"]] += 1; indeg[e["dst"]] += 1
+    orphan = []
+    for nid, t in nodes.items():
+        if t == "store" and indeg[nid] == 0: orphan.append((nid, "store nothing touches"))
+        if t == "verb" and indeg[nid] == 0: orphan.append((nid, "verb no tool invokes"))
+    fired = {e["dst"] for e in edges if e["rel"] in ("fires", "emits")}
+    sunk  = {e["dst"] for e in edges if e["rel"] in ("handles", "consumes", "forwards")}
+    BUILTIN = {"event:mut", "event:click", "event:log", "event:text", "event:end", "event:error", "event:button.click"}
+    unhandled = sorted(e for e in fired if e not in sunk)                      # fired, nobody sinks it
+    unfired = sorted(e for e in sunk if e not in fired and e not in BUILTIN)   # handled but never fired here
+    hot = sorted(nodes, key=lambda n: indeg[n] + outdeg[n], reverse=True)[:8]
+    print(json.dumps({
+        "orphans": [{"node": n, "why": w} for n, w in orphan],
+        "events_fired_but_unhandled": unhandled,
+        "events_handled_but_never_fired": unfired,
+        "hotspots": [{"node": n, "degree": indeg[n] + outdeg[n]} for n in hot],
+    }, indent=2))
+
+
+def cmd_enrich(a):
+    """Ingest agent-proposed SEMANTIC edges (JSON array of {src,dst,rel,why}) from a file or stdin."""
+    raw = Path(a.file).read_text() if a.file else sys.stdin.read()
+    try:
+        items = json.loads(raw)
+        if isinstance(items, dict): items = items.get("edges", [])
+    except Exception as e:
+        print(json.dumps({"error": f"bad json: {e}"})); return
+    c = db(); valid = {r["id"] for r in c.execute("SELECT id FROM nodes")}
+    added = 0
+    for it in items:
+        src, dst, rel = it.get("src"), it.get("dst"), it.get("rel")
+        if not (src and dst and rel): continue
+        # create synthetic pipeline / orphan-review source nodes on demand
+        for nid in (src, dst):
+            if nid not in valid and (nid.startswith("pipeline:") or nid.startswith("orphan:")):
+                c.execute("INSERT OR IGNORE INTO nodes(id,type,name) VALUES(?,?,?)",
+                          (nid, nid.split(":")[0], nid.split(":", 1)[1])); valid.add(nid)
+        if src not in valid or dst not in valid: continue        # skip hallucinated ids
+        c.execute("INSERT OR IGNORE INTO edges(src,dst,rel) VALUES(?,?,?)", (src, dst, rel)); added += 1
+    c.commit()
+    pinned = 0
+    try:
+        ccu, cc = atlaslib._ccu_conn()
+        for it in items:
+            src, dst, rel = it.get("src"), it.get("dst"), it.get("rel")
+            if src in valid and dst in valid:
+                ccu.pin(cc, src, dst, rel, from_kind=src.split(":")[0], to_kind=dst.split(":")[0],
+                        scope="rlp-devgraph", dims={"rel": rel, "why": it.get("why", "")}); pinned += 1
+        cc.commit()
+    except Exception: pass
+    print(json.dumps({"ingested": added, "pinned_to_ccu": pinned,
+                      "by_rel": dict(Counter(it.get("rel") for it in items))}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="devgraph")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+    sh = sub.add_parser("show"); sh.add_argument("--node")
+    sub.add_parser("mermaid")
+    sub.add_parser("render")
+    sub.add_parser("analyze")
+    en = sub.add_parser("enrich"); en.add_argument("file", nargs="?")
+    a = ap.parse_args()
+    {"scan": cmd_scan, "show": cmd_show, "mermaid": cmd_mermaid, "render": cmd_render,
+     "analyze": cmd_analyze, "enrich": cmd_enrich}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

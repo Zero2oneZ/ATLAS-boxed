@@ -1,0 +1,180 @@
+{
+  "__comment": "NIxFlix clothing-swap — the dressing-room engine: put a specific garment onto a specific person photo. No dedicated try-on checkpoint (CatVTON/IDM-VTON) and no IPAdapter is installed on this ComfyUI (:8188, verified 2026-08-17), so the graph uses the honest local recipe: (a) GUI stages a person PNG whose ALPHA channel is the painted mask over the OLD clothing; (b) the garment product shot is scaled to __GARMENT_W__x__GARMENT_H__ and pasted INTO the masked region at (__GARMENT_X__,__GARMENT_Y__) — a drag-and-drop 'dressing room' placement the GUI owns; (c) VAEEncodeForInpaint + KSampler denoise ~0.85 makes FLUX.1-dev RE-DRAW the region, warping the pasted garment's texture/pattern/logo onto the body's pose and lighting instead of hallucinating a lookalike from text alone; (d) ImageCompositeMasked pastes ONLY the repainted region back, so face, hair, hands and background stay bit-identical. Denoise is the transfer-strength dial: lower = faithful to the paste (paper-doll risk), higher = freer drape (logo-drift risk). Loader chain (nodes 1-3) and euler/simple/cfg-1.0 recipe match the proven txt2img reference in web/app.jsx runGeneration (job-35d529bcca); inpaint skeleton matches the proven sibling dag/inpaint.json. Payload for POST :7830/api/jobs/render {job_type:'comfyui', model_id:'clothing-swap', payload:<this file with tokens substituted>}.",
+  "__stage": "commerce",
+  "__kind": "clothing-swap",
+  "__id": "clothing-swap",
+  "__name": "Try It On",
+  "__version": "1.0.0",
+  "__changelog": "1.0.0 (2026-08-17): initial. Node set verified live against :8188 /object_info (UNETLoader, DualCLIPLoader, VAELoader, CLIPTextEncode, FluxGuidance, KSampler, VAEDecode, SaveImage, LoadImage, ImageScaleToTotalPixels, ImageScale, ImageCompositeMasked, GrowMaskWithBlur, VAEEncodeForInpaint all present). Model names verified via /models/diffusion_models, /models/text_encoders, /models/vae. No local VTON/IPAdapter nodes found (only KlingVirtualTryOnNode, a paid cloud API node — not used).",
+  "__lane_position": "commerce stage — the dressing room. Consumes TWO assets: a person photo (any lane asset by parent_id, or a fresh upload) and a garment asset (store-hub product shot, MEDIA/pool item, or upload). Output is a child of the PERSON asset with the garment asset recorded as secondary lineage (garment_id), so a re-run with a different garment branches siblings, and a re-run downstream (character sheet / lipsync / 3D-video) keeps the dressed look",
+  "__worker_note": "comfyui_worker.py strips top-level '__' keys before POSTing to ComfyUI /prompt (BACKEND/logic/gpu_pool/comfyui_worker.py:98) — submit payload verbatim. Submitter MUST: (1) stage BOTH images into the ComfyUI input dir (/home/tom/models/LTX2.3-Studio/comfyui/input/): GUI uploads land in MEDIA/comfyui_inputs, copy files over and pass BARE filenames as __INPUT_PERSON_WITH_ALPHA__ and __INPUT_GARMENT__; (2) substitute __GARMENT_X__/__GARMENT_Y__/__GARMENT_W__/__GARMENT_H__ (INTs, pixels, from the GUI drag/scale placement — preserve the garment's aspect when computing W/H, node 16 does not crop); (3) substitute __PROMPT__ (the garment AS WORN: 'woman wearing the navy silk wrap dress, natural drape, realistic folds'), __NEGATIVE__ (optional, usually empty), __SEED__ (random int 0..1e15 — change to re-roll). TWO ALIGNMENT RULES the GUI owns: (a) paint the mask at the SAME resolution as the uploaded person PNG — ComfyUI crops, never rescales, a mismatched mask, so if the photo exceeds the resolution-cap chip, downscale it GUI-side BEFORE painting/upload; (b) the mask must cover ALL of the old garment plus a small margin, or old collars/sleeves poke through. Mask alpha=0 => swap zone; alpha=255 => keep.",
+  "__inputs": {
+    "person_masked": {"kind": "image+mask", "token": "__INPUT_PERSON_WITH_ALPHA__", "node": "10", "field": "image", "source": "lane asset by parent_id or MEDIA/comfyui_inputs upload (staged to ComfyUI input/); PNG with painted alpha mask over the clothing to replace"},
+    "garment": {"kind": "image", "token": "__INPUT_GARMENT__", "node": "15", "field": "image", "source": "store-hub product shot / MEDIA/pool / upload; flat-lay or ghost-mannequin shots swap cleanest; transparent-bg PNG cutouts paste cleaner than white-bg"},
+    "garment_box": {"kind": "4 ints", "tokens": ["__GARMENT_X__", "__GARMENT_Y__", "__GARMENT_W__", "__GARMENT_H__"], "nodes": {"x": ["17", "x"], "y": ["17", "y"], "w": ["16", "width"], "h": ["16", "height"]}, "note": "GUI drag-and-scale placement of the garment over the masked region, in final person-canvas pixels"},
+    "prompt": {"kind": "text", "token": "__PROMPT__", "node": "4", "field": "text", "note": "describe the garment AS WORN on this person — the prompt steers drape/folds while the pasted pixels carry texture"},
+    "negative": {"kind": "text", "token": "__NEGATIVE__", "node": "5", "field": "text", "optional": true},
+    "seed": {"kind": "int", "token": "__SEED__", "node": "7", "field": "seed"}
+  },
+  "__outputs": {
+    "image": {"kind": "image", "node": "9", "lands": "MEDIA/generated/{job_id}/", "lineage": "parent_id = person asset id; garment_id = garment asset id (secondary lineage)", "note": "composited result: swapped outfit + original pixels elsewhere (face/hands/background untouched)"}
+  },
+  "__pass_chips": {
+    "prompt": {"node": "4", "fields": ["text"], "ui": "textarea", "hero": true},
+    "transfer_strength": {"node": "7", "fields": ["denoise"], "ui": "slider 0.60-1.00, default 0.85", "note": "THE money chip: ~0.7 hugs the pasted garment (pattern/logo faithful, can look flat); ~0.95 re-drapes freely (folds and lighting better, texture can drift). 1.0 ignores the paste entirely = prompt-only swap"},
+    "garment_placement": {"nodes": ["16", "17"], "fields": ["width", "height", "x", "y"], "ui": "NOT sliders — the dressing-room drag/scale canvas; chip re-opens placement then re-runs downstream"},
+    "reroll": {"node": "7", "fields": ["seed"], "ui": "dice button — new random seed, same mask+garment+placement"},
+    "edge_blend": {"node": "12", "fields": ["expand", "blur_radius"], "ui": "two sliders 0-32 / 0-24", "note": "feather of the paste-back seam; raise if a hard edge shows at collar/cuffs"},
+    "guidance": {"node": "6", "fields": ["guidance"], "ui": "slider 1.5-6.0, default 3.5"},
+    "sampler": {"node": "7", "fields": ["steps", "sampler_name", "scheduler"], "ui": "stepper 8-40 + combos"},
+    "model": {"node": "1", "fields": ["unet_name", "weight_dtype"], "ui": "combo: flux-dev/flux1-dev.safetensors (quality, default) | flux-schnell/flux1-schnell.safetensors (fast fitting-room preview — set node 7 steps=4) ; dtype default|fp8_e4m3fn (half VRAM, tiny quality cost)"},
+    "resolution_cap": {"node": "11", "fields": ["megapixels"], "ui": "slider 0.5-2.0, default 1.0"}
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux-dev/flux1-dev.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": {
+      "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+      "clip_name2": "flux-dev/clip_l.safetensors",
+      "type": "flux"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux-schnell/ae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["2", 0]
+    }
+  },
+  "6": {
+    "class_type": "FluxGuidance",
+    "inputs": {
+      "conditioning": ["4", 0],
+      "guidance": 3.5
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["6", 0],
+      "negative": ["5", 0],
+      "latent_image": ["13", 0],
+      "seed": "__SEED__",
+      "steps": 20,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 0.85
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["7", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["14", 0],
+      "filename_prefix": "nixflix/clothing-swap"
+    }
+  },
+  "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__INPUT_PERSON_WITH_ALPHA__"
+    }
+  },
+  "11": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["10", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0,
+      "resolution_steps": 1
+    }
+  },
+  "12": {
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": ["10", 1],
+      "expand": 6,
+      "incremental_expandrate": 0.0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": 6.0,
+      "lerp_alpha": 1.0,
+      "decay_factor": 1.0,
+      "fill_holes": false
+    }
+  },
+  "13": {
+    "class_type": "VAEEncodeForInpaint",
+    "inputs": {
+      "pixels": ["17", 0],
+      "vae": ["3", 0],
+      "mask": ["12", 0],
+      "grow_mask_by": 6
+    }
+  },
+  "14": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["11", 0],
+      "source": ["8", 0],
+      "x": 0,
+      "y": 0,
+      "resize_source": false,
+      "mask": ["12", 0]
+    }
+  },
+  "15": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__INPUT_GARMENT__"
+    }
+  },
+  "16": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "image": ["15", 0],
+      "upscale_method": "lanczos",
+      "width": "__GARMENT_W__",
+      "height": "__GARMENT_H__",
+      "crop": "disabled"
+    }
+  },
+  "17": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["11", 0],
+      "source": ["16", 0],
+      "x": "__GARMENT_X__",
+      "y": "__GARMENT_Y__",
+      "resize_source": false,
+      "mask": ["12", 0]
+    }
+  }
+}

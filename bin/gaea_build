@@ -1,0 +1,82 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""gaea_build — package a Godot project (when Godot binary is installed).
+
+Detects godot CLI in PATH (or env GODOT_BIN). When absent, writes a build
+plan record + the exact godot command that WOULD have been run. AURELIA
+can render that as an "install required" card.
+
+Usage:
+  bin/gaea_build <brief_cid_or_path> --platform linux|win|mac|android|web [--out <dir>]
+"""
+import argparse, json, os, shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso)
+
+
+PRESETS = {
+    "linux":   ("Linux/X11",       ".x86_64"),
+    "win":     ("Windows Desktop", ".exe"),
+    "mac":     ("macOS",           ".app"),
+    "android": ("Android",         ".apk"),
+    "web":     ("HTML5",           ".html"),
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--platform", required=True, choices=list(PRESETS))
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "godot" / brief["brief_cid"])
+    project = out_dir / "godot_project"
+    preset_name, ext = PRESETS[args.platform]
+    artifact = out_dir / f"build_{args.platform}{ext}"
+
+    godot_bin = os.environ.get("GODOT_BIN") or shutil.which("godot") or shutil.which("godot4")
+    cmd = [godot_bin or "<godot>", "--headless",
+           "--path", str(project),
+           "--export-release", preset_name,
+           str(artifact)]
+
+    record = {
+        "schema": "gaea_build_v0",
+        "agent": "GAEA",
+        "brief_cid": brief["brief_cid"],
+        "platform": args.platform,
+        "preset": preset_name,
+        "artifact": str(artifact),
+        "godot_bin_found": bool(godot_bin),
+        "command_planned": " ".join(cmd),
+        "status": "needs_godot_install",
+        "created_at": now_iso(),
+    }
+
+    if godot_bin:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            record["rc"] = r.returncode
+            record["stdout_tail"] = r.stdout[-300:]
+            record["stderr_tail"] = r.stderr[-300:]
+            record["status"] = "built" if r.returncode == 0 else "godot_failed"
+        except Exception as e:
+            record["error"] = str(e)
+            record["status"] = "godot_exception"
+
+    write_manifest(out_dir / "gaea_build.json", record)
+    emit_log("gaea_build.jsonl", record["status"], **{k: record[k] for k in
+             ("brief_cid","platform","artifact","status")})
+    atlas_log_emit("gaea_build", record["status"], path=str(out_dir / "gaea_build.json"))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

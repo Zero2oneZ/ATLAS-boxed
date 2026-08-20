@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""scenemerge - deterministic template+diff merger and spatial prompt encoder (S019c).
+
+ARCHITECTURE
+============
+NO LLM. NO DIFFUSION. Pure math + dict-merging + string templating.
+
+Input :  (scene_template_v0 cid from cold_scenes/, scene_diff_v0 from scenediff)
+Output:  (a) /data/Projects/ATLAS/scenes/<merged_cid>.json - scene_merged_v0
+         (b) /data/Projects/ATLAS/scenes/<merged_cid>.prompt - enriched FLUX prompt
+         (c) stdout - the enriched prompt
+
+The merger walks every entity placed by the diff, looks up its default size in
+noun_taxonomy.json, resolves its world position from the template's slot anchor
+or from a spatial relationship to another entity, projects it through the
+camera matrix to compute screen bbox + depth, buckets it into the template's
+depth bands, then encodes a parenthetical (band, z, frame %, facing, adjectives)
+into the FLUX prompt.
+
+USAGE
+=====
+    scenemerge --diff <path>                          # auto-uses matched template
+    scenemerge --template <cid|category> --diff <p>   # force template
+    scenemerge --diff - < diff.json                   # stdin
+    scenemerge --diff <path> --out <dir>              # custom out dir
+    scenemerge --diff <path> --quiet                  # suppress stdout prompt
+
+scene_merged_v0 SCHEMA
+======================
+{
+  "_schema": "scene_merged_v0",
+  "cid": "<sha256[:16] of canonical fields>",
+  "template_cid": "...",
+  "diff_provenance": {...},
+  "entities": [{name,class,world_pos,screen_bbox_pct,depth_band,facing,adjectives,rig,pose,size_m}],
+  "camera": {position, look_at, fov_deg, near, far},
+  "light_rig": {...with adjective deltas applied...},
+  "user_prompt": "..."
+}
+"""
+import argparse, hashlib, json, math, os, sys, time
+from pathlib import Path
+
+ATLAS   = Path("/data/Projects/ATLAS")
+PASSES  = ATLAS / "passes"
+COLD    = ATLAS / "cold_scenes"
+INDEX   = COLD / "index.jsonl"
+SCENES  = ATLAS / "scenes"
+NOUNS_P = PASSES / "noun_taxonomy.json"
+ADJS_P  = PASSES / "adjective_style.json"
+
+
+# ─── i/o ────────────────────────────────────────────────────────────────
+def load_json(p):
+    with open(p) as f:
+        return json.load(f)
+
+
+def resolve_alias(table, key):
+    """Follow alias chains in taxonomy tables."""
+    seen = set()
+    cur = key
+    while cur in table and isinstance(table[cur], dict) and "alias" in table[cur]:
+        if cur in seen:
+            break
+        seen.add(cur)
+        cur = table[cur]["alias"]
+    return cur, table.get(cur)
+
+
+def load_template(arg, diff):
+    """Resolve --template <cid|category|auto> against index.jsonl.
+
+    Precedence: explicit --template > diff.matched_template > diff first hint > 'portrait'.
+    """
+    target = arg or (diff or {}).get("matched_template") or "portrait"
+    index_rows = []
+    with open(INDEX) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            index_rows.append(json.loads(line))
+    # exact cid hit
+    for row in index_rows:
+        if row["cid"] == target:
+            return load_json(row["file"]), row["cid"]
+    # category match - pick first
+    for row in index_rows:
+        if row["category"] == target:
+            return load_json(row["file"]), row["cid"]
+    # fall back to anything in cold_scenes
+    if index_rows:
+        row = index_rows[0]
+        return load_json(row["file"]), row["cid"]
+    raise SystemExit(f"scenemerge: no template matches '{target}' and index is empty")
+
+
+def load_diff(arg):
+    if arg == "-" or arg is None:
+        return json.load(sys.stdin)
+    return load_json(arg)
+
+
+# ─── camera math ────────────────────────────────────────────────────────
+def vsub(a, b): return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+def vadd(a, b): return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+def vscale(a, s): return [a[0] * s, a[1] * s, a[2] * s]
+def vlen(a): return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+def vnorm(a):
+    n = vlen(a) or 1.0
+    return [a[0] / n, a[1] / n, a[2] / n]
+def vcross(a, b):
+    return [a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]]
+def vdot(a, b): return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def camera_basis(camera):
+    """Right-handed look-at basis. Returns (eye, right, up, fwd)."""
+    eye = list(camera["position"])
+    target = list(camera["look_at"])
+    fwd = vnorm(vsub(target, eye))           # toward subject
+    world_up = [0, 1, 0]
+    right = vnorm(vcross(fwd, world_up))
+    up = vnorm(vcross(right, fwd))
+    return eye, right, up, fwd
+
+
+def project(world_pos, camera, aspect=1.0):
+    """Project world point to (x_ndc, y_ndc, depth_along_fwd).
+
+    NDC range ~[-1,1]; depth is positive in front of camera.
+    Returns None for points behind camera.
+    """
+    eye, right, up, fwd = camera_basis(camera)
+    rel = vsub(world_pos, eye)
+    depth = vdot(rel, fwd)
+    if depth <= 1e-4:
+        return None
+    rx = vdot(rel, right)
+    ry = vdot(rel, up)
+    fov_rad = math.radians(camera["fov_deg"])
+    tan_half = math.tan(fov_rad / 2)
+    x_ndc = (rx / depth) / (tan_half * aspect)
+    y_ndc = (ry / depth) / tan_half
+    return x_ndc, y_ndc, depth
+
+
+def project_bbox(world_pos, size_m, camera, aspect=1.0):
+    """Project an axis-aligned bbox centred at world_pos.
+
+    Returns screen bbox in pct [x0,y0,x1,y1] clamped to [0,100] and the
+    depth at the centre.
+    """
+    cx, cy, cz = world_pos
+    hx, hy, hz = size_m[0] / 2, size_m[1] / 2, size_m[2] / 2
+    corners = [(cx + sx * hx, cy + sy * hy, cz + sz * hz)
+               for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+    pts = [project(list(p), camera, aspect) for p in corners]
+    pts = [p for p in pts if p is not None]
+    if not pts:
+        return [0.0, 0.0, 0.0, 0.0], None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    ds = [p[2] for p in pts]
+    # ndc [-1,1] -> pct [0,100], y flipped so screen origin = top-left
+    def ndc_to_pct(v, flip=False):
+        v = max(-1.0, min(1.0, v))
+        pct = (v + 1.0) * 50.0
+        return 100.0 - pct if flip else pct
+    x0 = ndc_to_pct(min(xs))
+    x1 = ndc_to_pct(max(xs))
+    y1 = ndc_to_pct(min(ys), flip=True)
+    y0 = ndc_to_pct(max(ys), flip=True)
+    centre = project(list(world_pos), camera, aspect)
+    depth = centre[2] if centre else sum(ds) / len(ds)
+    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)], depth
+
+
+# ─── depth bands ────────────────────────────────────────────────────────
+def assign_band(z, depth_bands):
+    """z is the entity's world z. Template bands use (near, far) in negative z.
+
+    For each band, near/far are world-z values (camera looks down -z by
+    convention here). A point z falls in band if min(near,far) <= z <= max(...).
+    """
+    for name, b in depth_bands.items():
+        near, far = b["near"], b["far"]
+        lo, hi = min(near, far), max(near, far)
+        if lo - 1e-3 <= z <= hi + 1e-3:
+            return name
+    # nearest band by edge distance
+    best = None
+    best_d = 1e18
+    for name, b in depth_bands.items():
+        d = min(abs(z - b["near"]), abs(z - b["far"]))
+        if d < best_d:
+            best_d = d
+            best = name
+    return best or "midground"
+
+
+def band_centre_z(band):
+    return (band["near"] + band["far"]) / 2.0
+
+
+# ─── slot + spatial resolution ──────────────────────────────────────────
+def resolve_slot_world_pos(slot_name, template, nouns_table, fill, camera):
+    """Place a slot-filled entity at the template's slot anchor.
+
+    The slot_constraints declare the z-band. We put the entity at the band's
+    centre z, x=0, and y at floor level (we infer floor from camera look_at y
+    minus the half-height of the entity for grounded placement).
+    """
+    sc = template["slot_constraints"].get(slot_name, {})
+    z_band = sc.get("z_band", "foreground")
+    band = template["depth_bands"][z_band]
+    # Bias toward the band's far edge (away from camera) so the subject genuinely
+    # sits in the band's depth, not right at the camera. Use 2/3 of the way to far.
+    z = band["near"] + (band["far"] - band["near"]) * 0.66
+    # entity default size
+    noun = fill["noun"]
+    _key, info = resolve_alias(nouns_table, noun)
+    size = (info or {}).get("default_size_m", [0.5, 0.5, 0.5])
+    # ground entity so its feet sit on look_at.y - some standard floor offset
+    look_y = camera["look_at"][1]
+    y = look_y - (sc.get("ground_offset_m", 0.0))
+    # If slot says fills_frame_pct, scale apparent size by pulling z toward
+    # camera until projected width matches the midpoint of the requested band.
+    # For subject_main we always solve for a sensible target even if the slot
+    # didn't declare one (LLM-generated templates often forget) — the entity's
+    # actual size_x then drives placement instead of a possibly-broken band.
+    fills = sc.get("fills_frame_pct")
+    target_pct = None
+    if fills and isinstance(fills, list) and len(fills) == 2:
+        target_pct = sum(fills) / 2.0
+    elif slot_name == "subject_main":
+        target_pct = 60.0  # subject should occupy roughly 60% of frame
+    if target_pct is not None:
+        # Solve z so that size_x at distance d projects to target_pct of frame:
+        # pct = 100 * size_x / (2 * d * tan(fov/2))  -> d = 100*size_x/(2*target*tan)
+        fov_rad = math.radians(camera["fov_deg"])
+        tan_half = math.tan(fov_rad / 2) or 1e-3
+        d = (100.0 * size[0]) / (2.0 * target_pct * tan_half)
+        # entity world_z = camera.position.z - d  (camera looks down -z)
+        cam_z = camera["position"][2]
+        z = cam_z - d
+        # NOTE: deliberately NOT snapping to band — LLM-generated templates
+        # sometimes ship degenerate bands (near==far) that would force the
+        # entity into the camera. The size-driven z is the source of truth.
+    return [0.0, y, z], size
+
+
+def resolve_spatial_world_pos(extr, placed, template, nouns_table, camera):
+    """Place an extrude using its spatial relationship to an already-placed entity."""
+    spatial = extr.get("spatial", {}) or {}
+    rel_type = None
+    rel_target = None
+    for key in ("under", "above", "behind", "in_front_of", "beside", "inside",
+                "on_top_of", "near", "against"):
+        if key in spatial:
+            rel_type = key
+            rel_target = spatial[key]
+            break
+    noun = extr["noun"]
+    _key, info = resolve_alias(nouns_table, noun)
+    size = extr.get("size_m") or (info or {}).get("default_size_m", [1, 1, 1])
+    cls = extr.get("class") or (info or {}).get("class")
+    # find parent if any
+    parent = placed.get(rel_target) if rel_target else None
+    if parent is None and placed:
+        # default parent = first placed entity (typically subject_main)
+        parent = next(iter(placed.values()))
+    if parent is None:
+        # fallback - put it in midground centre
+        band = template["depth_bands"].get("midground", template["depth_bands"]["background"])
+        return [0.0, camera["look_at"][1], band_centre_z(band)], size, "in_front_of"
+    px, py, pz = parent["world_pos"]
+    psx, psy, psz = parent["size_m"]
+    # apply relationship
+    if rel_type in ("under", "below"):
+        pos = [px, py - psy / 2 - size[1] / 2, pz]
+    elif rel_type in ("above", "on_top_of"):
+        pos = [px, py + psy / 2 + size[1] / 2, pz]
+    elif rel_type == "behind":
+        # push to background band centre so 'behind' actually lives at background depth
+        bg = template["depth_bands"].get("background", template["depth_bands"].get("midground"))
+        pos = [px, py + 0.5, band_centre_z(bg)]
+    elif rel_type == "in_front_of":
+        pos = [px, py, pz + max(psz, 1.0)]
+    elif rel_type == "beside":
+        pos = [px + psx / 2 + size[0] / 2, py, pz]
+    elif rel_type == "inside":
+        # container (room/study) wraps subject - place at background centre
+        bg = template["depth_bands"].get("background", template["depth_bands"].get("midground"))
+        pos = [0.0, camera["look_at"][1], band_centre_z(bg)]
+    elif rel_type == "against":
+        pos = [px, py, pz - psz / 2]
+    elif rel_type == "near":
+        pos = [px + psx, py, pz]
+    else:
+        # structural room/wall extrudes - centre them around look_at on background
+        if cls in ("structural_wall", "structural_floor", "structural_ceiling"):
+            band = template["depth_bands"].get("background", template["depth_bands"]["midground"])
+            pos = [0.0, camera["look_at"][1], band_centre_z(band)]
+        elif cls == "fixture_aperture":
+            band = template["depth_bands"].get("background", template["depth_bands"]["midground"])
+            pos = [-1.5, camera["look_at"][1] + 0.5, band_centre_z(band)]
+        else:
+            band = template["depth_bands"].get("midground", template["depth_bands"]["background"])
+            pos = [px + 0.5, py, band_centre_z(band)]
+    return pos, size, rel_type or "in_scene"
+
+
+# ─── lighting deltas ────────────────────────────────────────────────────
+def apply_style_overrides(light_rig, style_overrides, adjs_table):
+    """Walk diff.style_overrides and add their deltas onto the rig.
+
+    diff.style_overrides looks like { "<adj>": {"key.intensity": -0.3, ...} }.
+    Falls back to the adjective_style.json table when an adj has empty deltas.
+    """
+    rig = json.loads(json.dumps(light_rig))   # deep copy
+    applied = {}
+    for adj, deltas in (style_overrides or {}).items():
+        if not deltas:
+            _, info = resolve_alias(adjs_table, adj)
+            deltas = {k: v for k, v in (info or {}).items() if not k.startswith("_")}
+        for dotted, delta in deltas.items():
+            if "." not in dotted:
+                continue
+            part, field = dotted.split(".", 1)
+            if part not in rig:
+                rig[part] = {}
+            cur = rig[part].get(field)
+            if isinstance(delta, (int, float)) and isinstance(cur, (int, float)):
+                rig[part][field] = round(cur + delta, 4)
+            else:
+                rig[part][field] = delta
+            applied.setdefault(adj, []).append(dotted)
+    return rig, applied
+
+
+def derive_lighting_string(light_rig, applied_adjs):
+    parts = []
+    key = light_rig.get("key", {})
+    if "intensity" in key:
+        if key["intensity"] >= 1.2:
+            parts.append("strong key light")
+        elif key["intensity"] >= 0.8:
+            parts.append("balanced key light")
+        elif key["intensity"] >= 0.4:
+            parts.append("soft key light")
+        else:
+            parts.append("dim key light")
+    if "color_kelvin" in key:
+        k = key["color_kelvin"]
+        if k <= 3500: parts.append("warm tones")
+        elif k >= 6000: parts.append("cool tones")
+        else: parts.append("neutral tones")
+    emission = light_rig.get("emission", {})
+    if emission.get("color_palette") == "pink_cyan":
+        parts.append("pink/cyan neon emission")
+    elif "color_palette" in emission:
+        parts.append(f"{emission['color_palette']} neon emission")
+    if light_rig.get("rim", {}).get("intensity", 0) >= 0.3:
+        parts.append("rim light")
+    if light_rig.get("fog", {}).get("intensity", 0) >= 0.2:
+        parts.append("atmospheric fog")
+    return ", ".join(parts) if parts else "natural light"
+
+
+# ─── merge pipeline ─────────────────────────────────────────────────────
+def merge(template, diff, nouns_table, adjs_table):
+    # camera overrides
+    camera = json.loads(json.dumps(template["camera"]))
+    for k, v in (diff.get("camera_overrides") or {}).items():
+        camera[k] = v
+    # light rig + style deltas
+    rig, applied = apply_style_overrides(
+        template.get("light_rig", {}), diff.get("style_overrides") or {}, adjs_table)
+    # entities - subject first, then extrudes
+    placed_by_slot = {}     # slot_name -> entity (for spatial relation lookup)
+    entities = []
+    for slot_name, fill in (diff.get("fill_slots") or {}).items():
+        pos, size = resolve_slot_world_pos(slot_name, template, nouns_table, fill, camera)
+        ent = {
+            "name": fill["noun"],
+            "slot": slot_name,
+            "class": fill.get("class"),
+            "rig": fill.get("rig"),
+            "pose": fill.get("pose"),
+            "adjectives": fill.get("adjectives") or [],
+            "world_pos": [round(p, 3) for p in pos],
+            "size_m": list(size),
+            "facing": template["slot_constraints"].get(slot_name, {}).get("facing", "camera"),
+        }
+        bbox, depth = project_bbox(ent["world_pos"], ent["size_m"], camera)
+        ent["screen_bbox_pct"] = bbox
+        ent["camera_depth"] = round(depth, 3) if depth else None
+        ent["depth_band"] = assign_band(ent["world_pos"][2], template["depth_bands"])
+        entities.append(ent)
+        placed_by_slot[slot_name] = ent
+    # extrudes
+    for extr in (diff.get("extrudes_added") or []):
+        pos, size, rel = resolve_spatial_world_pos(extr, placed_by_slot, template, nouns_table, camera)
+        ent = {
+            "name": extr["noun"],
+            "slot": None,
+            "class": extr.get("class"),
+            "rig": None,
+            "pose": None,
+            "adjectives": extr.get("adjectives") or [],
+            "world_pos": [round(p, 3) for p in pos],
+            "size_m": list(size),
+            "facing": "ambient",
+            "spatial_relation": rel,
+            "spatial_target": (extr.get("spatial") or {}).get(rel),
+        }
+        bbox, depth = project_bbox(ent["world_pos"], ent["size_m"], camera)
+        ent["screen_bbox_pct"] = bbox
+        ent["camera_depth"] = round(depth, 3) if depth else None
+        ent["depth_band"] = assign_band(ent["world_pos"][2], template["depth_bands"])
+        entities.append(ent)
+        placed_by_slot[extr["noun"]] = ent
+    # bring in template's default_extrudes for empty bands (room walls, floor)
+    for band_name, band in template["depth_bands"].items():
+        for default_noun in band.get("default_extrudes") or []:
+            if any(e["name"] == default_noun for e in entities):
+                continue
+            _k, info = resolve_alias(nouns_table, default_noun)
+            size = (info or {}).get("default_size_m", [5, 3, 5])
+            pos = [0.0, camera["look_at"][1], band_centre_z(band)]
+            ent = {
+                "name": default_noun,
+                "slot": None,
+                "class": (info or {}).get("class"),
+                "rig": None,
+                "pose": None,
+                "adjectives": [],
+                "world_pos": [round(p, 3) for p in pos],
+                "size_m": list(size),
+                "facing": "ambient",
+                "spatial_relation": "template_default",
+                "depth_band": band_name,
+            }
+            bbox, depth = project_bbox(ent["world_pos"], ent["size_m"], camera)
+            ent["screen_bbox_pct"] = bbox
+            ent["camera_depth"] = round(depth, 3) if depth else None
+            entities.append(ent)
+    return entities, camera, rig, applied
+
+
+# ─── prompt encoder ─────────────────────────────────────────────────────
+def encode_prompt(entities, camera, light_rig, applied_adjs, user_prompt):
+    """Walk entities and produce a spatially-enriched FLUX prompt.
+
+    Each entity becomes 'noun (band, z=Xm, fills N% of frame, facing, adjs)'.
+    Then a tail with camera + lighting.
+    """
+    pieces = []
+    for e in entities:
+        bbox = e["screen_bbox_pct"]
+        width_pct = max(0.0, bbox[2] - bbox[0])
+        z = e["world_pos"][2]
+        adjs = " ".join(e.get("adjectives") or []).strip()
+        attrs = [e["depth_band"], f"z={z:.1f}m", f"fills {width_pct:.0f}% of frame"]
+        if e.get("facing") and e["facing"] != "ambient":
+            attrs.append(f"facing {e['facing']}")
+        if e.get("pose"):
+            attrs.append(e["pose"])
+        if e.get("spatial_relation") and e["spatial_relation"] not in ("template_default", "in_scene"):
+            tgt = e.get("spatial_target") or "subject"
+            attrs.append(f"{e['spatial_relation'].replace('_',' ')} {tgt}")
+        if adjs:
+            attrs.append(adjs)
+        pieces.append(f"{e['name']} ({', '.join(attrs)})")
+    cam_y = camera["position"][1]
+    cam_tail = f"camera at y={cam_y:.1f}m, FOV {camera['fov_deg']}, look-at {camera['look_at']}"
+    lighting = derive_lighting_string(light_rig, applied_adjs)
+    head = (user_prompt or "").strip()
+    body = ", ".join(pieces)
+    return f"{head + ': ' if head else ''}{body}, {cam_tail}, {lighting}"
+
+
+# ─── cid + persistence ──────────────────────────────────────────────────
+def canonical_cid(template_cid, entities, camera, light_rig):
+    payload = json.dumps({
+        "template_cid": template_cid,
+        "entities": [{"name": e["name"], "world_pos": e["world_pos"],
+                      "size_m": e["size_m"], "depth_band": e["depth_band"]}
+                     for e in entities],
+        "camera": camera,
+        "light_rig": light_rig,
+    }, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def write_scene(out_dir, scene):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cid = scene["cid"]
+    scene_path = out_dir / f"{cid}.json"
+    prompt_path = out_dir / f"{cid}.prompt"
+    with open(scene_path, "w") as f:
+        json.dump(scene, f, indent=2, sort_keys=True)
+    with open(prompt_path, "w") as f:
+        f.write(scene["encoded_prompt"])
+    return scene_path, prompt_path
+
+
+# ─── cli ────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser(prog="scenemerge",
+        description="Deterministic template+diff merger and spatial prompt encoder (no LLM).")
+    ap.add_argument("--template", help="cid, category, or 'auto' (default: diff.matched_template)")
+    ap.add_argument("--diff", required=True, help="path to scene_diff_v0 JSON, or '-' for stdin")
+    ap.add_argument("--out", default=str(SCENES), help="output dir (default: ATLAS/scenes/)")
+    ap.add_argument("--quiet", action="store_true", help="suppress stdout prompt")
+    ap.add_argument("--user-prompt", default="", help="original user noun-phrase to prepend")
+    args = ap.parse_args()
+
+    diff = load_diff(args.diff)
+    template, template_cid = load_template(
+        args.template if args.template and args.template != "auto" else None, diff)
+
+    nouns_table = load_json(NOUNS_P)
+    adjs_table  = load_json(ADJS_P)
+
+    entities, camera, light_rig, applied = merge(template, diff, nouns_table, adjs_table)
+
+    # ── attach atomic-cell behaviors per entity ─────────────────────────
+    # Every entity gets a behaviors tuple keyed off its class + adjectives +
+    # pose + depth_band. Deterministic, no LLM. Downstream consumers (Godot
+    # export, narrative LLM, Blender retopo, bone rigs) all read this field.
+    try:
+        from importlib.machinery import SourceFileLoader
+        _now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        # open-graph: every entity carries labels (filled) + wants (gaps).
+        # Seeded from passes/workflow_registry_v0.json — scenemerge's wants_for
+        # list lands here so downstream workflows can pick the gaps up.
+        _reg_p = Path("/data/Projects/ATLAS/passes/workflow_registry_v0.json")
+        _seed_wants = []
+        if _reg_p.exists():
+            _reg = json.loads(_reg_p.read_text()).get("workflows") or {}
+            _seed_wants = list((_reg.get("scenemerge") or {}).get("wants_for") or [])
+
+        # cellbehavior fills the behaviors label for every entity.
+        cb = SourceFileLoader("cellbehavior", str(Path(__file__).parent / "cellbehavior")).load_module()
+        _b_table = cb._load(cb.BEHAVIORS)
+        _m_table = cb._load(cb.MODIFIERS)
+        for e in entities:
+            beh = cb.compute(
+                cls=e.get("class") or "_default",
+                adjectives=e.get("adjectives") or [],
+                pose=e.get("pose"),
+                depth_band=e.get("depth_band"),
+                behaviors=_b_table, modifiers=_m_table,
+            )
+            beh.pop("_provenance", None)
+            # top-level for back-compat; labels[behaviors] is the canonical path forward
+            e["behaviors"] = beh
+            e.setdefault("labels", {})
+            e["labels"]["behaviors"] = {"value": beh, "by": "cellbehavior", "at": _now}
+            # seed wants from scenemerge's registered wants_for (drop ones we just filled)
+            e.setdefault("wants", [])
+            for k in _seed_wants:
+                if k == "behaviors": continue
+                if any(w.get("key") == k for w in e["wants"]): continue
+                e["wants"].append({"key": k, "reason": "declared by scenemerge",
+                                   "for": [], "declared_at": _now})
+    except Exception as _be:
+        print(f"[scenemerge] behaviors+labels skipped: {_be}", file=sys.stderr)
+
+    user_prompt = args.user_prompt or (diff.get("_provenance") or {}).get("user_prompt", "")
+    encoded = encode_prompt(entities, camera, light_rig, applied, user_prompt)
+    cid = canonical_cid(template_cid, entities, camera, light_rig)
+
+    scene = {
+        "_schema": "scene_merged_v0",
+        "cid": cid,
+        "template_cid": template_cid,
+        "diff_provenance": diff.get("_provenance") or {},
+        "matched_template": diff.get("matched_template"),
+        "user_prompt": user_prompt,
+        "entities": entities,
+        "camera": camera,
+        "light_rig": light_rig,
+        "applied_style_overrides": applied,
+        "encoded_prompt": encoded,
+        "_meta": {
+            "merger": "scenemerge",
+            "step": "S019c",
+            "produced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "llm_calls": 0,
+        },
+    }
+
+    out_dir = Path(args.out)
+    scene_path, prompt_path = write_scene(out_dir, scene)
+
+    if not args.quiet:
+        print(encoded)
+    print(f"[scenemerge] scene  -> {scene_path}", file=sys.stderr)
+    print(f"[scenemerge] prompt -> {prompt_path}", file=sys.stderr)
+    print(f"[scenemerge] cid={cid} entities={len(entities)} llm_calls=0", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

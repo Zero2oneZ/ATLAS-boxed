@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# setup_local_env — source ATLAS/CC env files and ensure Ollama is reachable.
+# Safe: only exports variables, never prints secret values.
+#
+# USAGE:
+#   source bin/setup_local_env          # bash only
+#   source bin/setup_local_env trollz   # prefer .env.trollz over .env.router
+#   source bin/setup_local_env router   # explicit .env.router
+#
+# Recommended: add to ~/.bashrc:
+#   source /data/Projects/ATLAS/bin/setup_local_env
+
+set -uo pipefail
+
+ATLAS="/data/Projects/ATLAS"
+CC="/data/Projects/cc"
+FLAVOR="${1:-router}"   # router | trollz | auto
+
+# Resolve which env file to load
+if [[ "$FLAVOR" == "auto" ]]; then
+    if [[ -f "$ATLAS/.env.trollz" ]]; then
+        FLAVOR="trollz"
+    else
+        FLAVOR="router"
+    fi
+fi
+
+ENV_FILE="$ATLAS/.env.$FLAVOR"
+
+if [[ ! -f "$ENV_FILE" ]]; then
+    echo "[setup_local_env] warning: $ENV_FILE not found" >&2
+else
+    # Source the env file in the current shell.  This does not spawn a subshell.
+    set -a
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+    set +a
+    echo "[setup_local_env] sourced $ENV_FILE"
+fi
+
+
+# Helper: export only valid KEY=VALUE lines (skips comments, headers, etc.)
+_export_env_file() {
+    local f="$1"
+    [[ -f "$f" ]] || return
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # strip leading whitespace
+        line="${line#"${line%%[![:space:]]*}"}"
+        # skip comments and blank lines
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        # only accept KEY=VALUE where KEY is a valid identifier
+        if [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+            key="${line%%=*}"
+            val="${line#*=}"
+            # strip surrounding quotes if present
+            if [[ "$val" == \"* ]]; then
+                val="${val#\"}"; val="${val%\"}"
+            elif [[ "$val" == \'* ]]; then
+                val="${val#\'}"; val="${val%\'}"
+            fi
+            export "$key=$val"
+        fi
+    done < "$f"
+}
+
+# Also load a user-level .env if present (safely, skipping invalid lines)
+if [[ -f "$HOME/.env" ]]; then
+    _export_env_file "$HOME/.env"
+fi
+
+# Ollama defaults
+export OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://localhost:11434}"
+export OLLAMA_HOST="${OLLAMA_HOST:-$OLLAMA_BASE_URL}"
+
+# Validate Ollama reachability
+ollama_ok=0
+if command -v curl >/dev/null 2>&1; then
+    if curl -s -m2 "$OLLAMA_BASE_URL/api/tags" > /dev/null 2>&1; then
+        ollama_ok=1
+    fi
+fi
+
+if [[ $ollama_ok -eq 1 ]]; then
+    echo "[setup_local_env] ollama reachable at $OLLAMA_BASE_URL"
+else
+    echo "[setup_local_env] warning: ollama not reachable at $OLLAMA_BASE_URL" >&2
+fi
+
+# Optional: ensure .env.router is in the same shell as other tools expect
+export ATLAS="${ATLAS:-/data/Projects/ATLAS}"
+export CC_DIR="${CC_DIR:-/data/Projects/cc}"

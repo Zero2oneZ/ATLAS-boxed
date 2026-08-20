@@ -1,0 +1,400 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""pipeline — runtime for declarative ATLAS pipelines.
+
+Reads pipeline doctrine from passes/<pipeline_id>.json. Walks step DAG.
+Knows what's next, what's blocking, what's cache-eligible. Persists run
+state in stores/events.sqlite pipeline_runs table + emits events via
+atlas_log + mints a plan + chain via bin/plan.
+
+USAGE:
+  pipeline new <pipeline_id> --case <id> --source-image <cid> --sex <male|female|nb> [--height N]
+  pipeline status <run_id>             # gate table + step status
+  pipeline next <run_id>               # next runnable step + cache lookup
+  pipeline mark <run_id> <step_id> --done [--out KEY=CID]... [--dt-ms N]
+  pipeline fail <run_id> <step_id> --error MSG
+  pipeline skip <run_id> <step_id> --reason REASON   # for cache hits
+  pipeline list [--pipeline P --case C --status S --limit N]
+  pipeline show <run_id>               # full state JSON
+  pipeline doctrine <pipeline_id>      # the doctrine JSON
+  pipeline replay <run_id> --from <step_id>
+
+Schema: passes/workflow_runs_v0.json   Doctrine: passes/character_pipeline_v0.json
+Companion: bin/asset (registry+cache) · bin/atlas_log (events) · bin/plan (Plan DB)
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+PASSES = ATLAS / "passes"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _run_uuid() -> str:
+    return hashlib.sha256(f"run|{time.time()}|{os.getpid()}|{os.urandom(8).hex()}".encode()).hexdigest()[:16]
+
+
+PIPELINE_DOCTRINE_FILES = {
+    "character_zeroshot_v0": "character_pipeline_v0.json",
+}
+
+
+def _doctrine(pipeline_id: str) -> dict:
+    fname = PIPELINE_DOCTRINE_FILES.get(pipeline_id, f"{pipeline_id}.json")
+    p = PASSES / fname
+    if not p.exists():
+        for cand in PASSES.glob("*.json"):
+            try:
+                d = json.loads(cand.read_text())
+                if d.get("pipeline_id") == pipeline_id:
+                    return d
+            except Exception: pass
+        sys.stderr.write(f"pipeline doctrine not found: {pipeline_id} (tried {p})\n"); sys.exit(2)
+    return json.loads(p.read_text())
+
+
+def _initial_state(doc: dict) -> dict:
+    state = {}
+    for step in doc.get("steps", []):
+        state[step["step_id"]] = {
+            "gate": step.get("gate"),
+            "status": "pending",
+            "order": step.get("order"),
+            "workflow_kind": step.get("workflow_kind"),
+            "bin": step.get("bin"),
+            "requires": step.get("requires", []),
+            "recipe_cid": None,
+            "outputs": {},
+            "started_at": None, "completed_at": None, "dt_ms": None,
+            "error": None,
+        }
+    return state
+
+
+def _shell(cmd: list, **kw) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20, **kw)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 99, "", str(e)
+
+
+def _atlas_log_emit(**kw):
+    cmd = ["/data/Projects/ATLAS/bin/atlas_log", "emit"]
+    for k, v in kw.items():
+        if v is None: continue
+        flag = "--" + k.replace("_", "-")
+        cmd += [flag, str(v) if not isinstance(v, dict) else json.dumps(v)]
+    _shell(cmd)
+
+
+def _plan(cmd: list) -> dict | None:
+    rc, out, err = _shell(["/data/Projects/ATLAS/bin/plan"] + cmd)
+    if rc != 0: return None
+    try: return json.loads(out)
+    except Exception: return None
+
+
+def cmd_doctrine(args):
+    print(json.dumps(_doctrine(args.pipeline_id), indent=2))
+
+
+def _resolve_inputs_for_step(step: dict, run_state: dict, inputs: dict, sex: str) -> dict:
+    """Resolve $S<id>.<output> and $inputs.<field> references to actual CIDs (best-effort)."""
+    resolved = {}
+    branches = step.get("branches") or {}
+    for key, branch_vals in branches.items():
+        ok = False
+        if key.startswith("sex=="):
+            ok = (sex == key.split("==", 1)[1])
+        if ok and isinstance(branch_vals, dict):
+            resolved.update(branch_vals)
+    for k, v in (step.get("inputs") or {}).items():
+        if isinstance(v, str) and v.startswith("$inputs."):
+            resolved[k] = inputs.get(v.split(".", 1)[1])
+        elif isinstance(v, str) and v.startswith("$") and "." in v:
+            ref = v[1:]
+            sid, outk = ref.split(".", 1)
+            resolved[k] = (run_state.get(sid, {}).get("outputs") or {}).get(outk)
+        else:
+            resolved[k] = v
+    return resolved
+
+
+def _step_recipe_cid(step: dict, resolved_inputs: dict) -> str:
+    """Canonical recipe identity via bin/_hash · BLAKE3[:32] · matches Rust ::recipe_cid.
+    Accepts BOTH legacy 16-hex and canonical 32-hex input CIDs (post-A4 hash bridge)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _hash import recipe_cid as _recipe_b3, validate_cid
+    workflow = step["workflow_kind"]
+    cids = [v for v in resolved_inputs.values() if isinstance(v, str) and validate_cid(v) in ("legacy", "canonical")]
+    return _recipe_b3(workflow, cids, step.get("params", {}))
+
+
+def cmd_new(args):
+    doc = _doctrine(args.pipeline_id)
+    rid = _run_uuid()
+    inputs = {
+        "source_image": args.source_image,
+        "sex": args.sex,
+        "case_id": args.case,
+        "target_height_cm": args.height,
+        "consent_signed": True
+    }
+    parent = _plan(["new", "pipeline_run", "--intent", f"{args.pipeline_id} · case={args.case} · sex={args.sex}", "--tenant", "main"])
+    parent_pid = (parent or {}).get("plan_id")
+    chain = _plan(["chain-new"])
+    chain_id = (chain or {}).get("chain_id")
+    if parent_pid and chain_id:
+        _plan(["attach", parent_pid, "--chain", chain_id])
+
+    state = _initial_state(doc)
+    for step in doc.get("steps", []):
+        sid = step["step_id"]
+        child = _plan(["new", "pipeline_step", "--intent", f"{sid} · {step.get('workflow_kind')}", "--parent", parent_pid or "", "--chain", chain_id or ""])
+        if child:
+            state[sid]["plan_id"] = child.get("plan_id")
+            _plan(["chain-append", chain_id, "--agent", "pipeline", "--prompt", f"{sid}: {step.get('workflow_kind')}", "--plan", child.get("plan_id"), "--status", "running"])
+
+    c = _conn()
+    c.execute("INSERT INTO pipeline_runs (run_id, pipeline_id, case_id, plan_id, chain_id, status, started_at, inputs_json, state_json, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+              (rid, args.pipeline_id, args.case, parent_pid, chain_id, "running",
+               _iso(), json.dumps(inputs), json.dumps(state), json.dumps({"doc_steps": len(doc.get("steps", []))})))
+    c.commit(); c.close()
+
+    _atlas_log_emit(bin="pipeline", kind="cascade_step", session=rid,
+                    plan=parent_pid, chain=chain_id,
+                    meta={"action": "run_started", "pipeline_id": args.pipeline_id, "case_id": args.case, "sex": args.sex})
+    print(json.dumps({"run_id": rid, "pipeline_id": args.pipeline_id, "case_id": args.case,
+                      "plan_id": parent_pid, "chain_id": chain_id,
+                      "step_count": len(state), "status": "running"}, indent=2))
+
+
+def _load_run(rid: str) -> dict | None:
+    c = _conn()
+    r = c.execute("SELECT * FROM pipeline_runs WHERE run_id=?", (rid,)).fetchone()
+    c.close()
+    if not r: return None
+    d = dict(r)
+    d["inputs"] = json.loads(d.pop("inputs_json") or "{}")
+    d["state"] = json.loads(d.pop("state_json") or "{}")
+    d["meta"] = json.loads(d.pop("meta_json") or "{}")
+    return d
+
+
+def _save_run(rid: str, state: dict, status: str | None = None, completed: bool = False):
+    c = _conn()
+    sets = ["state_json=?"]
+    vals = [json.dumps(state)]
+    if status:
+        sets.append("status=?"); vals.append(status)
+    if completed:
+        sets.append("completed_at=?"); vals.append(_iso())
+    vals.append(rid)
+    c.execute(f"UPDATE pipeline_runs SET {', '.join(sets)} WHERE run_id=?", vals)
+    c.commit(); c.close()
+
+
+def cmd_status(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    state = run["state"]
+    rows = sorted(state.items(), key=lambda kv: kv[1].get("order") or 0)
+    out = {
+        "run_id": run["run_id"], "pipeline_id": run["pipeline_id"],
+        "case_id": run["case_id"], "status": run["status"],
+        "plan_id": run["plan_id"], "chain_id": run["chain_id"],
+        "started_at": run["started_at"], "completed_at": run["completed_at"],
+        "gates": [{"order": s.get("order"), "step_id": sid, "gate": s.get("gate"),
+                   "status": s.get("status"), "recipe_cid": s.get("recipe_cid"),
+                   "outputs_count": len(s.get("outputs") or {})} for sid, s in rows]
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_next(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    doc = _doctrine(run["pipeline_id"])
+    state = run["state"]
+    for step in sorted(doc.get("steps", []), key=lambda s: s.get("order") or 0):
+        sid = step["step_id"]
+        s = state.get(sid, {})
+        if s.get("status") in ("done", "skipped_cache"): continue
+        reqs = step.get("requires") or []
+        if any(state.get(r, {}).get("status") not in ("done", "skipped_cache") for r in reqs):
+            continue
+        resolved = _resolve_inputs_for_step(step, state, run["inputs"], run["inputs"].get("sex"))
+        rcid = _step_recipe_cid(step, resolved)
+        rc, out, _ = _shell(["/data/Projects/ATLAS/bin/asset", "cache", rcid])
+        cache = {}
+        try: cache = json.loads(out) if out else {}
+        except Exception: pass
+        cache_hit = bool(cache.get("output_cid"))
+        return print(json.dumps({
+            "run_id": args.run_id, "step_id": sid, "order": step.get("order"),
+            "workflow_kind": step.get("workflow_kind"), "bin": step.get("bin"),
+            "gate": step.get("gate"), "requires": reqs,
+            "resolved_inputs": resolved, "params": step.get("params") or {},
+            "branches_resolved": {k: v for k, v in resolved.items() if k not in (step.get("inputs") or {})},
+            "recipe_cid": rcid, "cache_hit": cache_hit,
+            "cache_output_cid": cache.get("output_cid"),
+            "_note": "Cache hit → call `pipeline skip` to mark skipped_cache. Otherwise run `bin/<bin>` with these inputs+params · then `pipeline mark`."
+        }, indent=2))
+    if all(s.get("status") in ("done", "skipped_cache") for s in state.values()):
+        _save_run(args.run_id, state, status="done", completed=True)
+        _atlas_log_emit(bin="pipeline", kind="cascade_step", session=args.run_id,
+                        plan=run["plan_id"], chain=run["chain_id"],
+                        meta={"action": "run_complete"})
+        print(json.dumps({"run_id": args.run_id, "status": "done", "all_gates_true": True}))
+    else:
+        print(json.dumps({"run_id": args.run_id, "next": None, "_note": "blocked or failed"}))
+
+
+def cmd_mark(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    state = run["state"]
+    s = state.get(args.step_id)
+    if not s: print(json.dumps({"error": "step_not_found"})); sys.exit(2)
+    if args.out:
+        for kv in args.out:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                s.setdefault("outputs", {})[k] = v
+    s["status"] = "done"
+    s["completed_at"] = _iso()
+    if args.dt_ms: s["dt_ms"] = args.dt_ms
+    if not s.get("started_at"): s["started_at"] = _iso()
+    _save_run(args.run_id, state)
+    if s.get("plan_id"):
+        _plan(["complete", s["plan_id"], "--status", "done"] + sum([["--artifact", v] for v in (s.get("outputs") or {}).values()], []))
+    _atlas_log_emit(bin="pipeline", kind="cascade_step", session=args.run_id,
+                    plan=run["plan_id"], chain=run["chain_id"],
+                    meta={"action": "step_done", "step_id": args.step_id, "outputs": list((s.get("outputs") or {}).keys())})
+    print(json.dumps({"ok": True, "run_id": args.run_id, "step_id": args.step_id,
+                      "status": "done", "outputs": s.get("outputs")}, indent=2))
+
+
+def cmd_skip(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    state = run["state"]
+    s = state.get(args.step_id)
+    if not s: print(json.dumps({"error": "step_not_found"})); sys.exit(2)
+    s["status"] = "skipped_cache"
+    s["completed_at"] = _iso()
+    s["error"] = None
+    s.setdefault("meta", {})["skip_reason"] = args.reason or "cache_hit"
+    _save_run(args.run_id, state)
+    _atlas_log_emit(bin="pipeline", kind="cascade_step", session=args.run_id,
+                    plan=run["plan_id"], chain=run["chain_id"],
+                    meta={"action": "cache_hit", "step_id": args.step_id, "reason": args.reason or "cache_hit"})
+    print(json.dumps({"ok": True, "run_id": args.run_id, "step_id": args.step_id, "status": "skipped_cache"}, indent=2))
+
+
+def cmd_fail(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    state = run["state"]
+    s = state.get(args.step_id)
+    if not s: print(json.dumps({"error": "step_not_found"})); sys.exit(2)
+    s["status"] = "failed"; s["error"] = args.error; s["completed_at"] = _iso()
+    _save_run(args.run_id, state, status="failed")
+    _atlas_log_emit(bin="pipeline", kind="error", session=args.run_id, ok=False,
+                    plan=run["plan_id"], chain=run["chain_id"],
+                    meta={"action": "step_failed", "step_id": args.step_id, "error": args.error})
+    print(json.dumps({"ok": True, "run_id": args.run_id, "step_id": args.step_id, "status": "failed"}, indent=2))
+
+
+def cmd_list(args):
+    c = _conn()
+    q = "SELECT run_id, pipeline_id, case_id, status, started_at, completed_at FROM pipeline_runs WHERE 1=1"
+    vals = []
+    if args.pipeline: q += " AND pipeline_id=?"; vals.append(args.pipeline)
+    if args.case:     q += " AND case_id=?";     vals.append(args.case)
+    if args.status:   q += " AND status=?";      vals.append(args.status)
+    q += " ORDER BY started_at DESC LIMIT ?"; vals.append(args.limit)
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    print(json.dumps({"count": len(rows), "runs": rows}, indent=2))
+
+
+def cmd_show(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    print(json.dumps(run, indent=2, default=str))
+
+
+def cmd_replay(args):
+    run = _load_run(args.run_id)
+    if not run: print(json.dumps({"error": "not_found"})); sys.exit(2)
+    doc = _doctrine(run["pipeline_id"])
+    state = run["state"]
+    start = args.from_step
+    order_of = {s["step_id"]: s.get("order", 0) for s in doc.get("steps", [])}
+    cutoff = order_of.get(start)
+    if cutoff is None: print(json.dumps({"error": "step_not_found"})); sys.exit(2)
+    for sid, s in state.items():
+        if order_of.get(sid, 0) >= cutoff:
+            s.update({"status": "pending", "completed_at": None, "outputs": {}, "error": None})
+    _save_run(args.run_id, state, status="running")
+    print(json.dumps({"ok": True, "reset_from": start, "run_id": args.run_id}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new"); p.add_argument("pipeline_id")
+    p.add_argument("--case", required=True); p.add_argument("--source-image", required=True, dest="source_image")
+    p.add_argument("--sex", choices=["male", "female", "nb"], required=True)
+    p.add_argument("--height", type=float, default=None); p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("status"); p.add_argument("run_id"); p.set_defaults(func=cmd_status)
+    p = sub.add_parser("next");   p.add_argument("run_id"); p.set_defaults(func=cmd_next)
+
+    p = sub.add_parser("mark"); p.add_argument("run_id"); p.add_argument("step_id")
+    p.add_argument("--done", action="store_true"); p.add_argument("--out", action="append")
+    p.add_argument("--dt-ms", type=int, dest="dt_ms"); p.set_defaults(func=cmd_mark)
+
+    p = sub.add_parser("fail"); p.add_argument("run_id"); p.add_argument("step_id")
+    p.add_argument("--error", required=True); p.set_defaults(func=cmd_fail)
+
+    p = sub.add_parser("skip"); p.add_argument("run_id"); p.add_argument("step_id")
+    p.add_argument("--reason"); p.set_defaults(func=cmd_skip)
+
+    p = sub.add_parser("list"); p.add_argument("--pipeline"); p.add_argument("--case")
+    p.add_argument("--status"); p.add_argument("--limit", type=int, default=20); p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("show"); p.add_argument("run_id"); p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("replay"); p.add_argument("run_id")
+    p.add_argument("--from", required=True, dest="from_step"); p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("doctrine"); p.add_argument("pipeline_id"); p.set_defaults(func=cmd_doctrine)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

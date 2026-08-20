@@ -1,0 +1,272 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_dcode · CALLIOPE's per-tool README + algorithm scaffolder/scraper
+
+Subcommands:
+  scaffold <sitemap_path>             parse sitemap · create per-tool dirs (NO network · ~5s)
+  scrape <slug>                       fetch ONE tool page · update README + algorithm spec
+  batch [--limit N] [--offset N]
+        [--category C]                iterate pending tools · 3s rate · resumable
+  status                              show scaffold + scrape coverage stats
+
+Layout: passes/dcode_tools/<cat_slug>/<subcat_slug>/<tool_slug>/
+          README.md
+          meta.json
+          algorithm_pending.json      (or algorithm.json when implementable)
+        passes/dcode_tools/manifest.jsonl  (master index · one line per tool)
+"""
+import argparse, hashlib, json, re, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+from bs4 import BeautifulSoup
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = ATLAS / "passes" / "dcode_tools"
+MANIFEST = ROOT / "manifest.jsonl"
+CACHE = Path("/data/Projects/claudius-maximus/.orcx/agents/grub-518c3f5c/scrape_cache/dcode_tools")
+CACHE.mkdir(parents=True, exist_ok=True)
+UA = "ATLAS-calliope/1.0 (per-tool description ingestion · contact: tomlee3ddesign@gmail.com)"
+RATE_S = 3.0
+
+
+def slugify(s: str) -> str:
+    s = s.lower().strip()
+    s = s.replace("é", "e").replace("è", "e").replace("à", "a").replace("ê", "e").replace("ç", "c").replace("ô", "o").replace("î", "i").replace("ù", "u").replace("â", "a")
+    s = re.sub(r"[^\w\s/-]", "", s)
+    s = re.sub(r"[\s/]+", "_", s).strip("_")
+    return s or "uncategorized"
+
+
+def parse_sitemap(path: Path) -> list[dict]:
+    cat = subcat = None
+    out = []
+    for line in path.read_text().splitlines():
+        line = line.rstrip()
+        if line.startswith("## "):
+            cat = line[3:].strip()
+            subcat = None
+        elif line.startswith("### "):
+            subcat = line[4:].strip()
+        elif line.startswith("- "):
+            m = re.match(r"^- (.+?) \[(/.+?)\]\s*$", line)
+            if m:
+                out.append({
+                    "category": cat,
+                    "subcategory": subcat,
+                    "name_fr": m.group(1).strip(),
+                    "slug_fr": m.group(2).strip().lstrip("/"),
+                })
+    return out
+
+
+def tool_dir_for(entry: dict) -> Path:
+    return ROOT / slugify(entry["category"] or "uncategorized") / slugify(entry["subcategory"] or "_root") / entry["slug_fr"]
+
+
+def cmd_scaffold(args):
+    sitemap = Path(args.sitemap_path)
+    if not sitemap.exists():
+        sys.exit(f"sitemap not found: {sitemap}")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tools = parse_sitemap(sitemap)
+    now = datetime.now(timezone.utc).isoformat()
+    written = 0
+    with MANIFEST.open("w") as f:
+        for t in tools:
+            td = tool_dir_for(t)
+            td.mkdir(parents=True, exist_ok=True)
+            meta_path = td / "meta.json"
+            meta = {
+                "category": t["category"],
+                "subcategory": t["subcategory"],
+                "name_fr": t["name_fr"],
+                "slug_fr": t["slug_fr"],
+                "source_url_fr": f"https://www.dcode.fr/{quote(t['slug_fr'])}",
+                "license": "CC-BY (dCode · cite source on use)",
+                "scrape_status": "pending",
+                "scaffolded_at": now,
+            }
+            if meta_path.exists():
+                existing = json.loads(meta_path.read_text())
+                meta = {**meta, **{k: v for k, v in existing.items() if k not in ("scaffolded_at",)}}
+            meta_path.write_text(json.dumps(meta, indent=2))
+            readme = td / "README.md"
+            if not readme.exists():
+                readme.write_text(
+                    f"# {t['name_fr']}\n\n"
+                    f"- **Category:** {t['category']}\n"
+                    f"- **Subcategory:** {t['subcategory'] or '_root'}\n"
+                    f"- **dCode slug:** `{t['slug_fr']}`\n"
+                    f"- **Source:** {meta['source_url_fr']}\n"
+                    f"- **License:** {meta['license']}\n"
+                    f"- **Status:** pending scrape\n\n"
+                    f"## Description\n\n_pending · run `bin/wordsmith_dcode scrape {t['slug_fr']}` to fetch_\n\n"
+                    f"## Algorithm\n\n_pending · spec written after scrape if extractable_\n"
+                )
+            entry = {**t, "tool_dir": str(td.relative_to(ATLAS))}
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            written += 1
+    print(json.dumps({"sitemap": str(sitemap), "tools_scaffolded": written, "root": str(ROOT.relative_to(ATLAS))}))
+
+
+def fetch_html(slug: str) -> str:
+    cache = CACHE / f"{slug}.html"
+    if cache.exists() and (time.time() - cache.stat().st_mtime) < 30 * 86400:
+        return cache.read_text()
+    url = f"https://www.dcode.fr/{slug}"
+    r = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+    r.raise_for_status()
+    cache.write_text(r.text)
+    time.sleep(RATE_S)
+    return r.text
+
+
+def extract_description(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    parts = []
+    info_p = soup.find("p", class_="info")
+    if info_p:
+        t = info_p.get_text(strip=True)
+        if t:
+            parts.append(f"### Overview\n\n{t}")
+    overview = soup.find("p", id="overview")
+    if overview:
+        t = overview.get_text(strip=True)
+        if t:
+            parts.append(f"### Overview\n\n{t}")
+    questions_div = soup.find(id="questions")
+    if questions_div:
+        for qa in questions_div.find_all(class_="qa"):
+            h = qa.find(["h3", "h4"])
+            ans = qa.find(attrs={"itemprop": "text"})
+            if h and ans:
+                q = h.get_text(strip=True)
+                a = ans.get_text(" ", strip=True)
+                parts.append(f"### {q}\n\n{a}")
+    return "\n\n".join(parts) if parts else None
+
+
+def cmd_scrape(args):
+    slug = args.slug
+    entry = None
+    for line in MANIFEST.read_text().splitlines():
+        e = json.loads(line)
+        if e["slug_fr"] == slug:
+            entry = e
+            break
+    if not entry:
+        sys.exit(f"slug {slug!r} not in manifest")
+    td = ATLAS / entry["tool_dir"]
+    html = fetch_html(slug)
+    desc = extract_description(html)
+    now = datetime.now(timezone.utc).isoformat()
+    readme = (
+        f"# {entry['name_fr']}\n\n"
+        f"- **Category:** {entry['category']}\n"
+        f"- **Subcategory:** {entry['subcategory'] or '_root'}\n"
+        f"- **dCode slug:** `{entry['slug_fr']}`\n"
+        f"- **Source:** https://www.dcode.fr/{entry['slug_fr']}\n"
+        f"- **License:** CC-BY (dCode · cite source on use)\n"
+        f"- **Scraped at:** {now}\n\n"
+        f"## Description\n\n"
+    )
+    if desc:
+        readme += desc + "\n"
+    else:
+        readme += "_no canonical description found in page · README is doc-only (per Tom directive)_\n"
+    readme += "\n## Algorithm\n\nSee `algorithm_pending.json` · implementable in `passes/algorithm_op_language_v0.json` OP language · feed `bin/algo_corpus_mint` when assigned.\n"
+    (td / "README.md").write_text(readme)
+    algo_pending = td / "algorithm_pending.json"
+    if not algo_pending.exists():
+        algo_pending.write_text(json.dumps({
+            "slug_fr": entry["slug_fr"],
+            "name_fr": entry["name_fr"],
+            "category": entry["category"],
+            "subcategory": entry["subcategory"],
+            "algorithm_status": "pending",
+            "intended_op_language": "passes/algorithm_op_language_v0.json",
+            "comment": "page scraped · description available in README.md · implement OP-language generator when assigned",
+        }, indent=2, ensure_ascii=False))
+    meta_path = td / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta.update({"scrape_status": "scraped", "scraped_at": now, "description_chars": len(desc) if desc else 0})
+    meta_path.write_text(json.dumps(meta, indent=2))
+    print(json.dumps({"slug": slug, "description_chars": len(desc) if desc else 0, "tool_dir": entry["tool_dir"]}))
+
+
+def cmd_batch(args):
+    entries = [json.loads(l) for l in MANIFEST.read_text().splitlines()]
+    if args.category:
+        entries = [e for e in entries if e["category"] == args.category]
+    pending = []
+    for e in entries:
+        mp = ATLAS / e["tool_dir"] / "meta.json"
+        if not mp.exists():
+            continue
+        m = json.loads(mp.read_text())
+        if m.get("scrape_status") == "pending":
+            pending.append(e)
+    target = pending[args.offset: args.offset + args.limit]
+    print(f"  pending in scope: {len(pending)} · this batch: {len(target)} · est wall ≈ {len(target)*RATE_S+5:.0f}s", file=sys.stderr)
+    done = err = 0
+    import subprocess
+    for e in target:
+        r = subprocess.run([str(ATLAS / "bin" / "wordsmith_dcode"), "scrape", e["slug_fr"]], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            done += 1
+            if done % 5 == 0:
+                print(f"  ... {done}/{len(target)}", file=sys.stderr)
+        else:
+            err += 1
+            print(f"  ERR {e['slug_fr']}: {r.stderr.strip()[:200]}", file=sys.stderr)
+    print(json.dumps({"scraped": done, "errors": err, "remaining_pending_in_scope": len(pending) - done}))
+
+
+def cmd_status(args):
+    if not MANIFEST.exists():
+        print("  no manifest yet · run `bin/wordsmith_dcode scaffold <sitemap>` first")
+        return
+    entries = [json.loads(l) for l in MANIFEST.read_text().splitlines()]
+    by_cat = {}
+    scraped = pending = missing = 0
+    for e in entries:
+        c = e["category"]
+        by_cat.setdefault(c, {"total": 0, "scraped": 0, "pending": 0})
+        by_cat[c]["total"] += 1
+        mp = ATLAS / e["tool_dir"] / "meta.json"
+        if not mp.exists():
+            missing += 1
+            continue
+        m = json.loads(mp.read_text())
+        if m.get("scrape_status") == "scraped":
+            by_cat[c]["scraped"] += 1
+            scraped += 1
+        else:
+            by_cat[c]["pending"] += 1
+            pending += 1
+    print(f"  total tools:    {len(entries):>5}")
+    print(f"  scraped:        {scraped:>5}")
+    print(f"  pending:        {pending:>5}")
+    if missing:
+        print(f"  meta missing:   {missing:>5}")
+    print()
+    print(f"  by category:")
+    for c, s in sorted(by_cat.items(), key=lambda x: -x[1]["total"]):
+        print(f"    {c:35s} {s['total']:>5}  scraped={s['scraped']:>4}  pending={s['pending']:>4}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scaffold"); p.add_argument("sitemap_path")
+    p = sub.add_parser("scrape"); p.add_argument("slug")
+    p = sub.add_parser("batch"); p.add_argument("--limit", type=int, default=10); p.add_argument("--offset", type=int, default=0); p.add_argument("--category")
+    sub.add_parser("status")
+    args = ap.parse_args()
+    {"scaffold": cmd_scaffold, "scrape": cmd_scrape, "batch": cmd_batch, "status": cmd_status}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

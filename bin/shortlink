@@ -1,0 +1,88 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""shortlink — a branded link trimmer: nixstring.com/x/<code> → any target, free for the user.
+
+This is the goldmine you actually OWN: every short link you mint records its own click context
+(when · referrer · rough client) — a link+click graph no platform can revoke. Free to the user,
+cooler than a raw URL, and it feeds the same searchable context engine.
+
+  shortlink create <target> [--owner W] [--label L] [--code C]   → nixstring.com/x/<code>
+  shortlink resolve <code>                                        → target + record a click
+  shortlink stats <code>                                         → clicks + context
+  shortlink of <owner>                                           → a user's links
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "shortlinks.sqlite"
+B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _b62(n):
+    s = ""
+    while n: s = B62[n % 62] + s; n //= 62
+    return s or "0"
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS links(code TEXT PRIMARY KEY, target TEXT, owner TEXT, label TEXT, clicks INTEGER DEFAULT 0, created TEXT);
+      CREATE TABLE IF NOT EXISTS clicks(code TEXT, ts TEXT, referrer TEXT, client TEXT);
+    """); c.commit()
+    if first:
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def create(target, owner="", label="", code=None):
+    if not target: return {"ok": False, "error": "no target"}
+    c = db()
+    if not code:
+        code = _b62(int(hashlib.sha256(f"{target}|{owner}|{_now()}|{os.urandom(3).hex()}".encode()).hexdigest()[:9], 16))[:6]
+    if c.execute("SELECT 1 FROM links WHERE code=?", (code,)).fetchone():
+        code = code + _b62(int(os.urandom(2).hex(), 16))[:2]
+    c.execute("INSERT OR REPLACE INTO links(code,target,owner,label,clicks,created) VALUES(?,?,?,?,0,?)",
+              (code, target, owner, label, _now())); c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"short:{code}", "shortlink", f"nixstring.com/x/{code} → {target[:50]}",
+            scope="rlp-atlas", label=f"x/{code}", dims={"owner": owner, "target": target})
+    except Exception: pass
+    return {"ok": True, "code": code, "short": f"nixstring.com/x/{code}", "path": f"/x/{code}", "target": target}
+
+def resolve(code, referrer="", client=""):
+    c = db(); r = c.execute("SELECT target FROM links WHERE code=?", (code,)).fetchone()
+    if not r: c.close(); return None
+    c.execute("UPDATE links SET clicks=clicks+1 WHERE code=?", (code,))
+    c.execute("INSERT INTO clicks VALUES(?,?,?,?)", (code, _now(), (referrer or "")[:200], (client or "")[:120]))
+    c.commit(); c.close(); return r["target"]
+
+def stats(code):
+    c = db(); l = c.execute("SELECT * FROM links WHERE code=?", (code,)).fetchone()
+    if not l: c.close(); return {"ok": False, "error": "no such code"}
+    cl = c.execute("SELECT ts,referrer,client FROM clicks WHERE code=? ORDER BY ts DESC LIMIT 30", (code,)).fetchall(); c.close()
+    return {"ok": True, "code": code, "short": f"nixstring.com/x/{code}", "target": l["target"], "owner": l["owner"],
+            "clicks": l["clicks"], "recent": [{"ts": x["ts"], "referrer": x["referrer"], "client": x["client"]} for x in cl]}
+
+def of(owner):
+    c = db(); rows = c.execute("SELECT code,target,label,clicks,created FROM links WHERE owner=? ORDER BY created DESC", (owner,)).fetchall(); c.close()
+    return {"ok": True, "owner": owner, "links": [{"code": r["code"], "short": f"nixstring.com/x/{r['code']}", "target": r["target"], "label": r["label"], "clicks": r["clicks"]} for r in rows]}
+
+def main():
+    ap = argparse.ArgumentParser(prog="shortlink")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cr = sub.add_parser("create"); cr.add_argument("target"); cr.add_argument("--owner", default=""); cr.add_argument("--label", default=""); cr.add_argument("--code")
+    rs = sub.add_parser("resolve"); rs.add_argument("code"); rs.add_argument("--referrer", default=""); rs.add_argument("--client", default="")
+    st = sub.add_parser("stats"); st.add_argument("code")
+    o = sub.add_parser("of"); o.add_argument("owner")
+    a = ap.parse_args()
+    if a.cmd == "create": print(json.dumps(create(a.target, a.owner, a.label, a.code), indent=2))
+    elif a.cmd == "resolve": print(json.dumps({"target": resolve(a.code, a.referrer, a.client)}))
+    elif a.cmd == "stats": print(json.dumps(stats(a.code), indent=2))
+    elif a.cmd == "of": print(json.dumps(of(a.owner), indent=2))
+
+if __name__ == "__main__":
+    main()

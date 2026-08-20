@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""conductor — ATLAS autonomous delegator. You prompt once; the SYSTEM assembles a team object and boxes it.
+
+    conductor "build me a mini google web scraper + indexer"
+
+TWO MOTIONS (ENGINE_DELEGATION.md + ENGINE.md PLACE/io_hash law):
+
+  UP — escalate by DENSITY MATH, nest by OBJECT.  density = (tasks·TOK)/window ; tasks = C/competence.
+       Walk the ladder bottom→top. At EVERY rung the model emits its layer as a JSON AgentScope that
+       *embeds the junior's scope* (the PLACE opcode: inner_scope = child placed in parent). A dumb tier
+       overflows its window → escalate ↑. The first rung where density ≤ 1 ACCEPTS and becomes executive.
+
+  DOWN/BOX — the executive never re-architects: it receives the fully-nested team object (the only
+       vocabulary it may use — `parent ⊆ ⋃ child_returns`) and BOXES it into one runnable Python script
+       wrapped in `if __name__ == '__main__':`, written to forge/<slug>.py. Every layer logs to loop.jsonl.
+
+Knobs: TOK, COMPETENCE, complexity() weights. Executive = Claude via keychain, else the accepted model.
+"""
+import json, os, re, sys, subprocess, urllib.request
+
+ATLAS = "/data/Projects/ATLAS"
+BIN   = f"{ATLAS}/bin"
+MODELS= f"{ATLAS}/ollama/models.jsonl"
+FORGE = f"{ATLAS}/forge"
+
+# ── routing knobs ───────────────────────────────────────────────────────────
+TOK = 800
+COMPETENCE = {"tiny-executor":1, "mid-reasoner":3, "heavy-local":6, "cloud-master":20, "cloud-heavy":12}
+LADDER = ["tiny-executor","mid-reasoner","heavy-local","cloud-master"]
+ROLE = {"tiny-executor":"base constructor", "mid-reasoner":"middle management",
+        "heavy-local":"architect", "cloud-master":"executive"}
+# Phase 12c: unify conductor's LADDER tier names with server.py's TIER_MODELS
+# keys (tiny|small|medium|cloud). Existing LADDER callers keep working; new
+# callers can pass either spelling and resolve to the same rung.
+TIER_ALIAS = {"tiny":"tiny-executor", "small":"mid-reasoner",
+              "medium":"heavy-local", "cloud":"cloud-master",
+              # reverse map for code that wants the modern key from a LADDER name
+              "tiny-executor":"tiny", "mid-reasoner":"small",
+              "heavy-local":"medium", "cloud-master":"cloud"}
+SCOPE = ("build","create","design","make","system","platform","engine","clone","app","service","bot","pipeline","scraper","indexer")
+MEGA  = ("google","facebook","amazon","youtube","twitter","os","operating system","search engine",
+         "social network","distributed","datacenter","kubernetes","compiler","blockchain")
+RELIABLE = ["qwen3.5-chat:0.8b","llama3.2:latest","qwen2.5:0.5b"]
+EXCLUDE  = ("bb-maker","codie","embed","nomic","bge","-vl",":vl","vision","minilm","thinking")  # thinking model reserves its window
+CLAUDE_MODEL = "claude-opus-4-8"          # current; routed through ATLAS keychain
+
+def complexity(p):
+    w = p.lower(); C = len(p.split())
+    C += 300 * sum(w.count(k) for k in SCOPE)
+    C += 4000 * sum(k in w for k in MEGA)
+    return max(C, 1)
+
+MODELMAP = {}
+def load_tiers():
+    best = {}
+    for ln in open(MODELS):
+        r = json.loads(ln); MODELMAP[r["model"]] = r
+        t = r["tier"]; n = r["model"].lower()
+        if t not in COMPETENCE or any(x in n for x in EXCLUDE): continue
+        if t not in best or r["ctx"] > best[t]["ctx"]: best[t] = r
+    return best
+
+# ── GPU round-robin (no NVLink → each model loads on ONE card; pick the card with room) ───────
+def _gpus_cfg():
+    try: c = json.load(open(f"{ATLAS}/ollama/gpus.json"))
+    except Exception: c = {"headroom_gb":3.0, "hosts":[{"gpu":0,"host":"http://localhost:11434"}]}
+    return c.get("headroom_gb",3.0), c.get("hosts",[])
+
+def _gpu_free_gb():                                    # live free VRAM per GPU index, via nvidia-smi
+    try:
+        out = subprocess.run(["nvidia-smi","--query-gpu=index,memory.free","--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=8).stdout
+        return {int(i): float(f)/1024 for i,f in (l.split(",") for l in out.splitlines() if l.strip())}
+    except Exception: return {}
+
+def _alive(host):
+    try: urllib.request.urlopen(host+"/api/tags", timeout=1.5); return True
+    except Exception: return False
+
+_HEADROOM, _HOSTS = _gpus_cfg()
+_ALIVE = [h for h in _HOSTS if _alive(h["host"])] or [{"gpu":0,"host":"http://localhost:11434"}]
+_rr = {"i":0}
+
+# ── GPU GOVERNOR bridge — when bin/gpud is reachable, every rung routes through /route ─────────
+# (cloud-first, owner-locked policy, ledgered to ollama/leases.jsonl). Opt out: ATLAS_GOVERNOR=off.
+def _gov_base():
+    if os.environ.get("ATLAS_GOVERNOR", "").lower() in ("off","0","no"): return None
+    try: c = json.load(open(f"{ATLAS}/ollama/governor.json"))
+    except Exception: c = {"host":"127.0.0.1","port":11430}
+    return f"http://{c.get('host','127.0.0.1')}:{c.get('port',11430)}"
+
+def _gov_up():
+    b = _gov_base()
+    if not b: return None
+    try: urllib.request.urlopen(b+"/health", timeout=0.8); return b
+    except Exception: return None
+
+def _gov_route(model, prompt, intent, timeout=300):     # returns response text or None on failure
+    b = _gov_up()
+    if not b: return None
+    r = MODELMAP.get(model, {})
+    io_sig = r.get("io_sig", "TEXT->TEXT")
+    body = {"caller":"conductor", "intent":intent, "prompt":prompt, "model":model,
+            "io_sig":io_sig, "local":False, "images":[], "max_tokens":1024, "stream":False}
+    req = urllib.request.Request(b+"/route", json.dumps(body).encode(), {"Content-Type":"application/json"})
+    try:
+        d = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+    except Exception:
+        return None
+    _LAST["gpu"] = d.get("placement","gov")              # trace shows where the governor placed it
+    return d.get("response","") if d.get("ok") else ""
+def pick_host(model):                                  # round-robin among cards that can FIT this model now
+    r = MODELMAP.get(model, {})
+    if r.get("cloud"): return _ALIVE[0]["host"], "cloud"          # cloud runs remote — any live daemon
+    need = r.get("vram_gb", 2.0) + _HEADROOM
+    free = _gpu_free_gb()
+    fit = [h for h in _ALIVE if free.get(h["gpu"], 0) >= need] if free else _ALIVE
+    if not fit: return None, None                                # nothing fits on one card → escalate
+    h = fit[_rr["i"] % len(fit)]; _rr["i"] += 1
+    return h["host"], f"gpu{h['gpu']}"
+
+def density(C, tier, win):
+    tasks = max(1, round(C / COMPETENCE[tier]))
+    return tasks, (tasks * TOK) / max(win, 1)
+
+# ── the self-assembling object ───────────────────────────────────────────────
+class AgentScope:
+    """A nesting-doll: each agent's layer wraps the junior's scope as `inner`."""
+    def __init__(self, agent, tier, role, data=None, inner=None):
+        self.agent, self.tier, self.role = agent, tier, role
+        self.data, self.inner = data or {}, inner
+    def to_dict(self):
+        return {"agent":self.agent, "tier":self.tier, "role":self.role,
+                "layer":self.data, "embedded_junior": self.inner.to_dict() if self.inner else None}
+
+# ── model calls (forced-JSON for layers; free-form for the executive script) ──
+_LAST = {"gpu":"-"}                                    # which card the last call ran on (for the trace)
+def _post(model, prompt, fmt=None, timeout=240, intent="rung"):  # governor-first; else round-robin to a fitting card
+    # GOVERNED PATH: if bin/gpud answers, route through it (cloud-first, ledgered). Falls back below if down.
+    if _gov_up():
+        gr = _gov_route(model, prompt, intent, timeout=max(timeout, 300))
+        if gr is not None:                              # governor handled it (may be "" on backend error)
+            return gr
+    host, gpu = pick_host(model)
+    if host is None: return ""                          # no card has room → caller escalates
+    cloud = model.endswith(":cloud")
+    url = host + "/api/" + ("chat" if cloud else "generate")
+    b = {"model":model, "stream":False}
+    b["messages" if cloud else "prompt"] = [{"role":"user","content":prompt}] if cloud else prompt
+    if fmt: b["format"] = fmt
+    req = urllib.request.Request(url, json.dumps(b).encode(), {"Content-Type":"application/json"})
+    try:
+        d = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+        if "error" in d: return ""
+        out = (d.get("message",{}).get("content","") if cloud else d.get("response","")).strip()
+        if out: _LAST["gpu"] = gpu
+        return out
+    except Exception:
+        return ""
+
+def gen_json(prompt, preferred, intent="layer"):       # a layer: try preferred, walk down to one that emits JSON
+    for m in [preferred, *[r for r in RELIABLE if r != preferred]]:
+        out = _post(m, prompt, fmt="json", intent=intent)
+        if out:
+            try: return json.loads(out), m
+            except Exception: continue
+    return {}, preferred
+
+def claude(prompt, max_tokens=3500):                   # executive via ATLAS keychain (CLAUDE.md: no raw env keys)
+    try: kc = json.load(open(f"{ATLAS}/keychain.json"))
+    except Exception: kc = {}
+    if not kc.get("anthropic"): return ""
+    body = json.dumps({"model":CLAUDE_MODEL,"max_tokens":max_tokens,
+                       "messages":[{"role":"user","content":prompt}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", body,
+            {"x-api-key":kc["anthropic"],"anthropic-version":"2023-06-01","content-type":"application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return "".join(b.get("text","") for b in json.load(r).get("content",[])).strip()
+    except Exception:
+        return ""
+
+def link(agent, opcode, slug, sentence):
+    env = {**os.environ, "ATLAS_AGENT_ID":agent[:11], "ATLAS_OPCODE":opcode, "PWD":ATLAS}
+    subprocess.run([f"{BIN}/chain","add","main",sentence,slug], env=env, capture_output=True, text=True, cwd=BIN)
+
+# ── per-rung layer construction (the "wrap the junior" prompt) ────────────────
+def build_layer(tier, model, prompt, junior):
+    role = ROLE[tier]
+    jdump = json.dumps(junior.to_dict(), indent=1) if junior else "(none — you are the base)"
+    ask = {
+      "tiny-executor": 'Reply JSON: {"acknowledgment":"I got you","target_intent":"<what we build>","runtime_env":"<python|web|local>"}',
+      "mid-reasoner":  'You manage the junior below. Do NOT build it yourself — write the controller that drives it. '
+                       'Reply JSON: {"controller_function":"<snake_case name>","dependencies":["pkg",...],"responsibilities":["..."]}',
+      "heavy-local":   'You are the architect over the team below. Reply JSON: '
+                       '{"modules":["file.py",...],"data_flow":"<one line>","interfaces":["fn(sig)->ret",...]}',
+      "cloud-master":  'You are the executive over the whole team below. Reply JSON: '
+                       '{"entrypoint":"main","runtime_block":"if __name__==\'__main__\'","wiring":"<how layers connect>"}',
+    }[tier]
+    p = f"TASK: {prompt}\nJUNIOR SCOPE you are wrapping:\n{jdump}\n\nYou are {role}. {ask}\nReply ONLY the JSON object."
+    data, ran = gen_json(p, model["model"], intent=tier)
+    return AgentScope(ran, tier, role, data=data, inner=junior)
+
+# ── executive: box the nested team object into a runnable script ──────────────
+def box_runtime(scope, prompt, accepted_model, tiers):
+    team = json.dumps(scope.to_dict(), indent=2)
+    p = (f"You are the executive engineer. A multi-tier agent team handed you this fully-nested object "
+         f"tree (the ONLY architecture you may use — honor every layer's controller_function, modules, "
+         f"dependencies and runtime_env):\n\n{team}\n\nORIGINAL INTENT: {prompt}\n\n"
+         f"Generate ONE complete, runnable Python script that realizes this architecture: implement the "
+         f"controller functions named by middle management, the modules named by the architect, use the "
+         f"base runtime_env, and box the whole executable neatly inside `if __name__ == '__main__':` at "
+         f"the bottom. Output ONLY the python code, no prose, no markdown fences.")
+    # executive preference: Claude (keychain) → the density-accepted model → reliable local
+    code = claude(p)                                   # Claude if keyed (your design's top), else a strong cloud model
+    used = CLAUDE_MODEL if code else ""
+    if not code:
+        for m in [accepted_model["model"], "kimi-k2.6:cloud", "llama3.2:latest"]:
+            code = _post(m, p, timeout=300, intent="executive-box")
+            if code: used = m; break
+    code = re.sub(r"^```[a-z]*\n?|```$", "", code.strip(), flags=re.M)   # strip stray fences
+    return code, used
+
+# ── the run ───────────────────────────────────────────────────────────────────
+def main():
+    if len(sys.argv) < 2: print(__doc__); return
+    prompt = " ".join(sys.argv[1:]).strip()
+    slug = re.sub(r"[^a-z0-9]+","-", prompt.lower()).strip("-")[:24] or "job"
+    tiers = load_tiers(); C = complexity(prompt)
+    print(f'\n  PROMPT  "{prompt}"\n  complexity C = {C}   (TOK/step={TOK})\n')
+    print("  ── UP · escalate by density · nest the junior scope ─────────────")
+
+    scope, accepted = None, None
+    for tier in LADDER:
+        m = tiers.get(tier)
+        if not m: continue
+        tasks, d = density(C, tier, m["ctx"])
+        scope = build_layer(tier, m, prompt, scope)            # construct + nest this rung's object
+        gist = next((str(v)[:30] for v in scope.data.values() if v), "·")
+        verdict = "ACCEPT ✓" if d <= 1 else "escalate ↑"
+        print(f"  {tier:13} {scope.agent:18} [{_LAST['gpu']:5}] dens={d:5.2f} [{'green' if d<=1 else 'RED  '}] "
+              f"{ROLE[tier]:17} → {gist:30} {verdict}")
+        link(scope.agent, "ACCEPT" if d<=1 else "WRAP", slug,
+             f"{ROLE[tier]} dens={d:.2f} {'box' if d<=1 else 'wrap+escalate'} :: {prompt}")
+        if d <= 1: accepted = (tier, m); break
+
+    if not accepted:
+        accepted = (LADDER[-1], tiers[LADDER[-1]])
+        print("  (top rung still red — boxing anyway; would split horizontally for real scale)")
+    print(f"\n  ── {scope.agent} BOXES the {depth(scope)}-layer team object into runtime ──")
+
+    os.makedirs(FORGE, exist_ok=True)
+    code, used = box_runtime(scope, prompt, accepted[1], tiers)
+    out = f"{FORGE}/{slug}.py"
+    open(out, "w").write(f"# generated by ATLAS conductor — intent: {prompt}\n"
+                         f"# team object (nested):\n# {json.dumps(scope.to_dict())}\n\n{code or '# (executive produced no code)'}\n")
+    link(used or scope.agent, "BOX", slug, f"boxed {depth(scope)}-layer team → forge/{slug}.py")
+    print(f"  executive = {used or '(none)'}   →  wrote {out}  ({len(code.splitlines())} lines)\n")
+    print(f"  team object: " + " ⊃ ".join(layer_names(scope)))
+    print(f"  watch the chain: python3 {ATLAS}/server.py → http://localhost:7000 /flow/tree\n")
+
+def depth(s): return 1 + (depth(s.inner) if s and s.inner else 0) if s else 0
+def layer_names(s):
+    names = []
+    while s: names.append(f"{s.tier.split('-')[0]}:{s.agent}"); s = s.inner
+    return names
+
+if __name__ == "__main__": main()

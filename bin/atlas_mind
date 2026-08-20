@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""
+atlas_mind — CLI wrapper for MASTERMIND deep-scan chat.
+
+Usage:
+  bin/atlas_mind chat "Build a login page" --scope lennoxrisk
+  bin/atlas_mind scan "Refactor the router" --scope atlas --tier frontier
+  bin/atlas_mind status
+  bin/atlas_mind health
+  bin/atlas_mind arena
+
+Environment:
+  ATLAS_MASTER_MIND=http://127.0.0.1:7801
+"""
+from __future__ import annotations
+import os, sys, json, argparse, urllib.request, urllib.error
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+MASTER_MIND = os.environ.get("ATLAS_MASTER_MIND", "http://127.0.0.1:7801").rstrip("/")
+ARENA = os.environ.get("ATLAS_ARENA", "http://127.0.0.1:7804").rstrip("/")
+
+
+def _post(path: str, payload: dict) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{MASTER_MIND}{path}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _get(url: str) -> dict:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def cmd_chat(args):
+    prompt = args.prompt
+    scope = args.scope
+    tier = args.tier
+    print(f"[mind] Deep-scanning: {prompt[:60]}...")
+    print(f"[mind] Scope: {scope} | Tier: {tier}")
+
+    # Use the local deep_scan function if available (faster, no HTTP)
+    try:
+        from intelligence.mastermind_bridge import scan_and_sync
+        result = scan_and_sync(prompt, scope=scope, model_tier=tier)
+    except Exception as e:
+        print(f"[mind] Local scan failed ({e}), falling back to HTTP...")
+        result = _post("/v1/chat/completions", {
+            "model": "route",
+            "messages": [{"role": "user", "content": prompt}],
+            "scope": scope,
+            "tier": tier,
+        })
+
+    if not result.get("ok", True):
+        print(f"[ERR] {result.get('error', 'unknown')}")
+        return 1
+
+    print(f"\n{'='*50}")
+    print(f"  SCAN CID: {result.get('scan_cid', 'N/A')}")
+    print(f"  Consensus: {result.get('consensus', 'N/A')}")
+    print(f"  Duration: {result.get('duration_ms', 0)}ms")
+    print(f"{'='*50}")
+
+    # Persona outputs
+    print("\n--- PERSONA OUTPUTS ---")
+    for pid, text in result.get("persona_outputs", {}).items():
+        name = {"architect": "🏗️ Architect", "executor": "⚡ Executor",
+                "innovator": "💡 Innovator", "critic": "🔍 Critic"}.get(pid, pid)
+        print(f"\n{name} ({pid}):\n{text[:400]}...")
+
+    # Synthesis
+    print(f"\n--- SYNTHESIS ---\n{result.get('synthesis', '')[:800]}...")
+
+    # Augmented prompt
+    print(f"\n--- AUGMENTED PROMPT ---\n{result.get('augmented_prompt', '')}")
+
+    # Arena nodes
+    arena_nodes = result.get("arena_nodes", {})
+    if arena_nodes.get("ok"):
+        print(f"\n--- ARENA NODES ---")
+        print(f"  Agents: {len(arena_nodes.get('agent_ids', []))}")
+        print(f"  Synthesizer: {arena_nodes.get('synthesizer_id', 'N/A')}")
+        print(f"  Plan: {arena_nodes.get('plan_id', 'N/A')}")
+
+    return 0
+
+
+def cmd_scan(args):
+    return cmd_chat(args)
+
+
+def cmd_status(args):
+    r = _get(f"{MASTER_MIND}/api/health")
+    print(f"MASTERMIND ({MASTER_MIND}): {'✓ healthy' if r.get('ok') else '✗ ' + str(r.get('error', 'down'))}")
+
+    a = _get(f"{ARENA}/api/arena/health")
+    print(f"ARENA      ({ARENA}): {'✓ healthy' if a.get('ok') else '✗ ' + str(a.get('error', 'down'))}")
+
+    # SVG brain check
+    mm_dir = os.path.join(ATLAS, "MASTERMIND")
+    if os.path.isdir(mm_dir):
+        brains = [f for f in os.listdir(mm_dir) if f.startswith("BRAIN_") and f.endswith(".svg")]
+        print(f"SVG Brains: {len(brains)} found ({', '.join(b.replace('BRAIN_', '').replace('.svg', '') for b in brains)})")
+    return 0
+
+
+def cmd_health(args):
+    return cmd_status(args)
+
+
+def cmd_arena(args):
+    print(f"[mind] Fetching ARENA snapshot...")
+    r = _get(f"{ARENA}/api/arena/snapshot")
+    if not r.get("ok"):
+        print(f"[ERR] {r.get('error', 'Failed')}")
+        return 1
+
+    nodes = r.get("nodes", [])
+    edges = r.get("edges", [])
+    summary = r.get("summary", {})
+
+    print(f"\n{'='*50}")
+    print(f"  ARENA SNAPSHOT")
+    print(f"{'='*50}")
+    print(f"  Nodes: {summary.get('total_nodes', len(nodes))}")
+    print(f"  Edges: {summary.get('total_edges', len(edges))}")
+    print(f"  Pending HITL: {summary.get('pending_hitl', 0)}")
+    print(f"{'='*50}")
+
+    # Group by domain
+    by_domain = {}
+    for n in nodes:
+        d = n.get("domain", "unknown")
+        by_domain.setdefault(d, []).append(n)
+
+    print("\n--- Nodes by Domain ---")
+    for domain, ns in sorted(by_domain.items()):
+        print(f"\n  {domain} ({len(ns)}):")
+        for n in ns[:8]:
+            status_icon = {"active": "●", "ghosted": "○", "hitl_pending": "⏸", "completed": "✓"}.get(n.get("status"), "?")
+            print(f"    {status_icon} {n.get('kind','?'):8s} {n.get('shape','?'):6s} op={n.get('opacity',0):.2f} sz={n.get('size',0):.0f} {n.get('description','')[:40]}")
+
+    # HITL queue
+    h = _get(f"{ARENA}/api/arena/hitl?status=pending")
+    if h.get("ok") and h.get("queue"):
+        print(f"\n--- HITL Queue ({len(h['queue'])}) ---")
+        for item in h["queue"][:10]:
+            print(f"  ⏸ {item.get('node_id','?')[:12]}… | {item.get('description','')[:50]}")
+
+    return 0
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS Mind — MASTERMIND CLI")
+    sub = p.add_subparsers(dest="cmd")
+
+    chat_p = sub.add_parser("chat", help="Run a deep-scan chat")
+    chat_p.add_argument("prompt", help="The prompt to process")
+    chat_p.add_argument("--scope", default="atlas", help="Scope identifier")
+    chat_p.add_argument("--tier", default="local", choices=["local", "frontier"], help="Model tier")
+
+    scan_p = sub.add_parser("scan", help="Deep-scan a prompt (alias for chat)")
+    scan_p.add_argument("prompt", help="The prompt to scan")
+    scan_p.add_argument("--scope", default="atlas")
+    scan_p.add_argument("--tier", default="local", choices=["local", "frontier"])
+
+    sub.add_parser("status", help="Check MASTERMIND + ARENA status")
+    sub.add_parser("health", help="Alias for status")
+    sub.add_parser("arena", help="Show ARENA snapshot")
+
+    args = p.parse_args()
+
+    if args.cmd == "chat":
+        return cmd_chat(args)
+    elif args.cmd == "scan":
+        return cmd_scan(args)
+    elif args.cmd == "status":
+        return cmd_status(args)
+    elif args.cmd == "health":
+        return cmd_health(args)
+    elif args.cmd == "arena":
+        return cmd_arena(args)
+    else:
+        p.print_help()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""assets — self-organizing, multidimensional, layer-aware symbolic asset layer.
+
+The file lives ONCE (content-addressed cid, never moved). Symlink VIEWS morph around it across
+DIMENSIONS — type, name, role(IO), and LAYER (compositing/render/scene order matters):
+  cas/<cid><ext>              canonical identity → real file
+  by-type/<type>/             pictures always in the picture folder
+  by-name/<slug>              searchable (cat usable anywhere)
+  by-role/<role>.<node>/      IO-encoded label (video2img.node4)
+  by-layer/<NN>_<layer>/      multidimensional: z/render/scene order (bg=00, fx, ui...)
+  engine/godot/<proj>/        PRECISION game-engine tree (textures/models/audio/scenes)
+  engine/blender/<proj>/      Blender linked-library layout (textures/meshes/audio)
+
+Self-organizing: `assets watch` runs forever, auto-registering new renders the moment they appear.
+
+Commands:
+  assets scan <dir>...               index now
+  assets watch [dir...]              SELF-ORGANIZE: poll + auto-register new files (run in background)
+  assets engine <godot|blender> <proj> [type...]   emit precision engine symlink tree
+  assets label <file> <role> [node]  attach IO/role label
+  assets find <query> | assets stats
+"""
+import hashlib, json, os, re, sys, time
+from datetime import datetime, timezone
+
+ATLAS="/data/Projects/ATLAS"; ROOT=os.path.join(ATLAS,"assets")
+MAN=os.path.join(ROOT,"manifest.json"); SEEN=os.path.join(ROOT,".seen.json")
+TYPE={"image":{"jpg","jpeg","png","webp","gif","bmp","tiff","avif"},
+      "video":{"mp4","webm","mov","avi","mkv"},
+      "audio":{"wav","mp3","flac","ogg","m4a","aac"},
+      "3d":{"obj","fbx","glb","gltf","blend","ply","stl","usd","usdz","tscn","tres"},
+      "model":{"safetensors","ckpt","pth","pt","gguf","onnx"},
+      "data":{"json","csv","npz","npy"}}
+EXT2TYPE={e:t for t,es in TYPE.items() for e in es}
+# engine view: which asset types go in which engine subdir
+GODOT_DIR={"image":"textures","3d":"models","audio":"audio","video":"video","data":"data","model":"models"}
+BLENDER_DIR={"image":"textures","3d":"meshes","audio":"audio","video":"video"}
+THREE_DIR={"image":"textures","3d":"models","video":"video","audio":"audio"}
+# Godot uid:// alphabet (base-25, lowercase letters minus 'l'); deterministic cid→uid mapping.
+UID_ALPHA="abcdefghijkmnopqrstuvwxyz"
+# layer ordering — compositing/render order (lower = back)
+LAYER_ORDER={"bg":0,"background":0,"base":5,"albedo":5,"diffuse":5,"depth":10,"opacity":13,
+             "normal":12,"ao":14,"mask":15,"bbox":16,"pose":18,"mid":20,"char":25,"character":25,
+             "fg":40,"foreground":40,"fx":50,"effect":50,"overlay":70,"ui":80,"hud":80,"text":85}
+# byproduct PASS classes — the free maps every op throws off; never discard one.
+# matches MySpace++ avatar_bake u_* uniforms + ComfyUI mask/pose outputs.
+PASS_TOKENS={"albedo":"albedo","u_albedo":"albedo","basecolor":"albedo","diffuse":"albedo",
+             "normal":"normal","u_normal":"normal","depth":"depth","u_depth":"depth",
+             "ao":"ao","u_ao":"ao","occlusion":"ao","alpha":"mask","u_alpha":"mask","matte":"mask",
+             "mask":"mask","opacity":"opacity","u_opacity":"opacity","pose":"pose","openpose":"pose",
+             "dwpose":"pose","skeleton":"pose","bbox":"bbox","region":"bbox","crop":"bbox",
+             "mesh":"mesh"}   # S016: sf3d GLB emissions get filed under by-pass/mesh/
+BIG=50*1024*1024
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def slug(s): return re.sub(r"[^a-z0-9]+","_",s.lower()).strip("_")[:40]
+def jload(p,d):
+    try: return json.load(open(p))
+    except Exception: return d
+def jsave(p,o): os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(o,open(p,"w"))
+
+def cid_of(path):
+    sz=os.path.getsize(path); h=hashlib.sha256()
+    with open(path,"rb") as f:
+        if sz<=BIG:
+            for c in iter(lambda:f.read(1<<20),b""): h.update(c)
+        else:
+            h.update(str(sz).encode()); h.update(f.read(1<<20)); f.seek(-(1<<20),2); h.update(f.read())
+    return h.hexdigest()[:16]
+
+def pass_of(name):
+    low=name.lower()
+    for tok,p in PASS_TOKENS.items():
+        if tok in low: return p
+    return "composite"   # a final/flattened image; still a captured cid, never dropped
+
+def role_hint(name):
+    n=re.sub(r"\.(\w+)$","",name); n=re.sub(r"^(gently_|mspc_|T_|out_|img_|render_)","",n,flags=re.I)
+    t=re.split(r"[_\-.]",n); return slug(t[0]) if t and t[0] else "asset"
+
+def layer_of(name):
+    low=name.lower()
+    m=re.search(r"(?:layer|lyr|l)[_\-]?(\d{1,3})",low)
+    if m: return int(m.group(1)), "layer"+m.group(1)
+    for k,v in LAYER_ORDER.items():
+        if re.search(r"\b"+k+r"\b",low) or ("_"+k) in low: return v,k
+    m=re.search(r"_(\d{2,5})_",name)            # sequence/frame index → time layer
+    if m: return min(99,int(m.group(1))%100), "seq"+m.group(1)
+    return 0,"base"
+
+def link(src,dst):
+    os.makedirs(os.path.dirname(dst),exist_ok=True)
+    if os.path.islink(dst) or os.path.exists(dst):
+        try: os.remove(dst)
+        except Exception: return
+    try: os.symlink(src,dst)
+    except Exception: pass
+
+def register(path, m):
+    ext=path.rsplit(".",1)[-1].lower() if "." in path else ""
+    t=EXT2TYPE.get(ext)
+    if not t: return None
+    try: cid=cid_of(path)
+    except Exception: return None
+    fn=os.path.basename(path); ef="."+ext
+    a=m["assets"].get(cid)
+    if a:
+        if path not in a["paths"]: a["paths"].append(path)
+        if slug(fn) not in a["names"]: a["names"].append(slug(fn))
+        can=os.path.join(ROOT,"cas",cid+ef)                # heal stale cas link if old source vanished
+        if not os.path.exists(can): link(path, can)
+        return ("dup",a)
+    lyr_n,lyr_name=layer_of(fn); role=role_hint(fn); pas=pass_of(fn)
+    a={"cid":cid,"type":t,"ext":ext,"paths":[path],"names":[slug(fn)],"role":role,"pass":pas,
+       "layer":lyr_n,"layer_name":lyr_name,"first_seen":now(),"roles":[]}
+    m["assets"][cid]=a
+    link(path, os.path.join(ROOT,"cas",cid+ef))
+    can=os.path.join(ROOT,"cas",cid+ef)
+    link(can, os.path.join(ROOT,"by-type",t,f"{role}.{cid[:8]}{ef}"))
+    link(can, os.path.join(ROOT,"by-name",f"{slug(fn)}.{cid[:8]}{ef}"))
+    link(can, os.path.join(ROOT,"by-layer",f"{lyr_n:02d}_{lyr_name}",f"{role}.{cid[:8]}{ef}"))
+    link(can, os.path.join(ROOT,"by-pass",pas,f"{role}.{cid[:8]}{ef}"))   # no-waste: every byproduct filed by its pass
+    return ("new",a)
+
+def walk_media(dirs):
+    for d in dirs:
+        for root,_,files in os.walk(d):
+            if "/.chain" in root or "/ATLAS/assets" in root: continue
+            for fn in files:
+                ext=fn.rsplit(".",1)[-1].lower() if "." in fn else ""
+                if ext in EXT2TYPE: yield os.path.join(root,fn)
+
+def cmd_scan(args):
+    dirs=args or [os.getcwd()]; m=jload(MAN,{"assets":{},"scanned":[]}); seen=jload(SEEN,{})
+    new=dup=0
+    for p in walk_media(dirs):
+        try: mt=os.path.getmtime(p)
+        except Exception: continue
+        if seen.get(p)==mt: continue
+        r=register(p,m); seen[p]=mt
+        if r and r[0]=="new": new+=1
+        elif r: dup+=1
+    m["scanned"]=sorted(set(m.get("scanned",[])+dirs)); jsave(MAN,m); jsave(SEEN,seen)
+    print(f"assets scan: {new} new identities · {dup} dup refs deduped · {len(m['assets'])} total")
+    return new+dup
+
+def cmd_watch(args):
+    dirs=args or jload(MAN,{}).get("scanned") or ["/data/Projects/MediaLab/outputs"]
+    print(f"assets watch: self-organizing {len(dirs)} dir(s) every 5s — {', '.join(dirs)}")
+    while True:
+        m=jload(MAN,{"assets":{},"scanned":[]}); seen=jload(SEEN,{}); n=0
+        for p in walk_media(dirs):
+            try: mt=os.path.getmtime(p)
+            except Exception: continue
+            if seen.get(p)==mt: continue
+            r=register(p,m); seen[p]=mt
+            if r: n+=1
+        if n: m["scanned"]=sorted(set(m.get("scanned",[])+dirs)); jsave(MAN,m); jsave(SEEN,seen); print(f"[{now()}] +{n} auto-organized", flush=True)
+        time.sleep(5)
+
+def cid_to_uid(cid):
+    # deterministic cid(hex)→Godot uid:// (~63-bit, base-25). Same cid = same uid forever = CAS-diffable .tscn refs.
+    n=int(cid[:16],16) & ((1<<63)-1); s=""
+    while n: s=UID_ALPHA[n%25]+s; n//=25
+    return "uid://"+(s or "a")
+
+def emit_three_scene(base, assets):
+    # scene.json = the io_hash SPINE (nodes = cid poles, edges = PLACE rows). 2.5D layered planes.
+    nodes=[]; places=[]; root="scene_root"
+    for a in sorted(assets, key=lambda x: x["layer"]):
+        if a["type"] not in ("image","video"): continue
+        ef="."+a["ext"]; sub=THREE_DIR[a["type"]]
+        rel=f"{sub}/{a['layer']:02d}_{a['role']}_{a['cid'][:8]}{ef}"
+        nodes.append({"cid":a["cid"],"io_hash":a["cid"],"type":a["type"],"role":a["role"],
+                      "layer":a["layer"],"layer_name":a.get("layer_name","base"),
+                      "pass":a.get("pass","composite"),"src":rel,
+                      "uid":cid_to_uid(a["cid"]),"cid_url":"cid://"+a["cid"]})
+        # default placement = z by layer (lower=back); render_order matches; edit_mode=link (instanced).
+        places.append({"parent":root,"child_io":a["cid"],
+                       "transform":{"x":0,"y":0,"z":a["layer"]*-0.05},
+                       "render_order":a["layer"],"edit_mode":"link"})
+    scene={"version":1,"root":root,"nodes":nodes,"places":places}
+    p=os.path.join(base,"scene.json"); os.makedirs(base,exist_ok=True)
+    json.dump(scene, open(p,"w"), indent=2); return p, len(nodes)
+
+THREE_INDEX_HTML='''<!doctype html><meta charset=utf-8><title>ATLAS three</title>
+<style>html,body{margin:0;height:100%;background:#111;color:#9af;font:12px monospace}#hud{position:fixed;top:6px;left:8px}</style>
+<div id=hud>loading…</div>
+<script type=importmap>{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+<script type=module>
+import * as T from "three";
+const hud=document.getElementById("hud");
+const r=new T.WebGLRenderer({antialias:true}); r.setSize(innerWidth,innerHeight); document.body.appendChild(r.domElement);
+const s=new T.Scene(); const c=new T.PerspectiveCamera(50,innerWidth/innerHeight,0.1,1000); c.position.z=6;
+addEventListener("resize",()=>{r.setSize(innerWidth,innerHeight);c.aspect=innerWidth/innerHeight;c.updateProjectionMatrix()});
+const scene=await fetch("scene.json").then(r=>r.json());
+const byCid=Object.fromEntries(scene.nodes.map(n=>[n.cid,n]));
+const tex=new T.TextureLoader();
+for(const p of scene.places){
+  const n=byCid[p.child_io]; if(!n) continue;
+  let mat;
+  if(n.type==="video"){
+    const v=document.createElement("video"); v.src=n.src; v.loop=true; v.muted=true; v.autoplay=true; v.playsInline=true; v.play();
+    mat=new T.MeshBasicMaterial({map:new T.VideoTexture(v),transparent:true});
+  } else {
+    mat=new T.MeshBasicMaterial({map:tex.load(n.src),transparent:true});
+  }
+  const m=new T.Mesh(new T.PlaneGeometry(4,4), mat);
+  m.position.set(p.transform.x,p.transform.y,p.transform.z);
+  m.renderOrder=p.render_order; m.userData={cid:n.cid,uid:n.uid,role:n.role,layer:n.layer_name};
+  s.add(m);
+}
+hud.textContent=`${scene.nodes.length} nodes · ${scene.places.length} placements · scroll=zoom · drag=pan`;
+let dx=0,dy=0,down=false; addEventListener("mousedown",e=>down=true); addEventListener("mouseup",()=>down=false);
+addEventListener("mousemove",e=>{if(down){c.position.x-=e.movementX*0.01;c.position.y+=e.movementY*0.01;}});
+addEventListener("wheel",e=>{c.position.z=Math.max(1,c.position.z+e.deltaY*0.01)});
+(function loop(){requestAnimationFrame(loop); r.render(s,c)})();
+</script>
+'''
+
+def cmd_engine(args):
+    if len(args)<2: print("usage: assets engine <godot|blender|three> <proj> [type...]"); return
+    eng,proj=args[0],slug(args[1]); want=set(args[2:]) if len(args)>2 else None
+    dmap={"godot":GODOT_DIR,"blender":BLENDER_DIR,"three":THREE_DIR}.get(eng)
+    if not dmap: print("unknown engine:",eng,"(godot|blender|three)"); return
+    m=jload(MAN,{"assets":{}}); base=os.path.join(ROOT,"engine",eng,proj); placed=[]; n=0
+    for a in m["assets"].values():
+        if want and a["type"] not in want: continue
+        sub=dmap.get(a["type"])
+        if not sub: continue
+        ef="."+a["ext"]; can=os.path.join(ROOT,"cas",a["cid"]+ef)
+        dst=os.path.join(base,sub,f"{a['layer']:02d}_{a['role']}_{a['cid'][:8]}{ef}")
+        link(can,dst); placed.append(a); n+=1
+    if eng=="three":
+        p,nn=emit_three_scene(base, placed)
+        idx=os.path.join(base,"index.html"); open(idx,"w").write(THREE_INDEX_HTML)
+        print(f"engine three/{proj}: {n} assets symlinked → {base}/ · scene.json={nn} nodes · index.html ready")
+        print(f"  serve: (cd {base} && python3 -m http.server 8765) → http://localhost:8765/")
+    else:
+        print(f"engine {eng}/{proj}: {n} assets symlinked → {base}/  (layer-ordered, originals untouched)")
+        if eng=="godot": print(f"  point Godot at {base} as res:// — textures/models/audio/scenes ready, layer in filename.")
+        else: print(f"  in Blender, link/append from {base}/meshes + /textures; layer prefix = collection order.")
+
+def cmd_label(args):
+    if len(args)<2: print("usage: assets label <file> <role> [node]"); return
+    m=jload(MAN,{"assets":{}})
+    try: cid=cid_of(args[0])
+    except Exception: print("cannot read",args[0]); return
+    a=m["assets"].get(cid)
+    if not a: print("not indexed; run: assets scan",os.path.dirname(args[0])); return
+    role=slug(args[1]); node=args[2] if len(args)>2 else "n0"; tag=f"{role}.{node}"; ef="."+a["ext"]
+    if tag not in a["roles"]: a["roles"].append(tag)
+    link(os.path.join(ROOT,"cas",cid+ef), os.path.join(ROOT,"by-role",f"{tag}.{cid[:8]}{ef}"))
+    jsave(MAN,m); print(f"labeled {cid[:8]} → by-role/{tag}.{cid[:8]}{ef}")
+
+def cmd_find(args):
+    q=" ".join(args).lower(); m=jload(MAN,{"assets":{}}); h=[]
+    for a in m["assets"].values():
+        if q in " ".join([a["cid"],a["type"],a["role"],a.get("layer_name",""),
+                          " ".join(a["names"])," ".join(a.get("roles",[]))]).lower(): h.append(a)
+    for a in h[:40]:
+        print(f"  {a['cid'][:8]} {a['type']:6} L{a.get('layer',0):02d}/{a.get('layer_name',''):8} {a['role']:12} names={','.join(a['names'][:2])}")
+    print(f"  {len(h)} match(es).")
+
+def cmd_stats(_):
+    m=jload(MAN,{"assets":{}}); by={}; lay={}; pas={}; refs=0
+    for a in m["assets"].values():
+        by[a["type"]]=by.get(a["type"],0)+1; lay[a.get("layer_name","base")]=lay.get(a.get("layer_name","base"),0)+1
+        pas[a.get("pass","composite")]=pas.get(a.get("pass","composite"),0)+1; refs+=len(a["paths"])
+    n=len(m["assets"]); print(f"assets: {n} identities · {refs} refs · {refs-n} dups collapsed")
+    print("  by type :", dict(sorted(by.items(),key=lambda x:-x[1])))
+    print("  by pass :", dict(sorted(pas.items(),key=lambda x:-x[1])), "  ← byproducts captured, not dropped")
+    print(f"  views: cas/ by-type/ by-name/ by-role/ by-layer/ by-pass/ engine/{{godot,blender}}/")
+
+CMDS={"scan":cmd_scan,"watch":cmd_watch,"engine":cmd_engine,"label":cmd_label,"find":cmd_find,"stats":cmd_stats}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "stats"
+    (CMDS.get(c) or (lambda a:print(__doc__)))(sys.argv[2:])

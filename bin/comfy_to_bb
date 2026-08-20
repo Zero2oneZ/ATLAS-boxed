@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""comfy_to_bb · translate any ComfyUI workflow row from the DAG DB into a
+canonical s-expression .bb program. Per doctrine memory
+`atlas-recipe-to-bb-particles-triangles`: recipes ARE recipe_to_bb-derivable
+— but the ComfyUI kernel is a separate .bb domain from particle recipes,
+so this tool is a sibling to bin/recipe_to_bb (which handles particles).
+
+A .bb program here is a plain-text s-expression tree readable by any gently-bb
+runtime. The convention:
+
+    (bb_program
+      (meta (workflow_cid <cid>) (name <name>) (engine <engine>) (asset_kind <kind>))
+      (bb_node <id> <class_type> :role <role> :patchable <0|1>
+         (defaults (<slot> <literal>) ...))
+      ...
+      (bb_edge <from_node>:<from_slot> -> <to_node>:<to_slot>)
+      ...
+      (run
+         (recipe_cid nil)                ; blake3(canonical(inputs)) at call time
+         (inputs (<slot> :node N :value ?) ...))
+    )
+
+Every write:
+    - lands under assets/by_model/bb/comfyui/<workflow_cid>.bb  (canonical)
+    - is idempotent (same DB → same file bytes)
+
+Usage:
+    bin/comfy_to_bb                       # emit .bb for every workflow in the DB
+    bin/comfy_to_bb --cid <workflow_cid>  # only that one
+    bin/comfy_to_bb --stdout              # print, don't write
+    bin/comfy_to_bb --stats               # count + last emit
+"""
+import argparse, hashlib, json, os, sqlite3, sys, time
+
+ATLAS = "/data/Projects/ATLAS"
+DB    = f"{ATLAS}/stores/bot_memory.sqlite"
+OUT   = f"{ATLAS}/assets/by_model/bb/comfyui"
+
+def _lit(v):
+    """Emit a Python value as an s-expression literal."""
+    if v is None: return "nil"
+    if isinstance(v, bool): return "true" if v else "false"
+    if isinstance(v, (int, float)): return str(v)
+    if isinstance(v, str):
+        return '"' + v.replace("\\","\\\\").replace('"','\\"').replace("\n","\\n") + '"'
+    if isinstance(v, list):
+        return "(list " + " ".join(_lit(x) for x in v) + ")"
+    if isinstance(v, dict):
+        return "(dict " + " ".join(f'({_lit(k)} {_lit(vv)})' for k,vv in v.items()) + ")"
+    return _lit(str(v))
+
+def emit_bb(workflow_cid, c):
+    """Build .bb program text for one workflow_cid, using an open sqlite conn."""
+    wf = list(c.execute("SELECT * FROM dag_workflows WHERE workflow_cid=?", (workflow_cid,)))
+    if not wf: return None
+    wf = dict(wf[0])
+    nodes = [dict(r) for r in c.execute(
+        "SELECT node_id, class_type, role, patchable, defaults_json FROM dag_nodes WHERE workflow_cid=? ORDER BY CAST(node_id AS INTEGER), node_id",
+        (workflow_cid,))]
+    edges = [dict(r) for r in c.execute(
+        "SELECT from_node, from_slot, to_node, to_slot FROM dag_edges WHERE workflow_cid=? ORDER BY CAST(from_node AS INTEGER), from_node, from_slot",
+        (workflow_cid,))]
+
+    lines = []
+    lines.append("(bb_program")
+    lines.append(f'  (meta (workflow_cid "{wf["workflow_cid"]}")')
+    lines.append(f'        (name "{wf["name"]}")')
+    lines.append(f'        (engine "{wf["engine"]}")')
+    lines.append(f'        (asset_kind "{wf["asset_kind"]}")')
+    gpu = wf["gpu_slot"] if wf["gpu_slot"] is not None else "nil"
+    lines.append(f'        (gpu_slot {gpu})')
+    lines.append(f'        (vram_peak_mb {wf["vram_peak_mb"] or 0})')
+    lines.append(f'        (intent_tags {wf["intent_tags"] or "[]"}))')
+    for n in nodes:
+        try: d = json.loads(n["defaults_json"] or "{}")
+        except Exception: d = {}
+        role = n["role"]
+        role_s = 'nil' if role is None else f'"{role}"'
+        lines.append(f'  (bb_node {n["node_id"]} "{n["class_type"]}" :role {role_s} :patchable {n["patchable"] or 0}')
+        if d:
+            defaults_body = " ".join(f'({_lit(k)} {_lit(v)})' for k,v in d.items())
+            lines.append(f'    (defaults {defaults_body}))')
+        else:
+            lines.append('    (defaults))')
+    for e in edges:
+        lines.append(f'  (bb_edge {e["from_node"]}:{e["from_slot"]} -> {e["to_node"]}:{e["to_slot"]})')
+    patch = [n for n in nodes if n["patchable"]]
+    lines.append('  (run')
+    lines.append('    (recipe_cid nil)  ; blake3(canonical(inputs)) at call time')
+    lines.append('    (inputs')
+    for n in patch:
+        r = n["role"] or n["class_type"]
+        lines.append(f'      ({r} :node {n["node_id"]} :class "{n["class_type"]}" :value ?)')
+    lines.append('    ))')
+    lines.append(')')
+    return "\n".join(lines) + "\n"
+
+def emit_one(workflow_cid, c, to_stdout=False):
+    bb = emit_bb(workflow_cid, c)
+    if not bb: return None
+    if to_stdout:
+        sys.stdout.write(bb); return None
+    os.makedirs(OUT, exist_ok=True)
+    path = f"{OUT}/{workflow_cid}.bb"
+    existing = open(path).read() if os.path.exists(path) else None
+    if existing == bb:
+        return {"path": path, "wrote": False, "bytes": len(bb)}
+    with open(path, "w") as f:
+        f.write(bb)
+    return {"path": path, "wrote": True, "bytes": len(bb)}
+
+def emit_all(to_stdout=False):
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    cids = [r["workflow_cid"] for r in c.execute("SELECT workflow_cid FROM dag_workflows ORDER BY name")]
+    results = []
+    for cid in cids:
+        r = emit_one(cid, c, to_stdout=to_stdout)
+        if r: results.append(r)
+    c.close()
+    return results
+
+def stats():
+    if not os.path.isdir(OUT): print(f"no bb dir yet ({OUT})"); return
+    files = [f for f in os.listdir(OUT) if f.endswith(".bb")]
+    total = sum(os.path.getsize(os.path.join(OUT,f)) for f in files)
+    print(f"bb files: {len(files)} · total {total} bytes · dir {OUT}")
+    if files:
+        newest = max(files, key=lambda f: os.path.getmtime(os.path.join(OUT,f)))
+        print(f"newest: {newest} · mtime {time.ctime(os.path.getmtime(os.path.join(OUT,newest)))}")
+
+def _cli():
+    p = argparse.ArgumentParser()
+    p.add_argument("--cid", help="specific workflow_cid")
+    p.add_argument("--stdout", action="store_true", help="print, don't write")
+    p.add_argument("--stats", action="store_true")
+    args = p.parse_args()
+    if args.stats:
+        stats(); return
+    if args.cid:
+        c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+        r = emit_one(args.cid, c, to_stdout=args.stdout); c.close()
+        if r: print(json.dumps(r))
+        else: sys.stderr.write(f"no workflow {args.cid}\n"); sys.exit(1)
+    else:
+        results = emit_all(to_stdout=args.stdout)
+        if not args.stdout:
+            wrote = sum(1 for r in results if r["wrote"])
+            print(json.dumps({"total": len(results), "wrote": wrote, "unchanged": len(results)-wrote}))
+
+if __name__ == "__main__": _cli()

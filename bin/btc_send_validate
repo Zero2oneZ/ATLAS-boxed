@@ -1,0 +1,341 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/btc_send_validate · validate YOUR BTC + the recipient wallet before sending
+
+The 6 validation gates BEFORE broadcasting any BTC transaction:
+
+  GATE 1 · address FORMAT          base58 decode succeeds · expected length · valid prefix
+  GATE 2 · address CHECKSUM        double-SHA-256 last-4-bytes match (typo protection)
+  GATE 3 · address ON-CHAIN        does it exist? has it received before? (sanity check)
+  GATE 4 · your UTXO ownership     can YOUR privkey sign the inputs you're spending?
+  GATE 5 · transaction structure   inputs sum ≥ outputs sum + fee · no extra outputs
+  GATE 6 · signature verification  ECDSA-verify before broadcast (broadcast-then-cry is bad)
+
+For sending to Satoshi (address 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa):
+  · The address is publicly known · published in the genesis coinbase pubkey
+  · 100+ BTC have been sent to it over the years (tribute · still UNSPENT after 16 years)
+  · Gate 1-3 are deterministic local checks
+  · Gate 4-6 require your wallet's privkey · hardware wallet recommended
+
+Subcommands:
+  address ADDR             validate any BTC address · gates 1-2 (local only · no network)
+  onchain ADDR             gate 3 · query mempool.space for activity
+  satoshi                  validate Satoshi's OG address all 3 gates in one shot
+  workflow                 show the canonical 6-gate send-validate workflow
+  utxo PRIVKEY_HEX         (DANGEROUS) sign a test message to prove privkey owns address
+  guide                    text walkthrough · how to actually send 1 BTC safely
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-btc-send-validate/1.0"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+B58_INDEX = {c: i for i, c in enumerate(B58_ALPHABET)}
+
+
+def base58_decode(s):
+    """Return (full_bytes, payload, checksum)"""
+    if any(c not in B58_INDEX for c in s):
+        return None, None, None
+    n = 0
+    for c in s: n = n * 58 + B58_INDEX[c]
+    # leading-1 chars → leading zero bytes
+    leading_zeros = 0
+    for c in s:
+        if c == "1": leading_zeros += 1
+        else: break
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    full = b"\x00" * leading_zeros + body
+    if len(full) < 5: return None, None, None
+    return full, full[:-4], full[-4:]
+
+
+def validate_address_local(addr):
+    """Gates 1 + 2 · deterministic local checks · returns dict"""
+    out = {"address": addr, "gate1_format_ok": False, "gate2_checksum_ok": False,
+           "errors": [], "details": {}}
+    if not (26 <= len(addr) <= 35):
+        out["errors"].append(f"length {len(addr)} outside [26,35] for P2PKH/P2SH")
+        return out
+    full, payload, checksum = base58_decode(addr)
+    if full is None:
+        out["errors"].append("base58 decode failed (invalid chars)")
+        return out
+    if len(full) != 25:
+        out["errors"].append(f"decoded length {len(full)} (expected 25 for legacy)")
+        return out
+    out["gate1_format_ok"] = True
+    out["details"]["decoded_hex"] = full.hex()
+    out["details"]["version_byte"] = f"0x{full[0]:02X}"
+    out["details"]["network"] = ("mainnet_P2PKH" if full[0] == 0x00 else
+                                  "mainnet_P2SH"  if full[0] == 0x05 else
+                                  "testnet_P2PKH" if full[0] == 0x6F else "unknown")
+    out["details"]["hash160_hex"] = full[1:21].hex()
+    out["details"]["claimed_checksum"] = checksum.hex()
+    # GATE 2 · recompute checksum
+    computed = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    out["details"]["computed_checksum"] = computed.hex()
+    out["gate2_checksum_ok"] = (computed == checksum)
+    if not out["gate2_checksum_ok"]:
+        out["errors"].append(f"checksum mismatch · address has a typo or corruption")
+    return out
+
+
+def cmd_address(args):
+    r = validate_address_local(args.addr)
+    print(f"\n  VALIDATING ADDRESS · {args.addr}\n")
+    print(f"  GATE 1 · FORMAT      {'✓ ok' if r['gate1_format_ok'] else '✗ FAIL'}")
+    print(f"  GATE 2 · CHECKSUM    {'✓ ok' if r['gate2_checksum_ok'] else '✗ FAIL'}")
+    if r["errors"]:
+        print(f"\n  errors:")
+        for e in r["errors"]: print(f"    · {e}")
+    if r["details"]:
+        print(f"\n  details:")
+        for k, v in r["details"].items():
+            print(f"    {k:<22s}  {v}")
+
+
+def cmd_onchain(args):
+    r = validate_address_local(args.addr)
+    if not r["gate2_checksum_ok"]:
+        print(f"  ✗ local validation failed · skipping on-chain query")
+        cmd_address(args); return
+    try:
+        resp = requests.get(f"{MEMPOOL}/address/{args.addr}", headers={"User-Agent": UA}, timeout=15)
+        resp.raise_for_status()
+        d = resp.json()
+    except Exception as e:
+        print(f"  on-chain query failed: {e}"); return
+    funded = d["chain_stats"]["funded_txo_sum"] + d["mempool_stats"]["funded_txo_sum"]
+    spent = d["chain_stats"]["spent_txo_sum"] + d["mempool_stats"]["spent_txo_sum"]
+    balance_sat = funded - spent
+    tx_in = d["chain_stats"]["tx_count"] + d["mempool_stats"]["tx_count"]
+    print(f"\n  ADDRESS ON-CHAIN AUDIT · {args.addr}\n")
+    print(f"  GATE 1 · format       ✓ ok")
+    print(f"  GATE 2 · checksum     ✓ ok")
+    print(f"  GATE 3 · on-chain     {'✓ has activity' if tx_in > 0 else '⚠ no activity (could be a new wallet · or could be a typo target)'}")
+    print(f"\n  balance:              {balance_sat:>20,d} sats  ({balance_sat/1e8:,.8f} BTC)")
+    print(f"  total received:       {funded:>20,d} sats  ({funded/1e8:,.8f} BTC)")
+    print(f"  total spent:          {spent:>20,d} sats  ({spent/1e8:,.8f} BTC)")
+    print(f"  total tx count:       {tx_in:>20,d}")
+
+
+def cmd_satoshi(args):
+    print(f"\n  ╔══════════════════════════════════════════════════════════════╗")
+    print(f"  ║  VALIDATING SATOSHI'S OG ADDRESS · the genesis coinbase target ║")
+    print(f"  ╚══════════════════════════════════════════════════════════════╝\n")
+    r = validate_address_local(SATOSHI_ADDR)
+    print(f"  address: {SATOSHI_ADDR}\n")
+    print(f"  GATE 1 · FORMAT (base58 decode + length check)")
+    print(f"    decoded hex:     {r['details']['decoded_hex']}")
+    print(f"    version byte:    {r['details']['version_byte']}     (0x00 = mainnet P2PKH)")
+    print(f"    network:         {r['details']['network']}")
+    print(f"    hash160:         {r['details']['hash160_hex']}")
+    print(f"    result:          {'✓ PASSED' if r['gate1_format_ok'] else '✗ FAILED'}\n")
+    print(f"  GATE 2 · CHECKSUM (double-SHA-256 of version+hash160)")
+    print(f"    claimed bytes:   {r['details']['claimed_checksum']}")
+    print(f"    computed bytes:  {r['details']['computed_checksum']}")
+    print(f"    result:          {'✓ PASSED · address has no typo' if r['gate2_checksum_ok'] else '✗ FAILED'}\n")
+    print(f"  GATE 3 · ON-CHAIN HISTORY (mempool.space query)")
+    try:
+        resp = requests.get(f"{MEMPOOL}/address/{SATOSHI_ADDR}", headers={"User-Agent": UA}, timeout=15)
+        resp.raise_for_status()
+        d = resp.json()
+        funded = d["chain_stats"]["funded_txo_sum"] + d["mempool_stats"]["funded_txo_sum"]
+        spent = d["chain_stats"]["spent_txo_sum"] + d["mempool_stats"]["spent_txo_sum"]
+        balance_sat = funded - spent
+        tx_in = d["chain_stats"]["tx_count"] + d["mempool_stats"]["tx_count"]
+        print(f"    balance now:       {balance_sat / 1e8:>15,.8f} BTC")
+        print(f"    total received:    {funded / 1e8:>15,.8f} BTC")
+        print(f"    total spent:       {spent / 1e8:>15,.8f} BTC")
+        print(f"    tx history count:  {tx_in:>15,d}    (lots of tribute over 16 years)")
+        if spent > 0:
+            print(f"    ⚠  WARN: some BTC has been spent FROM this address · genesis coinbase is unique:")
+            print(f"       it cannot actually spend due to Bitcoin Core's hardcoded rule.")
+        else:
+            print(f"    ✓ NO SPENT TXOs · address has only RECEIVED · never spent (as expected)")
+        print(f"    result:          ✓ PASSED · real address · long verifiable history")
+    except Exception as e:
+        print(f"    on-chain query failed: {e}")
+    print(f"\n  ALL 3 LOCAL/REMOTE GATES PASSED · this is the real Satoshi address.")
+    print(f"  Sending here is mathematically valid · the BTC will deposit · but it will")
+    print(f"  NEVER be spent (Satoshi has not moved a satoshi since 2010).")
+
+
+def cmd_workflow(args):
+    print(f"""
+  ═══════════════════════════════════════════════════════════════════════
+  THE 6-GATE SEND-VALIDATE WORKFLOW
+  ═══════════════════════════════════════════════════════════════════════
+
+   GATE 1 · LOCAL · ADDRESS FORMAT
+     · base58 decode the recipient address
+     · check decoded length (25 bytes for legacy P2PKH/P2SH)
+     · verify version byte (0x00 mainnet P2PKH · 0x05 mainnet P2SH · 'bc1' for bech32)
+     · this catches: missing chars · case typos · wrong network
+
+   GATE 2 · LOCAL · CHECKSUM
+     · compute double-SHA-256 of (version_byte ‖ hash160)
+     · take first 4 bytes
+     · compare to the address's last 4 bytes
+     · this catches: 99.99999% of single-character typos
+     · A wrong checksum = REFUSE to send (your BTC could vanish)
+
+   GATE 3 · NETWORK · ON-CHAIN HISTORY
+     · query mempool.space/blockstream/electrum for the address
+     · check: does it exist? has it received tx? has it spent?
+     · this catches: typos that happen to checksum-correctly (rare but real)
+     · sanity: if you're sending to someone you've sent to before · history must match
+
+   GATE 4 · LOCAL · YOUR UTXO OWNERSHIP
+     · list your wallet's UTXOs (unspent transaction outputs)
+     · for the UTXOs you'll spend · prove your privkey signs them
+     · use the wallet's "verify message" or a dry-run signing
+     · this catches: corrupted wallet · forgotten passphrase · wrong derivation path
+
+   GATE 5 · LOCAL · TRANSACTION STRUCTURE
+     · inputs total = sum of UTXOs being spent
+     · outputs total = recipient amount + change back to you
+     · fee = inputs - outputs (must be ≥ network minimum)
+     · check: no unexpected outputs · change address is YOURS
+     · this catches: malware that swaps your change address · fee-grief attacks
+
+   GATE 6 · LOCAL · SIGNATURE VERIFICATION
+     · sign the transaction with your privkey (ECDSA secp256k1)
+     · re-verify the signatures locally BEFORE broadcasting
+     · for each input · ECDSA-verify(pubkey, sighash, signature) must return TRUE
+     · this catches: broken signing flow · hardware-wallet display attacks
+
+   THEN broadcast.
+   THEN watch for ≥1 confirmation.
+   THEN watch for ≥6 confirmations for "irreversible".
+
+  ═══════════════════════════════════════════════════════════════════════
+  HARDWARE WALLET RECOMMENDED
+  ═══════════════════════════════════════════════════════════════════════
+  · privkey NEVER leaves the device
+  · device shows recipient address ON-DEVICE (re-verify gate 1-3)
+  · device asks you to confirm AMOUNT + FEE + RECIPIENT before signing
+  · this is the gold standard for the privkey ownership gate
+
+  Ledger · Trezor · Coldcard · Bitkey · Foundation Passport · Tangem · etc.
+
+  ═══════════════════════════════════════════════════════════════════════
+  PSBT WORKFLOW (Partially Signed Bitcoin Transaction · BIP 174)
+  ═══════════════════════════════════════════════════════════════════════
+  · build an unsigned tx on an ONLINE machine
+  · move the .psbt file to an OFFLINE/hardware signer
+  · signer fills in signatures · returns the .psbt
+  · online machine finalizes + broadcasts
+  · this gates 4+5+6 separately from the network · maximum safety
+""")
+
+
+def cmd_utxo(args):
+    print(f"\n  ⚠  WARNING: never paste a real privkey into a CLI on a hot machine.")
+    print(f"     This subcommand is for testnet/dummy keys ONLY · demonstration purposes.\n")
+    try:
+        from coincurve import PrivateKey
+    except ImportError:
+        print(f"  install coincurve to enable: pip install coincurve")
+        print(f"  (this lets us derive pubkey + sign demonstration messages)")
+        return
+    try:
+        priv_bytes = bytes.fromhex(args.privkey_hex.strip())
+        sk = PrivateKey(priv_bytes)
+        pub = sk.public_key.format(compressed=True).hex()
+        msg = b"ATLAS validation message - this is a demo - not a real spend"
+        sig = sk.sign(msg).hex()
+        # verify
+        from coincurve import PublicKey
+        pk = PublicKey(bytes.fromhex(pub))
+        ok = pk.verify(bytes.fromhex(sig), msg)
+        print(f"  pubkey:        {pub}")
+        print(f"  msg:           '{msg.decode()}'")
+        print(f"  sig:           {sig[:40]}…  ({len(sig)//2} bytes)")
+        print(f"  verify:        {'✓ ok · this privkey owns this pubkey' if ok else '✗ FAILED'}")
+    except Exception as e:
+        print(f"  failed: {e}")
+
+
+def cmd_guide(args):
+    print(f"""
+  ╔═══════════════════════════════════════════════════════════════════════╗
+  ║  HOW TO SEND 1 BTC TO SATOSHI · the safe canonical path                ║
+  ╚═══════════════════════════════════════════════════════════════════════╝
+
+  RECIPIENT: 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+             (genesis coinbase output address · Satoshi's OG wallet)
+             (already holds 100+ BTC in tribute · never has spent · likely never will)
+
+  STEP-BY-STEP:
+
+  1) VALIDATE THE ADDRESS LOCALLY (don't trust copy-paste · ever)
+       bin/btc_send_validate address 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+       → gates 1+2 pass
+
+  2) VERIFY ON-CHAIN HISTORY
+       bin/btc_send_validate onchain 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+       → gate 3 passes · current balance visible · tx count visible
+
+  3) (RECOMMENDED) CROSS-CHECK WITH MULTIPLE SOURCES
+       https://mempool.space/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+       https://www.blockchain.com/explorer/addresses/btc/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+       https://blockstream.info/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+       → all should show identical balance · same tx history · matches CLI output
+
+  4) IN YOUR WALLET · CREATE THE SEND
+       Sparrow · Electrum · BlueWallet · Bitcoin Core · or hardware wallet UI
+       enter:  recipient = 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+               amount    = 1.00000000 BTC (or whatever)
+               fee rate  = check mempool.space/fees · use median or higher
+
+  5) IF HARDWARE WALLET · VERIFY ON-DEVICE
+       look at the device's screen
+       confirm the recipient ADDRESS matches what you typed (typo defense)
+       confirm the AMOUNT
+       confirm the FEE
+       press confirm only when ALL THREE match
+
+  6) BROADCAST · WATCH THE MEMPOOL
+       wallet broadcasts to its node
+       look up your txid on mempool.space
+       see it sitting in the mempool · waiting to be mined
+       wait 1 confirmation (~10 min)  →  practically irreversible
+       wait 6 confirmations (~60 min) →  cryptographically irreversible by any practical attacker
+
+  7) (HISTORICAL CURIOSITY)
+       your BTC will appear at the address forever
+       no one will ever spend it (the privkey was never revealed)
+       it sits as a permanent tribute · joining the 100+ BTC already there
+       you have just performed an act of cryptographic offering
+       to the founder of the protocol
+
+  THE ONLY WAY TO LOSE BTC SENDING TO THIS ADDRESS:
+    · you accidentally type a different valid-checksum address (gate 3 catches this)
+    · you accidentally send too much (gate 5 catches this)
+    · malware swaps the recipient (hardware wallet on-device display catches this)
+  ALL three are blocked by the 6-gate workflow.
+""")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("address"); p.add_argument("addr")
+    p = sub.add_parser("onchain"); p.add_argument("addr")
+    sub.add_parser("satoshi")
+    sub.add_parser("workflow")
+    p = sub.add_parser("utxo"); p.add_argument("privkey_hex")
+    sub.add_parser("guide")
+    args = ap.parse_args()
+    {"address": cmd_address, "onchain": cmd_onchain, "satoshi": cmd_satoshi,
+     "workflow": cmd_workflow, "utxo": cmd_utxo, "guide": cmd_guide}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

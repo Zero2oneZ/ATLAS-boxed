@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""atomize — decompose ComfyUI into atomic node-units, then attempt a traversal tour (TSP).
+
+ATOMIC SCAN: every ComfyUI node-type = a unit (cid); every workflow = a graph of node-units + links.
+This makes ComfyUI part of the same node-space as the weave's functions and the asset cids —
+one scope you can see whole.
+
+INFINITE-LOOP / TSP: traversing all node-units is a traveling-salesman problem (visit every node,
+minimize total 'distance'). Distance = inverse co-connection: nodes that link in your workflows are
+CLOSE; nodes that never touch are FAR. We attempt a greedy nearest-neighbor tour + one 2-opt pass
+(NN+2-opt — an *attempt*; true TSP is NP-hard). Cycling the tour = the orchestrator's infinite loop,
+ordered for locality (related nodes visited back-to-back).
+
+Usage: atomize [COMFY_ROOT]   (default /data/Projects/ComfyUI)
+"""
+import hashlib, json, os, re, sys
+from datetime import datetime, timezone
+
+ATLAS="/data/Projects/ATLAS"; OUT=os.path.join(ATLAS,"atoms")
+def sh(s,n=12): return hashlib.sha256(s.encode()).hexdigest()[:n]
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def scan_registry(root):
+    """node-type names from NODE_CLASS_MAPPINGS across nodes.py / comfy_extras / custom_nodes."""
+    types=set()
+    targets=[os.path.join(root,"nodes.py")]
+    for d in ("comfy_extras","custom_nodes"):
+        for r,_,fs in os.walk(os.path.join(root,d)):
+            for f in fs:
+                if f.endswith(".py"): targets.append(os.path.join(r,f))
+    for p in targets:
+        try: txt=open(p,encoding="utf-8",errors="ignore").read()
+        except Exception: continue
+        if "NODE_CLASS_MAPPINGS" not in txt: continue
+        # grab quoted keys that map to a class symbol
+        for m in re.finditer(r'"([^"]{2,60})"\s*:\s*[A-Za-z_]\w*', txt):
+            types.add(m.group(1))
+    return types
+
+def parse_workflow(path):
+    """return (set of node types, list of (typeA,typeB) edges) for UI or API format."""
+    try: w=json.load(open(path))
+    except Exception: return set(),[]
+    types=set(); edges=[]
+    if isinstance(w,dict) and "nodes" in w and isinstance(w["nodes"],list):  # UI format
+        id2type={}
+        for n in w["nodes"]:
+            t=n.get("type") or n.get("class_type") or "?"; types.add(t); id2type[n.get("id")]=t
+        for l in w.get("links",[]):
+            # link = [id, from_node, from_slot, to_node, to_slot, type]
+            if isinstance(l,list) and len(l)>=4:
+                a=id2type.get(l[1]); b=id2type.get(l[3])
+                if a and b: edges.append((a,b))
+    elif isinstance(w,dict):  # API format {id:{class_type, inputs:{k:[fromId,slot]}}}
+        id2type={k:(v.get("class_type","?") if isinstance(v,dict) else "?") for k,v in w.items()}
+        types|=set(id2type.values())
+        for k,v in w.items():
+            if not isinstance(v,dict): continue
+            for _,iv in (v.get("inputs",{}) or {}).items():
+                if isinstance(iv,list) and iv and iv[0] in id2type:
+                    edges.append((id2type[iv[0]], id2type.get(k,"?")))
+    return types, edges
+
+def tour(nodes, weight):
+    """greedy nearest-neighbor + one 2-opt pass over distance d=1/(1+coconnection)."""
+    if len(nodes)<2: return nodes,0.0
+    def d(a,b): return 1.0/(1.0+weight.get((a,b),0)+weight.get((b,a),0))
+    unv=set(nodes); cur=nodes[0]; unv.discard(cur); path=[cur]
+    while unv:
+        nxt=min(unv,key=lambda x:d(cur,x)); unv.discard(nxt); path.append(nxt); cur=nxt
+    def cost(p): return sum(d(p[i],p[i+1]) for i in range(len(p)-1))
+    best=cost(path); improved=True; passes=0
+    while improved and passes<2:           # bounded 2-opt
+        improved=False; passes+=1
+        for i in range(1,len(path)-1):
+            for j in range(i+1,len(path)):
+                np_=path[:i]+path[i:j+1][::-1]+path[j+1:]
+                c=cost(np_)
+                if c<best-1e-9: path,best=np_,c; improved=True
+    return path,best
+
+def main():
+    root=sys.argv[1] if len(sys.argv)>1 else "/data/Projects/ComfyUI"
+    os.makedirs(OUT,exist_ok=True)
+    registry=scan_registry(root)
+    wf_dir_hits=[]
+    for r,_,fs in os.walk(root):
+        for f in fs:
+            if f.endswith(".json") and ("workflow" in r.lower() or "workflow" in f.lower() or r.endswith("/workflows")):
+                wf_dir_hits.append(os.path.join(r,f))
+    workflows=[]; weight={}; used=set()
+    for p in wf_dir_hits:
+        ts,edges=parse_workflow(p)
+        if not ts: continue
+        used|=ts
+        for a,b in edges: weight[(a,b)]=weight.get((a,b),0)+1
+        workflows.append({"path":p,"name":os.path.basename(p),"cid":sh(p),"node_types":sorted(ts),"edges":len(edges)})
+    allnodes=sorted(registry|used)
+    # atom units
+    atoms=[{"type":t,"cid":sh("comfynode|"+t),"in_registry":t in registry,"used_in_workflows":t in used} for t in allnodes]
+    json.dump({"scanned":now(),"root":root,"node_count":len(allnodes),"workflow_count":len(workflows),
+               "atoms":atoms,"workflows":workflows}, open(os.path.join(OUT,"comfy_atoms.json"),"w"),indent=1)
+
+    # TSP tour over the USED nodes (the meaningful, connected set)
+    used_list=sorted(used)
+    path,cost=tour(used_list,weight)
+    json.dump({"tour":path,"cost":round(cost,3),"n":len(path),"method":"greedy-NN + 2-opt (heuristic)"},
+              open(os.path.join(OUT,"tour.json"),"w"),indent=1)
+
+    print(f"ATOMIC SCAN of {root}")
+    print(f"  node-types atomized ... {len(allnodes)}  (registry {len(registry)} + workflow-used {len(used)})")
+    print(f"  workflows parsed ...... {len(workflows)}")
+    for w in workflows[:8]:
+        print(f"    · {w['name']:38} {len(w['node_types']):3} node-types, {w['edges']:3} links")
+    print(f"\nINFINITE-LOOP / TSP attempt over {len(used_list)} connected node-types:")
+    print(f"  method: greedy nearest-neighbor + 2-opt (NP-hard → heuristic 'attempt')")
+    print(f"  tour cost: {round(cost,3)}  (lower = more locality; cycle this = the infinite loop)")
+    print("  tour order (visit back-to-back):")
+    line="    "
+    for i,t in enumerate(path):
+        seg=f"{t} → "
+        if len(line)+len(seg)>96: print(line); line="    "
+        line+=seg
+    print(line.rstrip(" →")+"  ⟲ (loops to start)")
+    print(f"\n  written → {OUT}/comfy_atoms.json + tour.json")
+
+if __name__=="__main__": main()

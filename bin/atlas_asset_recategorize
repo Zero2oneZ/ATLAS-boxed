@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""atlas_asset_recategorize — propose / apply category corrections
+
+Wave 5 agent 09/30 audit finding (2026-06-23):
+  Of 3,278,753 indexed assets, 3,272,843 (99.8%) live in
+  assets/by_category/reference/ but their orig_path proves they are game
+  video frames (Doom Plutonia map renders, 320x200 PNGs extracted from
+  bb-research-development/training/plutonia/MAP*/frame_*.png).
+
+  Per canon/asset_layout_v0.json the `reference` bucket is for real-world /
+  external inspiration material; extracted frames belong in `video_frame`.
+  The `reference` bucket has been functioning as a catchall — this tool
+  fixes that.
+
+Usage:
+  bin/atlas_asset_recategorize --dry-run                # default · prints plan
+  bin/atlas_asset_recategorize --dry-run --out PATH     # writes JSONL plan
+  bin/atlas_asset_recategorize --execute                # actually moves
+                                                          (requires --i-mean-it)
+
+Heuristics (orig_path · ext · subject):
+  game frames     → video_frame   (plutonia · doom · /maps/ · frame_NNN ·
+                                   /training/ · /gameplay/)
+  video container → video_clip    (mp4 · webm · mov · mkv · avi)
+  audio container → audio_clip    (wav · mp3 · flac · ogg · m4a · opus)
+  3D mesh         → mesh          (glb · gltf · fbx · obj · ply · usd · usdz)
+  svg             → ui_element
+  *normal*        → normal_map
+  *depth*         → depth_map
+  *mask*          → mask
+  *texture*       → texture
+  *character* etc → character
+  *scene*         → scene
+  *ui*/icon/btn   → ui_element
+  default         → leave as-is
+
+Blast radius:
+  3.27M file renames + 3.27M symlink updates + 3.27M INDEX rewrites.
+  DO NOT EXECUTE without operator approval. Wave 6 work.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+ATLAS = Path('/data/Projects/ATLAS')
+INDEX_JSONL = ATLAS / 'assets' / 'INDEX.jsonl'
+INDEX_JSON  = ATLAS / 'assets' / 'INDEX.json'
+BY_CAT      = ATLAS / 'assets' / 'by_category'
+CANON_LAYOUT = ATLAS / 'canon' / 'asset_layout_v0.json'
+
+CATEGORIES = set()
+
+
+def load_categories() -> set[str]:
+    try:
+        data = json.loads(CANON_LAYOUT.read_text())
+        return set(data.get('categories', []))
+    except Exception:
+        return {
+            'character', 'object', 'location', 'scene', 'event', 'texture',
+            'prompt_card', 'reference', 'ui_element', 'video_frame',
+            'audio_clip', 'mesh', 'depth_map', 'normal_map', 'mask',
+            'video_clip',
+        }
+
+
+def classify(rec: dict) -> str:
+    """Return the canonical category for this record."""
+    orig = (rec.get('orig_path') or '').lower()
+    ext  = (rec.get('ext') or '').lower()
+    subj = (rec.get('subject') or '').lower()
+    cur  = rec.get('category') or 'reference'
+
+    # Game video frame heuristic (the big bucket)
+    if any(t in orig for t in ('plutonia', '/doom/', '/maps/', 'frame_', '/training/', '/gameplay/')):
+        return 'video_frame'
+
+    # Container-based
+    if ext in ('mp4', 'webm', 'mov', 'mkv', 'avi'):
+        return 'video_clip'
+    if ext in ('wav', 'mp3', 'flac', 'ogg', 'm4a', 'opus'):
+        return 'audio_clip'
+    if ext in ('glb', 'gltf', 'fbx', 'obj', 'ply', 'usd', 'usdz'):
+        return 'mesh'
+    if ext == 'svg':
+        return 'ui_element'
+
+    # Name-based
+    if 'normal' in orig or 'normal' in subj:
+        return 'normal_map'
+    if 'depth' in orig:
+        return 'depth_map'
+    if 'mask' in orig:
+        return 'mask'
+    if 'texture' in orig or '/textures/' in orig:
+        return 'texture'
+    if 'character' in orig or 'avatar' in orig or 'portrait' in orig:
+        return 'character'
+    if 'scene' in orig:
+        return 'scene'
+    if 'ui' in orig or 'icon' in orig or 'button' in orig:
+        return 'ui_element'
+
+    return cur
+
+
+def plan(args: argparse.Namespace) -> None:
+    global CATEGORIES
+    CATEGORIES = load_categories()
+    if not INDEX_JSONL.exists():
+        sys.exit(f'index missing: {INDEX_JSONL}')
+
+    out_fh = open(args.out, 'w') if args.out else None
+    counts: dict[tuple[str, str], int] = {}
+    examples: dict[tuple[str, str], str] = {}
+    total = 0
+    move_total = 0
+    skipped = 0
+
+    with INDEX_JSONL.open() as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                skipped += 1
+                continue
+            total += 1
+            cur = rec.get('category') or 'reference'
+            new = classify(rec)
+            if new == cur:
+                continue
+            if new not in CATEGORIES:
+                # unknown bucket — never propose moves into a non-canonical category
+                skipped += 1
+                continue
+            key = (cur, new)
+            counts[key] = counts.get(key, 0) + 1
+            if key not in examples:
+                examples[key] = rec.get('orig_path', '')[:120]
+            move_total += 1
+            if out_fh:
+                cid = rec.get('asset_cid') or rec.get('cid')
+                ext = rec.get('ext', 'png')
+                src = f'{BY_CAT}/{cur}/{cid}.{ext}'
+                dst = f'{BY_CAT}/{new}/{cid}.{ext}'
+                out_fh.write(json.dumps({
+                    'cid': cid, 'src': src, 'dst': dst,
+                    'from_cat': cur, 'to_cat': new,
+                }) + '\n')
+
+    if out_fh:
+        out_fh.close()
+
+    print(f'[plan] indexed total       : {total:,}')
+    print(f'[plan] proposed moves      : {move_total:,}')
+    print(f'[plan] skipped (no change) : {total - move_total - skipped:,}')
+    print(f'[plan] skipped (bad rec)   : {skipped:,}')
+    print()
+    print(f'{"from":<14} {"to":<14} {"count":>12}  example_orig_path')
+    print('-' * 90)
+    for (cur, new), n in sorted(counts.items(), key=lambda x: -x[1]):
+        print(f'{cur:<14} {new:<14} {n:>12,}  {examples.get((cur,new),"")}')
+
+    if not args.out:
+        print()
+        print('Tip: pass --out PATH to write a per-file JSONL plan.')
+
+
+def execute(args: argparse.Namespace) -> None:
+    if not args.i_mean_it:
+        sys.exit('EXECUTE refused: this rewrites 3.27M file paths + symlinks. '
+                 'Pass --i-mean-it after Wave 6 / Tom approval.')
+    if not args.plan or not Path(args.plan).exists():
+        sys.exit('--execute requires --plan PATH (a JSONL plan from --dry-run --out).')
+
+    moves = 0
+    skipped = 0
+    errors = 0
+    t0 = time.time()
+    with open(args.plan) as fh:
+        for line in fh:
+            try:
+                p = json.loads(line)
+            except Exception:
+                skipped += 1
+                continue
+            src = Path(p['src'])
+            dst = Path(p['dst'])
+            if not src.exists():
+                skipped += 1
+                continue
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                moves += 1
+            except Exception as e:
+                errors += 1
+                if errors < 5:
+                    print(f'[err] {src} -> {dst}: {e}', file=sys.stderr)
+            if moves % 50000 == 0 and moves:
+                dt = time.time() - t0
+                print(f'[exec] {moves:,} moved · {dt:.0f}s · {moves/dt:.0f}/s')
+
+    print(f'[exec] DONE moves={moves:,} skipped={skipped:,} errors={errors:,}')
+    print('[exec] NOTE: by_provenance/* symlinks now point at by_category/reference/* '
+          'and are STALE. Re-run bin/asset to refresh symlinks + INDEX.')
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--dry-run', action='store_true', help='compute + print plan, no changes')
+    mode.add_argument('--execute', action='store_true', help='apply plan (requires --plan + --i-mean-it)')
+    ap.add_argument('--out', help='write JSONL plan to this path')
+    ap.add_argument('--plan', help='JSONL plan to apply (for --execute)')
+    ap.add_argument('--i-mean-it', action='store_true', help='confirm 3.27M-file rewrite')
+    args = ap.parse_args()
+    if args.dry_run:
+        plan(args)
+    else:
+        execute(args)
+
+
+if __name__ == '__main__':
+    main()

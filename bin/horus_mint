@@ -1,0 +1,120 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""horus_mint — record an NFT mint for a captured / generated digital asset.
+
+Mints a row in mints/<chain>/<token_cid>.json. The actual on-chain call is
+delegated to JANUS once chain RPC tokens are wired — until then this bin
+writes a 'pending_chain_call' record and prints exactly what JANUS would do.
+
+Usage:
+  bin/horus_mint <capture_cid_or_path>
+                 --kind  captured_clip|spatial_walkthrough|digital_jewelry|
+                         digital_makeup_look|outfit_configuration|lora_likeness|
+                         scene_hash_record|game_build
+                 --chain sui|solana|ethereum|polygon|base
+                 [--owner-wallet 0x… / 0x… / sui::…]
+                 [--name TXT] [--description TXT]
+                 [--royalty-bps N] [--dry]
+
+Writes:
+  mints/<chain>/<token_cid>.json        — record (status=pending_chain_call OR minted)
+  logs/horus_mint.jsonl
+
+Conventions:
+  - token_cid = sha256(capture_cid + kind + chain + name)[:16]
+  - royalty default 500 bps (5%)
+  - manifest fields strictly conform to passes/nft_ownership_layer_v0.json's
+    mintable_asset_kinds[].fields list for the chosen kind
+"""
+import argparse, json, os, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, MINTS, CAPTURES, WALKTHROUGHS,
+                         cid_from, write_manifest, emit_log, atlas_log_emit,
+                         now_iso, load_pass, require_chain)
+
+
+def resolve_source(arg):
+    p = Path(arg)
+    if p.is_file():
+        try: return ("file", json.loads(p.read_text()))
+        except Exception: return ("file", {"path": str(p)})
+    # treat as capture_cid (look up manifest)
+    cdir = CAPTURES / arg
+    if (cdir / "manifest.json").is_file():
+        return ("capture", json.loads((cdir / "manifest.json").read_text()))
+    wdir = WALKTHROUGHS / arg
+    if (wdir / "scene.json").is_file():
+        return ("walkthrough", json.loads((wdir / "scene.json").read_text()))
+    return ("cid_only", {"cid": arg})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("source", help="capture_cid OR walkthrough_cid OR path to manifest.json")
+    ap.add_argument("--kind", required=True)
+    ap.add_argument("--chain", required=True)
+    ap.add_argument("--owner-wallet", required=False, default="")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--description", default="")
+    ap.add_argument("--royalty-bps", type=int, default=500)
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    chain = require_chain(args.chain)
+    nl = load_pass("nft_ownership_layer")
+    kinds = {k["kind"]: k for k in nl.get("mintable_asset_kinds", [])}
+    if args.kind not in kinds:
+        sys.exit(f"✗ unknown mintable kind: {args.kind}  known: {list(kinds)}")
+
+    src_kind, src_record = resolve_source(args.source)
+    capture_cid = src_record.get("cid") or src_record.get("walkthrough_cid") or args.source
+    name = args.name or f"{args.kind}-{capture_cid[:8]}"
+
+    token_cid = cid_from(f"{capture_cid}|{args.kind}|{args.chain}|{name}", 16)
+
+    record = {
+        "schema": "horus_mint_v0",
+        "token_cid": token_cid,
+        "name": name,
+        "description": args.description,
+        "kind": args.kind,
+        "chain": args.chain,
+        "rpc_via_janus": chain["rpc_via_janus"],
+        "explorer": chain["explorer"],
+        "mint_lib": chain["mint_lib"],
+        "owner_wallet": args.owner_wallet,
+        "royalty_bps": args.royalty_bps,
+        "source_kind": src_kind,
+        "capture_cid": capture_cid,
+        "source_payload": {k: src_record.get(k) for k in kinds[args.kind]["fields"] if k in src_record},
+        "status": "pending_chain_call",
+        "tx_hash": None,
+        "minted_at": None,
+        "created_at": now_iso(),
+        "janus_request": {
+            "key_name": f"chains.{args.chain}.deployer_key",
+            "rpc_endpoint": chain["rpc_via_janus"],
+            "call": {
+                "evm_chain":   "mint(address owner, string memory tokenURI, uint96 royaltyBps)" if chain["kind"] == "evm_chain" else None,
+                "move_chain":  "kiosk::mint<NFT>(owner, metadata)" if chain["kind"] == "move_chain" else None,
+                "anchor_chain": "create_metadata_accounts_v3(...) + mint_compressed_nft(...)" if chain["kind"] == "anchor_chain" else None,
+            },
+            "args_planned": {"owner": args.owner_wallet, "name": name, "royalty_bps": args.royalty_bps,
+                             "token_uri_planned": f"https://atlas.local/mints/{args.chain}/{token_cid}.json"},
+        },
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    out_p = MINTS / args.chain / f"{token_cid}.json"
+    write_manifest(out_p, record)
+    record["manifest_path"] = str(out_p)
+    emit_log("horus_mint.jsonl", "mint_planned", **{k: record[k] for k in
+             ("token_cid","kind","chain","owner_wallet","capture_cid","status")})
+    atlas_log_emit("horus_mint", "mint_planned", path=str(out_p), cid_=token_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

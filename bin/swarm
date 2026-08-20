@@ -1,0 +1,158 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""swarm — frontier spec → tiny-model swarm builds each function → content-addressed reuse.
+
+The frontier responds with a multidimensional spec (the "array"): files → functions →
+{imports, does, returns} + a main. `swarm build` DECOMPOSES it and dispatches EACH function to
+a tiny local model (qwen2.5:3b) — a swarm of builders. Every built function is CONTENT-ADDRESSED
+(fn_cid = sha256(body)[:16]) and keyed by its spec (spec_cid), so the SAME function spec across
+apps REUSES the one built body (dedup) — you get a registry of reusable functions, not a monolith
+of copy-pasted libs. The composed "main" imports the functions + combines them; the registry is
+exposed to MCP/PTC/any consumer.
+
+SPEC (JSON the frontier emits):
+  {"app":"mathkit","files":[{"path":"kit.py","imports":["math"],
+     "functions":[{"name":"area_circle","does":"area of a circle given radius r","returns":"float"}],
+     "main":"print(area_circle(2))"}]}
+
+USAGE:
+  swarm build <spec.json | -->        build via the tiny-model swarm → composed file + registry
+  swarm registry                       the reusable function set (content-addressed)
+  swarm reuse <spec_cid> --into <f>    pull an existing built function into another file
+  swarm mcp                            expose the function set as an MCP-consumable manifest
+Store: stores/functions.sqlite.  Model: qwen2.5:3b via Ollama.  Build dir: build/<app>/
+"""
+from __future__ import annotations
+import argparse, hashlib, json, re, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "functions.sqlite"
+OLLAMA = "http://localhost:11434/api/generate"
+sys.path.insert(0, str(ATLAS))
+import ai_cache   # every model call cached (recipe_cid) + labeled into the CCU unison graph
+
+
+def _cid(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()[:16]
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS functions(spec_cid TEXT PRIMARY KEY, fn_cid TEXT,
+                 name TEXT, does TEXT, returns TEXT, body TEXT, apps_json TEXT, ts TEXT)""")
+    return c
+
+
+def _qwen(prompt: str) -> str:
+    def _infer():
+        req = urllib.request.Request(OLLAMA, headers={"Content-Type": "application/json"},
+            data=json.dumps({"model": "qwen2.5:3b", "prompt": prompt, "stream": False,
+                             "options": {"temperature": 0.1}}).encode())
+        return json.loads(urllib.request.urlopen(req, timeout=90).read())["response"]
+    return ai_cache.cached(workflow="swarm:qwen2.5:3b", inputs=[prompt],
+                           params={"model": "qwen2.5:3b", "temperature": 0.1}, infer=_infer,
+                           scope="rlp-browser", label="swarm", kind="inference", model="qwen2.5:3b")["output"]
+
+
+def _extract_code(text: str) -> str:
+    m = re.search(r"```(?:python)?\s*(.*?)```", text, re.S)
+    code = (m.group(1) if m else text).strip()
+    # keep from the first def/import onward
+    lines = code.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith(("def ", "import ", "from ", "class ")):
+            return "\n".join(lines[i:]).strip()
+    return code
+
+
+def _build_one(c, app, fn) -> dict:
+    """One swarm task: reuse if this exact function-spec was built before, else qwen builds it."""
+    spec_cid = _cid(f"{fn['name']}|{fn.get('does','')}|{fn.get('returns','')}")
+    row = c.execute("SELECT * FROM functions WHERE spec_cid=?", (spec_cid,)).fetchone()
+    if row:                                              # REUSE — dedup across apps
+        apps = set(json.loads(row["apps_json"] or "[]")); apps.add(app)
+        c.execute("UPDATE functions SET apps_json=? WHERE spec_cid=?", (json.dumps(sorted(apps)), spec_cid))
+        return {"name": fn["name"], "fn_cid": row["fn_cid"], "body": row["body"], "reused": True}
+    prompt = (f"Write ONLY a single Python function named `{fn['name']}` that does: {fn.get('does','')}. "
+              f"It returns: {fn.get('returns','')}. No explanation, no example calls, just the def.")
+    body = _extract_code(_qwen(prompt))
+    fn_cid = _cid(body)
+    c.execute("INSERT OR REPLACE INTO functions VALUES(?,?,?,?,?,?,?,?)",
+              (spec_cid, fn_cid, fn["name"], fn.get("does", ""), fn.get("returns", ""), body,
+               json.dumps([app]), _now()))
+    return {"name": fn["name"], "fn_cid": fn_cid, "body": body, "reused": False}
+
+
+def cmd_build(a):
+    spec = json.load(sys.stdin) if a.spec == "-" else json.loads(Path(a.spec).read_text())
+    c = _db()
+    app = spec.get("app", "app")
+    out = {"app": app, "files": [], "swarm": []}
+    bdir = ATLAS / "build" / app; bdir.mkdir(parents=True, exist_ok=True)
+    for f in spec.get("files", []):
+        parts = []
+        for imp in f.get("imports", []):
+            parts.append(f"import {imp}")
+        if f.get("imports"): parts.append("")
+        built = []
+        for fn in f.get("functions", []):
+            b = _build_one(c, app, fn)                   # ← a swarm task per function
+            built.append(b); out["swarm"].append({"fn": b["name"], "cid": b["fn_cid"], "reused": b["reused"]})
+            parts.append(b["body"]); parts.append("")
+        if f.get("main"):
+            parts.append(f"if __name__ == '__main__':\n    {f['main']}")
+        path = bdir / f["path"]
+        path.write_text("\n".join(parts) + "\n")
+        out["files"].append({"path": str(path.relative_to(ATLAS)), "functions": [b["name"] for b in built]})
+    c.commit()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_registry(a):
+    c = _db()
+    print("── reusable function registry (content-addressed) ──")
+    for r in c.execute("SELECT * FROM functions ORDER BY ts DESC LIMIT 30"):
+        apps = json.loads(r["apps_json"] or "[]")
+        print(f"  {r['fn_cid']}  {r['name']:22} · {r['does'][:38]}  · used by {apps}")
+
+
+def cmd_reuse(a):
+    c = _db()
+    r = c.execute("SELECT * FROM functions WHERE spec_cid=? OR fn_cid=?", (a.spec_cid, a.spec_cid)).fetchone()
+    if not r:
+        sys.exit(f"no function {a.spec_cid}")
+    p = Path(a.into)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write("\n\n# reused from swarm registry (" + r["fn_cid"] + ")\n" + r["body"] + "\n")
+    apps = set(json.loads(r["apps_json"] or "[]")); apps.add(str(p.name))
+    c.execute("UPDATE functions SET apps_json=? WHERE spec_cid=?", (json.dumps(sorted(apps)), r["spec_cid"]))
+    c.commit()
+    print(json.dumps({"reused": r["name"], "fn_cid": r["fn_cid"], "into": a.into}))
+
+
+def cmd_mcp(a):
+    c = _db()
+    fns = [{"name": r["name"], "cid": r["fn_cid"], "does": r["does"], "returns": r["returns"]}
+           for r in c.execute("SELECT name,fn_cid,does,returns FROM functions ORDER BY name")]
+    print(json.dumps({"mcp_tool_manifest": "swarm-functions", "count": len(fns),
+                      "functions": fns, "note": "each is a content-addressed reusable unit for MCP/PTC"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="swarm")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); b.add_argument("spec")
+    sub.add_parser("registry")
+    ru = sub.add_parser("reuse"); ru.add_argument("spec_cid"); ru.add_argument("--into", required=True)
+    sub.add_parser("mcp")
+    a = ap.parse_args()
+    {"build": cmd_build, "registry": cmd_registry, "reuse": cmd_reuse, "mcp": cmd_mcp}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

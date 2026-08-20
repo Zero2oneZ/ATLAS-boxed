@@ -1,0 +1,110 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""case_note — append a free-form note to loras/datasets/<case>/notes.jsonl.
+
+Per memory `tool-chain-optimization-per-case`: notes.jsonl is the open-ended
+extensibility hook · scene_compose --include-notes pulls description/caption/
+constraint kinds into the prompt cascade · idea/reference/todo kinds are kept
+for humans + future LLM context · case_chart surfaces them per-step.
+
+USAGE:
+  bin/case_note add <case> --kind idea --body "..."
+  bin/case_note add <case> --kind description --body "..." --weight 0.8
+  bin/case_note add <case> --kind caption --body "..." --attached-to-step S07_charsheet
+  bin/case_note list <case>
+  bin/case_note list <case> --kind constraint
+  bin/case_note rm   <case> --ts <iso>           (deletes by exact timestamp)
+"""
+import argparse, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+KINDS = ["idea", "description", "reference", "todo", "caption", "constraint"]
+
+
+def notes_path(case: str) -> Path:
+    p = ATLAS / "loras" / "datasets" / case
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "notes.jsonl"
+
+
+def add(case: str, kind: str, body: str, *, attached_to_step: str | None = None,
+        weight: float = 0.5) -> dict:
+    if kind not in KINDS:
+        sys.exit(f"kind must be one of {KINDS} · got '{kind}'")
+    note = {
+        "ts":               datetime.now(timezone.utc).isoformat(),
+        "kind":             kind,
+        "body":             body,
+        "attached_to_step": attached_to_step,
+        "weight":           float(weight),
+    }
+    p = notes_path(case)
+    with p.open("a") as f:
+        f.write(json.dumps(note, ensure_ascii=False) + "\n")
+    return note
+
+
+def listing(case: str, *, kind: str | None = None) -> list[dict]:
+    p = notes_path(case)
+    if not p.exists(): return []
+    out = []
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try:
+            n = json.loads(line)
+            if kind and n.get("kind") != kind: continue
+            out.append(n)
+        except json.JSONDecodeError:
+            pass
+    return out
+
+
+def rm(case: str, ts: str) -> int:
+    p = notes_path(case)
+    if not p.exists(): return 0
+    kept = []; removed = 0
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try:
+            n = json.loads(line)
+            if n.get("ts") == ts: removed += 1; continue
+            kept.append(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+    p.write_text("\n".join(kept) + ("\n" if kept else ""))
+    return removed
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add")
+    a.add_argument("case"); a.add_argument("--kind", required=True, choices=KINDS)
+    a.add_argument("--body", required=True); a.add_argument("--attached-to-step")
+    a.add_argument("--weight", type=float, default=0.5)
+    l = sub.add_parser("list")
+    l.add_argument("case"); l.add_argument("--kind", choices=KINDS)
+    r = sub.add_parser("rm")
+    r.add_argument("case"); r.add_argument("--ts", required=True)
+    args = ap.parse_args()
+
+    if args.cmd == "add":
+        n = add(args.case, args.kind, args.body,
+                 attached_to_step=args.attached_to_step, weight=args.weight)
+        print(json.dumps(n, ensure_ascii=False, indent=2))
+    elif args.cmd == "list":
+        for n in listing(args.case, kind=args.kind):
+            print(f"  {n['ts'][:19]}  [{n['kind']:<12s}]  weight={n.get('weight',0.5):.2f}"
+                  f"  {'@'+n.get('attached_to_step','') if n.get('attached_to_step') else '':<24s}"
+                  f"  {n['body']}")
+    elif args.cmd == "rm":
+        n = rm(args.case, args.ts)
+        print(f"  removed {n} note(s)")
+
+
+if __name__ == "__main__":
+    main()

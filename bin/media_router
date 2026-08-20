@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""media_pipeline router — a file lands, an inference pass decides where it goes.
+
+The bucket doctrine (2026-08-01): a bucket is a specialized node for file I/O
+— files generated or received (uploads, messages, ComfyUI outputs) get a pass
+of inference that organizes, routes, and labels them, so the next segment can
+inject them as context or dependency. This is that pass.
+
+Flow:
+  MEDIA/import/ (drop zone) + MEDIA/generated/ (AI outputs)
+    → scan: dedupe by sha256, classify each new file
+    → inference (infer_design gateway, local model): kind, purpose tags,
+      suggested bucket, route (gui|code|canon|doc|workflow per OUT_ROUTE)
+    → bucket_inflow row (bot_memory.sqlite)
+    → route: file moves to MEDIA/pool/<kind>/, row marked routed
+
+Model down? The extension classifier is the fallback — a file never blocks
+on a model. CLI and HTTP are the same truth (server.py shells this).
+
+  bin/media_router scan     # classify new files (no moves)
+  bin/media_router route    # scan + move routed files to MEDIA/pool/<kind>/
+  bin/media_router status   # inflow counts by state/kind
+"""
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+
+ATLAS = "/data/Projects/ATLAS"
+DB = f"{ATLAS}/stores/bot_memory.sqlite"
+WATCH_DIRS = [f"{ATLAS}/MEDIA/import", f"{ATLAS}/MEDIA/generated"]
+POOL = f"{ATLAS}/MEDIA/pool"
+
+sys.path.insert(0, f"{ATLAS}/BACKEND/logic/infer_design")
+try:
+    import gateway as _gw
+except Exception:
+    _gw = None
+
+_EXT_KIND = {
+    "png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "gif": "image", "svg": "image", "exr": "image",
+    "mp4": "video", "mov": "video", "webm": "video",
+    "mp3": "audio", "wav": "audio", "flac": "audio", "ogg": "audio",
+    "md": "doc", "txt": "doc", "docx": "doc", "pdf": "doc",
+    "csv": "data", "json": "data", "jsonl": "data", "xlsx": "data",
+    "py": "code", "js": "code", "jsx": "code", "rs": "code", "sql": "code", "html": "code", "css": "code",
+}
+_KIND_ROUTE = {"image": "gui", "video": "gui", "audio": "gui",
+               "doc": "doc", "data": "canon", "code": "code"}
+
+
+def _db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS bucket_inflow (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        path        TEXT NOT NULL,
+        sha         TEXT UNIQUE NOT NULL,
+        filename    TEXT NOT NULL,
+        kind        TEXT,
+        tags_json   TEXT,
+        bucket_slug TEXT,
+        route       TEXT,
+        summary     TEXT,
+        status      TEXT NOT NULL DEFAULT 'pending',
+        ts          REAL NOT NULL)""")
+    return c
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _classify_fallback(path):
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    kind = _EXT_KIND.get(ext, "other")
+    return {"kind": kind, "tags": [], "bucket": None,
+            "route": _KIND_ROUTE.get(kind, "doc"),
+            "summary": f"{ext or 'unknown'} file — extension-classified",
+            "via": "extension"}
+
+
+def _classify_model(path, kind_guess):
+    """One local-model pass: what is this file FOR and where does it belong."""
+    if _gw is None:
+        return None
+    name = os.path.basename(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    r = _gw.generate_json(
+        "A file was dropped into the media pipeline. Classify it for routing.\n"
+        f"Filename: {name}\nSize: {size} bytes\nLikely kind: {kind_guess}\n\n"
+        "Return strict JSON: {\"kind\": \"image|video|audio|doc|data|code|other\", "
+        "\"tags\": [\"purpose tag\", ...], "
+        "\"bucket\": \"short-kebab-bucket-name-or-null\", "
+        "\"route\": \"gui|code|canon|doc|workflow\", "
+        "\"summary\": \"one line — what this file is for\"}",
+        caller="media_router", intent="classify", timeout=30, num_predict=300)
+    if not r.get("ok") or not isinstance(r.get("data"), dict):
+        return None
+    d = r["data"]
+    kind = d.get("kind") if d.get("kind") in ("image", "video", "audio", "doc", "data", "code", "other") else kind_guess
+    return {"kind": kind,
+            "tags": [str(t)[:40] for t in (d.get("tags") or [])][:6],
+            "bucket": (str(d["bucket"])[:60] if d.get("bucket") else None),
+            "route": d.get("route") if d.get("route") in ("gui", "code", "canon", "doc", "workflow") else _KIND_ROUTE.get(kind, "doc"),
+            "summary": str(d.get("summary") or "")[:200],
+            "via": "model"}
+
+
+def scan():
+    """Classify every new file in the watch dirs. No moves. Returns new count."""
+    c = _db()
+    new = 0
+    for wd in WATCH_DIRS:
+        if not os.path.isdir(wd):
+            continue
+        # walk — the harvester drops into generated/<run_id>/ subdirs, and a
+        # top-level-only scan would never see them
+        for root, _dirs, files in os.walk(wd):
+            for fn in sorted(files):
+                if fn.startswith("."):
+                    continue
+                path = os.path.join(root, fn)
+                sha = _sha(path)
+                if c.execute("SELECT 1 FROM bucket_inflow WHERE sha=?", (sha,)).fetchone():
+                    continue
+                guess = _EXT_KIND.get(os.path.splitext(fn)[1].lstrip(".").lower(), "other")
+                info = _classify_model(path, guess) or _classify_fallback(path)
+                c.execute("INSERT INTO bucket_inflow(path, sha, filename, kind, tags_json, bucket_slug, route, summary, status, ts)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (path, sha, fn, info["kind"], json.dumps(info["tags"]), info["bucket"],
+                           info["route"], f'[{info["via"]}] {info["summary"]}', "pending", time.time()))
+                new += 1
+    c.commit()
+    c.close()
+    return new
+
+
+def route():
+    """Scan, then move every pending file to MEDIA/pool/<kind>/. Returns counts."""
+    new = scan()
+    c = _db()
+    rows = [dict(r) for r in c.execute("SELECT * FROM bucket_inflow WHERE status='pending'")]
+    routed = 0
+    for r in rows:
+        dest_dir = os.path.join(POOL, r["kind"] or "other")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, r["filename"])
+        try:
+            if os.path.isfile(r["path"]):
+                base, ext = os.path.splitext(r["filename"])
+                n = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(dest_dir, f"{base}_{n}{ext}")
+                    n += 1
+                shutil.move(r["path"], dest)
+            c.execute("UPDATE bucket_inflow SET status='routed', path=? WHERE id=?", (dest, r["id"]))
+            routed += 1
+        except Exception:
+            pass
+    c.commit()
+    c.close()
+    return {"new": new, "routed": routed, "pending": len(rows) - routed}
+
+
+def status():
+    c = _db()
+    rows = [dict(r) for r in c.execute(
+        "SELECT status, kind, COUNT(*) AS n FROM bucket_inflow GROUP BY status, kind")]
+    recent = [dict(r) for r in c.execute(
+        "SELECT filename, kind, route, bucket_slug, summary, status, ts FROM bucket_inflow ORDER BY id DESC LIMIT 20")]
+    c.close()
+    return {"by_state_kind": rows, "recent": recent}
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "scan":
+        print(json.dumps({"new": scan()}, indent=1))
+    elif cmd == "route":
+        print(json.dumps(route(), indent=1))
+    else:
+        print(json.dumps(status(), indent=1))

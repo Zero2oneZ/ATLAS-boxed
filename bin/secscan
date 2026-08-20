@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""secscan — read-only secret DETECTOR over a set of paths. Reuses cccatch's redaction patterns.
+
+Used as dropush's pre-flight gate: the moment we widen the push to RAW artifacts (loop.jsonl, chats/,
+ssot.*) that were never run through cccatch.redact(), a live token could ride along. secscan refuses
+to let that happen — it scans the exact file set about to be pushed and exits non-zero if any live
+secret is found, naming the file + line so it can be redacted before anything leaves the machine.
+
+  secscan PATH [PATH ...]      scan files/dirs; print offenders; exit 1 if any live secret found
+Detection only — never modifies. Already-redacted corpus (***REDACTED***) does not match.
+"""
+import glob, importlib.util, os, sys
+from importlib.machinery import SourceFileLoader
+
+BIN=os.path.dirname(os.path.abspath(__file__))
+def _cccatch():
+    spec=importlib.util.spec_from_file_location("cccatch", f"{BIN}/cccatch",
+        loader=SourceFileLoader("cccatch", f"{BIN}/cccatch"))
+    m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+REDACTORS=_cccatch().REDACTORS
+
+SKIP_EXT={".pem",".key",".png",".jpg",".jpeg",".webp",".mp4",".gif",".bin",".pt",".safetensors",".onnx",".gguf"}
+SKIP_NAME={"keychain.json"}   # secret stores we exclude from the push anyway — don't even read
+
+def scan_file(path):
+    if os.path.basename(path) in SKIP_NAME: return []
+    if os.path.splitext(path)[1].lower() in SKIP_EXT: return []
+    hits=[]
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for i,line in enumerate(f,1):
+                for pat,_ in REDACTORS:
+                    m=pat.search(line)
+                    if m:
+                        hits.append((i, m.group(0)[:24]))
+                        break
+    except (OSError, UnicodeError):
+        return []
+    return hits
+
+def iter_paths(args):
+    for a in args:
+        if os.path.isdir(a):
+            for f in glob.glob(f"{a}/**", recursive=True):
+                if os.path.isfile(f): yield f
+        elif os.path.isfile(a):
+            yield a
+
+def main():
+    if len(sys.argv)<2:
+        print(__doc__); sys.exit(2)
+    bad=0; scanned=0
+    for f in iter_paths(sys.argv[1:]):
+        scanned+=1
+        hits=scan_file(f)
+        if hits:
+            bad+=1
+            for ln,frag in hits[:3]:
+                print(f"  LIVE SECRET  {f}:{ln}  …{frag}…")
+    if bad:
+        print(f"✗ {bad} file(s) carry live secrets ({scanned} scanned). REDACT before pushing.")
+        sys.exit(1)
+    print(f"✓ clean — no live secrets in {scanned} files")
+    sys.exit(0)
+
+if __name__=="__main__": main()

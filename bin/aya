@@ -1,0 +1,170 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""aya — the second assistant: local scope-governor + scribe + edge-case keeper.
+
+aya rides alongside the aia at LOCAL scope. It doesn't do the work; it WATCHES the work
+and keeps the gated, logical, edge-case-protected record:
+
+  * FORKS  — every binary/multi-choice decision point (when the aia says "option a, b, c")
+    is captured with the path TAKEN, the path(s) NOT taken, and the reasons (user + aia).
+    The branch not walked is preserved — the counterfactual is never lost.
+  * FLAGS  — aya compares the human's prompt against the aia's return-request and flags
+    mismatches / edge cases into a local labeled db ("imma flag this and this").
+  * SCRIBE — paragraph-form narration of the chain of events (window-lite, human-readable).
+    $0 deterministic template today; a local model (aya proper) polishes the prose.
+
+This is decision provenance WITH counterfactuals — the steganographer's record of not just
+what was done, but what was considered and rejected, and why. Edge-case management by design.
+
+USAGE:
+  aya fork "<question>" --options "a: ...|b: ..." [--chose a --why "..."]   record a fork
+  aya decide <fork_cid> --chose <key> --why "..." [--by user|aia]            resolve an open fork
+  aya forks [--open]                                                         list forks (taken vs not)
+  aya flag "<what>" --reason "..." [--kind]                                  flag an edge case
+  aya scribe <chat_cid>                                                      prose narration of the chain
+Store: stores/aya.sqlite (the local labeled db).
+"""
+from __future__ import annotations
+import argparse, hashlib, json, sqlite3, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "aya.sqlite"
+CCU_DB = ATLAS / "stores" / "ccu.sqlite"
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _cid(*p: str) -> str:
+    return hashlib.blake2b("\x1f".join(p).encode(), digest_size=6).hexdigest()
+
+
+def db() -> sqlite3.Connection:
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB, timeout=15); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS forks(
+        fork_cid TEXT PRIMARY KEY, ts TEXT, question TEXT,
+        options_json TEXT,               -- all options offered
+        chosen TEXT,                     -- the key taken (NULL = still open)
+        not_taken_json TEXT,             -- the paths NOT walked (the counterfactual)
+        why TEXT, decided_by TEXT, status TEXT DEFAULT 'open');
+    CREATE TABLE IF NOT EXISTS flags(
+        flag_cid TEXT PRIMARY KEY, ts TEXT, kind TEXT, what TEXT, reason TEXT, scope TEXT);
+    """)
+    return c
+
+
+def _parse_options(s: str) -> dict:
+    """'a: absolute deny | b: escalation' -> {a: '...', b: '...'}"""
+    out = {}
+    for part in s.split("|"):
+        part = part.strip()
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip()] = v.strip()
+        elif part:
+            out[part] = part
+    return out
+
+
+def cmd_fork(a):
+    opts = _parse_options(a.options)
+    fc = _cid(a.question, _now()[:16])
+    chosen = a.chose if a.chose in opts else None
+    not_taken = {k: v for k, v in opts.items() if k != chosen}
+    c = db()
+    c.execute("""INSERT OR REPLACE INTO forks(fork_cid,ts,question,options_json,chosen,
+                    not_taken_json,why,decided_by,status) VALUES(?,?,?,?,?,?,?,?,?)""",
+              (fc, _now(), a.question, json.dumps(opts), chosen, json.dumps(not_taken),
+               a.why, ("both" if chosen else None), "decided" if chosen else "open"))
+    c.commit()
+    print(json.dumps({"fork": fc, "question": a.question, "options": list(opts),
+                      "chosen": chosen or "OPEN", "not_taken": list(not_taken),
+                      "note": "counterfactual preserved" if chosen else "awaiting decision"}))
+
+
+def cmd_decide(a):
+    c = db()
+    r = c.execute("SELECT options_json FROM forks WHERE fork_cid=?", (a.fork_cid,)).fetchone()
+    if not r:
+        print(json.dumps({"error": "no such fork"})); return
+    opts = json.loads(r["options_json"])
+    if a.chose not in opts:
+        print(json.dumps({"error": f"'{a.chose}' not an option: {list(opts)}"})); return
+    not_taken = {k: v for k, v in opts.items() if k != a.chose}
+    c.execute("""UPDATE forks SET chosen=?, not_taken_json=?, why=?, decided_by=?, status='decided'
+                 WHERE fork_cid=?""", (a.chose, json.dumps(not_taken), a.why, a.by, a.fork_cid))
+    c.commit()
+    print(json.dumps({"fork": a.fork_cid, "chose": a.chose, "not_taken": list(not_taken),
+                      "why": a.why, "by": a.by}))
+
+
+def cmd_forks(a):
+    c = db()
+    q = "SELECT * FROM forks" + (" WHERE status='open'" if a.open else "") + " ORDER BY ts"
+    for r in c.execute(q):
+        opts = json.loads(r["options_json"])
+        nt = json.loads(r["not_taken_json"] or "{}")
+        mark = f"→ {r['chosen']}" if r["chosen"] else "OPEN"
+        print(f"[{r['status']:7}] {mark:6} {r['question'][:64]}")
+        for k, v in opts.items():
+            tag = "✓ TAKEN " if k == r["chosen"] else ("✗ not   " if k in nt and r["chosen"] else "  ?     ")
+            print(f"     {tag} {k}: {v[:60]}")
+        if r["why"]:
+            print(f"     ∵ {r['why'][:90]}")
+
+
+def cmd_flag(a):
+    c = db(); fc = _cid(a.what, _now())
+    c.execute("INSERT OR REPLACE INTO flags(flag_cid,ts,kind,what,reason,scope) VALUES(?,?,?,?,?,?)",
+              (fc, _now(), a.kind, a.what, a.reason, a.scope))
+    c.commit()
+    print(json.dumps({"flag": fc, "kind": a.kind, "what": a.what[:60], "reason": a.reason[:80]}))
+
+
+def cmd_scribe(a):
+    """Paragraph-form narration of the chain (deterministic $0 template; model polishes)."""
+    node = None
+    for cls in ("chats", "projects"):
+        p = ATLAS / "r0" / cls / a.chat_cid
+        if p.exists():
+            node = p; break
+    if not node or not (node / "dag" / "dag.json").exists():
+        print(f"no chat node {a.chat_cid}"); return
+    dag = json.loads((node / "dag" / "dag.json").read_text())
+    from collections import Counter, OrderedDict
+    files = Counter(d["file"] for d in dag if d.get("file"))
+    span = (dag[0]["ts"][:10], dag[-1]["ts"][:19]) if dag else ("", "")
+    top = ", ".join(f"{fn.split('/')[-1]} (×{n})" for fn, n in files.most_common(5))
+    c = db()
+    forks = c.execute("SELECT COUNT(*) n, SUM(status='open') o FROM forks").fetchone()
+    flags = c.execute("SELECT COUNT(*) FROM flags").fetchone()[0]
+    para = (f"Over {span[0]}–{span[1]}, the aia carried out {len(dag)} logged actions across "
+            f"{len(files)} files — chiefly {top}. Each action was paired with its reasoning and "
+            f"pinned into the chain, so the why is walkable. aya is holding {forks['n']} decision "
+            f"fork(s) ({forks['o'] or 0} still open — the branch not yet chosen is preserved) and "
+            f"{flags} edge-case flag(s) in the local labeled db. The context window stays lite: this "
+            f"paragraph is the scope-governed summary; any single action expands on demand.")
+    print(para)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="aya")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    fk = sub.add_parser("fork"); fk.add_argument("question"); fk.add_argument("--options", required=True)
+    fk.add_argument("--chose"); fk.add_argument("--why", default="")
+    de = sub.add_parser("decide"); de.add_argument("fork_cid"); de.add_argument("--chose", required=True)
+    de.add_argument("--why", default=""); de.add_argument("--by", default="user")
+    fs = sub.add_parser("forks"); fs.add_argument("--open", action="store_true")
+    fl = sub.add_parser("flag"); fl.add_argument("what"); fl.add_argument("--reason", default="")
+    fl.add_argument("--kind", default="edge"); fl.add_argument("--scope", default="rl1")
+    sc = sub.add_parser("scribe"); sc.add_argument("chat_cid")
+    a = ap.parse_args()
+    {"fork": cmd_fork, "decide": cmd_decide, "forks": cmd_forks, "flag": cmd_flag,
+     "scribe": cmd_scribe}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

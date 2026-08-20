@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""render_audit — vision-LLM critique of FLUX renders vs the originating prompt.
+
+S032. The "negative / antonym" pass requested after a render lands.
+
+Given a FLUX PNG + the prompt that produced it, qwen3-vl:32b (local ollama)
+examines the image and emits a structured critique:
+
+  - fidelity_score        : 0.0-1.0 overall match
+  - missing_elements      : prompt nouns/attributes NOT visible in the image
+  - spurious_elements     : visible things NOT requested in the prompt
+  - spatial_drift         : prepositional relationships that broke
+                            ("perched atop spire" → at ground level)
+  - species_drift         : species substitution string or null
+                            ("red panda" → "giant panda")
+  - negative_prompt       : comma-separated antonyms / unwanted items
+                            (feed back to the next render attempt)
+  - edge_case_flags       : taxonomy of failure modes
+                            (compound_species, spatial_preposition_loss,
+                             scale_inversion, object_split, attribute_orphan, ...)
+
+Output lands on every entity in the scene as labels.render_audit_v0 with
+Phase-8 provenance (step_id=S032, substep=S032a-d). The negative_prompt
+also becomes labels.negative_prompt_v0 for direct ingestion by the next
+render call.
+
+USAGE:
+  bin/render_audit --scene <cid>
+  bin/render_audit --png <path> --prompt "..."
+  bin/render_audit --all                       # walk previews/*_flux.png
+  bin/render_audit --scene <cid> --dry         # print critique, don't label
+  bin/render_audit --session "<prompt>"        # look up cascade session
+
+The model call goes to ollama at $OLLAMA_HOST (default 127.0.0.1:11434).
+Override model via --model (default qwen3-vl:32b — Qwen3-VL 32B local).
+"""
+import argparse, base64, datetime, hashlib, io, json, os, sys, urllib.request, urllib.error
+from pathlib import Path
+
+# nix bootstrap: PIL is needed to downscale 1024px FLUX renders before send.
+# qwen3-vl:32b spends most of its budget on vision-encoder; downscale → 768 cuts
+# call latency from 9min to ~100s and dramatically reduces empty-response failures.
+if not os.environ.get("ATLAS_AUDIT_BOOTSTRAPPED"):
+    try:
+        import PIL  # noqa
+    except ImportError:
+        os.environ["ATLAS_AUDIT_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p", "python3Packages.pillow",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+from PIL import Image
+
+ATLAS = Path("/data/Projects/ATLAS")
+PREVIEW_DIRS = [ATLAS / "previews", Path("/tmp")]
+SCENES_D = ATLAS / "scenes"
+SESS_D   = ATLAS / "cascade_sessions"
+HULLS_D  = ATLAS / "hulls"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+
+OLLAMA_HOST  = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").rstrip("/")
+# Two-stage audit: vision model TRANSCRIBES the image (no reasoning, fast),
+# audit model COMPARES the description to the prompt (text-only, structured JSON).
+# Single-stage with qwen3-vl:32b + JSON constraints was ~9 min and produced empty
+# responses. This split is ~115s warm and reliable.
+VISION_MODEL = "qwen3-vl:235b-cloud"  # cloud, image→description (~13s)
+AUDIT_MODEL  = "kimi-k2.6:cloud"       # cloud, text-only structured audit (~13s)
+# total warm pipeline: ~30s. To stay fully local, pass --vision-model qwen3-vl:32b.
+STEP_ID = "S032"
+
+# closed-vocabulary edge-case flags — locked by S032c
+EDGE_CASE_VOCAB = {
+    "compound_species_collapse", "spatial_preposition_loss", "scale_inversion",
+    "object_split", "attribute_orphan", "subject_duplication",
+    "background_dominates", "style_drift", "count_mismatch", "color_drift",
+    "modifier_loss", "none",
+}
+
+# ── helpers ──────────────────────────────────────────────────────────────
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _find_preview(cid):
+    for d in PREVIEW_DIRS:
+        for name in (f"{cid}_flux.png", f"{cid}_preview.png",
+                     f"{cid}_orbit_front.png", f"{cid}.png"):
+            p = d / name
+            if p.exists(): return p
+    return None
+
+def _load_hull_signature(cid):
+    """Load the hull_signature_v0 for this scene if S035 has produced one.
+    Looks at hulls/<cid>.sig.json first, then scene.labels.hull_signature_v0.
+    Returns the compact summary fed into kimi (anchors + a 3-slice subset to
+    keep token cost manageable). Returns None if no hull is available."""
+    sig = None
+    sf = HULLS_D / f"{cid}.sig.json"
+    if sf.exists():
+        try: sig = json.loads(sf.read_text())
+        except Exception: pass
+    if not sig:
+        sp = SCENES_D / f"{cid}.json"
+        if sp.exists():
+            try:
+                scene = json.loads(sp.read_text())
+                sig = ((scene.get("labels") or {}).get("hull_signature_v0") or {}).get("value")
+            except Exception: pass
+    if not sig: return None
+    # compact version for the audit prompt: anchors + 3 evenly-spaced slices
+    slices = sig.get("slices") or []
+    if len(slices) > 3:
+        idxs = [0, len(slices) // 2, len(slices) - 1]
+        slices = [slices[i] for i in idxs]
+    return {
+        "resolution": sig.get("resolution"),
+        "anchors": sig.get("anchors"),
+        "slices": slices,
+    }
+
+def _resolve_prompt_for_scene(cid):
+    """Recover the user's NATURAL-language prompt for this scene.
+
+    Audit must compare the image to what the USER typed, NOT to the
+    structured/canonical machine form (which contains z=2.5m, frame
+    percentages, look-at vectors — those are not human-visible features).
+
+    Order: cascade_sessions[stage2.cid==cid].prompt (the typed input) →
+    scenes/<cid>.json.prompt (user-typed if stored) → canonical_prompt
+    (last-resort fallback; will produce noisy audits)."""
+    if SESS_D.exists():
+        for f in sorted(SESS_D.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                s = json.loads(f.read_text())
+                if (s.get("stage2") or {}).get("cid") == cid:
+                    p = s.get("prompt")
+                    if p: return p
+            except Exception: pass
+    sp = SCENES_D / f"{cid}.json"
+    if sp.exists():
+        try:
+            scene = json.loads(sp.read_text())
+            for k in ("prompt", "user_prompt", "natural_prompt",
+                      "canonical_prompt", "encoded_prompt"):
+                if scene.get(k): return str(scene[k])
+        except Exception: pass
+    return ""
+
+# ── stage 1: vision describe (qwen3-vl local) ────────────────────────────
+DESCRIBE_USER = ("Describe this image in 2-3 sentences. Be specific about: "
+                 "subjects/creatures (count, species, pose), spatial relationships "
+                 "(foreground/background, what is on/under/around what), setting, "
+                 "lighting, colors, style. Be observational, not interpretive.")
+
+def _encode_image(png_path, max_side=768, jpeg_quality=85):
+    """Downscale to max_side then JPEG-encode → base64. Vision-encoder cost
+    scales with pixel count; 1024→768 cuts call time ~6× on qwen3-vl."""
+    img = Image.open(png_path).convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=jpeg_quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), img.size, len(buf.getvalue())
+
+def _ollama_chat(payload, timeout=600):
+    url = f"http://{OLLAMA_HOST}/api/chat"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return {"error": f"http {e.code}: {e.read().decode()[:300]}"}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+def describe_image(png_path, model=None):
+    """Stage 1: image → 2-3 sentence description. Simple prompt, no JSON, no schema —
+    just observation. qwen3-vl warm cost ~30-100s for a 768px JPEG."""
+    model = model or VISION_MODEL
+    b64, size, nbytes = _encode_image(png_path)
+    resp = _ollama_chat({
+        "model": model, "stream": False,
+        "options": {"temperature": 0.2, "num_predict": 400},
+        "messages": [{"role": "user", "content": DESCRIBE_USER, "images": [b64]}],
+    })
+    if resp.get("error"): return None, resp["error"], {"send_size_px": list(size), "send_size_bytes": nbytes}
+    content = (resp.get("message") or {}).get("content", "").strip()
+    if not content:
+        content = ((resp.get("message") or {}).get("thinking") or "").strip()  # qwen3 thinking fallback
+    if not content:
+        return None, f"vision model returned empty content (done_reason={resp.get('done_reason')})", {}
+    return content, None, {
+        "send_size_px": list(size), "send_size_bytes": nbytes,
+        "eval_count": resp.get("eval_count"), "model": model,
+    }
+
+# ── stage 2: text-only audit reasoning (kimi cloud) ──────────────────────
+AUDIT_SYSTEM = """You are a precise image-vs-prompt fidelity auditor.
+
+You will receive an ORIGINAL PROMPT and an IMAGE DESCRIPTION (produced by a vision
+model). Identify what the prompt requested that the description does NOT include
+(missing), what the description includes that the prompt did NOT request (spurious),
+and which failure patterns occurred.
+
+Output ONLY one JSON object. No prose, no code fences. Strict JSON.
+
+Schema:
+{
+  "fidelity_score": <float 0.0-1.0, where 1.0 = every element present and correct>,
+  "missing_elements": [<strings: prompt elements NOT in description>],
+  "spurious_elements": [<strings: items in description NOT requested>],
+  "spatial_drift": [<strings: broken spatial relationships,
+                    e.g. "prompt says perched atop spire but at ground level">],
+  "species_drift": <string or null: species mismatch, e.g. "red panda → giant panda">,
+  "negative_prompt": <string: comma-sep unwanted items for next render attempt>,
+  "edge_case_flags": [<one or more of: compound_species_collapse,
+       spatial_preposition_loss, scale_inversion, object_split, attribute_orphan,
+       subject_duplication, background_dominates, style_drift, count_mismatch,
+       color_drift, modifier_loss, none>]
+}
+
+Rules:
+- Be specific. "missing chair" is bad; "missing wooden dining chair" is good.
+- negative_prompt = spurious items + drifted attributes, as visual nouns/adjectives.
+- fidelity_score >= 0.9 only if every requested element is present and roughly correct.
+- If essentially correct, return empty arrays + "edge_case_flags":["none"]."""
+
+AUDIT_USER_TEMPLATE = """ORIGINAL PROMPT:
+"{prompt}"
+
+IMAGE DESCRIPTION (from vision model):
+"{description}"
+{hull_block}
+Audit the description against the prompt. Output strict JSON per the schema."""
+
+HULL_BLOCK_TEMPLATE = """
+EXPECTED 3D HULL SIGNATURE (the shape the render must inhabit):
+  resolution: {resolution}^3 voxel grid
+  bbox_extent: {extent}    aspect: {aspect}    centroid: {centroid}
+  symmetry (mirror match): x={sym_x} y={sym_y} z={sym_z}    voxel_fill: {fill_pct}%
+  extremal vertices (top/bottom/left/right/front/back): {extremal}
+
+  Three Z-slices through the hull (cross-sections, bottom→middle→top):
+{slice_ascii}
+
+If the image description does NOT match this hull shape (silhouette, aspect ratio,
+symmetry, or volume fill), flag as scale_inversion or spatial_preposition_loss
+and include the structural mismatch in spatial_drift."""
+
+def _format_hull_block(hull):
+    """Render the hull signature into a text block for kimi's prompt."""
+    if not hull: return ""
+    a = hull.get("anchors") or {}
+    if a.get("empty"): return ""
+    slice_chunks = []
+    for s in hull.get("slices") or []:
+        chunk = f"  [z_frac={s.get('z_frac')}]\n" + "\n".join(
+            f"    {row}" for row in (s.get("ascii") or "").split("\n"))
+        slice_chunks.append(chunk)
+    return HULL_BLOCK_TEMPLATE.format(
+        resolution = hull.get("resolution"),
+        extent     = a.get("extent"),
+        aspect     = a.get("aspect_ratio_sorted"),
+        centroid   = a.get("centroid"),
+        sym_x      = (a.get("symmetry") or {}).get("x"),
+        sym_y      = (a.get("symmetry") or {}).get("y"),
+        sym_z      = (a.get("symmetry") or {}).get("z"),
+        fill_pct   = a.get("voxel_fill_pct"),
+        extremal   = json.dumps(a.get("extremal") or {}, separators=(",",":")),
+        slice_ascii = "\n".join(slice_chunks),
+    )
+
+def call_audit(prompt, description, model=None, hull=None):
+    """Stage 2: text-only structured audit. ~13s on kimi-k2.6:cloud.
+    If `hull` is provided (compact signature), include it as the EXPECTED 3D
+    HULL block so kimi can flag structural mismatch (silhouette / aspect /
+    symmetry / volume fill) — not just semantic mismatch."""
+    model = model or AUDIT_MODEL
+    hull_block = _format_hull_block(hull) if hull else ""
+    resp = _ollama_chat({
+        "model": model, "stream": False, "think": False,
+        "options": {"temperature": 0.1, "num_predict": 800},
+        "messages": [
+            {"role": "system", "content": AUDIT_SYSTEM},
+            {"role": "user",
+             "content": AUDIT_USER_TEMPLATE.format(
+                 prompt=prompt, description=description, hull_block=hull_block)},
+        ],
+    }, timeout=180)
+    if resp.get("error"): return None, resp["error"], {"model": model}
+    content = (resp.get("message") or {}).get("content", "").strip()
+    if not content:
+        content = ((resp.get("message") or {}).get("thinking") or "").strip()
+    return content, None, {
+        "model": model,
+        "eval_count": resp.get("eval_count"),
+        "done_reason": resp.get("done_reason"),
+    }
+
+def parse_audit(content):
+    """Strip ```json fences, extract one JSON object, clamp edge_case_flags to vocab."""
+    if not content: return None, "empty model response"
+    s, e = content.find("{"), content.rfind("}")
+    if s < 0 or e <= s: return None, f"no json object in response: {content[:300]}"
+    try: obj = json.loads(content[s:e+1])
+    except json.JSONDecodeError as je: return None, f"json parse: {je} :: {content[s:e+1][:300]}"
+    # clamp edge_case_flags to closed vocab
+    flags = obj.get("edge_case_flags") or []
+    obj["edge_case_flags"] = [f for f in flags if f in EDGE_CASE_VOCAB]
+    return obj, None
+
+# ── label-stamping ───────────────────────────────────────────────────────
+def stamp_scene(cid, audit, prompt, description, vision_model, audit_model, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    now = _now()
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities in scene"
+    base_provenance = {"by": "render_audit", "step_id": STEP_ID,
+                       "substep": "S032d", "at": now,
+                       "vision_model": vision_model, "audit_model": audit_model}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["render_audit_v0"] = {
+            "value": {
+                "fidelity_score": audit.get("fidelity_score"),
+                "missing_elements": audit.get("missing_elements") or [],
+                "spurious_elements": audit.get("spurious_elements") or [],
+                "spatial_drift": audit.get("spatial_drift") or [],
+                "species_drift": audit.get("species_drift"),
+                "edge_case_flags": audit.get("edge_case_flags") or [],
+                "audited_prompt": prompt,
+                "image_description": description,
+            },
+            **base_provenance,
+        }
+        e["labels"]["negative_prompt_v0"] = {
+            "value": audit.get("negative_prompt") or "",
+            **base_provenance,
+        }
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), None
+
+# ── orchestration ────────────────────────────────────────────────────────
+def audit_one(cid, png, prompt, vision_model, audit_model, dry):
+    if not prompt:
+        return {"cid": cid, "error": "no prompt found — provide --prompt"}
+    if not png or not Path(png).exists():
+        return {"cid": cid, "error": "no preview png"}
+    # stage 1: image → description
+    description, derr, vmeta = describe_image(png, vision_model)
+    if derr:
+        _log("render_audit_fail", cid=cid, stage="vision", png=str(png),
+             error=derr, model=vision_model)
+        return {"cid": cid, "error": f"vision: {derr}"}
+    # stage 2: (prompt, description, optional hull signature) → structured JSON
+    hull = _load_hull_signature(cid) if cid else None
+    content, aerr, ameta = call_audit(prompt, description, audit_model, hull=hull)
+    if aerr:
+        _log("render_audit_fail", cid=cid, stage="audit", error=aerr,
+             model=audit_model, description=description[:200])
+        return {"cid": cid, "error": f"audit: {aerr}"}
+    audit, perr = parse_audit(content)
+    if perr:
+        _log("render_audit_fail", cid=cid, stage="parse", error=perr,
+             content=content[:300])
+        return {"cid": cid, "error": f"parse: {perr}"}
+    n_ents, stamp_err = (0, None) if not cid else stamp_scene(
+        cid, audit, prompt, description, vision_model, audit_model, dry)
+    _log("render_audit_run",
+         scene_cid=cid, png=str(png), prompt=prompt[:140],
+         vision_model=vision_model, audit_model=audit_model,
+         fidelity=audit.get("fidelity_score"),
+         n_missing=len(audit.get("missing_elements") or []),
+         n_spurious=len(audit.get("spurious_elements") or []),
+         flags=audit.get("edge_case_flags") or [],
+         hull_used=bool(hull),
+         entities_labeled=n_ents, dry=bool(dry))
+    out = {"cid": cid, "png": str(png), "prompt": prompt,
+           "description": description, "audit": audit,
+           "hull_used": bool(hull), "entities_labeled": n_ents}
+    if stamp_err: out["stamp_error"] = stamp_err
+    return out
+
+def pretty(r):
+    if r.get("error"):
+        print(f"  ✗ {r.get('cid','?')}: {r['error']}")
+        return
+    a = r["audit"]; score = a.get("fidelity_score", 0.0) or 0.0
+    bar = "█" * int(round(score * 10)) + "░" * (10 - int(round(score * 10)))
+    print(f"  ─── {r['cid']} ─────────────────────────────────────")
+    print(f"  prompt: {r['prompt'][:110]}")
+    if r.get("description"):
+        print(f"  saw:    {r['description'][:200]}")
+    hull_tag = " · hull✓" if r.get("hull_used") else ""
+    print(f"  fidelity: {bar} {score:.2f}    flags: {','.join(a.get('edge_case_flags') or [])}{hull_tag}")
+    if a.get("missing_elements"):
+        print(f"  − missing:   {', '.join(a['missing_elements'])}")
+    if a.get("spurious_elements"):
+        print(f"  + spurious:  {', '.join(a['spurious_elements'])}")
+    if a.get("spatial_drift"):
+        for s in a["spatial_drift"]: print(f"  ↻ spatial:   {s}")
+    if a.get("species_drift"):
+        print(f"  ⤳ species:   {a['species_drift']}")
+    neg = a.get("negative_prompt") or ""
+    if neg: print(f"  ⊖ negative:  {neg[:200]}")
+    if r.get("entities_labeled"):
+        print(f"  ✓ stamped on {r['entities_labeled']} entities")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--png")
+    ap.add_argument("--prompt")
+    ap.add_argument("--session")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--vision-model", default=VISION_MODEL,
+                    help=f"vision model for image→description (default {VISION_MODEL})")
+    ap.add_argument("--audit-model", default=AUDIT_MODEL,
+                    help=f"text model for structured audit (default {AUDIT_MODEL})")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--json", action="store_true", help="raw json output instead of pretty")
+    ap.add_argument("--show-description", action="store_true",
+                    help="print the vision-model description before the audit")
+    args = ap.parse_args()
+
+    if args.session:
+        sp = SESS_D / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        args.scene = (st.get("stage2") or {}).get("cid")
+        if not args.scene: sys.exit("session has no stage 2 scene yet")
+
+    results = []
+    if args.png:
+        cid = args.scene or ""
+        prompt = args.prompt or (cid and _resolve_prompt_for_scene(cid)) or ""
+        results.append(audit_one(cid, args.png, prompt, args.vision_model, args.audit_model, args.dry))
+
+    elif args.scene:
+        png = _find_preview(args.scene)
+        prompt = args.prompt or _resolve_prompt_for_scene(args.scene)
+        results.append(audit_one(args.scene, png, prompt, args.vision_model, args.audit_model, args.dry))
+
+    elif args.all:
+        pngs = sorted((ATLAS / "previews").glob("*_flux.png"))
+        if args.limit: pngs = pngs[-args.limit:]
+        for png in pngs:
+            cid = png.name.replace("_flux.png", "")
+            prompt = _resolve_prompt_for_scene(cid)
+            r = audit_one(cid, png, prompt, args.vision_model, args.audit_model, args.dry)
+            results.append(r)
+            if not args.json: pretty(r)
+        # summary
+        if not args.json:
+            ok = [r for r in results if not r.get("error")]
+            if ok:
+                scores = [r["audit"].get("fidelity_score") or 0.0 for r in ok]
+                from collections import Counter
+                flag_counter = Counter()
+                for r in ok:
+                    for f in (r["audit"].get("edge_case_flags") or []): flag_counter[f] += 1
+                print(f"\n  ═══ audit summary ═══")
+                print(f"  scenes audited: {len(ok)} / {len(results)}")
+                print(f"  mean fidelity:  {sum(scores)/len(scores):.2f}")
+                print(f"  flag tally:     {dict(flag_counter.most_common())}")
+        if args.json: print(json.dumps(results, indent=2, default=str))
+        return
+
+    else:
+        ap.error("provide --scene OR --png OR --session OR --all")
+
+    if args.json: print(json.dumps(results, indent=2, default=str))
+    else:
+        for r in results: pretty(r)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,616 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""asset_dedup — symlink-swap deduplicator for ATLAS asset corpus.
+
+Per Wave-3 agent #15 strategy. Reads `assets/DUPLICATES.json` (top offenders,
+truncated to 50 paths/cid) OR re-derives the full duplicate map from
+`assets/INDEX.jsonl` (3.2M rows, all 9,719 dup-cids). For each duplicate
+content-id, keeps ONE canonical copy at:
+
+    /data/Projects/ATLAS/assets/by_category/<category>/<cid>.<ext>
+
+and replaces every other on-disk path with a symlink pointing at the canonical.
+
+Safety:
+  * DO-NOT-TOUCH paths (per docs/state_of_drive/STATE_CLEANUP_PLAN.md §6) are
+    hard-skipped before any swap.
+  * .env / .env.* are skipped unconditionally.
+  * Symlinks are skipped (only operate on regular files).
+  * Append-only audit log at assets/DEDUP_RUN_<recipe_cid>.jsonl — every
+    decision (kept · linked · skipped · error) is recorded.
+  * --plan emits the plan without touching disk.
+  * --apply requires --limit for safety; the first invocation should pass
+    --limit 100 to smoke-test before full run.
+
+Usage:
+  bin/asset_dedup --plan [--source dupes_json|index_jsonl|on_disk] [--limit N]
+  bin/asset_dedup --apply --limit 100
+  bin/asset_dedup --apply --limit -1        # full run · no cap
+  bin/asset_dedup --plan --source on_disk --root assets/by_category   # round 2
+  bin/asset_dedup --apply --source on_disk --limit 500000             # full apply
+  bin/asset_dedup --status                  # tail current/last run log
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+ASSETS = ATLAS / "assets"
+DUPES_JSON = ASSETS / "DUPLICATES.json"
+INDEX_JSONL = ASSETS / "INDEX.jsonl"
+BY_CATEGORY = ASSETS / "by_category"
+
+# DO-NOT-TOUCH prefixes per STATE_CLEANUP_PLAN.md § 6 + § 7
+DO_NOT_TOUCH = (
+    "/data/Projects/gently/",
+    "/data/Projects/TrollzDotFun/",
+    "/home/tom/Projects/TrollzDotFun/",
+    "/data/Projects/zero2onez/",
+    "/data/Projects/cc/",
+    "/data/Projects/claudius-maximus/",
+    "/data/Projects/MediaLab/",
+    "/data/Projects/lyv-realty-ai/",
+    "/data/Projects/trade-blob/",
+    "/data/Projects/GentlyOS-Rusted-Metal/",
+    "/data/Projects/gently-scope-explorer/",
+    "/data/Projects/GitNexus/",
+    "/data/Projects/HIVECATCH/",
+    "/data/Projects/NFT/",
+    "/data/Projects/users/",
+    "/home/tom/models/LTX2.3-Studio/",
+    "/home/tom/models/codie-infer/",
+    "/home/tom/models/atlas-server-attached/",
+    "/home/tom/models/fastcontext-attached/",
+    "/home/tom/models/claude-opus-4.6-4.7-reasoning-8.7k/",
+    # ATLAS substrate paths (never auto-link these; cleanup operates ON, not OF)
+    "/data/Projects/ATLAS/bin/",
+    "/data/Projects/ATLAS/passes/",
+    "/data/Projects/ATLAS/atoms/",
+    "/data/Projects/ATLAS/addons/",
+    "/data/Projects/ATLAS/docs/",
+)
+
+# Category fallback map: INDEX.jsonl uses generic category_guess (image/video/...);
+# we map onto the existing assets/by_category/ subdirs.
+CATEGORY_NORMALIZE = {
+    "image": "reference",
+    "video": "video_clip",
+    "video_frame": "video_frame",
+    "video_clip": "video_clip",
+    "video_caption": "video_caption",
+    "mesh": "mesh",
+    "texture": "texture",
+    "mask": "mask",
+    "depth_map": "depth_map",
+    "normal_map": "normal_map",
+    "character": "character",
+    "scene": "scene",
+    "ui_element": "ui_element",
+    "reference": "reference",
+}
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def cid_to_hex(cid: str) -> str:
+    return cid.split(":", 1)[1] if ":" in cid else cid
+
+
+def is_protected(path: str) -> bool:
+    if not path:
+        return True
+    bn = os.path.basename(path)
+    if bn == ".env" or bn.startswith(".env."):
+        return True
+    if bn == ".atlas_master.key":
+        return True
+    lower_bn = bn.lower()
+    if "secret" in lower_bn:
+        return True
+    for p in DO_NOT_TOUCH:
+        if path.startswith(p):
+            return True
+    return False
+
+
+def normalize_category(cat_guess: str | None, ext: str | None) -> str:
+    if cat_guess and cat_guess in CATEGORY_NORMALIZE:
+        return CATEGORY_NORMALIZE[cat_guess]
+    # ext-based fallback
+    ext = (ext or "bin").lower()
+    if ext in ("png", "jpg", "jpeg", "webp", "gif", "bmp"):
+        return "reference"
+    if ext in ("mp4", "mov", "webm", "mkv", "avi"):
+        return "video_clip"
+    if ext in ("glb", "obj", "fbx", "ply", "stl"):
+        return "mesh"
+    return "reference"
+
+
+def derive_recipe_cid(args: argparse.Namespace) -> str:
+    """Deterministic recipe cid from source + limit + (mode tag)."""
+    payload = json.dumps({
+        "source": args.source,
+        "limit": args.limit,
+        "mode": "apply" if args.apply else "plan",
+        "version": "v0",
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def iter_dupes_from_json() -> dict:
+    """Yields (cid, ext, category, paths[]) from DUPLICATES.json — top-10 only."""
+    with open(DUPES_JSON) as f:
+        d = json.load(f)
+    out = {}
+    for e in d.get("duplicates", []):
+        cid = e["asset_cid"]
+        paths = list(e["paths"])
+        if not paths:
+            continue
+        first = paths[0]
+        ext = first.rsplit(".", 1)[-1].lower() if "." in first else "bin"
+        cat = normalize_category(None, ext)
+        out[cid] = {"ext": ext, "category": cat, "paths": paths,
+                    "size_bytes": e.get("size_bytes", 0), "count": e.get("count", len(paths))}
+    return out
+
+
+def iter_dupes_from_on_disk(root: Path, limit_cids: int) -> dict:
+    """Scan the actual on-disk tree (post-migration) for cid collisions.
+
+    File naming convention: ``<cat>/<cid_hex>.<ext>`` where cid_hex is the
+    16-char prefix of the sha256/blake3 content id. Two files with the same
+    cid_hex (even across different category dirs, even with different ext)
+    are duplicates by content-identity and one should win.
+
+    Also matches the same cid_hex with mismatched extensions — first-seen ext
+    wins, all others are linked. Returns dict[cid] = {ext, category, paths, size, count}.
+    """
+    if not root.exists():
+        print(f"[asset_dedup:on_disk] root does not exist: {root}", file=sys.stderr)
+        return {}
+
+    by_cid: dict[str, dict] = {}
+    n_scanned = 0
+    for cat_dir in sorted(root.iterdir()):
+        if not cat_dir.is_dir():
+            continue
+        cat_name = cat_dir.name
+        try:
+            entries = os.listdir(cat_dir)
+        except OSError as e:
+            print(f"[asset_dedup:on_disk] cannot list {cat_dir}: {e}", file=sys.stderr)
+            continue
+        for name in entries:
+            n_scanned += 1
+            full = str(cat_dir / name)
+            # parse <cid_hex>.<ext>
+            if "." in name:
+                cid_hex, _, ext = name.rpartition(".")
+            else:
+                cid_hex, ext = name, "bin"
+            # cid_hex sanity: 16 hex chars
+            if len(cid_hex) != 16 or not all(c in "0123456789abcdef" for c in cid_hex.lower()):
+                continue
+            # use lstat to detect symlinks (already-deduped) — count them but skip from canonical
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            is_link = os.path.islink(full)
+            if cid_hex not in by_cid:
+                by_cid[cid_hex] = {
+                    "ext": ext, "category": cat_name,
+                    "paths": [], "size_bytes": 0, "count": 0,
+                    "links": [],
+                }
+            slot = by_cid[cid_hex]
+            if is_link:
+                slot["links"].append(full)
+            else:
+                slot["paths"].append(full)
+                if st.st_size > slot["size_bytes"]:
+                    slot["size_bytes"] = st.st_size
+            slot["count"] += 1
+
+    print(f"[asset_dedup:on_disk] scanned {n_scanned} entries · {len(by_cid)} unique cids", file=sys.stderr)
+
+    # filter to cids with ≥ 2 regular files (real duplicates worth swapping)
+    out = {}
+    for cid_hex, slot in by_cid.items():
+        if len(slot["paths"]) < 2:
+            continue
+        full_cid = f"sha256:{cid_hex}"
+        out[full_cid] = {
+            "ext": slot["ext"],
+            "category": slot["category"],
+            "paths": slot["paths"],
+            "size_bytes": slot["size_bytes"],
+            "count": len(slot["paths"]),
+        }
+
+    if limit_cids and limit_cids > 0:
+        ranked = sorted(
+            out.keys(),
+            key=lambda c: out[c]["size_bytes"] * out[c]["count"],
+            reverse=True,
+        )[:limit_cids]
+        out = {k: out[k] for k in ranked}
+
+    print(f"[asset_dedup:on_disk] {len(out)} cids with ≥ 2 on-disk copies", file=sys.stderr)
+    return out
+
+
+def iter_dupes_from_index(limit_cids: int) -> dict:
+    """Re-derive duplicate map from INDEX.jsonl. Single pass, groups by cid.
+    Memory: ~3.2M rows × ~250 bytes path = ~800 MB worst-case; we keep only
+    cids whose count >= 2 by buffering with two-pass: first pass counts, second
+    keeps paths for dup cids. Returns dict[cid] = {ext, category, paths, size_bytes, count}.
+    """
+    # pass 1: count occurrences
+    counts: dict[str, int] = defaultdict(int)
+    meta_cache: dict[str, tuple[str, str, int]] = {}  # cid -> (ext, cat, size)
+    line_n = 0
+    with open(INDEX_JSONL) as f:
+        for line in f:
+            line_n += 1
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            cid = row.get("asset_cid")
+            if not cid:
+                continue
+            counts[cid] += 1
+            if cid not in meta_cache:
+                meta_cache[cid] = (
+                    row.get("ext", "bin"),
+                    normalize_category(row.get("category_guess"), row.get("ext")),
+                    int(row.get("size_bytes") or 0),
+                )
+    dup_cids = {c for c, n in counts.items() if n >= 2}
+    if limit_cids and limit_cids > 0:
+        # deterministic ordering: by total bytes wasted, descending
+        ranked = sorted(
+            dup_cids,
+            key=lambda c: counts[c] * meta_cache[c][2],
+            reverse=True,
+        )[:limit_cids]
+        dup_cids = set(ranked)
+
+    # pass 2: collect paths for dup cids only
+    by_cid: dict[str, list[str]] = defaultdict(list)
+    with open(INDEX_JSONL) as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            cid = row.get("asset_cid")
+            if cid in dup_cids:
+                p = row.get("orig_path")
+                if p:
+                    by_cid[cid].append(p)
+
+    out = {}
+    for cid in dup_cids:
+        paths = by_cid.get(cid, [])
+        if len(paths) < 2:
+            continue
+        ext, cat, sz = meta_cache[cid]
+        out[cid] = {"ext": ext, "category": cat, "paths": paths,
+                    "size_bytes": sz, "count": counts[cid]}
+    return out
+
+
+def build_plan(dupes: dict) -> list[dict]:
+    """For each cid: pick canonical (first non-protected existing path or
+    by_category target), prepare swap list."""
+    plan = []
+    for cid, info in dupes.items():
+        ext = info["ext"]
+        cat = info["category"]
+        size = info["size_bytes"]
+        hex_cid = cid_to_hex(cid)
+        canonical_path = str(BY_CATEGORY / cat / f"{hex_cid}.{ext}")
+
+        # filter paths: must exist, must be regular file (not symlink), not protected
+        candidates_existing = []
+        skipped_protected = []
+        skipped_missing = []
+        skipped_already_link = []
+        for p in info["paths"]:
+            if is_protected(p):
+                skipped_protected.append(p)
+                continue
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                skipped_missing.append(p)
+                continue
+            except Exception:
+                skipped_missing.append(p)
+                continue
+            if os.path.islink(p):
+                skipped_already_link.append(p)
+                continue
+            candidates_existing.append(p)
+
+        if not candidates_existing:
+            plan.append({
+                "cid": cid, "canonical": canonical_path, "category": cat, "ext": ext,
+                "size_bytes": size, "to_link": [], "skipped_protected": skipped_protected,
+                "skipped_missing": skipped_missing, "skipped_already_link": skipped_already_link,
+                "note": "no_candidates",
+            })
+            continue
+
+        # if canonical_path is already on disk and is a regular file, reuse it
+        canonical_exists_as_file = (
+            os.path.lexists(canonical_path)
+            and not os.path.islink(canonical_path)
+            and os.path.isfile(canonical_path)
+        )
+        if canonical_exists_as_file:
+            keep = canonical_path
+            to_link = candidates_existing
+        else:
+            keep = candidates_existing[0]
+            to_link = candidates_existing[1:]
+
+        plan.append({
+            "cid": cid,
+            "canonical": canonical_path,
+            "category": cat,
+            "ext": ext,
+            "size_bytes": size,
+            "keep_source": keep,                   # path that becomes canonical
+            "to_link": to_link,                     # paths to swap into symlinks
+            "skipped_protected": skipped_protected,
+            "skipped_missing": skipped_missing,
+            "skipped_already_link": skipped_already_link,
+            "estimated_reclaim_bytes": size * len(to_link),
+        })
+    return plan
+
+
+def emit_audit(log_path: Path, rec: dict):
+    rec["ts"] = now_iso()
+    with open(log_path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def apply_plan(plan: list[dict], log_path: Path, dry_run: bool = False) -> dict:
+    """Apply the symlink swap. Returns stats."""
+    n_canonical_made = 0
+    n_canonical_reused = 0
+    n_linked = 0
+    n_errors = 0
+    bytes_reclaimed = 0
+
+    for entry in plan:
+        if entry.get("note") == "no_candidates":
+            emit_audit(log_path, {"event": "skip_no_candidates", "cid": entry["cid"]})
+            continue
+        cid = entry["cid"]
+        canonical = entry["canonical"]
+        keep = entry["keep_source"]
+        to_link = entry["to_link"]
+        size = entry["size_bytes"]
+        cat_dir = os.path.dirname(canonical)
+
+        # 1) ensure canonical is in place
+        try:
+            os.makedirs(cat_dir, exist_ok=True)
+            if os.path.lexists(canonical):
+                if os.path.islink(canonical):
+                    # broken/odd state — replace with file from keep
+                    if not dry_run:
+                        os.remove(canonical)
+                        os.rename(keep, canonical)
+                    n_canonical_made += 1
+                    emit_audit(log_path, {"event": "canonical_replaced_link",
+                                          "cid": cid, "canonical": canonical, "from": keep})
+                else:
+                    # canonical file already present — keep it; demote source path too
+                    if keep != canonical:
+                        if not dry_run and not os.path.islink(keep):
+                            os.remove(keep)
+                            os.symlink(canonical, keep)
+                            bytes_reclaimed += size
+                            n_linked += 1
+                        emit_audit(log_path, {"event": "canonical_reused_relink_source",
+                                              "cid": cid, "canonical": canonical,
+                                              "linked_source": keep, "bytes": size})
+                    n_canonical_reused += 1
+            else:
+                # move keep -> canonical, leave a symlink at keep
+                if not dry_run:
+                    # hardlink first (cross-fs safe? same filesystem assumed) — fallback to copy+remove
+                    try:
+                        os.rename(keep, canonical)
+                    except OSError:
+                        # cross-device: copy + remove
+                        import shutil
+                        shutil.copy2(keep, canonical)
+                        os.remove(keep)
+                    os.symlink(canonical, keep)
+                n_canonical_made += 1
+                n_linked += 1
+                bytes_reclaimed += 0  # keep -> canonical move doesn't reclaim; symlink to itself is metadata only
+                emit_audit(log_path, {"event": "canonical_minted",
+                                      "cid": cid, "canonical": canonical,
+                                      "from": keep})
+        except Exception as e:
+            n_errors += 1
+            emit_audit(log_path, {"event": "error_canonical",
+                                  "cid": cid, "canonical": canonical,
+                                  "from": keep, "error": str(e)})
+            continue
+
+        # 2) swap every other path into a symlink to canonical
+        for p in to_link:
+            if p == canonical:
+                continue
+            try:
+                # re-check: must still be regular file
+                if not os.path.lexists(p):
+                    emit_audit(log_path, {"event": "skip_vanished", "cid": cid, "path": p})
+                    continue
+                if os.path.islink(p):
+                    emit_audit(log_path, {"event": "skip_already_symlink", "cid": cid, "path": p})
+                    continue
+                if not os.path.isfile(p):
+                    emit_audit(log_path, {"event": "skip_not_regular_file", "cid": cid, "path": p})
+                    continue
+                if is_protected(p):
+                    emit_audit(log_path, {"event": "skip_protected", "cid": cid, "path": p})
+                    continue
+                if not dry_run:
+                    os.remove(p)
+                    os.symlink(canonical, p)
+                n_linked += 1
+                bytes_reclaimed += size
+                emit_audit(log_path, {"event": "linked", "cid": cid,
+                                      "path": p, "target": canonical, "bytes": size})
+            except Exception as e:
+                n_errors += 1
+                emit_audit(log_path, {"event": "error_link", "cid": cid,
+                                      "path": p, "target": canonical, "error": str(e)})
+
+    return {
+        "n_canonical_made": n_canonical_made,
+        "n_canonical_reused": n_canonical_reused,
+        "n_linked": n_linked,
+        "n_errors": n_errors,
+        "bytes_reclaimed": bytes_reclaimed,
+    }
+
+
+def cmd_main():
+    ap = argparse.ArgumentParser(description="ATLAS asset dedup via symlink swap")
+    mode = ap.add_mutually_exclusive_group(required=False)
+    mode.add_argument("--plan", action="store_true",
+                      help="emit plan JSON to stdout · no disk changes")
+    mode.add_argument("--apply", action="store_true",
+                      help="apply the plan · creates symlinks + audit log")
+    mode.add_argument("--status", action="store_true",
+                      help="show recent DEDUP_RUN_*.jsonl logs and totals")
+    ap.add_argument("--source", choices=["dupes_json", "index_jsonl", "on_disk"],
+                    default="dupes_json",
+                    help="dupes_json = top-10 from DUPLICATES.json (fast smoke); "
+                         "index_jsonl = full 9719 cids from INDEX.jsonl (heavy · 1-2 min); "
+                         "on_disk = scan assets/by_category for cid collisions (round 2)")
+    ap.add_argument("--root", type=str, default=str(BY_CATEGORY),
+                    help="root for --source on_disk (default: assets/by_category)")
+    ap.add_argument("--limit", type=int, default=10,
+                    help="max number of cids to process (-1 = no cap · default 10)")
+    ap.add_argument("--out", type=str, default=None,
+                    help="write plan JSON to this path instead of stdout (with --plan)")
+    args = ap.parse_args()
+
+    if args.status:
+        runs = sorted(ASSETS.glob("DEDUP_RUN_*.jsonl"))
+        if not runs:
+            print("no DEDUP_RUN_*.jsonl yet")
+            return 0
+        for r in runs[-5:]:
+            print(f"=== {r.name} ===")
+            n_linked = n_errors = n_canonical = 0
+            bytes_reclaimed = 0
+            with open(r) as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except Exception:
+                        continue
+                    ev = e.get("event", "")
+                    if ev == "linked":
+                        n_linked += 1
+                        bytes_reclaimed += e.get("bytes", 0)
+                    elif ev.startswith("canonical_"):
+                        n_canonical += 1
+                    elif ev.startswith("error"):
+                        n_errors += 1
+            print(f"  canonical_ops: {n_canonical}  linked: {n_linked}  errors: {n_errors}  reclaimed: {bytes_reclaimed/1024/1024:.1f} MB")
+        return 0
+
+    if not (args.plan or args.apply):
+        ap.print_help()
+        return 2
+
+    # ingest source
+    print(f"[asset_dedup] source={args.source}  limit={args.limit}", file=sys.stderr)
+    t0 = time.time()
+    if args.source == "dupes_json":
+        dupes = iter_dupes_from_json()
+        if args.limit > 0:
+            keys = sorted(dupes.keys(),
+                          key=lambda c: dupes[c]["size_bytes"] * dupes[c]["count"],
+                          reverse=True)[:args.limit]
+            dupes = {k: dupes[k] for k in keys}
+    elif args.source == "on_disk":
+        root_path = Path(args.root)
+        if not root_path.is_absolute():
+            root_path = (ATLAS / root_path).resolve()
+        dupes = iter_dupes_from_on_disk(
+            root_path,
+            args.limit if args.limit and args.limit > 0 else 0,
+        )
+    else:
+        dupes = iter_dupes_from_index(args.limit if args.limit and args.limit > 0 else 0)
+    t1 = time.time()
+    print(f"[asset_dedup] ingested {len(dupes)} cids in {t1-t0:.1f}s", file=sys.stderr)
+
+    plan = build_plan(dupes)
+    n_to_link_total = sum(len(p.get("to_link") or []) for p in plan)
+    bytes_reclaim_est = sum(p.get("estimated_reclaim_bytes") or 0 for p in plan)
+    print(f"[asset_dedup] plan: {len(plan)} cids · {n_to_link_total} symlinks to create · "
+          f"~{bytes_reclaim_est/1024/1024/1024:.2f} GB est. reclaim", file=sys.stderr)
+
+    if args.plan:
+        payload = {
+            "version": "v0",
+            "generated_at": now_iso(),
+            "source": args.source,
+            "limit": args.limit,
+            "n_cids": len(plan),
+            "n_symlinks_planned": n_to_link_total,
+            "estimated_reclaim_bytes": bytes_reclaim_est,
+            "plan": plan,
+        }
+        if args.out:
+            Path(args.out).write_text(json.dumps(payload, indent=2))
+            print(f"[asset_dedup] plan → {args.out}", file=sys.stderr)
+        else:
+            print(json.dumps(payload, indent=2))
+        return 0
+
+    # apply
+    recipe_cid = derive_recipe_cid(args)
+    log_path = ASSETS / f"DEDUP_RUN_{recipe_cid}.jsonl"
+    print(f"[asset_dedup] APPLY · audit log → {log_path}", file=sys.stderr)
+    emit_audit(log_path, {"event": "run_begin", "recipe_cid": recipe_cid,
+                          "source": args.source, "limit": args.limit,
+                          "n_cids": len(plan), "n_symlinks_planned": n_to_link_total})
+    stats = apply_plan(plan, log_path, dry_run=False)
+    emit_audit(log_path, {"event": "run_end", **stats})
+    print(json.dumps({
+        "recipe_cid": recipe_cid,
+        "audit_log": str(log_path),
+        **stats,
+        "bytes_reclaimed_gb": round(stats["bytes_reclaimed"] / 1024 / 1024 / 1024, 3),
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cmd_main())

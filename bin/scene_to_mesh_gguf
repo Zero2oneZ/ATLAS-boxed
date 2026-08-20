@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""scene_to_mesh_gguf — image → GLB via TRELLIS.2-4B or Pixal3D-GGUF (S038).
+
+Adds a THIRD mesh source to the ATLAS cascade, alongside:
+  - S023 visual hull (bin/hull_to_mesh) — cheap, silhouette-driven
+  - S030 GLB import (bin/reverse_engineer) — when you already have an asset
+
+This wrapper drives the ComfyUI-Trellis2-GGUF custom-node extension
+(custom_nodes/ComfyUI-Trellis2-GGUF) which serves both Trellis2 + Pixal3D
+through a single set of nodes.
+
+USAGE:
+  bin/scene_to_mesh_gguf --scene <cid> [--backend trellis2|pixal3d] [--quant Q5_K_M]
+  bin/scene_to_mesh_gguf --image <path> --out <path.glb>
+  bin/scene_to_mesh_gguf --diag                    # check node availability
+  bin/scene_to_mesh_gguf --all                     # walk scenes/ for ones with orbit_front
+
+The input image is the existing per-scene `_orbit_front.png` (made by S023
+scene_to_orbit). Background removal is handled by the node chain (rembg).
+
+Output:
+  scenes/<cid>.<backend>.glb               — the geometry GLB
+  labels.gguf_mesh_path / _backend / _quant — provenance per entity
+
+Requires:
+  - ComfyUI running at $COMFY (default 127.0.0.1:8188)
+  - custom_nodes/ComfyUI-Trellis2-GGUF installed + CUDA wheels (cumesh, flex_gemm)
+  - models/Trellis2/ or models/Pixal3D-GGUF/ populated (S038b downloads)
+"""
+import argparse, datetime, hashlib, io, json, os, sys, time, urllib.parse
+import urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"
+SCENES_D = ATLAS / "scenes"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+COMFY    = os.environ.get("COMFY", "http://127.0.0.1:8188").rstrip("/")
+WF_DIR   = ATLAS / "studio" / "comfyui_workflows"
+STEP_ID  = "S038"
+
+BACKEND_TO_MODELNAME = {"trellis2": "TRELLIS.2-4B", "pixal3d": "Pixal3D-GGUF"}
+VALID_QUANTS = {"GGUF BF16", "GGUF Q8_0", "GGUF Q6_K", "GGUF Q5_K_M", "GGUF Q4_K_M"}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+def _log(event, **kw):
+    try: open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+# ── ComfyUI HTTP shims ───────────────────────────────────────────────────
+def _post_json(path, body, timeout=60):
+    req = urllib.request.Request(f"{COMFY}{path}",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read())
+
+def _get_json(path, timeout=60):
+    with urllib.request.urlopen(f"{COMFY}{path}", timeout=timeout) as r: return json.loads(r.read())
+
+def _upload_image(local_path):
+    """ComfyUI's /upload/image expects multipart/form-data."""
+    import uuid
+    boundary = f"----atlas-{uuid.uuid4().hex}"
+    body = io.BytesIO()
+    body.write(f"--{boundary}\r\n".encode())
+    body.write(b'Content-Disposition: form-data; name="image"; filename="' + Path(local_path).name.encode() + b'"\r\n')
+    body.write(b"Content-Type: image/png\r\n\r\n")
+    body.write(Path(local_path).read_bytes())
+    body.write(f"\r\n--{boundary}\r\n".encode())
+    body.write(b'Content-Disposition: form-data; name="type"\r\n\r\ninput\r\n')
+    body.write(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"{COMFY}/upload/image",
+        data=body.getvalue(),
+        headers={"content-type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())  # {name, subfolder, type}
+
+# ── diag: confirm Trellis2 nodes are registered ──────────────────────────
+def diag():
+    try: info = _get_json("/object_info", timeout=20)
+    except Exception as e: print(f"  ✗ comfyui not reachable: {e}"); return 1
+    keys = list(info)
+    t2 = sorted(k for k in keys if k.startswith("Trellis2"))
+    print(f"  comfyui @ {COMFY} alive · {len(keys)} nodes registered")
+    print(f"  Trellis2 nodes: {len(t2)}")
+    if not t2:
+        print(f"  ✗ Trellis2 extension not loaded — likely missing CUDA wheels")
+        print(f"    install:")
+        print(f"      cd /data/Projects/ComfyUI/custom_nodes/ComfyUI-Trellis2-GGUF")
+        print(f"      <comfyui-python> install.py")
+        print(f"    then restart ComfyUI.")
+        return 2
+    for k in t2[:10]: print(f"    {k}")
+    if len(t2) > 10: print(f"    ... +{len(t2) - 10} more")
+    # check models present
+    for d, name in (("Trellis2", "TRELLIS.2-4B"), ("Pixal3D-GGUF", "Pixal3D-GGUF")):
+        p = Path(f"/data/Projects/ComfyUI/models/{d}/pipeline.json")
+        print(f"  {name:20s} {'✓' if p.exists() else '✗ MISSING'}  {p}")
+    return 0
+
+# ── UI-workflow → API-workflow converter ─────────────────────────────────
+def _node_widgets_to_inputs(info_class, widget_values):
+    """Map widgets_values (positional list) to named inputs per INPUT_TYPES order."""
+    inputs = {}
+    if not info_class or not widget_values: return inputs
+    schema = (info_class.get("input") or {}).get("required") or {}
+    # widgets_values follows the order of required keys whose type isn't a node socket
+    i = 0
+    for k, spec in schema.items():
+        if i >= len(widget_values): break
+        # If the type is a list/tuple/dict (combo/literal/scalar), widget consumed
+        t = spec[0] if isinstance(spec, list) else spec
+        if isinstance(t, (list, tuple)) or isinstance(t, str) and t in ("INT","FLOAT","STRING","BOOLEAN"):
+            inputs[k] = widget_values[i]; i += 1
+    return inputs
+
+def ui_to_api(workflow, object_info=None):
+    """Convert ComfyUI UI-form workflow to API form. Walks nodes + links."""
+    nodes = workflow.get("nodes") or []
+    links = {l[0]: l for l in (workflow.get("links") or [])}   # link_id → tuple
+    api = {}
+    for n in nodes:
+        nid = str(n["id"]); cls = n.get("type")
+        if not cls: continue
+        info_class = (object_info or {}).get(cls)
+        widgets_inputs = _node_widgets_to_inputs(info_class, n.get("widgets_values") or [])
+        node_inputs = dict(widgets_inputs)
+        # connected inputs (other nodes' outputs)
+        for slot in n.get("inputs") or []:
+            link_id = slot.get("link")
+            if link_id is None: continue
+            link = links.get(link_id)
+            if not link: continue
+            src_node, src_slot = link[1], link[2]
+            node_inputs[slot["name"]] = [str(src_node), int(src_slot)]
+        api[nid] = {"class_type": cls, "inputs": node_inputs}
+    return api
+
+# ── submit + poll ────────────────────────────────────────────────────────
+def submit_workflow(prompt):
+    return _post_json("/prompt", {"prompt": prompt})
+
+def poll_history(prompt_id, timeout=900):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        h = _get_json(f"/history/{prompt_id}")
+        if prompt_id in h: return h[prompt_id]
+        time.sleep(2.5)
+    raise TimeoutError(f"prompt {prompt_id} did not finish in {timeout}s")
+
+def fetch_glb(filename, subfolder=""):
+    q = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": "output"})
+    with urllib.request.urlopen(f"{COMFY}/view?{q}", timeout=120) as r: return r.read()
+
+# ── orchestration ───────────────────────────────────────────────────────
+def find_input_image(cid):
+    for name in (f"{cid}_orbit_front.png", f"{cid}_flux.png", f"{cid}.png"):
+        p = PREVIEWS / name
+        if p.exists(): return p
+    return None
+
+def patch_workflow(api_form, backend, quant, uploaded_name, seed, out_basename):
+    """Patch the API workflow with our input image + model selection."""
+    modelname = BACKEND_TO_MODELNAME[backend]
+    for nid, node in api_form.items():
+        cls = node["class_type"]
+        ins = node["inputs"]
+        if cls == "Trellis2LoadModel_GGUF":
+            ins["modelname"] = modelname
+            ins["model_format"] = quant
+        elif cls == "Trellis2LoadImageWithTransparency_GGUF":
+            ins["image"] = uploaded_name
+        elif cls == "Trellis2ExportMesh_GGUF":
+            ins["filename_prefix"] = out_basename
+            ins["file_format"] = "glb"
+        elif cls == "Trellis2MeshWithVoxelGenerator_GGUF":
+            if seed is not None: ins["seed"] = int(seed)
+    return api_form
+
+# ComfyUI's output dir — Trellis2ExportMesh_GGUF saves the GLB into this
+# directory tree (named after filename_prefix). Polling history doesn't return
+# the GLB path the same way image nodes do, so we locate it on disk.
+COMFY_OUTPUT_DIR = Path("/data/Projects/MediaLab/outputs/images")
+
+def find_recent_glb(name_substring, since_ts):
+    """Find the most recently-written GLB that has name_substring in its filename
+    and was modified after since_ts. Searches ComfyUI's output dir recursively."""
+    best = None
+    if not COMFY_OUTPUT_DIR.exists(): return None
+    for p in COMFY_OUTPUT_DIR.rglob("*.glb"):
+        try:
+            m = p.stat().st_mtime
+            if m < since_ts: continue
+            if name_substring not in p.name: continue
+            if not best or m > best[0]: best = (m, p)
+        except Exception: continue
+    return best[1] if best else None
+
+def stamp_scene(cid, glb_path, backend, quant, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    now = _now()
+    prov = {"by": "scene_to_mesh_gguf", "step_id": STEP_ID, "substep": "S038e", "at": now}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["gguf_mesh_path"]    = {"value": str(glb_path), **prov}
+        e["labels"]["gguf_mesh_backend"] = {"value": backend, **prov}
+        e["labels"]["gguf_mesh_quant"]   = {"value": quant, **prov}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), None
+
+def workflow_template_path(backend):
+    """Prefer a backend-specific API-form template if present; else fall back to the
+    example UI workflow shipped with the extension, converted on-the-fly."""
+    api_specific = WF_DIR / f"trellis2_only_mesh_simple_api.json"
+    if api_specific.exists(): return api_specific, "api"
+    return Path("/data/Projects/ComfyUI/custom_nodes/ComfyUI-Trellis2-GGUF/example_workflows/Only_Mesh_Simple.json"), "ui"
+
+def process_one(cid, image_path, backend, quant, seed, dry):
+    if not image_path or not Path(image_path).exists():
+        return {"cid": cid, "error": f"no input image: {image_path}"}
+    # diag: object_info for the converter
+    try: object_info = _get_json("/object_info", timeout=20)
+    except Exception as e: return {"cid": cid, "error": f"comfyui not reachable: {e}"}
+    if "Trellis2LoadModel_GGUF" not in object_info:
+        return {"cid": cid, "error": "Trellis2 nodes not registered in ComfyUI — see --diag"}
+
+    wf_path, wf_kind = workflow_template_path(backend)
+    if wf_kind == "ui":
+        wf_raw = json.loads(wf_path.read_text())
+        api = ui_to_api(wf_raw, object_info=object_info)
+    else:
+        api = json.loads(wf_path.read_text())
+
+    uploaded = _upload_image(image_path)
+    out_basename = f"{cid}_{backend}_{quant.replace(' ','_').lower()}"
+    api = patch_workflow(api, backend, quant, uploaded["name"], seed, out_basename)
+
+    t0 = time.time()
+    resp = submit_workflow(api)
+    pid = resp.get("prompt_id")
+    if not pid: return {"cid": cid, "error": f"submit failed: {resp}"}
+    h = poll_history(pid)
+    dt = time.time() - t0
+
+    # Trellis2ExportMesh_GGUF writes the GLB to disk under ComfyUI's output dir
+    # (not via /view), so locate it on disk by basename + mtime.
+    glb_path = find_recent_glb(out_basename, since_ts=t0 - 5)
+    if not glb_path:
+        return {"cid": cid, "error": f"no GLB found in {COMFY_OUTPUT_DIR} matching '{out_basename}'"}
+    blob = glb_path.read_bytes()
+    out_path = SCENES_D / f"{cid}.{backend}.glb"
+    if not dry: out_path.write_bytes(blob)
+    n_ents, stamp_err = stamp_scene(cid, out_path, backend, quant, dry)
+
+    _log("gguf_mesh_run", cid=cid, backend=backend, quant=quant,
+         glb=str(out_path), elapsed_s=round(dt, 2), bytes=len(blob),
+         entities_labeled=n_ents, dry=dry)
+    return {"cid": cid, "backend": backend, "quant": quant, "glb": str(out_path),
+            "bytes": len(blob), "elapsed_s": round(dt, 2),
+            "entities_labeled": n_ents,
+            **({"stamp_error": stamp_err} if stamp_err else {})}
+
+def pretty(r):
+    if r.get("error"): print(f"  ✗ {r.get('cid','?')}: {r['error']}"); return
+    print(f"  ─── {r['cid']}  backend={r['backend']} {r['quant']} ──")
+    print(f"  glb:      {r['glb']}  ({r['bytes']//1024} KB)")
+    print(f"  elapsed:  {r['elapsed_s']}s")
+    print(f"  stamped:  {r['entities_labeled']} entities")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--image", help="explicit input PNG (overrides scene lookup)")
+    ap.add_argument("--out",   help="explicit output GLB path (overrides scenes/<cid>.<backend>.glb)")
+    ap.add_argument("--backend", choices=["trellis2", "pixal3d"], default="trellis2")
+    ap.add_argument("--quant", choices=["BF16","Q8_0","Q6_K","Q5_K_M","Q4_K_M"], default="Q5_K_M")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--all", action="store_true",
+                    help="walk every cid with an orbit_front.png")
+    ap.add_argument("--diag", action="store_true",
+                    help="check whether Trellis2 nodes are registered in ComfyUI")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.diag: sys.exit(diag())
+
+    quant_full = f"GGUF {args.quant}"
+
+    if args.image and not args.scene:
+        # one-shot path
+        if not args.out: args.out = str(Path(args.image).with_suffix(f".{args.backend}.glb"))
+        # temporary scene-less mode: shove into pseudo-cid
+        cid = _sid(str(args.image))
+        r = process_one(cid, args.image, args.backend, quant_full, args.seed, args.dry)
+        if r.get("error"): print(f"  ✗ {r['error']}"); sys.exit(1)
+        if args.out and Path(r["glb"]).exists():
+            Path(args.out).write_bytes(Path(r["glb"]).read_bytes())
+            print(f"  ✓ also wrote: {args.out}")
+        pretty(r); return
+
+    if args.scene:
+        png = Path(args.image) if args.image else find_input_image(args.scene)
+        if not png: sys.exit(f"no input image for {args.scene}")
+        r = process_one(args.scene, png, args.backend, quant_full, args.seed, args.dry)
+        pretty(r); return
+
+    if args.all:
+        cids = sorted({p.stem.replace("_orbit_front","") for p in PREVIEWS.glob("*_orbit_front.png")})
+        print(f"  found {len(cids)} cids with orbit_front")
+        for cid in cids:
+            png = find_input_image(cid)
+            r = process_one(cid, png, args.backend, quant_full, args.seed, args.dry)
+            pretty(r)
+        return
+
+    ap.error("provide --scene OR --image OR --all OR --diag")
+
+if __name__ == "__main__":
+    main()

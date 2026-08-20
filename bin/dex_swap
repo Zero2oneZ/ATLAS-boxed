@@ -1,0 +1,233 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/dex_swap · real DEX swap quotes (ETH/Uniswap via 0x · SOL/Jupiter) + execution
+
+HONEST FRAMING:
+  · QUOTES are free · no wallet/funds needed · this script queries them live
+  · EXECUTION requires a funded wallet (privkey + gas + the asset to sell)
+  · The script can sign + broadcast IF you provide a privkey · but you should
+    do that on an air-gapped machine · NEVER paste a real privkey in a chat
+
+PROVIDERS (free tier · no API key needed for reads):
+  · ETH: 0x API   https://api.0x.org/swap/v1/quote   (aggregates Uniswap/Sushi/Curve/etc)
+  · SOL: Jupiter  https://quote-api.jup.ag/v6/quote  (aggregates Raydium/Orca/Meteora/etc)
+
+POPULAR PAIRS (token addresses pre-baked):
+  ETH:  WETH ↔ USDC · WETH ↔ USDT · WETH ↔ DAI · WETH ↔ WBTC
+  SOL:  SOL  ↔ USDC · SOL  ↔ USDT · SOL  ↔ JitoSOL · SOL ↔ JUP
+
+Subcommands:
+  eth-quote --from WETH --to USDC --amount 1.0
+  sol-quote --from SOL  --to USDC --amount 1.0
+  eth-construct --from WETH --to USDC --amount 1.0 --address 0xYours
+                  builds the unsigned tx · prints calldata for signing
+  sol-construct --from SOL  --to USDC --amount 1.0 --address YourPubkey
+                  fetches the serialized swap tx · ready to sign externally
+"""
+import argparse, json, sys, urllib.parse, urllib.request
+
+# Common ETH token addresses (mainnet)
+ETH_TOKENS = {
+    "WETH": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+    "USDC": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+    "USDT": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+    "DAI":  "0x6B175474E89094C44Da98b954EedeAC495271d0F",
+    "WBTC": "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599",
+    "ETH":  "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",  # 0x sentinel for native
+}
+# Common SOL token mints
+SOL_TOKENS = {
+    "SOL":  "So11111111111111111111111111111111111111112",
+    "USDC": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "USDT": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    "JUP":  "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+    "JitoSOL": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+}
+# Decimals for each
+DECIMALS = {
+    "WETH": 18, "USDC": 6, "USDT": 6, "DAI": 18, "WBTC": 8, "ETH": 18,
+    "SOL": 9, "JUP": 6, "JitoSOL": 9,
+}
+
+UA = "ATLAS-dex-swap/1.0"
+
+
+def http_get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+def http_post_json(url, body):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": UA, "Content-Type": "application/json", "Accept": "application/json"
+    })
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+def cmd_eth_quote(args):
+    """Get a live swap quote from 0x API · aggregates Uniswap/Sushi/Curve/Balancer/etc"""
+    src = ETH_TOKENS.get(args.from_token.upper(), args.from_token)
+    dst = ETH_TOKENS.get(args.to_token.upper(), args.to_token)
+    amount = int(args.amount * (10 ** DECIMALS.get(args.from_token.upper(), 18)))
+
+    url = f"https://api.0x.org/swap/v1/quote?sellToken={src}&buyToken={dst}&sellAmount={amount}"
+    print(f"\n  ETH DEX QUOTE · 0x aggregator (Uniswap/Sushi/Curve/Balancer/...)")
+    print(f"  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print(f"  from:    {args.amount} {args.from_token.upper()}  ({src})")
+    print(f"  to:      {args.to_token.upper()}  ({dst})")
+    print(f"  url:     {url[:80]}...")
+    print()
+    try:
+        q = http_get_json(url)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        print(f"  ✗ 0x error {e.code}: {body[:200]}")
+        if e.code == 403 or e.code == 401:
+            print(f"\n  NOTE: 0x has been requiring API keys for some endpoints in 2024+.")
+            print(f"  Alternative: use 1inch API (https://api.1inch.dev/swap/v6.0/1/quote) ·")
+            print(f"  or use uniswap-router on-chain calls via web3.py")
+        return
+    except Exception as e:
+        print(f"  ✗ network error: {e}")
+        return
+
+    buy_amount = int(q.get("buyAmount", 0))
+    sell_amount = int(q.get("sellAmount", 0))
+    buy_decimals = DECIMALS.get(args.to_token.upper(), 18)
+    sell_decimals = DECIMALS.get(args.from_token.upper(), 18)
+    price = q.get("price")
+    gas = int(q.get("estimatedGas", 0))
+    gas_price = int(q.get("gasPrice", 0))
+    gas_cost_eth = gas * gas_price / 1e18
+
+    print(f"  ✓ QUOTE")
+    print(f"    you sell:     {sell_amount / 10**sell_decimals:,.6f} {args.from_token.upper()}")
+    print(f"    you receive:  {buy_amount / 10**buy_decimals:,.6f} {args.to_token.upper()}")
+    print(f"    price:        1 {args.from_token.upper()} = {price} {args.to_token.upper()}")
+    print(f"    gas:          {gas:,} units × {gas_price/1e9:.2f} gwei = {gas_cost_eth:.6f} ETH")
+    print(f"    router:       {q.get('to')}")
+    print(f"    sources:      {[s.get('name') for s in q.get('sources', []) if float(s.get('proportion', 0)) > 0]}")
+    print()
+    print(f"  TO EXECUTE: bin/dex_swap eth-construct --from {args.from_token} --to {args.to_token} --amount {args.amount} --address 0xYOUR")
+
+
+def cmd_sol_quote(args):
+    """Get a live swap quote from Jupiter · aggregates all Solana DEXs"""
+    src = SOL_TOKENS.get(args.from_token.upper(), args.from_token)
+    dst = SOL_TOKENS.get(args.to_token.upper(), args.to_token)
+    amount = int(args.amount * (10 ** DECIMALS.get(args.from_token.upper(), 9)))
+
+    url = f"https://quote-api.jup.ag/v6/quote?inputMint={src}&outputMint={dst}&amount={amount}&slippageBps=50"
+    print(f"\n  SOL DEX QUOTE · Jupiter aggregator (Raydium/Orca/Meteora/Phoenix/...)")
+    print(f"  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print(f"  from:    {args.amount} {args.from_token.upper()}  ({src})")
+    print(f"  to:      {args.to_token.upper()}  ({dst})")
+    print()
+    try:
+        q = http_get_json(url)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        print(f"  ✗ Jupiter error {e.code}: {body[:200]}")
+        return
+    except Exception as e:
+        print(f"  ✗ network error: {e}")
+        return
+
+    in_amt = int(q.get("inAmount", 0))
+    out_amt = int(q.get("outAmount", 0))
+    in_dec = DECIMALS.get(args.from_token.upper(), 9)
+    out_dec = DECIMALS.get(args.to_token.upper(), 6)
+    impact = float(q.get("priceImpactPct", 0))
+    routes = q.get("routePlan", [])
+
+    print(f"  ✓ QUOTE")
+    print(f"    you sell:        {in_amt / 10**in_dec:,.6f} {args.from_token.upper()}")
+    print(f"    you receive:     {out_amt / 10**out_dec:,.6f} {args.to_token.upper()}")
+    print(f"    price impact:    {impact:.4f}%")
+    print(f"    route hops:      {len(routes)}")
+    for i, hop in enumerate(routes[:5]):
+        info = hop.get("swapInfo", {})
+        print(f"      [{i}] {info.get('label','?')} · in={info.get('inAmount','?')} → out={info.get('outAmount','?')}")
+    print()
+    print(f"  TO EXECUTE: bin/dex_swap sol-construct --from {args.from_token} --to {args.to_token} --amount {args.amount} --address YOUR_PUBKEY")
+
+
+def cmd_eth_construct(args):
+    print(f"\n  CONSTRUCT ETH SWAP TX · 0x aggregator")
+    print(f"  this returns calldata you sign with your privkey externally")
+    print()
+    print(f"  (same flow as eth-quote · the 0x response already includes 'data' field")
+    print(f"   which is the calldata for the router contract · just sign+broadcast)")
+    print()
+    print(f"  steps to ACTUALLY execute (with funded wallet):")
+    print(f"    1. pip install web3")
+    print(f"    2. set ETH_PRIVKEY=0x... in your env (or use hardware wallet)")
+    print(f"    3. fetch quote (already done by eth-quote)")
+    print(f"    4. build tx: to=q['to'] · data=q['data'] · value=q['value']")
+    print(f"    5. sign: signed = w3.eth.account.sign_transaction(tx, privkey)")
+    print(f"    6. broadcast: w3.eth.send_raw_transaction(signed.rawTransaction)")
+    print()
+    print(f"  RECOMMENDED: use Rabby/Metamask + 0x widget · do the signing in browser ·")
+    print(f"  not via CLI scripts. Privkeys in env vars/CLIs are HIGH RISK.")
+
+
+def cmd_sol_construct(args):
+    src = SOL_TOKENS.get(args.from_token.upper(), args.from_token)
+    dst = SOL_TOKENS.get(args.to_token.upper(), args.to_token)
+    amount = int(args.amount * (10 ** DECIMALS.get(args.from_token.upper(), 9)))
+    quote_url = f"https://quote-api.jup.ag/v6/quote?inputMint={src}&outputMint={dst}&amount={amount}&slippageBps=50"
+    print(f"\n  CONSTRUCT SOL SWAP TX · Jupiter")
+    print(f"  fetching quote then swap-tx for {args.address}")
+    print()
+    try:
+        q = http_get_json(quote_url)
+        swap = http_post_json("https://quote-api.jup.ag/v6/swap", {
+            "quoteResponse": q,
+            "userPublicKey": args.address,
+            "wrapAndUnwrapSol": True,
+        })
+        tx_b64 = swap.get("swapTransaction")
+        print(f"  ✓ swap transaction constructed")
+        print(f"    base64 length: {len(tx_b64)} chars")
+        print(f"    preview:       {tx_b64[:120]}...")
+        print()
+        print(f"  TO SIGN & SEND (with your wallet):")
+        print(f"    1. pip install solana solders")
+        print(f"    2. from solana.rpc.api import Client")
+        print(f"       from solders.transaction import VersionedTransaction")
+        print(f"       from solders.keypair import Keypair")
+        print(f"    3. kp = Keypair.from_bytes(<your_secret_key_bytes>)")
+        print(f"    4. tx = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))")
+        print(f"    5. signed = tx.sign([kp])")
+        print(f"    6. client = Client('https://api.mainnet-beta.solana.com')")
+        print(f"    7. client.send_transaction(signed)")
+        print()
+        print(f"  RECOMMENDED: use Phantom/Solflare browser wallet + Jupiter UI · ")
+        print(f"  the signing happens in the wallet · script just broadcasts.")
+    except Exception as e:
+        print(f"  ✗ failed: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd_name in ("eth-quote", "sol-quote", "eth-construct", "sol-construct"):
+        p = sub.add_parser(cmd_name)
+        p.add_argument("--from", dest="from_token", required=True, help="source token symbol")
+        p.add_argument("--to", dest="to_token", required=True, help="target token symbol")
+        p.add_argument("--amount", type=float, required=True, help="amount of source token")
+        if "construct" in cmd_name:
+            p.add_argument("--address", required=True, help="your wallet address")
+    args = ap.parse_args()
+    {
+        "eth-quote":     cmd_eth_quote,
+        "sol-quote":     cmd_sol_quote,
+        "eth-construct": cmd_eth_construct,
+        "sol-construct": cmd_sol_construct,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

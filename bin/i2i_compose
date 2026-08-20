@@ -1,0 +1,324 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_compose — multi-ControlNet FLUX-dev render: PuLID identity + pose + canny + depth.
+
+The "compose-all-signals" pass: take EVERY captured prior (face identity,
+pose skeleton, silhouette canny, optional depth) and pipe them all into
+ONE FLUX-dev render. This is what closes the loop — the 2D Leo pose, the
+3D-derived depth, the canny silhouette from the cut panel — all become
+guidance for a final, geometrically-grounded image.
+
+Stacked guidance:
+  PuLID(--ref)            face identity lock
+  Canny(--canny)          silhouette / edge lock     (FLUX Union, type=canny)
+  OpenPose(--pose)        body pose lock             (FLUX Union, type=openpose)
+  Depth(--depth)          depth grounding (optional) (FLUX Union, type=depth)
+
+Stacking order: positive/negative conditioning chains through each
+ControlNetApplySD3 call.  Strength per channel is tunable.
+
+Usage:
+  bin/i2i_compose --ref <face.png> --pose <skeleton.png> --canny <silhouette.png>
+                  --prompt "<scene>"
+                  [--depth <depthmap.png>]
+                  [--client <case>]
+                  [--steps 28] [--seed 42] [--base flux-dev|flux-schnell]
+                  [--pulid-weight 0.85]
+                  [--cn-pose 0.65] [--cn-canny 0.45] [--cn-depth 0.50]
+                  [--width 896] [--height 1152]
+                  [--verbose]
+
+Output: i2i/compose/<refhash>_<sig>_<seed>.png
+
+RECREATE NOTES:
+  - Workflow graph chains 3 ControlNetApplySD3 nodes (canny → pose → depth),
+    each loading the same flux1-dev-controlnet-union.safetensors with a
+    different SetUnionControlNetType setting. The chained conditioning is
+    the final input to BasicGuider after FluxGuidance.
+  - PuLID stays on the model side (--ref produces identity-modulated UNET).
+  - --client triggers attribute-clause prepending + deterministic seed via
+    sha256(case + pose + canny + prompt) XOR seed_base.
+  - To skip a channel, just don't pass the flag — the workflow trims itself.
+"""
+import argparse, hashlib, json, os, sys, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+OUT_D = ATLAS / "i2i" / "compose"
+LOG_P = ATLAS / "logs" / "i2i_compose.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _hash(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+def upload_image(png_path):
+    boundary = "----atlas" + uuid.uuid4().hex
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{Path(png_path).name}"\r\n'.encode()
+    body += b'Content-Type: image/png\r\n\r\n'
+    body += Path(png_path).read_bytes() + b"\r\n"
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode()
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        COMFY + "/upload/image", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode()).get("name") or Path(png_path).name
+
+
+def build_workflow(*, ref_filename, pose_filename, canny_filename, depth_filename,
+                   normal_filename,
+                   prompt, seed, steps, width, height,
+                   pulid_weight, cn_pose, cn_canny, cn_depth, cn_normal,
+                   base, guidance, fusion, sampler):
+    """Chain pose → canny → depth ControlNetApplySD3 calls. Each channel
+    that is None is skipped; the conditioning passes through."""
+    is_dev = base == "flux-dev"
+    unet_name = ("flux-dev/flux1-dev.safetensors" if is_dev
+                 else "flux-schnell/flux1-schnell.safetensors")
+    wf = {
+        # FLUX core
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        # PuLID identity
+        "10": {"class_type": "PulidFluxModelLoader", "inputs": {
+            "pulid_file": "pulid_flux_v0.9.1.safetensors"}},
+        "11": {"class_type": "PulidFluxInsightFaceLoader", "inputs": {"provider": "CUDA"}},
+        "12": {"class_type": "PulidFluxEvaClipLoader", "inputs": {}},
+        "13": {"class_type": "LoadImage", "inputs": {"image": ref_filename}},
+        "14": {"class_type": "ApplyPulidFlux", "inputs": {
+            "model": ["1", 0], "pulid_flux": ["10", 0],
+            "eva_clip": ["12", 0], "face_analysis": ["11", 0],
+            "image": ["13", 0], "weight": float(pulid_weight),
+            "start_at": 0.0, "end_at": 1.0,
+            "fusion": fusion, "fusion_weight_max": 1.0, "fusion_weight_min": 0.0,
+            "train_step": 1000, "use_gray": True}},
+    }
+
+    # ─ stacked CN chain: positive/negative threaded through each apply ─
+    cur_pos, cur_neg = ["4", 0], ["5", 0]
+    nid = 20
+
+    def add_cn(image_filename, cn_type, strength, *, pre_canny=False):
+        nonlocal cur_pos, cur_neg, nid
+        load_id   = str(nid); nid += 1
+        scaled_id = str(nid); nid += 1
+        edge_id   = None
+        if pre_canny:
+            edge_id = str(nid); nid += 1
+        load_cn   = str(nid); nid += 1
+        set_type  = str(nid); nid += 1
+        apply     = str(nid); nid += 1
+
+        wf[load_id] = {"class_type": "LoadImage", "inputs": {"image": image_filename}}
+        wf[scaled_id] = {"class_type": "ImageScale", "inputs": {
+            "image": [load_id, 0], "upscale_method": "lanczos",
+            "width": int(width), "height": int(height), "crop": "center"}}
+        if pre_canny:
+            wf[edge_id] = {"class_type": "Canny", "inputs": {
+                "image": [scaled_id, 0],
+                "low_threshold": 0.3, "high_threshold": 0.7}}
+            ctrl_image = [edge_id, 0]
+        else:
+            ctrl_image = [scaled_id, 0]
+        wf[load_cn] = {"class_type": "ControlNetLoader", "inputs": {
+            "control_net_name": "flux1-dev-controlnet-union.safetensors"}}
+        wf[set_type] = {"class_type": "SetUnionControlNetType", "inputs": {
+            "control_net": [load_cn, 0], "type": cn_type}}
+        wf[apply] = {"class_type": "ControlNetApplySD3", "inputs": {
+            "positive": cur_pos, "negative": cur_neg, "control_net": [set_type, 0],
+            "vae": ["3", 0], "image": ctrl_image,
+            "strength": float(strength), "start_percent": 0.0, "end_percent": 1.0}}
+        cur_pos, cur_neg = [apply, 0], [apply, 1]
+
+    if canny_filename and cn_canny > 0:
+        add_cn(canny_filename, "canny/lineart/anime_lineart/mlsd",
+               cn_canny, pre_canny=True)
+    if pose_filename and cn_pose > 0:
+        add_cn(pose_filename, "openpose", cn_pose)
+    if depth_filename and cn_depth > 0:
+        add_cn(depth_filename, "depth", cn_depth)
+    if normal_filename and cn_normal > 0:
+        add_cn(normal_filename, "normal", cn_normal)
+
+    # ─ FLUX-dev needs FluxGuidance ─
+    if is_dev:
+        wf["50"] = {"class_type": "FluxGuidance",
+                    "inputs": {"conditioning": cur_pos, "guidance": float(guidance)}}
+        guider_cond = ["50", 0]
+    else:
+        guider_cond = cur_pos
+
+    wf.update({
+        "60": {"class_type": "BasicGuider", "inputs": {
+            "model": ["14", 0], "conditioning": guider_cond}},
+        "61": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "62": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "63": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}},
+        "64": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["14", 0]}},
+        "65": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["62", 0], "guider": ["60", 0], "sampler": ["63", 0],
+            "sigmas": ["64", 0], "latent_image": ["61", 0]}},
+        "66": {"class_type": "VAEDecode", "inputs": {"samples": ["65", 0], "vae": ["3", 0]}},
+        "67": {"class_type": "SaveImage", "inputs": {
+            "images": ["66", 0], "filename_prefix": "atlas_i2i_compose"}},
+    })
+    return wf
+
+
+def submit(wf):
+    req = urllib.request.Request(COMFY + "/prompt",
+        data=json.dumps({"prompt": wf, "client_id": CLIENT_ID}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=600):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h: return h[prompt_id]
+        time.sleep(1.5)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ref",   required=True, help="identity ref (PuLID)")
+    ap.add_argument("--canny", help="silhouette/edge source — Canny is applied")
+    ap.add_argument("--pose",  help="pre-extracted pose skeleton PNG")
+    ap.add_argument("--depth", help="depth map PNG (optional)")
+    ap.add_argument("--normal", help="normal map PNG (optional)")
+    ap.add_argument("--prompt", default="full body editorial photograph, photorealistic, sharp focus")
+    ap.add_argument("--out", help="explicit output PNG")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=28)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--cn-canny", type=float, default=0.45)
+    ap.add_argument("--cn-pose",  type=float, default=0.65)
+    ap.add_argument("--cn-depth", type=float, default=0.30)
+    ap.add_argument("--cn-normal", type=float, default=0.20)
+    ap.add_argument("--base", choices=("flux-schnell", "flux-dev"), default="flux-dev")
+    ap.add_argument("--guidance", type=float, default=3.5)
+    ap.add_argument("--fusion", default="norm_id",
+                    choices=("mean","norm_id","concat","max","max_token",
+                             "auto_weight","train_weight"))
+    ap.add_argument("--sampler", default="euler")
+    ap.add_argument("--client", default=None,
+                    help="case id — auto-loads attributes.json + deterministic seed")
+    ap.add_argument("--no-attributes", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    if args.base == "flux-schnell" and args.steps == 28: args.steps = 8
+
+    if not Path(args.ref).exists(): sys.exit(f"no such ref: {args.ref}")
+    for k in ("canny","pose","depth","normal"):
+        p = getattr(args, k)
+        if p and not Path(p).exists(): sys.exit(f"no such {k}: {p}")
+
+    # attribute clause + deterministic seed
+    attr_clause = ""
+    if args.client and not args.no_attributes:
+        try:
+            import importlib.util as _iu, importlib.machinery as _im
+            _loader = _im.SourceFileLoader(
+                "case_attributes", str(ATLAS / "bin" / "case_attributes"))
+            _spec = _iu.spec_from_loader("case_attributes", _loader)
+            _ca = _iu.module_from_spec(_spec); _loader.exec_module(_ca)
+            attr_clause = _ca.build_clause(_ca.load(args.client)) or ""
+        except Exception as e:
+            print(f"  ⚠ attribute load fail: {e}", file=sys.stderr)
+    if args.client:
+        sig = (f"{args.client}|compose|{args.pose or ''}|{args.canny or ''}"
+               f"|{args.depth or ''}|{args.normal or ''}|{args.prompt[:64]}")
+        det_offset = int(hashlib.sha256(sig.encode()).hexdigest()[:8], 16)
+        args.seed = (args.seed ^ det_offset) & 0x7FFFFFFF
+
+    full_prompt = ((attr_clause + ". ") if attr_clause else "") + args.prompt
+
+    if args.verbose:
+        print(f"  case:   {args.client or '(none)'}")
+        print(f"  seed:   {args.seed}")
+        print(f"  steps:  {args.steps}   base: {args.base}")
+        print(f"  channels: ref(pulid={args.pulid_weight})", end="")
+        if args.canny:  print(f"  canny@{args.cn_canny}", end="")
+        if args.pose:   print(f"  pose@{args.cn_pose}", end="")
+        if args.depth:  print(f"  depth@{args.cn_depth}", end="")
+        if args.normal: print(f"  normal@{args.cn_normal}", end="")
+        print()
+        print(f"  prompt: {full_prompt}")
+
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    sig = "_".join(filter(None, [
+        _hash(args.canny)  if args.canny  else None,
+        _hash(args.pose)   if args.pose   else None,
+        _hash(args.depth)  if args.depth  else None,
+        _hash(args.normal) if args.normal else None,
+    ])) or "none"
+    out_path = Path(args.out) if args.out else (
+        OUT_D / f"{_hash(args.ref)}__{sig}_{args.seed}.png")
+
+    ref_u    = upload_image(args.ref)
+    canny_u  = upload_image(args.canny)  if args.canny  else None
+    pose_u   = upload_image(args.pose)   if args.pose   else None
+    depth_u  = upload_image(args.depth)  if args.depth  else None
+    normal_u = upload_image(args.normal) if args.normal else None
+
+    wf = build_workflow(
+        ref_filename=ref_u, pose_filename=pose_u,
+        canny_filename=canny_u, depth_filename=depth_u, normal_filename=normal_u,
+        prompt=full_prompt, seed=args.seed, steps=args.steps,
+        width=args.width, height=args.height,
+        pulid_weight=args.pulid_weight,
+        cn_pose=args.cn_pose, cn_canny=args.cn_canny,
+        cn_depth=args.cn_depth, cn_normal=args.cn_normal,
+        base=args.base, guidance=args.guidance,
+        fusion=args.fusion, sampler=args.sampler,
+    )
+
+    t0 = time.time()
+    r = submit(wf); pid = r["prompt_id"]
+    h = poll_history(pid)
+    dt = time.time() - t0
+    info = None
+    for _, out in (h.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            info = out["images"][0]; break
+    if not info: sys.exit("no image in history")
+    out_path.write_bytes(fetch_image(info["filename"], info.get("subfolder", "")))
+    print(f"  ✓ {out_path}   {dt:.1f}s")
+    _log("compose", ref=str(args.ref), out=str(out_path),
+         elapsed_s=round(dt,2), seed=args.seed,
+         channels={"canny":bool(args.canny),"pose":bool(args.pose),"depth":bool(args.depth)})
+
+
+if __name__ == "__main__":
+    main()

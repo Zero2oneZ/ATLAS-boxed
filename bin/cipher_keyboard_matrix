@@ -1,0 +1,2177 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_keyboard_matrix · spec docs/CIPHER_DECISION_TREE.md
+keyboard universe × N ciphers → feature matrix → similarity graph → DT.
+
+Subcommands:
+  build-universe              passes/keyboard_universe_v0.json
+  run-matrix [--ciphers ...]  dataset/cipher_ai/keyboard_matrix.jsonl
+  similarity                  passes/cipher_relationship_graph_v0.json
+  dendrogram                  passes/cipher_dendrogram_v0.{json,svg}
+  tree                        models/cipher_decision_tree/v1.{json,tree.txt}
+  graphviz                    passes/cipher_graph_v0.{dot,svg}
+  all                         full pipeline
+  status                      counts + last-built timestamps
+"""
+import argparse, base64, hashlib, json, math, os, re, sys, time, urllib.parse
+from collections import Counter
+from pathlib import Path
+
+# NixOS bootstrap — numpy C-ext needs libstdc++.so.6 (matches atlas-server.service).
+# Re-exec ourselves with LD_LIBRARY_PATH set before any C-ext import (sklearn/numpy lazy-imported in cmd_tree).
+_NIX_GCC = "/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib"
+if _NIX_GCC not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = _NIX_GCC + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+ATLAS  = Path("/data/Projects/ATLAS")
+PASSES = ATLAS / "passes"
+DATASET = ATLAS / "dataset" / "cipher_ai"
+MODELS = ATLAS / "models" / "cipher_decision_tree"
+CACHE  = ATLAS / "cache" / "cipher_matrix"
+
+UNIVERSE_PATH  = PASSES / "keyboard_universe_v0.json"
+MATRIX_PATH    = DATASET / "keyboard_matrix.jsonl"
+GRAPH_PATH     = PASSES / "cipher_relationship_graph_v0.json"
+DENDRO_JSON    = PASSES / "cipher_dendrogram_v0.json"
+DENDRO_SVG     = PASSES / "cipher_dendrogram_v0.svg"
+TREE_JSON      = MODELS / "v1.json"
+TREE_TXT       = MODELS / "v1.tree.txt"
+DOT_PATH       = PASSES / "cipher_graph_v0.dot"
+DOT_SVG        = PASSES / "cipher_graph_v0.svg"
+
+# ─────────────────────────────────────────────────────────────────────
+# §1 · keyboard universe
+# ─────────────────────────────────────────────────────────────────────
+
+ENGLISH_LETTER_FREQ = {
+    'a':0.0817,'b':0.0150,'c':0.0278,'d':0.0425,'e':0.1270,'f':0.0223,
+    'g':0.0202,'h':0.0609,'i':0.0697,'j':0.0015,'k':0.0077,'l':0.0403,
+    'm':0.0241,'n':0.0675,'o':0.0751,'p':0.0193,'q':0.0010,'r':0.0599,
+    's':0.0633,'t':0.0906,'u':0.0276,'v':0.0098,'w':0.0236,'x':0.0015,
+    'y':0.0197,'z':0.0007,
+}
+
+KBD_ROW = {}  # ch → row name
+for ch in "`1234567890-=":          KBD_ROW[ch] = "number_row"
+for ch in "~!@#$%^&*()_+":          KBD_ROW[ch] = "number_row"
+for ch in "qwertyuiop[]\\":         KBD_ROW[ch] = "qwerty"
+for ch in "QWERTYUIOP{}|":          KBD_ROW[ch] = "qwerty"
+for ch in "asdfghjkl;'":            KBD_ROW[ch] = "home"
+for ch in "ASDFGHJKL:\"":           KBD_ROW[ch] = "home"
+for ch in "zxcvbnm,./":             KBD_ROW[ch] = "bottom"
+for ch in "ZXCVBNM<>?":             KBD_ROW[ch] = "bottom"
+KBD_ROW[" "] = "spacebar"
+
+FINGER = {}
+for ch in "qaz1!QAZ`~":   FINGER[ch] = "left_pinky"
+for ch in "wsx2@WSX":     FINGER[ch] = "left_ring"
+for ch in "edc3#EDC":     FINGER[ch] = "left_mid"
+for ch in "rfv4$tgb5%RFVTGB": FINGER[ch] = "left_index"
+for ch in "yhn6^ujm7&YHNUJM": FINGER[ch] = "right_index"
+for ch in "ik,8*IK<":     FINGER[ch] = "right_mid"
+for ch in "ol.9(OL>":     FINGER[ch] = "right_ring"
+for ch in "p;/0)-=[]\\'P:?_+{}|\"": FINGER[ch] = "right_pinky"
+FINGER[" "] = "thumb"
+
+SHIFT_PAIR = {
+    "`":"~","1":"!","2":"@","3":"#","4":"$","5":"%","6":"^","7":"&",
+    "8":"*","9":"(","0":")","-":"_","=":"+","[":"{","]":"}","\\":"|",
+    ";":":","'":"\"",",":"<",".":">","/":"?"
+}
+for c in range(ord('a'), ord('z')+1):
+    SHIFT_PAIR[chr(c)] = chr(c).upper()
+for k, v in list(SHIFT_PAIR.items()):
+    SHIFT_PAIR.setdefault(v, k)  # bidirectional
+
+CTRL_CHARS = [
+    (0x00, "NUL"), (0x07, "BEL"), (0x08, "BS"),
+    (0x09, "TAB"), (0x0a, "LF"),  (0x0d, "CR"),
+    (0x1b, "ESC"), (0x7f, "DEL"),
+]
+
+def classify(ch: str) -> str:
+    if ch == " ": return "space"
+    if ch.isdigit(): return "digit"
+    if ch.isupper(): return "alpha_upper"
+    if ch.islower(): return "alpha_lower"
+    return "punct"
+
+def build_universe(with_controls: bool = True) -> list[dict]:
+    rows = []
+    for n in range(0x20, 0x7f):
+        ch = chr(n)
+        rows.append({
+            "ch": ch, "ord": n,
+            "hex": f"{n:02x}",
+            "bin": f"{n:08b}",
+            "nybble": f"{n>>4:04b} {n&0xf:04b}",
+            "oct": f"{n:03o}",
+            "b64": base64.b64encode(ch.encode()).decode(),
+            "class": classify(ch),
+            "kbd_row": KBD_ROW.get(ch, "n/a"),
+            "shift_pair": SHIFT_PAIR.get(ch, ch),
+            "finger": FINGER.get(ch, "n/a"),
+            "english_freq": ENGLISH_LETTER_FREQ.get(ch.lower(), 0.0) if ch.isalpha() else 0.0,
+            "is_control": False,
+        })
+    if with_controls:
+        for n, name in CTRL_CHARS:
+            rows.append({
+                "ch": chr(n), "ord": n, "name": name,
+                "hex": f"{n:02x}", "bin": f"{n:08b}",
+                "nybble": f"{n>>4:04b} {n&0xf:04b}",
+                "oct": f"{n:03o}",
+                "b64": base64.b64encode(bytes([n])).decode(),
+                "class": "control",
+                "kbd_row": "n/a",
+                "shift_pair": chr(n),
+                "finger": "n/a",
+                "english_freq": 0.0,
+                "is_control": True,
+            })
+    return rows
+
+# ─────────────────────────────────────────────────────────────────────
+# §2 · cipher registry · 20 deterministic ciphers · single-pass-ready
+# ─────────────────────────────────────────────────────────────────────
+
+MORSE = {
+    'A':'.-','B':'-...','C':'-.-.','D':'-..','E':'.','F':'..-.','G':'--.',
+    'H':'....','I':'..','J':'.---','K':'-.-','L':'.-..','M':'--','N':'-.',
+    'O':'---','P':'.--.','Q':'--.-','R':'.-.','S':'...','T':'-','U':'..-',
+    'V':'...-','W':'.--','X':'-..-','Y':'-.--','Z':'--..',
+    '0':'-----','1':'.----','2':'..---','3':'...--','4':'....-',
+    '5':'.....','6':'-....','7':'--...','8':'---..','9':'----.',
+}
+NATO = {
+    'A':'ALPHA','B':'BRAVO','C':'CHARLIE','D':'DELTA','E':'ECHO','F':'FOXTROT',
+    'G':'GOLF','H':'HOTEL','I':'INDIA','J':'JULIET','K':'KILO','L':'LIMA',
+    'M':'MIKE','N':'NOVEMBER','O':'OSCAR','P':'PAPA','Q':'QUEBEC','R':'ROMEO',
+    'S':'SIERRA','T':'TANGO','U':'UNIFORM','V':'VICTOR','W':'WHISKEY','X':'XRAY',
+    'Y':'YANKEE','Z':'ZULU',
+}
+BACON_TBL = {chr(ord('A')+i): format(i, '05b').replace('0','A').replace('1','B') for i in range(26)}
+LEET = {'a':'4','b':'8','e':'3','g':'6','i':'1','l':'1','o':'0','s':'5','t':'7','z':'2'}
+
+# Music · 7-syllable solfege cycle (Tom 2026-06-23 · "binary hex music lol code gematria")
+SOLFEGE = ['do','re','mi','fa','sol','la','si']
+
+# Gematria tables · simplified standard English→Hebrew/Greek transliteration
+ORDINAL_MAP   = {chr(64+i): i           for i in range(1, 27)}     # A=1..Z=26
+REDUCTION_MAP = {chr(64+i): ((i-1)%9)+1 for i in range(1, 27)}     # Pythagorean A=1..I=9,J=1..R=9,S=1..Z=8
+REVERSE_MAP   = {chr(64+i): 27-i        for i in range(1, 27)}     # A=26..Z=1
+HEBREW_MAP = {
+    'A':1,  'B':2,  'C':3,  'D':4,  'E':5,  'F':80, 'G':3,  'H':8,  'I':10, 'J':10,
+    'K':20, 'L':30, 'M':40, 'N':50, 'O':70, 'P':80, 'Q':100,'R':200,'S':60, 'T':400,
+    'U':6,  'V':6,  'W':6,  'X':60, 'Y':10, 'Z':7,
+}
+GREEK_MAP = {
+    'A':1,  'B':2,  'C':600,'D':4,  'E':5,  'F':500,'G':3,  'H':8,  'I':10, 'J':10,
+    'K':20, 'L':30, 'M':40, 'N':50, 'O':70, 'P':80, 'Q':90, 'R':100,'S':200,'T':300,
+    'U':400,'V':400,'W':800,'X':600,'Y':400,'Z':7,
+}
+# Hebrew + Greek written glyphs · single-letter transliteration (per passes/hebrew_alphabet_v0.json + greek_alphabet_v0.json)
+HEBREW_GLYPHS = {
+    'A':'א','B':'ב','C':'ג','D':'ד','E':'ה','F':'ף','G':'ג','H':'ח',
+    'I':'י','J':'י','K':'כ','L':'ל','M':'מ','N':'נ','O':'ע','P':'פ',
+    'Q':'ק','R':'ר','S':'ס','T':'ת','U':'ו','V':'ו','W':'ו','X':'ס',
+    'Y':'י','Z':'ז',
+}
+GREEK_GLYPHS = {
+    'A':'α','B':'β','C':'χ','D':'δ','E':'ε','F':'φ','G':'γ','H':'η',
+    'I':'ι','J':'ι','K':'κ','L':'λ','M':'μ','N':'ν','O':'ο','P':'π',
+    'Q':'ϟ','R':'ρ','S':'σ','T':'τ','U':'υ','V':'υ','W':'ω','X':'ξ',
+    'Y':'υ','Z':'ζ',
+}
+HEBREW_LETTER_NAMES = {
+    'A':'Aleph','B':'Bet','C':'Gimel','D':'Dalet','E':'He','F':'Pe-sofit','G':'Gimel',
+    'H':'Cheth','I':'Yod','J':'Yod','K':'Kaph','L':'Lamed','M':'Mem','N':'Nun',
+    'O':'Ayin','P':'Pe','Q':'Qoph','R':'Resh','S':'Samekh','T':'Tav','U':'Vav',
+    'V':'Vav','W':'Vav','X':'Samekh','Y':'Yod','Z':'Zayin',
+}
+
+# Tom 2026-06-23 · "new and old hebrew gematria as well american" — 6 more methods
+# American/English variants
+SUMERIAN_MAP  = {c: i*6 for c, i in ORDINAL_MAP.items()}   # A=6..Z=156
+CHALDEAN_MAP  = {                                            # no 9 used · ancient Babylonian
+    'A':1,'B':2,'C':3,'D':4,'E':5,'F':8,'G':3,'H':5,'I':1,'J':1,'K':2,'L':3,'M':4,
+    'N':5,'O':7,'P':8,'Q':1,'R':2,'S':3,'T':4,'U':6,'V':6,'W':6,'X':5,'Y':1,'Z':7,
+}
+# Hebrew variants
+def _katan(v):
+    if v == 0: return 0
+    while v >= 10: v //= 10
+    return v
+KATAN_MAP = {c: _katan(v) for c, v in HEBREW_MAP.items()}
+# Siduri (Hebrew positional · 1..22): English letter → Hebrew position
+SIDURI_MAP = {
+    'A':1,'B':2,'C':3,'D':4,'E':5,'F':17,'G':3,'H':8,'I':10,'J':10,
+    'K':11,'L':12,'M':13,'N':14,'O':16,'P':17,'Q':19,'R':20,'S':15,'T':22,
+    'U':6,'V':6,'W':6,'X':15,'Y':10,'Z':7,
+}
+# Kidmi (triangular · cumulative sum of standard values up through that letter)
+KIDMI_MAP = {
+    'A':1,  'B':3,  'C':6,  'D':10, 'E':15, 'F':405,'G':6,  'H':36, 'I':55, 'J':55,
+    'K':75, 'L':105,'M':145,'N':195,'O':325,'P':405,'Q':595,'R':795,'S':255,'T':1495,
+    'U':21, 'V':21, 'W':21, 'X':255,'Y':55, 'Z':28,
+}
+# Shemi (value of the letter's NAME spelled out · standard Hebrew spellings)
+SHEMI_MAP = {
+    'A':111,'B':412,'C':73, 'D':434,'E':6,  'F':81, 'G':73, 'H':418,'I':20, 'J':20,
+    'K':100,'L':74, 'M':80, 'N':106,'O':130,'P':81, 'Q':186,'R':510,'S':120,'T':406,
+    'U':12, 'V':12, 'W':12, 'X':120,'Y':20, 'Z':67,
+}
+# Sofit values (used by mispar_gadol when letter is in final position)
+SOFIT_FINAL = {'K':500, 'M':600, 'N':700, 'P':800, 'F':800}
+
+def shift_letter(c: str, n: int) -> str:
+    if c.isupper(): return chr((ord(c) - 65 + n) % 26 + 65)
+    if c.islower(): return chr((ord(c) - 97 + n) % 26 + 97)
+    return c
+
+def cipher_rot13(s):          return ''.join(shift_letter(c,13) for c in s)
+def cipher_caesar3(s):        return ''.join(shift_letter(c,3) for c in s)
+def cipher_caesar13(s):       return ''.join(shift_letter(c,13) for c in s)
+def cipher_atbash(s):
+    out=[]
+    for c in s:
+        if c.isupper(): out.append(chr(90 - (ord(c)-65)))
+        elif c.islower(): out.append(chr(122 - (ord(c)-97)))
+        else: out.append(c)
+    return ''.join(out)
+def cipher_rot47(s):
+    out=[]
+    for c in s:
+        o=ord(c)
+        if 33<=o<=126: out.append(chr(33 + (o - 33 + 47) % 94))
+        else: out.append(c)
+    return ''.join(out)
+def cipher_ascii_shift1(s):
+    return ''.join(chr((ord(c)+1) & 0xff) if 32<=ord(c)<=126 else c for c in s)
+def cipher_morse(s):
+    return ' '.join(MORSE.get(c.upper(),'?') for c in s if c.strip())
+def cipher_base64(s):    return base64.b64encode(s.encode()).decode()
+def cipher_base32(s):    return base64.b32encode(s.encode()).decode()
+def cipher_base16(s):    return base64.b16encode(s.encode()).decode()
+def cipher_hex(s):       return s.encode().hex()
+def cipher_binary(s):    return ' '.join(format(b,'08b') for b in s.encode())
+def cipher_oct(s):       return ' '.join(format(b,'03o') for b in s.encode())
+def cipher_a1z26(s):
+    out=[]
+    for c in s:
+        if c.isupper(): out.append(str(ord(c)-64))
+        elif c.islower(): out.append(str(ord(c)-96))
+        else: out.append(c)
+    return '-'.join(out)
+def cipher_nato(s):
+    return ' '.join(NATO.get(c.upper(), c) for c in s if c.strip())
+def cipher_bacon(s):
+    return ' '.join(BACON_TBL.get(c.upper(),'?????') for c in s if c.isalpha())
+def cipher_leet(s):
+    return ''.join(LEET.get(c.lower(), c) for c in s)
+def cipher_url(s):       return urllib.parse.quote(s, safe='')
+def cipher_sha256(s):    return hashlib.sha256(s.encode()).hexdigest()
+def cipher_md5(s):       return hashlib.md5(s.encode()).hexdigest()
+def cipher_blake2b(s):   return hashlib.blake2b(s.encode(), digest_size=32).hexdigest()
+def cipher_vigenere(s, key="KEY"):
+    out=[]; ki=0
+    for c in s:
+        if c.isalpha():
+            shift = (ord(key[ki%len(key)].upper())-65)
+            out.append(shift_letter(c, shift)); ki+=1
+        else: out.append(c)
+    return ''.join(out)
+
+# Music + gematria ciphers (Tom 2026-06-23)
+def cipher_music_solfege(s):
+    out=[]
+    for c in s:
+        if c.isalpha(): out.append(SOLFEGE[(ord(c.upper())-65) % 7])
+        else: out.append(c)
+    return ' '.join(out)
+
+def _gematria_sum(s, table):
+    return sum(table.get(c.upper(), 0) for c in s if c.isalpha())
+
+def cipher_gematria_ordinal(s):    return str(_gematria_sum(s, ORDINAL_MAP))
+def cipher_gematria_reduction(s):  return str(_gematria_sum(s, REDUCTION_MAP))
+def cipher_gematria_reverse(s):    return str(_gematria_sum(s, REVERSE_MAP))
+def cipher_gematria_hebrew(s):     return str(_gematria_sum(s, HEBREW_MAP))
+def cipher_gematria_greek(s):      return str(_gematria_sum(s, GREEK_MAP))
+
+def cipher_hebrew_glyphs(s):
+    """English → Hebrew Unicode glyphs."""
+    return ''.join(HEBREW_GLYPHS.get(c.upper(), c) for c in s)
+
+def cipher_greek_glyphs(s):
+    """English → Greek Unicode glyphs (lowercase)."""
+    return ''.join(GREEK_GLYPHS.get(c.upper(), c) for c in s)
+
+def cipher_hebrew_letter_names(s):
+    """English → Hebrew letter names (Aleph Bet Gimel...)."""
+    return ' '.join(HEBREW_LETTER_NAMES.get(c.upper(), c) for c in s if not c.isspace())
+
+# Tom 2026-06-23 · 6 more gematria methods
+def cipher_english_sumerian(s):  return str(_gematria_sum(s, SUMERIAN_MAP))
+def cipher_english_chaldean(s):  return str(_gematria_sum(s, CHALDEAN_MAP))
+def cipher_mispar_katan(s):      return str(_gematria_sum(s, KATAN_MAP))
+def cipher_mispar_siduri(s):     return str(_gematria_sum(s, SIDURI_MAP))
+def cipher_mispar_kidmi(s):      return str(_gematria_sum(s, KIDMI_MAP))
+def cipher_mispar_shemi(s):      return str(_gematria_sum(s, SHEMI_MAP))
+def cipher_mispar_gadol(s):
+    """Same as hechrachi (Hebrew) but final K/M/N/P/F → sofit value (500/600/700/800/800)."""
+    if not s: return "0"
+    letters = [c for c in s.upper() if c.isalpha()]
+    if not letters: return "0"
+    last = letters[-1]
+    total = sum(HEBREW_MAP.get(c, 0) for c in letters[:-1])
+    total += SOFIT_FINAL.get(last, HEBREW_MAP.get(last, 0))
+    return str(total)
+
+CIPHER_REGISTRY = {
+    "rot13":         {"fn": cipher_rot13,        "family": "substitution",   "key_dim": "keyless"},
+    "caesar_3":      {"fn": cipher_caesar3,      "family": "substitution",   "key_dim": "single-key"},
+    "caesar_13":     {"fn": cipher_caesar13,     "family": "substitution",   "key_dim": "single-key"},
+    "atbash":        {"fn": cipher_atbash,       "family": "substitution",   "key_dim": "keyless"},
+    "rot47":         {"fn": cipher_rot47,        "family": "substitution",   "key_dim": "keyless"},
+    "ascii_shift_1": {"fn": cipher_ascii_shift1, "family": "substitution",   "key_dim": "single-key"},
+    "morse":         {"fn": cipher_morse,        "family": "signaling",      "key_dim": "keyless"},
+    "base64":        {"fn": cipher_base64,       "family": "encoding",       "key_dim": "keyless"},
+    "base32":        {"fn": cipher_base32,       "family": "encoding",       "key_dim": "keyless"},
+    "base16":        {"fn": cipher_base16,       "family": "encoding",       "key_dim": "keyless"},
+    "hex":           {"fn": cipher_hex,          "family": "encoding",       "key_dim": "keyless"},
+    "binary":        {"fn": cipher_binary,       "family": "encoding",       "key_dim": "keyless"},
+    "oct":           {"fn": cipher_oct,          "family": "encoding",       "key_dim": "keyless"},
+    "a1z26":         {"fn": cipher_a1z26,        "family": "substitution",   "key_dim": "keyless"},
+    "nato_phonetic": {"fn": cipher_nato,         "family": "phonetic",       "key_dim": "keyless"},
+    "bacon":         {"fn": cipher_bacon,        "family": "substitution",   "key_dim": "keyless"},
+    "leet":          {"fn": cipher_leet,         "family": "substitution",   "key_dim": "keyless"},
+    "url_encoding":  {"fn": cipher_url,          "family": "encoding",       "key_dim": "keyless"},
+    "sha256":        {"fn": cipher_sha256,       "family": "hash",           "key_dim": "keyless"},
+    "md5":           {"fn": cipher_md5,          "family": "hash",           "key_dim": "keyless"},
+    "blake2b":       {"fn": cipher_blake2b,      "family": "hash",           "key_dim": "keyless"},
+    "vigenere_KEY":  {"fn": cipher_vigenere,     "family": "substitution",   "key_dim": "multi-key"},
+    # Music + gematria · Tom 2026-06-23 · "binary hex music lol code gematria"
+    "music_solfege":      {"fn": cipher_music_solfege,     "family": "phonetic",   "key_dim": "keyless"},
+    "gematria_ordinal":   {"fn": cipher_gematria_ordinal,  "family": "numerology", "key_dim": "keyless"},
+    "gematria_reduction": {"fn": cipher_gematria_reduction,"family": "numerology", "key_dim": "keyless"},
+    "gematria_reverse":   {"fn": cipher_gematria_reverse,  "family": "numerology", "key_dim": "keyless"},
+    "gematria_hebrew":    {"fn": cipher_gematria_hebrew,   "family": "numerology", "key_dim": "keyless"},
+    "gematria_greek":     {"fn": cipher_gematria_greek,    "family": "numerology", "key_dim": "keyless"},
+    # Written-glyph ciphers (Tom 2026-06-23 · "written hebrew glyphs the names the values")
+    "hebrew_glyphs":      {"fn": cipher_hebrew_glyphs,     "family": "glyph",      "key_dim": "keyless"},
+    "greek_glyphs":       {"fn": cipher_greek_glyphs,      "family": "glyph",      "key_dim": "keyless"},
+    "hebrew_letter_names":{"fn": cipher_hebrew_letter_names,"family":"glyph",      "key_dim": "keyless"},
+    # Tom 2026-06-23 · new+old Hebrew + American methods
+    "english_sumerian":   {"fn": cipher_english_sumerian,  "family":"numerology", "key_dim":"keyless"},
+    "english_chaldean":   {"fn": cipher_english_chaldean,  "family":"numerology", "key_dim":"keyless"},
+    "mispar_gadol":       {"fn": cipher_mispar_gadol,      "family":"numerology", "key_dim":"keyless"},
+    "mispar_katan":       {"fn": cipher_mispar_katan,      "family":"numerology", "key_dim":"keyless"},
+    "mispar_siduri":      {"fn": cipher_mispar_siduri,     "family":"numerology", "key_dim":"keyless"},
+    "mispar_kidmi":       {"fn": cipher_mispar_kidmi,      "family":"numerology", "key_dim":"keyless"},
+    "mispar_shemi":       {"fn": cipher_mispar_shemi,      "family":"numerology", "key_dim":"keyless"},
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# §3 · feature extraction
+# ─────────────────────────────────────────────────────────────────────
+
+BASE64_RE  = re.compile(r'^[A-Za-z0-9+/=]+$')
+HEX_RE     = re.compile(r'^[0-9a-fA-F]+$')
+BIN_RE     = re.compile(r'^[01 ]+$')
+MORSE_RE   = re.compile(r'^[.\-/ ]+$')
+NATO_RE    = re.compile(r'^[A-Z]+( [A-Z]+)*$')
+
+def shannon(s: str) -> float:
+    if not s: return 0.0
+    freq = Counter(s); n = len(s)
+    return -sum((c/n) * math.log2(c/n) for c in freq.values())
+
+def featurize(s: str, src: str = "") -> dict:
+    if s is None: s = ""
+    L = len(s)
+    return {
+        "len": L,
+        "alphabet_size": len(set(s)),
+        "shannon_entropy": round(shannon(s), 4),
+        "is_ascii_printable": all(32 <= ord(c) <= 126 for c in s) if s else True,
+        "contains_digits":  any(c.isdigit() for c in s),
+        "contains_letters": any(c.isalpha() for c in s),
+        "contains_punct":   any(not c.isalnum() and not c.isspace() for c in s),
+        "contains_space":   " " in s,
+        "matches_base64": bool(BASE64_RE.match(s)) if s else False,
+        "matches_hex":    bool(HEX_RE.match(s))    if s else False,
+        "matches_binary": bool(BIN_RE.match(s))    if s else False,
+        "matches_morse":  bool(MORSE_RE.match(s))  if s else False,
+        "matches_nato":   bool(NATO_RE.match(s))   if s else False,
+        "len_mod_4": L % 4,
+        "len_mod_8": L % 8,
+        "len_mod_2": L % 2,
+        "preserves_length_vs_src": int(L == len(src)) if src else 0,
+        "expansion_ratio": round(L / max(1,len(src)), 3) if src else 0,
+    }
+
+FEATURE_COLS = [
+    "len","alphabet_size","shannon_entropy",
+    "is_ascii_printable","contains_digits","contains_letters","contains_punct","contains_space",
+    "matches_base64","matches_hex","matches_binary","matches_morse","matches_nato",
+    "len_mod_4","len_mod_8","len_mod_2",
+    "preserves_length_vs_src","expansion_ratio",
+]
+
+# ─────────────────────────────────────────────────────────────────────
+# §3b · output_chain · 8 re-representations of every output (Tom 2026-06-23)
+# ─────────────────────────────────────────────────────────────────────
+
+def output_chain(s: str) -> dict:
+    """Every output's full transform chain · reverse · invert · dec · hex · bin · oct · b64 · rot13.
+    Stored per matrix row so router can match input shape against any re-representation directly.
+    'inverted' is emitted as hex (byte-wise 0xff XOR) since latin-1 decode of inverted bytes
+    can produce U+0085 (NEXT LINE) which splitlines() treats as a line break."""
+    if not s: return {"reversed":"", "inverted_hex":"", "decimal":"", "hex":"", "binary":"",
+                       "octal":"", "b64":"", "rot13":"", "canonical_sort_hex":""}
+    try: b = s.encode("utf-8")
+    except: b = s.encode("utf-8", "replace")
+    return {
+        "reversed":         s[::-1],
+        "inverted_hex":     bytes(0xff - x for x in b).hex(),     # XOR 0xff per byte → hex
+        "decimal":          " ".join(str(x) for x in b),
+        "hex":              b.hex(),
+        "binary":           " ".join(format(x, "08b") for x in b),
+        "octal":            " ".join(format(x, "03o") for x in b),
+        "b64":              base64.b64encode(b).decode(),
+        "rot13":            cipher_rot13(s),
+        "canonical_sort_hex": "".join(sorted(s)).encode("utf-8", "replace").hex(),
+    }
+
+# ─────────────────────────────────────────────────────────────────────
+# §3c · pattern_signature · RLE char-class string (the cross-cipher matcher)
+# ─────────────────────────────────────────────────────────────────────
+# U=upper L=lower D=digit P=punct S=space N=newline/ctrl
+def _char_class(c: str) -> str:
+    if c.isspace(): return "S" if c == " " else "N"
+    if c.isdigit(): return "D"
+    if c.isupper(): return "U"
+    if c.islower(): return "L"
+    return "P"
+
+# ─────────────────────────────────────────────────────────────────────
+# §3d · gematria_block · numerology values + constellation of matching words
+# ─────────────────────────────────────────────────────────────────────
+
+_GEMATRIA_WORD_INDEX = None
+def _gematria_word_index() -> dict:
+    """Lazy build: ordinal_gematria_value → [dictionary words sharing that value], capped at 50/value."""
+    global _GEMATRIA_WORD_INDEX
+    if _GEMATRIA_WORD_INDEX is not None: return _GEMATRIA_WORD_INDEX
+    try:
+        import nltk
+        try: nltk.data.find("corpora/words")
+        except LookupError: nltk.download("words", quiet=True)
+        from nltk.corpus import words as nltk_words
+        from collections import defaultdict
+        idx = defaultdict(list)
+        for w in nltk_words.words():
+            if len(w) >= 3 and w.isalpha():
+                v = sum(ORDINAL_MAP.get(c.upper(), 0) for c in w)
+                if len(idx[v]) < 50:
+                    idx[v].append(w.lower())
+        _GEMATRIA_WORD_INDEX = dict(idx)
+    except Exception:
+        _GEMATRIA_WORD_INDEX = {}
+    return _GEMATRIA_WORD_INDEX
+
+# ─────────────────────────────────────────────────────────────────────
+# §3f · numerology · expand + collapse · master numbers · tarot · bible
+# ─────────────────────────────────────────────────────────────────────
+
+MASTER_NUMBERS = (11, 22, 33)
+
+def numerology_expand(n: int, max_depth: int = 8) -> list[int]:
+    """Full digital-root reduction path · preserves master numbers 11/22/33.
+    Example: 137 → [137, 11, 2] (11 preserved, then forced collapse)
+    Example: 60  → [60, 6]
+    Example: 22  → [22] (master)"""
+    if n < 0: n = abs(n)
+    path = [n]
+    cur = n
+    while cur > 9 and len(path) < max_depth:
+        if cur in MASTER_NUMBERS:
+            break
+        cur = sum(int(d) for d in str(cur))
+        path.append(cur)
+    return path
+
+def numerology_collapse(n: int, preserve_master: bool = True) -> int:
+    """Single-digit (or master) digital root."""
+    if n < 0: n = abs(n)
+    while n > 9:
+        if preserve_master and n in MASTER_NUMBERS: return n
+        n = sum(int(d) for d in str(n))
+    return n
+
+# Tarot Major Arcana (loaded from passes file lazily)
+_TAROT_CACHE = None
+_BIBLE_CACHE = None
+_DATES_CACHE = None
+
+def _load_pass(filename, cache_attr=None):
+    p = PASSES / filename
+    if not p.exists(): return {}
+    try: return json.loads(p.read_text())
+    except: return {}
+
+def tarot_for_value(v: int) -> dict | None:
+    """Map an ordinal value to its Tarot Major Arcana correspondence via mod-22."""
+    global _TAROT_CACHE
+    if _TAROT_CACHE is None:
+        _TAROT_CACHE = _load_pass("dates_correspondences_v0.json").get("tarot_major_arcana", [])
+    if not _TAROT_CACHE: return None
+    return _TAROT_CACHE[v % 22] if v >= 0 else None
+
+def bible_resonance(values: dict) -> list[dict]:
+    """For the 5 gematria values produced, return any famous Bible/word matches from passes/bible_seed_v0.json."""
+    global _BIBLE_CACHE
+    if _BIBLE_CACHE is None:
+        _BIBLE_CACHE = _load_pass("bible_seed_v0.json").get("by_value_index", {})
+    if not _BIBLE_CACHE: return []
+    hits = []
+    for method, v in values.items():
+        matches = _BIBLE_CACHE.get(str(v), [])
+        for m in matches:
+            hits.append({"method": method, "value": v, "match": m})
+    return hits
+
+def gematria_block(s: str, constellation_cap: int = 5, decompose_cap: int = 3) -> dict:
+    """Compute all 5 gematria values + glyph spellings + constellation + word decompositions."""
+    if not s or not any(c.isalpha() for c in s):
+        return {"ordinal":0, "reduction":0, "reverse":0, "hebrew":0, "greek":0,
+                "constellation":[], "constellation_total":0,
+                "hebrew_glyphs":"", "greek_glyphs":"", "hebrew_letter_names":"",
+                "decompositions":[]}
+    ord_v = _gematria_sum(s, ORDINAL_MAP)
+    red_v = _gematria_sum(s, REDUCTION_MAP)
+    rev_v = _gematria_sum(s, REVERSE_MAP)
+    heb_v = _gematria_sum(s, HEBREW_MAP)
+    grk_v = _gematria_sum(s, GREEK_MAP)
+    sum_v = _gematria_sum(s, SUMERIAN_MAP)
+    chl_v = _gematria_sum(s, CHALDEAN_MAP)
+    katan = _gematria_sum(s, KATAN_MAP)
+    sidur = _gematria_sum(s, SIDURI_MAP)
+    kidmi = _gematria_sum(s, KIDMI_MAP)
+    shemi = _gematria_sum(s, SHEMI_MAP)
+    # Gadol = hechrachi with final-letter sofit
+    letters_upper = [c for c in s.upper() if c.isalpha()]
+    if letters_upper:
+        gadol = sum(HEBREW_MAP.get(c, 0) for c in letters_upper[:-1])
+        gadol += SOFIT_FINAL.get(letters_upper[-1], HEBREW_MAP.get(letters_upper[-1], 0))
+    else:
+        gadol = 0
+    idx = _gematria_word_index()
+    matches = idx.get(ord_v, [])
+    # Decompose: only for word-like outputs (≥4 alphabetic chars, ≤16 to bound search)
+    alpha_only = ''.join(c for c in s if c.isalpha()).lower()
+    decompositions = []
+    if 4 <= len(alpha_only) <= 16:
+        decompositions = decompose_word(alpha_only, max_parts=3, min_part_len=2)[:decompose_cap]
+    all_values = {
+        "ordinal": ord_v, "reduction": red_v, "reverse": rev_v,
+        "hebrew_hechrachi": heb_v, "hebrew_gadol": gadol, "hebrew_katan": katan,
+        "hebrew_siduri": sidur, "hebrew_kidmi": kidmi, "hebrew_shemi": shemi,
+        "greek_isopsephy": grk_v, "english_sumerian": sum_v, "english_chaldean": chl_v,
+    }
+    # Numerology paths + master detection on the ordinal value
+    expand_path = numerology_expand(ord_v)
+    collapsed = numerology_collapse(ord_v)
+    is_master = ord_v in MASTER_NUMBERS or any(p in MASTER_NUMBERS for p in expand_path)
+    # Tarot association via collapsed value mod 22
+    tarot = tarot_for_value(collapsed if collapsed < 22 else collapsed % 22)
+    # Bible resonance across all methods
+    bible_hits = bible_resonance(all_values)
+    return {
+        # backwards-compat: original 5 short names still present
+        "ordinal": ord_v, "reduction": red_v, "reverse": rev_v,
+        "hebrew": heb_v, "greek": grk_v,
+        # NEW: full 12-method block
+        "all_values": all_values,
+        "numerology": {
+            "expand_path": expand_path,
+            "collapsed": collapsed,
+            "is_master": is_master,
+            "master_numbers_in_path": [p for p in expand_path if p in MASTER_NUMBERS],
+        },
+        "tarot_for_collapsed": {"num": tarot["num"], "name": tarot["name"], "hebrew_letter": tarot["hebrew_letter"], "association": tarot["association"]} if tarot else None,
+        "bible_resonance": bible_hits[:8],
+        "constellation": matches[:constellation_cap],
+        "constellation_total": len(matches),
+        "hebrew_glyphs":       cipher_hebrew_glyphs(s),
+        "greek_glyphs":        cipher_greek_glyphs(s),
+        "hebrew_letter_names": cipher_hebrew_letter_names(s),
+        "decompositions": decompositions,
+    }
+
+# ─────────────────────────────────────────────────────────────────────
+# §3e · word decomposition · "metcalf" → ["met", "calf"] with per-part gematria
+# ─────────────────────────────────────────────────────────────────────
+
+_DICT_SET = None
+def _dict_set() -> set:
+    global _DICT_SET
+    if _DICT_SET is not None: return _DICT_SET
+    try:
+        import nltk
+        try: nltk.data.find("corpora/words")
+        except LookupError: nltk.download("words", quiet=True)
+        from nltk.corpus import words as nltk_words
+        _DICT_SET = set(w.lower() for w in nltk_words.words() if w.isalpha())
+    except Exception:
+        _DICT_SET = set()
+    return _DICT_SET
+
+def decompose_word(word: str, max_parts: int = 3, min_part_len: int = 2) -> list[list[str]]:
+    """Return all valid splits of `word` into 2..max_parts dictionary subwords.
+    Example: 'metcalf' → [['met','calf']]   (since 'met' and 'calf' are both dict words)
+             'breakfast' → [['break','fast'], ['breakfast']] (single-word also valid)"""
+    ds = _dict_set()
+    if not ds: return []
+    word = word.lower()
+    if word in ds:
+        return [[word]] + _split_recursive(word, ds, max_parts, min_part_len)
+    return _split_recursive(word, ds, max_parts, min_part_len)
+
+def _split_recursive(word: str, ds: set, max_parts: int, min_part_len: int) -> list[list[str]]:
+    """Yield all multi-part decompositions (parts ≥ 2)."""
+    results = []
+    n = len(word)
+    if max_parts < 2 or n < 2 * min_part_len:
+        return results
+    # 2-part splits
+    for i in range(min_part_len, n - min_part_len + 1):
+        a, b = word[:i], word[i:]
+        if a in ds and b in ds:
+            results.append([a, b])
+    # 3+ part splits (recursive on tail)
+    if max_parts >= 3:
+        for i in range(min_part_len, n - 2 * min_part_len + 1):
+            head = word[:i]
+            if head not in ds: continue
+            for tail_split in _split_recursive(word[i:], ds, max_parts - 1, min_part_len):
+                if len(tail_split) >= 2:
+                    results.append([head] + tail_split)
+    # dedupe (preserve order)
+    seen = set(); deduped = []
+    for r in results:
+        k = tuple(r)
+        if k not in seen: seen.add(k); deduped.append(r)
+    return deduped
+
+def pattern_signature(s: str) -> dict:
+    """RLE class string like '3U1S5U1S5U1S3U' + charset + length-class.
+    Two outputs with same pattern_signature are PATTERN TWINS — likely same family or confusion class."""
+    if not s: return {"rle":"", "charset":"", "length":0, "length_class":"zero", "anagram_hash":""}
+    classes = [_char_class(c) for c in s]
+    # RLE compress: "UUUUU" → "5U"
+    rle = []
+    i = 0
+    while i < len(classes):
+        j = i
+        while j < len(classes) and classes[j] == classes[i]: j += 1
+        rle.append(f"{j-i}{classes[i]}")
+        i = j
+    charset = "".join(sorted(set(classes)))
+    L = len(s)
+    length_class = ("zero" if L==0 else "tiny" if L<=8 else "short" if L<=32
+                    else "medium" if L<=128 else "long" if L<=1024 else "huge")
+    anagram_hash = hashlib.blake2b("".join(sorted(s)).encode(), digest_size=8).hexdigest()
+    return {
+        "rle": "".join(rle),
+        "charset": charset,
+        "length": L,
+        "length_class": length_class,
+        "anagram_hash": anagram_hash,
+    }
+
+# ─────────────────────────────────────────────────────────────────────
+# §4 · subcommands
+# ─────────────────────────────────────────────────────────────────────
+
+PROBES_MULTI = [
+    ("HELLO",            "string_HELLO"),
+    ("TESTING123",       "string_TESTING123"),
+    ("the quick brown fox jumps over the lazy dog", "string_pangram"),
+    ("0123456789",       "string_digits"),
+    ("!@#$%^&*()",       "string_symbols"),
+]
+
+def cmd_build_universe(args):
+    rows = build_universe(with_controls=not args.no_controls)
+    out = {
+        "version": "keyboard_universe_v0",
+        "generated_at": int(time.time()),
+        "n_rows": len(rows),
+        "rows": rows,
+    }
+    UNIVERSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    UNIVERSE_PATH.write_text(json.dumps(out, indent=2))
+    print(f"  ✓ {UNIVERSE_PATH}  ({len(rows)} rows)")
+
+def _featurize_and_emit(input_str, input_repr, cipher_id, meta, writer):
+    fn = meta["fn"]; t0 = time.perf_counter()
+    try:
+        out = fn(input_str)
+        err = None
+    except Exception as e:
+        out = None
+        err = f"{type(e).__name__}: {e}"
+    dt_ms = (time.perf_counter() - t0) * 1000
+    feats = featurize(out or "", src=input_str) if out is not None else None
+    chain = output_chain(out or "") if out is not None else None
+    psig  = pattern_signature(out or "") if out is not None else None
+    gem   = gematria_block(out or "") if out is not None else None
+    row_cid = hashlib.blake2b(
+        f"{input_str}|{cipher_id}|{input_repr}".encode(),
+        digest_size=16
+    ).hexdigest()
+    writer.write(json.dumps({
+        "row_cid": row_cid,
+        "input_str": input_str,
+        "input_repr": input_repr,
+        "cipher_id": cipher_id,
+        "cipher_family": meta["family"],
+        "key_dim": meta["key_dim"],
+        "output_raw": out,
+        "output_features": feats,
+        "output_chain": chain,            # §3b · 9 re-representations
+        "pattern_signature": psig,        # §3c · cross-cipher pattern matcher
+        "gematria": gem,                  # §3d · numerology + constellation
+        "timing_ms": round(dt_ms, 4),
+        "error": err,
+    }, ensure_ascii=False) + "\n")
+
+def cmd_run_matrix(args):
+    if not UNIVERSE_PATH.exists():
+        cmd_build_universe(argparse.Namespace(no_controls=False))
+    universe = json.loads(UNIVERSE_PATH.read_text())["rows"]
+    ciphers = list(CIPHER_REGISTRY.keys())
+    if args.ciphers:
+        wanted = set(args.ciphers.split(","))
+        ciphers = [c for c in ciphers if c in wanted]
+    DATASET.mkdir(parents=True, exist_ok=True)
+    n_rows = 0
+    with MATRIX_PATH.open("w") as f:
+        for u in universe:
+            if u.get("is_control"): continue  # skip controls in main matrix
+            for cid in ciphers:
+                _featurize_and_emit(u["ch"], f"char_{u['hex']}", cid, CIPHER_REGISTRY[cid], f)
+                n_rows += 1
+        for probe_str, probe_repr in PROBES_MULTI:
+            for cid in ciphers:
+                _featurize_and_emit(probe_str, probe_repr, cid, CIPHER_REGISTRY[cid], f)
+                n_rows += 1
+    print(f"  ✓ {MATRIX_PATH}  ({n_rows} rows · {len(ciphers)} ciphers × {len(universe)-len(CTRL_CHARS)} chars + {len(PROBES_MULTI)} probes)")
+
+def _load_matrix():
+    rows = []
+    for ln in MATRIX_PATH.read_text().splitlines():
+        if ln.strip(): rows.append(json.loads(ln))
+    return rows
+
+def _feature_vector_per_cipher(rows):
+    """For each cipher, build a fixed-order flat feature vector across all inputs."""
+    by_cipher = {}
+    # Use (input_str, input_repr) as the column key, sorted for determinism
+    keys = sorted({(r["input_str"], r["input_repr"]) for r in rows})
+    cipher_ids = sorted({r["cipher_id"] for r in rows})
+    for cid in cipher_ids:
+        rows_c = {(r["input_str"], r["input_repr"]): r for r in rows if r["cipher_id"] == cid}
+        vec = []
+        outputs = []
+        for k in keys:
+            r = rows_c.get(k)
+            if r and r["output_features"]:
+                for col in FEATURE_COLS:
+                    v = r["output_features"][col]
+                    vec.append(float(v) if isinstance(v, (int,float,bool)) else 0.0)
+                outputs.append(r["output_raw"] or "")
+            else:
+                vec.extend([0.0]*len(FEATURE_COLS))
+                outputs.append("")
+        by_cipher[cid] = {"vec": vec, "outputs": outputs}
+    return cipher_ids, keys, by_cipher
+
+def _cos(a, b):
+    da = math.sqrt(sum(x*x for x in a))
+    db = math.sqrt(sum(x*x for x in b))
+    if da == 0 or db == 0: return 0.0
+    return sum(x*y for x,y in zip(a,b)) / (da*db)
+
+def _jaccard_outputs(oa, ob):
+    sims = []
+    for a, b in zip(oa, ob):
+        sa, sb = set(a), set(b)
+        u = sa | sb
+        sims.append(len(sa & sb) / len(u) if u else 1.0)
+    return sum(sims) / len(sims) if sims else 0.0
+
+def _edit_normalized(oa, ob):
+    """Cheap: 1 - char-mismatch-rate (NOT true Levenshtein; faster)."""
+    sims = []
+    for a, b in zip(oa, ob):
+        m = max(len(a), len(b))
+        if m == 0: sims.append(1.0); continue
+        same = sum(1 for i in range(min(len(a), len(b))) if a[i]==b[i])
+        sims.append(same / m)
+    return sum(sims) / len(sims) if sims else 0.0
+
+FAMILY_OF = {cid: meta["family"] for cid, meta in CIPHER_REGISTRY.items()}
+
+def cmd_similarity(args):
+    rows = _load_matrix()
+    cipher_ids, keys, by_cipher = _feature_vector_per_cipher(rows)
+    nodes = [
+        {"id": cid, "family": FAMILY_OF.get(cid, "unknown"),
+         "key_dim": CIPHER_REGISTRY.get(cid,{}).get("key_dim","?")}
+        for cid in cipher_ids
+    ]
+    edges = []
+    for i, ca in enumerate(cipher_ids):
+        for cb in cipher_ids[i+1:]:
+            cos_v = _cos(by_cipher[ca]["vec"], by_cipher[cb]["vec"])
+            jac_v = _jaccard_outputs(by_cipher[ca]["outputs"], by_cipher[cb]["outputs"])
+            edt_v = _edit_normalized(by_cipher[ca]["outputs"], by_cipher[cb]["outputs"])
+            w = max(cos_v, jac_v, edt_v)
+            if w >= args.threshold:
+                relation = "identical" if edt_v >= 0.999 else \
+                           "near-identical" if edt_v >= 0.9 else \
+                           "same-family" if FAMILY_OF.get(ca) == FAMILY_OF.get(cb) else \
+                           "cross-family-similar"
+                edges.append({
+                    "from": ca, "to": cb,
+                    "sim_cosine": round(cos_v, 4),
+                    "sim_jaccard_output": round(jac_v, 4),
+                    "sim_edit_normalized": round(edt_v, 4),
+                    "weight": round(w, 4),
+                    "relation": relation,
+                })
+    out = {
+        "version": "cipher_relationship_graph_v0",
+        "generated_at": int(time.time()),
+        "threshold": args.threshold,
+        "n_ciphers": len(cipher_ids),
+        "n_edges": len(edges),
+        "nodes": nodes,
+        "edges": sorted(edges, key=lambda e: -e["weight"]),
+    }
+    GRAPH_PATH.write_text(json.dumps(out, indent=2))
+    print(f"  ✓ {GRAPH_PATH}")
+    print(f"    {len(cipher_ids)} ciphers · {len(edges)} edges at threshold {args.threshold}")
+    print(f"    top 10 edges:")
+    for e in out["edges"][:10]:
+        print(f"      {e['from']:16s} ↔ {e['to']:16s}  w={e['weight']:.3f}  ({e['relation']})")
+
+def cmd_tree(args):
+    rows = _load_matrix()
+    X, y, meta = [], [], []
+    for r in rows:
+        if not r["output_features"]: continue
+        vec = []
+        for col in FEATURE_COLS:
+            v = r["output_features"][col]
+            vec.append(float(v) if isinstance(v, (int,float,bool)) else 0.0)
+        X.append(vec); y.append(r["cipher_id"]); meta.append(r["input_repr"])
+    print(f"  fit data: {len(X)} rows × {len(FEATURE_COLS)} features → {len(set(y))} classes")
+    try:
+        from sklearn.tree import DecisionTreeClassifier, export_text
+    except ImportError:
+        print("  ! sklearn not installed in venv — emitting feature-importance fallback")
+        # Naive: per-feature entropy gain summary, no model
+        TREE_JSON.parent.mkdir(parents=True, exist_ok=True)
+        TREE_JSON.write_text(json.dumps({
+            "version": "v1", "model": "none",
+            "reason": "sklearn-not-available",
+            "n_rows": len(X), "n_classes": len(set(y)),
+            "feature_columns": FEATURE_COLS,
+        }, indent=2))
+        return
+    clf = DecisionTreeClassifier(criterion="entropy", max_depth=args.max_depth,
+                                  min_samples_leaf=args.min_samples_leaf, random_state=42)
+    clf.fit(X, y)
+    MODELS.mkdir(parents=True, exist_ok=True)
+    txt = export_text(clf, feature_names=FEATURE_COLS, max_depth=args.max_depth)
+    TREE_TXT.write_text(txt)
+    # Portable JSON: split criteria + leaf class distributions
+    tree = clf.tree_
+    nodes = []
+    for i in range(tree.node_count):
+        nodes.append({
+            "node_id": i,
+            "feature": FEATURE_COLS[tree.feature[i]] if tree.feature[i] >= 0 else None,
+            "threshold": float(tree.threshold[i]) if tree.feature[i] >= 0 else None,
+            "left":  int(tree.children_left[i]),
+            "right": int(tree.children_right[i]),
+            "samples": int(tree.n_node_samples[i]),
+            "value_per_class": tree.value[i][0].tolist(),
+        })
+    TREE_JSON.write_text(json.dumps({
+        "version": "v1",
+        "model": "DecisionTreeClassifier",
+        "criterion": "entropy", "max_depth": args.max_depth,
+        "min_samples_leaf": args.min_samples_leaf,
+        "feature_columns": FEATURE_COLS,
+        "classes": clf.classes_.tolist(),
+        "n_nodes": tree.node_count,
+        "score_train": float(clf.score(X, y)),
+        "nodes": nodes,
+    }, indent=2))
+    print(f"  ✓ {TREE_TXT}")
+    print(f"  ✓ {TREE_JSON}  (train-accuracy={clf.score(X,y):.3f}, {tree.node_count} nodes)")
+
+PATTERN_LINKS_PATH = PASSES / "cipher_pattern_links_v0.json"
+GEMATRIA_RES_PATH   = PASSES / "gematria_resonance_v0.json"
+
+def cmd_gematria_resonance(args):
+    """Aggregate gematria values across all matrix rows · find resonance:
+    inputs/ciphers/outputs whose ordinal gematria matches the same dictionary words.
+    Writes passes/gematria_resonance_v0.json with by_value index + cross-cipher chains."""
+    rows = _load_matrix()
+    by_ordinal = {}     # ord_value → {ciphers:set, inputs:set, outputs:set, constellation:[]}
+    by_constellation_word = {}  # word → set(cipher_id)
+    n_with_gem = 0
+    for r in rows:
+        gem = r.get("gematria")
+        if not gem or gem["ordinal"] == 0: continue
+        n_with_gem += 1
+        v = gem["ordinal"]
+        slot = by_ordinal.setdefault(v, {
+            "ciphers": set(), "inputs": set(), "outputs": set(),
+            "constellation": [], "reduction_values": set(),
+            "hebrew_values": set(), "greek_values": set(),
+        })
+        slot["ciphers"].add(r["cipher_id"])
+        slot["inputs"].add(r["input_str"])
+        if r.get("output_raw"): slot["outputs"].add(r["output_raw"][:60])
+        slot["reduction_values"].add(gem["reduction"])
+        slot["hebrew_values"].add(gem["hebrew"])
+        slot["greek_values"].add(gem["greek"])
+        if not slot["constellation"] and gem.get("constellation"):
+            slot["constellation"] = gem["constellation"][:10]
+        for w in gem.get("constellation", []):
+            by_constellation_word.setdefault(w, set()).add(r["cipher_id"])
+    # Filter to interesting values (≥ 2 distinct ciphers OR ≥ 3 distinct inputs)
+    interesting = {v: s for v, s in by_ordinal.items()
+                   if len(s["ciphers"]) >= 2 or len(s["inputs"]) >= 3}
+    # Build chain-style entries: each shared value is a "resonance chain" linking
+    # (ordinal_value, ciphers_producing_it, constellation_of_words_sharing_it)
+    chains = []
+    for v in sorted(interesting, key=lambda k: (-len(interesting[k]["ciphers"]), k)):
+        s = interesting[v]
+        chains.append({
+            "ordinal_value": v,
+            "n_ciphers": len(s["ciphers"]),
+            "n_inputs": len(s["inputs"]),
+            "n_outputs": len(s["outputs"]),
+            "ciphers": sorted(s["ciphers"]),
+            "constellation": s["constellation"],
+            "reduction_values": sorted(s["reduction_values"]),
+            "hebrew_values": sorted(s["hebrew_values"]),
+            "greek_values": sorted(s["greek_values"]),
+            "sample_inputs": sorted(s["inputs"])[:5],
+            "sample_outputs": sorted(s["outputs"])[:5],
+        })
+    out = {
+        "version": "gematria_resonance_v0",
+        "generated_at": int(time.time()),
+        "n_rows_with_gematria": n_with_gem,
+        "n_unique_ordinal_values": len(by_ordinal),
+        "n_resonance_chains": len(chains),
+        "word_index_size": len(_gematria_word_index()),
+        "chains": chains[:500],
+    }
+    GEMATRIA_RES_PATH.write_text(json.dumps(out, indent=2))
+    print(f"  ✓ {GEMATRIA_RES_PATH}")
+    print(f"    {n_with_gem} rows with gematria · {len(by_ordinal)} unique ordinal values")
+    print(f"    {len(chains)} resonance chains (≥2 ciphers OR ≥3 inputs)")
+    print(f"    word index : {len(_gematria_word_index())} ordinal-value buckets")
+    print(f"    TOP 6 resonance chains:")
+    for c in chains[:6]:
+        const = c["constellation"][:3] if c["constellation"] else ["(no dict match)"]
+        print(f"      value={c['ordinal_value']:>4}  ciphers={c['n_ciphers']:>2}  inputs={c['n_inputs']:>2}  constellation: {', '.join(const)}")
+
+def cmd_pattern_link(args):
+    """Discover cross-cipher pattern reuse: any two ciphers whose outputs share
+    enough pattern_signature.rle entries become a 'pattern-linked' pair.
+    Output: passes/cipher_pattern_links_v0.json (signatures → ciphers + by_cipher index)."""
+    rows = _load_matrix()
+    by_sig = {}    # rle → {ciphers: set, examples: list, inputs: set}
+    by_cipher = {} # cipher_id → set(rle)
+    by_anagram = {}# anagram_hash → set(cipher_id)
+    by_charset = {}# charset → set(cipher_id)
+    for r in rows:
+        psig = r.get("pattern_signature")
+        if not psig or not psig.get("rle"): continue
+        cid = r["cipher_id"]; rle = psig["rle"]; ana = psig["anagram_hash"]; cs = psig["charset"]
+        slot = by_sig.setdefault(rle, {"ciphers": set(), "examples": [], "inputs": set()})
+        slot["ciphers"].add(cid)
+        slot["inputs"].add(r["input_str"])
+        if len(slot["examples"]) < 5:
+            slot["examples"].append({"cipher": cid, "input": r["input_str"],
+                                      "output": (r.get("output_raw") or "")[:80]})
+        by_cipher.setdefault(cid, set()).add(rle)
+        by_anagram.setdefault(ana, set()).add(cid)
+        by_charset.setdefault(cs, set()).add(cid)
+    # Filter to multi-cipher signatures (the interesting ones)
+    shared = {rle: v for rle, v in by_sig.items() if len(v["ciphers"]) >= 2}
+    # Pairwise pattern-link edges (count of shared signatures)
+    edges = {}
+    for rle, v in shared.items():
+        ciphers = sorted(v["ciphers"])
+        for i, ca in enumerate(ciphers):
+            for cb in ciphers[i+1:]:
+                key = (ca, cb)
+                edges[key] = edges.get(key, 0) + 1
+    out = {
+        "version": "cipher_pattern_links_v0",
+        "generated_at": int(time.time()),
+        "n_rows_scanned": len(rows),
+        "n_unique_signatures": len(by_sig),
+        "n_shared_signatures": len(shared),
+        "n_pair_edges": len(edges),
+        "signatures_shared": {
+            rle: {"ciphers": sorted(v["ciphers"]), "n_inputs": len(v["inputs"]),
+                  "examples": v["examples"]}
+            for rle, v in sorted(shared.items(), key=lambda kv: -len(kv[1]["ciphers"]))[:200]
+        },
+        "by_cipher": {cid: sorted(rles) for cid, rles in by_cipher.items()},
+        "by_anagram_hash_top": {
+            ah: sorted(cids) for ah, cids in
+            sorted(by_anagram.items(), key=lambda kv: -len(kv[1]))[:50]
+            if len(cids) >= 2
+        },
+        "by_charset": {cs: sorted(cids) for cs, cids in by_charset.items()},
+        "pair_edges": sorted(
+            [{"from": k[0], "to": k[1], "shared_signature_count": v} for k, v in edges.items()],
+            key=lambda e: -e["shared_signature_count"]
+        )[:200],
+    }
+    PATTERN_LINKS_PATH.write_text(json.dumps(out, indent=2))
+    print(f"  ✓ {PATTERN_LINKS_PATH}")
+    print(f"    {len(rows)} rows scanned · {len(by_sig)} unique signatures · {len(shared)} shared by ≥2 ciphers")
+    print(f"    {len(edges)} pattern-link edges · top 5:")
+    for e in out["pair_edges"][:5]:
+        print(f"      {e['from']:16s} ⇆ {e['to']:16s}  shared_sigs={e['shared_signature_count']}")
+    print(f"    top 5 shared signatures (most-cross-cipher):")
+    for rle, v in list(out["signatures_shared"].items())[:5]:
+        print(f"      {rle:24s} → {len(v['ciphers']):>2} ciphers : {', '.join(v['ciphers'][:6])}{'...' if len(v['ciphers'])>6 else ''}")
+
+def cmd_gematria_full(args):
+    """Full numerology report for a word · all 12 methods + numerology paths + tarot + bible + decomposition."""
+    word = args.word.strip()
+    print(f"  word: {word}")
+    g = gematria_block(word, constellation_cap=10, decompose_cap=10)
+    av = g["all_values"]
+    print(f"  ─── english gematria ────────────────────────────")
+    print(f"    ordinal (A=1..Z=26)         : {av['ordinal']:>5}")
+    print(f"    reduction (Pythagorean)      : {av['reduction']:>5}")
+    print(f"    reverse (Z=1..A=26)          : {av['reverse']:>5}")
+    print(f"    sumerian (×6 ordinal)        : {av['english_sumerian']:>5}")
+    print(f"    chaldean (no-9 table)        : {av['english_chaldean']:>5}")
+    print(f"  ─── hebrew gematria (old + new) ─────────────────")
+    print(f"    mispar_hechrachi (standard)  : {av['hebrew_hechrachi']:>5}")
+    print(f"    mispar_gadol (sofit final)   : {av['hebrew_gadol']:>5}")
+    print(f"    mispar_katan (reduced)        : {av['hebrew_katan']:>5}")
+    print(f"    mispar_siduri (positional)    : {av['hebrew_siduri']:>5}")
+    print(f"    mispar_kidmi (triangular)     : {av['hebrew_kidmi']:>5}")
+    print(f"    mispar_shemi (letter names)   : {av['hebrew_shemi']:>5}")
+    print(f"  ─── greek isopsephy ────────────────────────────")
+    print(f"    standard (Milesian 1-900)    : {av['greek_isopsephy']:>5}")
+    print(f"  ─── glyph chain ────────────────────────────────")
+    print(f"    Hebrew glyphs : {g['hebrew_glyphs']}")
+    print(f"    Greek  glyphs : {g['greek_glyphs']}")
+    print(f"    Hebrew names  : {g['hebrew_letter_names']}")
+    print(f"  ─── numerology path (on ordinal) ───────────────")
+    n = g["numerology"]
+    print(f"    expand : {' → '.join(str(p) for p in n['expand_path'])}")
+    print(f"    collapsed: {n['collapsed']}")
+    print(f"    master : {n['is_master']}  (master in path: {n['master_numbers_in_path']})")
+    if g["tarot_for_collapsed"]:
+        t = g["tarot_for_collapsed"]
+        print(f"  ─── tarot correspondence (collapsed value) ─────")
+        print(f"    {t['num']:>2} - {t['name']:18s}  letter={t['hebrew_letter']:8s}  assoc={t['association']}")
+    print(f"  ─── per-letter tarot/zodiac path ───────────────")
+    for c in word.upper():
+        if not c.isalpha(): continue
+        name = HEBREW_LETTER_NAMES.get(c, "?")
+        tarot_card = next((t for t in (_TAROT_CACHE or _load_pass("dates_correspondences_v0.json").get("tarot_major_arcana",[]))
+                           if t["hebrew_letter"] == name), None)
+        if tarot_card:
+            print(f"    {c}→{name:10s} | tarot: {tarot_card['name']:18s} | {tarot_card['association']}")
+        else:
+            print(f"    {c}→{name:10s} | (sofit · no path)")
+    if g["bible_resonance"]:
+        print(f"  ─── bible / famous-word resonance ──────────────")
+        for h in g["bible_resonance"]:
+            print(f"    [{h['method']:18s} = {h['value']:>5}] → {h['match']}")
+    else:
+        print(f"  ─── bible resonance: no famous-value matches across 12 methods")
+    if g["constellation"]:
+        print(f"  ─── ordinal constellation (NLTK words sharing ord={av['ordinal']}) ─")
+        print(f"    {', '.join(g['constellation'][:10])}  ({g['constellation_total']} total)")
+    if g["decompositions"]:
+        print(f"  ─── word decomposition ────────────────────────")
+        for parts in g["decompositions"]:
+            if len(parts) >= 2:
+                part_ords = []
+                for p in parts:
+                    p_ord = _gematria_sum(p.upper(), ORDINAL_MAP)
+                    part_ords.append(f"{p}({p_ord})")
+                print(f"    ▸ {' + '.join(part_ords)} = {av['ordinal']}")
+
+PLANETS_PASS_PATH = PASSES / "planetary_correspondences_v0.json"
+SWE_EPHE_PATH = ATLAS / "ephe"
+ZODIAC_SIGNS_LIST = ["Aries","Taurus","Gemini","Cancer","Leo","Virgo",
+                     "Libra","Scorpio","Sagittarius","Capricorn","Aquarius","Pisces"]
+# swisseph IDs for bodies whose entries in the pass file may lack swe_id
+CHROMATIC_NOTES_BY_SIGN = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
+PLANETARY_NOTE = {  # Heptatonic Saturn=A..Moon=G + modern outer planets
+    "Sun":"D","Moon":"G","Mercury":"F","Venus":"E","Mars":"C","Jupiter":"B♭","Saturn":"A",
+    "Uranus":"G#","Neptune":"F#","Pluto":"C#",
+    # Asteroids/Chiron/Lilith/Nodes use the SIGN-derived chromatic note (not their own)
+}
+
+def note_freq_pack(midi: int, sample_rate: int = 44100, bits: int = 32) -> dict:
+    """For a MIDI note, return frequency + freq_int_hex + DDS-phase-inc hex (the synthwave hex)."""
+    freq = 440.0 * 2 ** ((midi - 69) / 12.0)
+    return {
+        "freq_hz": round(freq, 3),
+        "freq_int_hex": hex(int(round(freq))),
+        "phase_inc_hex": hex(int(round(freq * (1 << bits) / sample_rate))),
+        "midi": midi,
+        "sample_rate": sample_rate,
+        "bits": bits,
+    }
+
+def sign_to_chromatic(sign: str, octave: int = 4) -> dict | None:
+    if sign not in ZODIAC_SIGNS_LIST: return None
+    idx = ZODIAC_SIGNS_LIST.index(sign)
+    midi = 12 * (octave + 1) + idx   # C4 = MIDI 60 = idx 0 = Aries
+    pack = note_freq_pack(midi)
+    return {"note": CHROMATIC_NOTES_BY_SIGN[idx], "octave": octave, **pack}
+
+def sign_to_color(sign: str) -> dict | None:
+    cw = _load_pass("color_wheel_v0.json").get("color_wheel_zodiac", [])
+    return next((c for c in cw if c["sign"] == sign), None)
+
+def planet_to_planetary_note(planet_name: str) -> dict | None:
+    note_name = PLANETARY_NOTE.get(planet_name)
+    if not note_name: return None
+    # Convert note name → MIDI in octave 3-4 per planetary doctrine
+    midi_base = {"A":57,"B♭":58,"C":60,"D":62,"E":64,"F":65,"G":67,
+                  "G#":68,"F#":66,"C#":61}
+    midi = midi_base.get(note_name)
+    if midi is None: return None
+    return {"note": note_name, "octave": midi // 12 - 1, **note_freq_pack(midi)}
+
+SWE_ID_BY_NAME = {
+    "Sun":0, "Moon":1, "Mercury":2, "Venus":3, "Mars":4,
+    "Jupiter":5, "Saturn":6, "Uranus":7, "Neptune":8, "Pluto":9,
+    "MeanNode":10, "NorthNode":10, "TrueNode":11, "MeanApogee":12, "BlackMoonLilith":12,
+    "OscApogee":13, "Earth":14, "Chiron":15, "Pholus":16,
+    "Ceres":17, "Pallas":18, "Juno":19, "Vesta":20,
+}
+
+def _ecl_lon_to_sign(deg: float) -> tuple[str, float]:
+    """Ecliptic longitude in degrees (0-360) → (sign, degrees within sign 0-30)."""
+    deg = deg % 360.0
+    sign_idx = int(deg // 30)
+    return ZODIAC_SIGNS_LIST[sign_idx], deg - sign_idx * 30
+
+def _planet_positions(date_str: str, time_str: str = "12:00") -> list[dict]:
+    """Use swisseph for the full body set (10 planets + 4 asteroids + Chiron + Lilith + 2 nodes).
+    Falls back to PyEphem for classical bodies if swisseph unavailable."""
+    pdata = _load_pass("planetary_correspondences_v0.json").get("planets", [])
+    out = []
+    try:
+        import swisseph as swe
+        if SWE_EPHE_PATH.exists():
+            swe.set_ephe_path(str(SWE_EPHE_PATH))
+        y, m, d_ = [int(x) for x in date_str.split("-")]
+        hh, mm = [int(x) for x in time_str.split(":")]
+        jd = swe.julday(y, m, d_, hh + mm/60.0)
+        for p in pdata:
+            name = p["name"]
+            # South Node is special: 180° from North Node
+            if name == "SouthNode":
+                n_pos, _ = swe.calc_ut(jd, SWE_ID_BY_NAME["NorthNode"])
+                lon = (n_pos[0] + 180.0) % 360.0
+                retrograde = True  # nodes always retrograde in mean computation
+            else:
+                pid = p.get("swe_id") if p.get("swe_id") is not None else SWE_ID_BY_NAME.get(name)
+                if pid is None: continue
+                try:
+                    pos, _ = swe.calc_ut(jd, pid)
+                except Exception:
+                    continue
+                lon = pos[0] % 360.0
+                pos_next, _ = swe.calc_ut(jd + 1, pid)
+                delta = ((pos_next[0] - lon + 540) % 360) - 180
+                retrograde = delta < 0
+            sign, deg_in_sign = _ecl_lon_to_sign(lon)
+            out.append({
+                "planet": name, "symbol": p["symbol"], "type": p.get("type", "planet"),
+                "ecliptic_longitude": round(lon, 3),
+                "sign": sign, "degree_in_sign": round(deg_in_sign, 2),
+                "retrograde": retrograde,
+                "domicile": p.get("domicile", []), "exaltation": p.get("exaltation", []),
+                "detriment": p.get("detriment", []), "fall": p.get("fall", []),
+                "tarot_major": p.get("tarot_major", {}),
+                "metal": p.get("metal", ""), "color_king": p.get("color_king", ""),
+                "herbs": p.get("herbs", []), "spices": p.get("spices", []),
+                "body_parts": p.get("body_parts", []), "keywords": p.get("keywords", []),
+                "hebrew_letter": p.get("hebrew_letter"), "path_777": p.get("path_777"),
+                "numerology": p.get("numerology", 0), "element": p.get("element", ""),
+            })
+        return out
+    except ImportError:
+        pass  # fall through to ephem
+    import ephem
+    d_ = ephem.Date(f"{date_str.replace('-','/')} {time_str}:00")
+    for p in pdata:
+        if not p.get("ephem_class"): continue
+        cls = getattr(ephem, p["ephem_class"], None)
+        if cls is None: continue
+        body = cls(d_)
+        lon = float(ephem.Ecliptic(body).lon) * 180.0 / 3.141592653589793
+        body_next = cls(ephem.Date(d_ + 1))
+        lon_next = float(ephem.Ecliptic(body_next).lon) * 180.0 / 3.141592653589793
+        delta = ((lon_next - lon + 540) % 360) - 180
+        sign, deg_in_sign = _ecl_lon_to_sign(lon)
+        out.append({
+            "planet": p["name"], "symbol": p["symbol"], "type": "planet",
+            "ecliptic_longitude": round(lon, 3),
+            "sign": sign, "degree_in_sign": round(deg_in_sign, 2),
+            "retrograde": delta < 0,
+            "domicile": p["domicile"], "exaltation": p["exaltation"],
+            "detriment": p["detriment"], "fall": p["fall"],
+            "tarot_major": p["tarot_major"], "metal": p["metal"], "color_king": p["color_king"],
+            "herbs": p["herbs"], "spices": p["spices"], "body_parts": p["body_parts"],
+            "keywords": p["keywords"], "hebrew_letter": p["hebrew_letter"],
+            "path_777": p["path_777"], "numerology": p["numerology"], "element": p["element"],
+        })
+    return out
+
+def _dignity_for(planet_row: dict) -> tuple[str, int]:
+    """Return ('domicile'/'exaltation'/'detriment'/'fall'/'peregrine', score)."""
+    sign = planet_row["sign"]
+    scores = _load_pass("planetary_correspondences_v0.json").get("dignity_scores", {})
+    if sign in planet_row["domicile"]:   return ("domicile",   scores.get("domicile",   5))
+    if sign in planet_row["exaltation"]: return ("exaltation", scores.get("exaltation", 4))
+    if sign in planet_row["detriment"]:  return ("detriment",  scores.get("detriment", -5))
+    if sign in planet_row["fall"]:       return ("fall",       scores.get("fall",      -4))
+    return ("peregrine", 0)
+
+def _aspects_between(positions: list[dict]) -> list[dict]:
+    """Compute all pairwise aspects within orb. Returns sorted list of aspect dicts."""
+    asp_defs = _load_pass("planetary_correspondences_v0.json").get("aspects", [])
+    found = []
+    for i, a in enumerate(positions):
+        for b in positions[i+1:]:
+            diff = abs(a["ecliptic_longitude"] - b["ecliptic_longitude"])
+            if diff > 180: diff = 360 - diff
+            for asp in asp_defs:
+                gap = abs(diff - asp["angle"])
+                if gap <= asp["orb"]:
+                    found.append({
+                        "p1": a["planet"], "p2": b["planet"],
+                        "aspect": asp["name"], "symbol": asp["symbol"],
+                        "angle": asp["angle"], "actual_angle": round(diff, 2),
+                        "orb_used": round(gap, 2), "max_orb": asp["orb"],
+                        "nature": asp["nature"], "harmony": asp["harmony"],
+                    })
+                    break  # take the closest matching aspect, not multiples
+    return sorted(found, key=lambda x: x["orb_used"])
+
+def to_base(n: int, base: int, alphabet: str) -> str:
+    """Convert non-negative integer n into a base-N string using the given alphabet."""
+    if n == 0: return alphabet[0]
+    if n < 0: return "-" + to_base(-n, base, alphabet)
+    out = []
+    while n:
+        n, r = divmod(n, base)
+        out.append(alphabet[r])
+    return "".join(reversed(out))
+
+def encode_all_bases(n: int) -> dict:
+    """Encode integer n in all 10 standard bases + ASCII/UTF-8 if it's a small printable codepoint."""
+    bases = (_load_pass("base_encodings_v0.json") or {}).get("bases", [])
+    out = {}
+    for b in bases:
+        out[f"base{b['base']}"] = to_base(n, b['base'], b['alphabet'])
+    return out
+
+def cmd_encode(args):
+    """Show a value (integer OR string) in all standard bases · binary · ASCII · hex · base32/36/44/58/62/64."""
+    raw = args.value
+    # Try as integer first
+    try:
+        n = int(raw)
+        is_int = True
+    except ValueError:
+        is_int = False
+    if is_int:
+        print(f"  value (decimal): {n}")
+        encoded = encode_all_bases(n)
+        for k, v in encoded.items():
+            print(f"    {k:<10s}: {v}")
+        print(f"  ─── binary representations ───")
+        print(f"    8-bit binary  : {format(n & 0xff, '08b')}")
+        print(f"    16-bit binary : {format(n & 0xffff, '016b')}")
+        print(f"    32-bit binary : {format(n & 0xffffffff, '032b')}")
+        # If small enough to be an ASCII codepoint
+        if 0 <= n <= 0x10FFFF:
+            try:
+                print(f"  ─── as character ───")
+                print(f"    chr(n)        : {chr(n)!r}")
+            except ValueError:
+                pass
+    else:
+        # It's a string · show byte/binary/multibase per character then for the whole-string-as-bytes-int
+        s = raw
+        b = s.encode("utf-8")
+        print(f"  value (string) : {s!r}  ({len(b)} bytes)")
+        print(f"  ─── per-character ASCII/binary ───")
+        print(f"    {'char':<6} {'dec':>5} {'hex':>4} {'oct':>4} {'binary8':>9}")
+        for c in s:
+            cb = c.encode("utf-8")
+            for byte in cb:
+                print(f"    {c!r:<6} {byte:>5} {format(byte,'02x'):>4} {format(byte,'03o'):>4} {format(byte,'08b'):>9}")
+        # Whole-string-as-bigint
+        n = int.from_bytes(b, "big")
+        print(f"  ─── whole-string-as-integer ───")
+        print(f"    big-endian int : {n}")
+        print(f"    big-endian hex : 0x{b.hex()}")
+        print(f"    binary         : {format(n, f'0{len(b)*8}b')}")
+        print(f"  ─── all 10 bases of integer ───")
+        for k, v in encode_all_bases(n).items():
+            print(f"    {k:<10s}: {v}")
+
+def cmd_liber777(args):
+    """Show Liber 777 correspondence table · one path OR all 32 · with the canonical 25 columns."""
+    table = (_load_pass("liber_777_table_v0.json") or {}).get("paths", [])
+    if not table:
+        print("  ✗ passes/liber_777_table_v0.json not found"); return
+    if args.path is None:
+        # Compact one-line-per-path view of all 32
+        print(f"  ═══ Liber 777 · all 32 paths ═══")
+        print(f"  {'I':>3}  {'name':<11} {'eng':<14} {'letter':>6} {'val':>5}  {'attribution':<24} {'tarot':<24} {'king-color':<28}")
+        for p in table:
+            letter = p.get('V') or ''
+            print(f"  {p['I']:>3}  {p['II']:<11} {p['III']:<14} {letter:>6} {p['VII']:>5}  {(p['XXII'] or '')[:24]:<24} {(p['XLV'] or '')[:24]:<24} {(p['XV'] or '')[:28]:<28}")
+        return
+    p = next((x for x in table if x["I"] == args.path), None)
+    if not p:
+        print(f"  ✗ path {args.path} not in table (use 1-32)"); return
+    print(f"  ═══ Liber 777 · Path {p['I']} · {p['II']} ({p['III']}) ═══")
+    if p.get("V"):
+        print(f"  Hebrew letter      : {p['V']}  ({p['VI']})")
+    print(f"  Numerical value    : {p['VII']}")
+    print(f"  Attribution        : {p['XXII']}")
+    print(f"  ─── four color scales (Liber 777 XV-XVIII) ───")
+    print(f"    King   (Atziluth) : {p['XV']}")
+    print(f"    Queen  (Briah)    : {p['XVI']}")
+    print(f"    Emperor(Yetzirah) : {p['XVII']}")
+    print(f"    Empress(Assiah)   : {p['XVIII']}")
+    print(f"  Tarot              : {p['XLV']}")
+    print(f"  ─── creatures + plant + mineral ───")
+    print(f"    Animal           : {p.get('LXVI','-')}")
+    print(f"    Plant            : {p.get('LXX','-')}")
+    print(f"    Mineral / stone  : {p.get('LXXVIII','-')}")
+    print(f"  ─── magical operation ───")
+    print(f"    Magical weapon   : {p.get('XCV','-')}")
+    print(f"    Perfume          : {p.get('CIII','-')}")
+    print(f"  ─── gods ───")
+    print(f"    Egyptian         : {p.get('CX','-')}")
+    print(f"    Greek            : {p.get('CXIV','-')}")
+    print(f"    Roman            : {p.get('CXVII','-')}")
+    print(f"    Hindu            : {p.get('CLXXXII','-')}")
+    print(f"  ─── body + ethics ───")
+    print(f"    Body part        : {p.get('CXLI','-')}")
+    print(f"    Vice             : {p.get('CXLV','-')}")
+    print(f"    Virtue           : {p.get('CXLVI','-')}")
+
+def cmd_tarot_binary(args):
+    """For a tarot card name · show ASCII codes + binary + multibase encodings."""
+    name = args.card.strip()
+    b = name.encode("utf-8")
+    print(f"  tarot card: {name}")
+    print(f"  ─── per-character (ASCII / hex / binary) ───")
+    print(f"    {'char':<5} {'dec':>5} {'hex':>4} {'oct':>4} {'binary8':>9}")
+    for c in name:
+        for byte in c.encode("utf-8"):
+            print(f"    {c!r:<5} {byte:>5} {format(byte,'02x'):>4} {format(byte,'03o'):>4} {format(byte,'08b'):>9}")
+    # Sum + multibase
+    ascii_sum = sum(b)
+    n = int.from_bytes(b, "big")
+    print(f"  ─── aggregate ───")
+    print(f"    ASCII byte sum   : {ascii_sum}")
+    print(f"    big-int (bytes)  : {n}")
+    print(f"    big-int hex      : 0x{b.hex().upper()}")
+    print(f"    full binary      : {format(n, f'0{len(b)*8}b')}")
+    print(f"  ─── multibase of byte sum ───")
+    for k, v in encode_all_bases(ascii_sum).items():
+        print(f"    {k:<10s}: {v}")
+    # Try to resolve to Liber 777 tarot row
+    table = (_load_pass("liber_777_table_v0.json") or {}).get("paths", [])
+    match = next((p for p in table if p.get("XLV") and name.lower() in p["XLV"].lower()), None)
+    if match:
+        print(f"  ─── matched Liber 777 path ───")
+        print(f"    Path {match['I']} · {match['II']} ({match['III']}) · letter={match.get('V','-')} ({match.get('VI','-')}) · val={match['VII']}")
+        print(f"    color (king)   : {match['XV']}")
+        print(f"    attribution    : {match['XXII']}")
+
+def _hebrew_name_for_english_letter(c: str) -> str | None:
+    """Map English uppercase letter to its Hebrew letter name (per HEBREW_LETTER_NAMES)."""
+    return HEBREW_LETTER_NAMES.get(c.upper())
+
+def _liber777_path_for_letter_name(name: str) -> dict | None:
+    """Find the Liber 777 path row matching a Hebrew letter name."""
+    table = (_load_pass("liber_777_table_v0.json") or {}).get("paths", [])
+    # Match by II (Hebrew name) OR strip "-sofit" suffix
+    base = name.replace("-sofit", "")
+    return next((p for p in table if p.get("II", "").lower() == base.lower()), None)
+
+# ─────────────────────────────────────────────────────────────────────
+# §3g · topology classifier · CIRCULAR vs VECTOR · flash/mirror algorithm
+# ─────────────────────────────────────────────────────────────────────
+
+# Cycle registries
+CYCLE_ZODIAC      = ZODIAC_SIGNS_LIST  # 12
+CYCLE_CHROMATIC   = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
+CYCLE_DAYS        = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+CYCLE_HEBREW_22   = ["Aleph","Bet","Gimel","Dalet","He","Vav","Zayin","Cheth","Teth","Yod","Kaph","Lamed","Mem","Nun","Samekh","Ayin","Pe","Tzaddi","Qoph","Resh","Shin","Tav"]
+CYCLE_TAROT_22    = ["Fool","Magician","High Priestess","Empress","Emperor","Hierophant","Lovers","Chariot","Strength","Hermit","Wheel of Fortune","Justice","Hanged Man","Death","Temperance","Devil","Tower","Star","Moon","Sun","Judgement","World"]
+CYCLE_PLANETS_7   = ["Saturn","Jupiter","Mars","Sun","Venus","Mercury","Moon"]
+
+def _flash_circular(value, cycle):
+    """For a value on a cycle, return the 180°-opposite value (flash/complement partner)."""
+    n = len(cycle)
+    try:
+        idx = next(i for i, m in enumerate(cycle) if m.lower() == value.lower())
+    except StopIteration:
+        return None
+    return cycle[(idx + n // 2) % n]
+
+def _invert_hex_color(hex_str: str) -> str:
+    """RGB hex string → bitwise-inverted hex (#FFFFFF XOR hex). The 'true' color complement."""
+    s = hex_str.lstrip("#")
+    if len(s) != 6: return None
+    inv = (~int(s, 16)) & 0xFFFFFF
+    return f"#{inv:06X}"
+
+def _reverse_string(s: str) -> str:
+    return s[::-1]
+
+def _mirror_byte(b: int) -> int:
+    return (~b) & 0xFF
+
+def _mirror_path_777(n: int) -> int:
+    return 33 - n if 1 <= n <= 32 else None
+
+def _mirror_tarot(n: int) -> int:
+    return 21 - n if 0 <= n <= 21 else None
+
+def classify_and_mirror(value: str) -> dict:
+    """Auto-classify a value as CIRCULAR (has flash partner) OR VECTOR (has mirror) and compute the partner."""
+    v = value.strip()
+    # Try circular domains (case-insensitive name match)
+    for cycle_name, cycle in [
+        ("zodiac",          CYCLE_ZODIAC),
+        ("chromatic_scale", CYCLE_CHROMATIC),
+        ("days_of_week",    CYCLE_DAYS),
+        ("hebrew_22_paths", CYCLE_HEBREW_22),
+        ("tarot_major",     CYCLE_TAROT_22),
+        ("planetary_7",     CYCLE_PLANETS_7),
+    ]:
+        flash = _flash_circular(v, cycle)
+        if flash is not None:
+            cw = sign_to_color(flash) if cycle_name == "zodiac" else None
+            color_hex = cw["hex"] if cw else None
+            primary_hex = sign_to_color(v)["hex"] if cycle_name == "zodiac" and sign_to_color(v) else None
+            return {
+                "type": "CIRCULAR",
+                "cycle": cycle_name,
+                "cycle_size": len(cycle),
+                "primary": v,
+                "primary_hex": primary_hex,
+                "flash": flash,
+                "flash_hex": color_hex,
+                "why": f"180° on {cycle_name} cycle (size {len(cycle)})",
+            }
+    # Try vector domains
+    if v.startswith("#") and len(v) == 7:
+        inv = _invert_hex_color(v)
+        return {"type":"VECTOR","domain":"color_hex_rgb","primary":v,"mirror":inv,
+                "why":"bitwise NOT of RGB · (0xFFFFFF XOR hex) · the OPTICAL inverse (different from hue-wheel-complement which is the FLASH color)"}
+    # Numeric heuristics — try multiple interpretations
+    try:
+        n = int(v)
+        out = {"type":"VECTOR","domain":"numeric_multi","primary":n,"interpretations":[],
+               "why":"numeric value · multiple vector mirror interpretations possible (tarot/Liber-777-path/ASCII-byte/binary-NOT)"}
+        if 0 <= n <= 21:
+            out["interpretations"].append({"as":"tarot_major_num","mirror":_mirror_tarot(n),"mirror_name":CYCLE_TAROT_22[_mirror_tarot(n)] if _mirror_tarot(n) is not None else None})
+        if 1 <= n <= 32:
+            out["interpretations"].append({"as":"liber_777_path_num","mirror":_mirror_path_777(n)})
+        if 0 <= n <= 255:
+            out["interpretations"].append({"as":"ascii_byte","mirror":_mirror_byte(n),"chr_primary":chr(n) if 32<=n<=126 else None,"chr_mirror":chr(_mirror_byte(n)) if 32<=_mirror_byte(n)<=126 else None})
+        out["interpretations"].append({"as":"binary_bits","mirror":bin(_mirror_byte(n) if n<=255 else (~n)&((1<<n.bit_length())-1)),"primary_bin":bin(n)})
+        return out
+    except ValueError:
+        pass
+    # String fallback
+    if v.isalpha():
+        # English alphabetic word · multiple vector mirrors
+        return {
+            "type":"VECTOR","domain":"alphabetic_word","primary":v,
+            "mirror_string_reverse": _reverse_string(v),
+            "mirror_atbash":         cipher_atbash(v),
+            "mirror_ordinal_value":  _gematria_sum(v, ORDINAL_MAP),
+            "mirror_reverse_gematria": _gematria_sum(v, REVERSE_MAP),
+            "why":"alphabetic word has multiple mirrors: string-reverse · atbash (alphabet-mirror substitution) · reverse-gematria value (Z=1..A=26 sum)",
+        }
+    return {"type":"UNCLASSIFIED","primary":v,"why":"no matching classifier rule"}
+
+def cmd_flash(args):
+    """Classify value as CIRCULAR or VECTOR and return its flash/mirror partner."""
+    result = classify_and_mirror(args.value)
+    print(f"  input    : {args.value!r}")
+    print(f"  type     : {result['type']}")
+    if result["type"] == "CIRCULAR":
+        print(f"  cycle    : {result['cycle']}  (size {result['cycle_size']})")
+        print(f"  primary  : {result['primary']}" + (f"  hex={result['primary_hex']}" if result.get("primary_hex") else ""))
+        print(f"  flash    : {result['flash']}" + (f"  hex={result['flash_hex']}" if result.get("flash_hex") else ""))
+        print(f"  why      : {result['why']}")
+        # If both have hex, show the actual flash-color pair visually
+        if result.get("primary_hex") and result.get("flash_hex"):
+            print(f"  ─── ceremonial-magic flash pair ───")
+            print(f"    {result['primary']:<14} {result['primary_hex']:<9} ↔ {result['flash']:<14} {result['flash_hex']}")
+    elif result["type"] == "VECTOR":
+        domain = result.get("domain", "?")
+        print(f"  domain   : {domain}")
+        if domain == "color_hex_rgb":
+            print(f"  primary  : {result['primary']}")
+            print(f"  mirror   : {result['mirror']}  (bitwise NOT · 0xFFFFFF XOR primary)")
+        elif domain == "alphabetic_word":
+            print(f"  primary           : {result['primary']}")
+            print(f"  string reversed   : {result['mirror_string_reverse']}")
+            print(f"  atbash (alphabet-flip): {result['mirror_atbash']}")
+            print(f"  ordinal value     : {result['mirror_ordinal_value']}")
+            print(f"  reverse-gematria  : {result['mirror_reverse_gematria']}")
+        elif domain == "numeric_multi":
+            print(f"  primary  : {result['primary']}")
+            print(f"  ─── interpretations ───")
+            for i in result["interpretations"]:
+                if i["as"] == "tarot_major_num":
+                    print(f"    as tarot card #{result['primary']} ({CYCLE_TAROT_22[result['primary']]}) → mirror=#{i['mirror']} ({i['mirror_name']})")
+                elif i["as"] == "liber_777_path_num":
+                    print(f"    as Liber 777 path #{result['primary']} → mirror=path #{i['mirror']}")
+                elif i["as"] == "ascii_byte":
+                    cp, cm = i.get("chr_primary"), i.get("chr_mirror")
+                    print(f"    as ASCII byte {result['primary']} ({cp!r}) → mirror byte {i['mirror']} ({cm!r})")
+                elif i["as"] == "binary_bits":
+                    print(f"    as binary {i['primary_bin']} → mirror {i['mirror']}")
+        print(f"  why      : {result['why']}")
+    else:
+        print(f"  why      : {result.get('why', '?')}")
+
+def cmd_compose(args):
+    """MASTER COMPOSITION · take a word [+ date] and unify EVERY substrate:
+    gematria (12 methods) + Hebrew/Greek glyphs + per-letter Liber 777 + color/note/synthwave per letter +
+    ASCII binary + multibase encodings + decompositions + bible resonance + (if date) astrological context."""
+    word = args.word.strip()
+    print(f"  ═══ COMPOSE · {word!r} ═══")
+    if args.date: print(f"      (with astrological context for {args.date})")
+    print()
+
+    # 1. Gematria block (full 12-method + numerology + tarot + bible + constellation + decomp)
+    g = gematria_block(word, constellation_cap=8, decompose_cap=5)
+    av = g["all_values"]
+    print(f"  ─── 12-METHOD GEMATRIA ───")
+    print(f"    English  ordinal={av['ordinal']}  reduction={av['reduction']}  reverse={av['reverse']}  sumerian={av['english_sumerian']}  chaldean={av['english_chaldean']}")
+    print(f"    Hebrew   hechrachi={av['hebrew_hechrachi']}  gadol={av['hebrew_gadol']}  katan={av['hebrew_katan']}  siduri={av['hebrew_siduri']}  kidmi={av['hebrew_kidmi']}  shemi={av['hebrew_shemi']}")
+    print(f"    Greek    isopsephy={av['greek_isopsephy']}")
+
+    # 2. Numerology paths
+    n = g["numerology"]
+    print(f"\n  ─── NUMEROLOGY PATH (on ordinal {av['ordinal']}) ───")
+    print(f"    expand   : {' → '.join(str(p) for p in n['expand_path'])}")
+    print(f"    collapsed: {n['collapsed']}  (master: {n['is_master']})")
+    if g["tarot_for_collapsed"]:
+        t = g["tarot_for_collapsed"]
+        print(f"    tarot    : {t['num']:>2} - {t['name']:18s}  letter={t['hebrew_letter']:8s}  assoc={t['association']}")
+
+    # 3. Glyph chain
+    print(f"\n  ─── GLYPH CHAIN ───")
+    print(f"    Hebrew      : {g['hebrew_glyphs']}")
+    print(f"    Greek       : {g['greek_glyphs']}")
+    print(f"    Hebrew names: {g['hebrew_letter_names']}")
+
+    # 4. Per-letter Liber 777 + color + note + synthwave
+    print(f"\n  ─── PER-LETTER · LIBER 777 + COLOR + NOTE + SYNTHWAVE ───")
+    print(f"    {'L':<3} {'Heb':<5} {'name':<11} {'path':>4} {'val':>4} {'tarot':<22} {'king-color':<24} {'note':<4} {'Hz':>7} {'synthwave-hex':<12}")
+    for c in word.upper():
+        if not c.isalpha(): continue
+        glyph = HEBREW_GLYPHS.get(c, "?")
+        name = _hebrew_name_for_english_letter(c) or "?"
+        path = _liber777_path_for_letter_name(name)
+        if not path:
+            print(f"    {c:<3} {glyph:<5} {name:<11} {'':>4} {'':>4} {'(sofit · no path)':<22}")
+            continue
+        # Use chromatic note from path's zodiac attribution if zodiac-typed; else use letter ordinal mod 12
+        attr = (path.get("XXII") or "").lower()
+        sign = next((s for s in ZODIAC_SIGNS_LIST if s.lower() in attr), None)
+        if sign:
+            chrom = sign_to_chromatic(sign)
+            color = sign_to_color(sign)
+        else:
+            # No zodiac · use letter's ordinal mod 12
+            chrom = sign_to_chromatic(ZODIAC_SIGNS_LIST[(ord(c)-65) % 12])
+            color = sign_to_color(ZODIAC_SIGNS_LIST[(ord(c)-65) % 12])
+        tarot = (path.get("XLV") or "")[:22]
+        king = (path.get("XV") or "")[:24]
+        print(f"    {c:<3} {glyph:<5} {name:<11} {path['I']:>4} {path['VII']:>4} {tarot:<22} {king:<24} {chrom['note']:<4} {chrom['freq_hz']:>7.1f} {chrom['phase_inc_hex']:<12}")
+
+    # 5. ASCII binary + multibase encodings of whole word
+    b = word.encode("utf-8")
+    n_int = int.from_bytes(b, "big")
+    print(f"\n  ─── ASCII / BINARY / MULTIBASE (whole word as bigint) ───")
+    print(f"    bytes (dec) : {list(b)}")
+    print(f"    bytes (hex) : 0x{b.hex().upper()}")
+    print(f"    bin stream  : {format(n_int, f'0{len(b)*8}b')}")
+    encs = encode_all_bases(n_int)
+    print(f"    base16      : {encs['base16']}")
+    print(f"    base32      : {encs['base32']}")
+    print(f"    base44      : {encs['base44']}")
+    print(f"    base58      : {encs['base58']}")
+    print(f"    base64      : {encs['base64']}")
+
+    # 6. Multibase of ordinal value
+    print(f"\n  ─── MULTIBASE of ordinal gematria ({av['ordinal']}) ───")
+    o_encs = encode_all_bases(av["ordinal"])
+    for k in ("base2","base8","base16","base32","base44","base58","base64"):
+        print(f"    {k:<8}: {o_encs[k]}")
+
+    # 7. Bible / famous-value resonance across all 12 methods
+    if g["bible_resonance"]:
+        print(f"\n  ─── BIBLE / FAMOUS-VALUE RESONANCE ───")
+        for h in g["bible_resonance"]:
+            print(f"    [{h['method']:18s} = {h['value']:>5}] → {h['match']}")
+
+    # 8. Ordinal constellation (dictionary words with same ordinal sum)
+    if g["constellation"]:
+        print(f"\n  ─── ORDINAL CONSTELLATION (NLTK words sharing ord={av['ordinal']}) ───")
+        print(f"    {', '.join(g['constellation'][:10])}  ({g['constellation_total']} total)")
+
+    # 9. Word decompositions
+    if g["decompositions"]:
+        print(f"\n  ─── WORD DECOMPOSITIONS ───")
+        for parts in g["decompositions"]:
+            if len(parts) >= 2:
+                part_ords = []
+                for p in parts:
+                    p_ord = _gematria_sum(p.upper(), ORDINAL_MAP)
+                    part_ords.append(f"{p}({p_ord})")
+                print(f"    ▸ {' + '.join(part_ords)} = {av['ordinal']}")
+
+    # 10. Astrological context (if date provided)
+    if args.date:
+        print(f"\n  ─── ASTROLOGICAL CONTEXT · {args.date} ───")
+        try:
+            positions = _planet_positions(args.date, "12:00")
+            sun = next((p for p in positions if p["planet"] == "Sun"), None)
+            moon = next((p for p in positions if p["planet"] == "Moon"), None)
+            # Find empowered planets (dignity ≥ +4)
+            empowered = []
+            for p in positions:
+                dn, ds = _dignity_for(p)
+                if ds >= 4: empowered.append((p, dn, ds))
+            if sun: print(f"    Sun in {sun['sign']} at {sun['degree_in_sign']}°")
+            if moon: print(f"    Moon in {moon['sign']} at {moon['degree_in_sign']}°")
+            if empowered:
+                print(f"    Empowered (dignity ≥ +4):")
+                for p, dn, ds in empowered:
+                    print(f"      ★ {p['planet']} in {p['sign']} ({dn} {ds:+d}) → keywords: {', '.join(p['keywords'][:3])}")
+            # Word's letters' Hebrew → check if any letter's letter-attributed sign matches sun/moon sign for "resonance"
+            sun_sign = sun["sign"] if sun else None
+            word_signs = []
+            for c in word.upper():
+                if not c.isalpha(): continue
+                name = _hebrew_name_for_english_letter(c)
+                path = _liber777_path_for_letter_name(name) if name else None
+                if path:
+                    attr = (path.get("XXII") or "")
+                    for s in ZODIAC_SIGNS_LIST:
+                        if s.lower() in attr.lower():
+                            word_signs.append((c, name, s))
+            if sun_sign:
+                hits = [w for w in word_signs if w[2] == sun_sign]
+                if hits:
+                    print(f"    SOLAR RESONANCE: word contains letters whose Liber 777 zodiac matches today's Sun sign ({sun_sign}):")
+                    for c, name, s in hits:
+                        print(f"      {c} ({name}) → {s}")
+        except Exception as e:
+            print(f"    ✗ astrological lookup failed: {type(e).__name__}: {e}")
+
+def cmd_wheel(args):
+    """Full correspondence chain for a sign OR a planet: color + element + complement + triad +
+    chromatic note + frequency + synthwave hex + planetary heptatonic note + Hebrew letter + tarot."""
+    q = args.query
+    # If it's a planet name, find its sign at the given (optional) date
+    planet_pack = None
+    sign = None
+    if q in PLANETARY_NOTE or q.title() in SWE_ID_BY_NAME:
+        planet_name = q if q in PLANETARY_NOTE else q.title()
+        planet_pack = planet_to_planetary_note(planet_name)
+        if args.date:
+            positions = _planet_positions(args.date, "12:00")
+            row = next((p for p in positions if p["planet"].lower() == planet_name.lower()), None)
+            if row: sign = row["sign"]
+        print(f"  ═══ PLANET · {planet_name} ═══")
+        if planet_pack:
+            print(f"  planetary heptatonic note: {planet_pack['note']}{planet_pack['octave']}  Hz={planet_pack['freq_hz']}  freq_hex={planet_pack['freq_int_hex']}")
+            print(f"  synthwave (DDS phase inc @ 44.1kHz, 32-bit): {planet_pack['phase_inc_hex']}")
+        if sign: print(f"  current sign ({args.date}): {sign}")
+    # Resolve sign
+    if not sign:
+        for s in ZODIAC_SIGNS_LIST:
+            if s.lower() == q.lower(): sign = s; break
+    if not sign:
+        print(f"  ✗ '{q}' is not a recognized sign or planet"); return
+    color = sign_to_color(sign)
+    chrom = sign_to_chromatic(sign)
+    print(f"  ═══ SIGN · {sign} ═══")
+    if color:
+        print(f"  color wheel slot : {color['wheel_pos_deg']}°  ({color['color_name']})")
+        print(f"  hex              : {color['hex']}  RGB={tuple(color['rgb'])}  HSL=({color['hsl'][0]}°,{color['hsl'][1]}%,{color['hsl'][2]}%)")
+        print(f"  element          : {color['element']}")
+        print(f"  complement (180°): {color['complement']}")
+        compl = sign_to_color(color['complement'])
+        if compl: print(f"    complement hex : {compl['hex']}  ({compl['color_name']})")
+        print(f"  elemental triad  : {' + '.join(color['triad'])}")
+    if chrom:
+        print(f"  chromatic note   : {chrom['note']}{chrom['octave']}  ({CHROMATIC_NOTES_BY_SIGN[ZODIAC_SIGNS_LIST.index(sign)]}{chrom['octave']})")
+        print(f"  freq_hz          : {chrom['freq_hz']}  freq_int_hex={chrom['freq_int_hex']}")
+        print(f"  MIDI             : {chrom['midi']}")
+        print(f"  synthwave hex    : {chrom['phase_inc_hex']}  (DDS phase-inc @ 44.1kHz/32-bit)")
+    # Hebrew + tarot via dates pass
+    zodiac_data = (_load_pass("dates_correspondences_v0.json") or {}).get("zodiac", [])
+    z = next((zz for zz in zodiac_data if zz["sign"] == sign), None)
+    if z:
+        print(f"  hebrew_letter    : {z['hebrew_letter']}")
+        print(f"  tarot major      : {z['tarot']}")
+        print(f"  tarot minor      : {z['tarot_minor']}")
+        print(f"  ruler            : {z['ruler']}")
+        print(f"  modality         : {z['modality']}")
+    # Color wheel rotation
+    print(f"  ─── ROTATION (full wheel, this sign + 11 ahead) ───")
+    cw = (_load_pass("color_wheel_v0.json") or {}).get("color_wheel_zodiac", [])
+    base_idx = ZODIAC_SIGNS_LIST.index(sign)
+    for i in range(12):
+        s = ZODIAC_SIGNS_LIST[(base_idx + i) % 12]
+        cc = next((c for c in cw if c["sign"] == s), {"hex":"#?","color_name":"?"})
+        ch = sign_to_chromatic(s)
+        marker = "►" if i == 0 else " "
+        print(f"  {marker} {(base_idx+i)*30 % 360:>3}°  {s:<13} {cc['hex']:<9} {cc['color_name']:<14} {ch['note']:>3}  {ch['freq_hz']:>7.1f}Hz  {ch['phase_inc_hex']}")
+
+def cmd_planets(args):
+    """Real planetary positions + zodiac signs + aspects + dignities + correspondences.
+    With --rotate-days N --steps K · rotates forward across the zodiac, showing each step's chart."""
+    import datetime
+    if args.rotate_days and args.steps:
+        start = datetime.datetime.strptime(args.date, "%Y-%m-%d").date()
+        for k in range(args.steps + 1):
+            cur = start + datetime.timedelta(days=k * args.rotate_days)
+            print(f"\n══════ step {k}/{args.steps} · {cur} {args.time} UTC ({k*args.rotate_days:+d}d) ══════")
+            _planets_report(cur.strftime("%Y-%m-%d"), args.time)
+        return
+    _planets_report(args.date, args.time)
+
+def _planets_report(date_str: str, time_str: str):
+    try:
+        positions = _planet_positions(date_str, time_str)
+    except Exception as e:
+        print(f"  ✗ ephemeris error: {type(e).__name__}: {e}"); return
+    print(f"  date: {date_str} {time_str} UTC")
+    print(f"  ─── PLANETARY POSITIONS ──────────────────────────────────")
+    print(f"    {'planet':<16} {'sym':<3} {'sign':<13} {'deg':>6}  {'dignity':<11} {'pwr':>4} {'note':>4}  {'Hz':>7}  {'color':<9}  {'synthwave-hex':<14} ret")
+    total_scores = {}
+    aspect_counts = {}
+    for p in positions:
+        dign_name, dign_score = _dignity_for(p)
+        total_scores[p["planet"]] = dign_score
+        ret = "℞" if p["retrograde"] else " "
+        chrom = sign_to_chromatic(p["sign"]) or {"note":"?","freq_hz":0,"phase_inc_hex":"-"}
+        color = sign_to_color(p["sign"]) or {"hex":"#?????"}
+        print(f"    {p['planet']:<16} {p['symbol']:<3} {p['sign']:<13} {p['degree_in_sign']:>5.2f}° {dign_name:<11} {dign_score:+>3d}  {chrom['note']:>4}  {chrom['freq_hz']:>7.1f}  {color['hex']:<9}  {chrom['phase_inc_hex']:<14} {ret}")
+    asp = _aspects_between(positions)
+    for a in asp:
+        aspect_counts[a["p1"]] = aspect_counts.get(a["p1"], 0) + 1
+        aspect_counts[a["p2"]] = aspect_counts.get(a["p2"], 0) + 1
+    print(f"  ─── ASPECTS (within standard orbs) ───────────────────────")
+    for a in asp[:20]:
+        print(f"    {a['p1']:<9} {a['symbol']} {a['p2']:<9} ({a['aspect']:<14} angle={a['actual_angle']:>5.2f}° orb={a['orb_used']:<4} {a['nature']})")
+    if len(asp) > 20:
+        print(f"    ... and {len(asp)-20} more aspects (tighten orbs to filter)")
+    print(f"  ─── POWER RANKING (essential dignity + 0.5 × aspect count) ───")
+    ranked = sorted(positions, key=lambda p: -(total_scores[p['planet']] + 0.5 * aspect_counts.get(p['planet'], 0)))
+    for p in ranked:
+        score = total_scores[p['planet']] + 0.5 * aspect_counts.get(p['planet'], 0)
+        print(f"    {p['planet']:<9} score={score:>+5.1f}  (dignity={total_scores[p['planet']]:+d}, aspects={aspect_counts.get(p['planet'],0)})")
+    print(f"  ─── EMPOWERED PLANETS (dignity ≥ +4) ─────────────────────")
+    for p in positions:
+        if total_scores[p['planet']] >= 4:
+            print(f"    ★ {p['planet']:<9} in {p['sign']:<12} → '{','.join(p['keywords'][:3])}' · color={p['color_king']} · herb={p['herbs'][0]} · spice={p['spices'][0]} · body={p['body_parts'][0]} · num={p['numerology']} · letter={p['hebrew_letter']}")
+    print(f"  ─── CHALLENGED PLANETS (dignity ≤ -4) ────────────────────")
+    for p in positions:
+        if total_scores[p['planet']] <= -4:
+            print(f"    ⚠ {p['planet']:<9} in {p['sign']:<12} → keywords blocked/inverted · color={p['color_king']} · suggested remedy: herb={p['herbs'][0]}, spice={p['spices'][0]}")
+
+def cmd_date_resonance(args):
+    """Date-resonance breakdown · day-of-week planet + zodiac + Hebrew month + tarot + numerology."""
+    import datetime
+    try:
+        d = datetime.datetime.strptime(args.date, "%Y-%m-%d").date()
+    except ValueError:
+        print(f"  ✗ date format must be YYYY-MM-DD"); return
+    dates_pass = _load_pass("dates_correspondences_v0.json")
+    days = dates_pass.get("days_of_week", [])
+    months_civil = dates_pass.get("months_civil", [])
+    months_hebrew = dates_pass.get("months_hebrew", [])
+    zodiac = dates_pass.get("zodiac", [])
+    py_w = d.weekday()  # 0=Mon..6=Sun
+    dow = next((x for x in days if x["py_weekday"] == py_w), None)
+    civ = months_civil[d.month - 1] if 1 <= d.month <= 12 else None
+    # Determine zodiac sign by month-day
+    md = d.strftime("%m-%d")
+    sign = None
+    for z in zodiac:
+        s_md, e_md = z["start_md"], z["end_md"]
+        if s_md <= e_md and s_md <= md <= e_md: sign = z; break
+        if s_md > e_md and (md >= s_md or md <= e_md): sign = z; break  # Capricorn wraps year
+    # Determine Hebrew month overlap (rough · civil_overlap field)
+    civ_pair = f"{d.strftime('%b')}-{(d.replace(day=1) + datetime.timedelta(days=32)).strftime('%b')}"
+    heb_month = next((m for m in months_hebrew if d.strftime("%b") in m["civil_overlap"]), None)
+    # Numerology of date components
+    digits = [int(c) for c in d.strftime("%Y%m%d")]
+    raw_sum = sum(digits)
+    np_expand = numerology_expand(raw_sum)
+    np_collapsed = numerology_collapse(raw_sum)
+    print(f"  date: {d}  ({d.strftime('%A, %B %d, %Y')})")
+    print(f"  ─── day of week ───────────────────────────────")
+    if dow:
+        print(f"    {dow['name']:10s}  planet={dow['planet']:8s}  hebrew={dow['hebrew']}")
+        print(f"                tarot={dow['tarot']:18s}  color={dow['color']}")
+    print(f"  ─── civil month ───────────────────────────────")
+    if civ:
+        print(f"    {civ['name']:10s}  stone={civ['stone']:12s}  flower={civ['flower']}")
+        print(f"                signs: {civ['zodiac_first']} (early) → {civ['zodiac_second']} (late)")
+    print(f"  ─── zodiac sign ───────────────────────────────")
+    if sign:
+        print(f"    {sign['symbol']} {sign['sign']:12s}  element={sign['element']:6s}  modality={sign['modality']:9s}  ruler={sign['ruler']}")
+        print(f"                hebrew_letter={sign['hebrew_letter']:10s}  tarot={sign['tarot']:14s}  minor: {sign['tarot_minor']}")
+    print(f"  ─── hebrew month (rough overlap) ───────────────")
+    if heb_month:
+        print(f"    {heb_month['name']:10s}  zodiac={heb_month['zodiac']:12s}  hebrew_letter={heb_month['hebrew_letter']:8s}")
+        print(f"                ruler={heb_month['ruler']:8s}  festival: {heb_month['festival']}")
+    print(f"  ─── numerology of date (YYYYMMDD digit-sum) ───")
+    print(f"    digits  : {digits}  raw_sum={raw_sum}")
+    print(f"    expand  : {' → '.join(str(p) for p in np_expand)}")
+    print(f"    collapsed: {np_collapsed}  (master: {raw_sum in MASTER_NUMBERS})")
+    tarot = tarot_for_value(np_collapsed if np_collapsed < 22 else np_collapsed % 22)
+    if tarot:
+        print(f"    tarot for collapsed: {tarot['num']:>2} - {tarot['name']:18s} (letter={tarot['hebrew_letter']}, assoc={tarot['association']})")
+    # Bible resonance on the raw sum + collapsed
+    bib_idx = (_load_pass("bible_seed_v0.json") or {}).get("by_value_index", {})
+    for v in {raw_sum, np_collapsed}:
+        ms = bib_idx.get(str(v), [])
+        for m in ms:
+            print(f"    bible-resonance @ {v}: {m}")
+
+def cmd_decompose(args):
+    """Show full decomposition + per-part gematria + glyphs for a single word.
+    Example: bin/cipher_keyboard_matrix decompose metcalf"""
+    word = args.word.lower().strip()
+    print(f"  word: {word}")
+    full_gem = gematria_block(word.upper(), constellation_cap=8, decompose_cap=20)
+    print(f"  ─── parent ────────────────────────────────────────────────────")
+    print(f"  ordinal      : {full_gem['ordinal']:>4}  reduction: {full_gem['reduction']:>3}  reverse: {full_gem['reverse']:>4}")
+    print(f"  hebrew_value : {full_gem['hebrew']:>4}  greek_value: {full_gem['greek']:>4}")
+    print(f"  hebrew_glyphs: {full_gem['hebrew_glyphs']}")
+    print(f"  greek_glyphs : {full_gem['greek_glyphs']}")
+    print(f"  hebrew_names : {full_gem['hebrew_letter_names']}")
+    print(f"  constellation: {', '.join(full_gem['constellation'])}")
+    decs = full_gem["decompositions"]
+    if not decs:
+        print(f"  ─── no valid sub-word decomposition found")
+        return
+    print(f"  ─── {len(decs)} decomposition(s) ─────────────────────────────")
+    for parts in decs:
+        if len(parts) == 1: continue  # skip single-word "decomposition"
+        print(f"  ▸ {' + '.join(parts)}")
+        part_sum = 0
+        for p in parts:
+            gp = gematria_block(p.upper(), constellation_cap=3)
+            part_sum += gp['ordinal']
+            print(f"      {p:14s} ord={gp['ordinal']:>3} red={gp['reduction']:>2} heb={gp['hebrew']:>4} grk={gp['greek']:>4}  glyph={gp['hebrew_glyphs']:6s}  cons:{', '.join(gp['constellation'][:3])}")
+        ok = "✓" if part_sum == full_gem['ordinal'] else "✗"
+        print(f"      sum_of_parts_ordinal = {part_sum}  vs  parent_ordinal = {full_gem['ordinal']}  {ok}")
+
+def _planet_long_for_seed(date_str: str, time_str: str, planet_name: str) -> int:
+    """For mine-mnemonic seed: return ecliptic longitude × 1000 as int (deterministic)."""
+    try:
+        positions = _planet_positions(date_str, time_str)
+        p = next((x for x in positions if x["planet"] == planet_name), None)
+        return int(round(p["ecliptic_longitude"] * 1000)) if p else 0
+    except Exception:
+        return 0
+
+def cmd_mine_mnemonic(args):
+    """MINE a BIP39 12-word mnemonic from substrate-derived entropy.
+    The chain analysis MINES its own mnemonic · deterministic · reproducible.
+
+    Three modes:
+      --seed <string>     ← hash a single string seed
+      --preset bitcoin    ← use the full Bitcoin-chain analysis values
+      --preset atlas      ← use the ATLAS-substrate signature
+      --values v1,v2,...  ← comma-separated values to concatenate
+    """
+    import hashlib
+    try:
+        from mnemonic import Mnemonic
+    except ImportError:
+        print("  ✗ mnemonic library not installed · run: pip install mnemonic"); return
+    mn = Mnemonic("english")
+    parts = []
+    seed_doc = []
+    if args.seed:
+        parts.append(args.seed.encode("utf-8"))
+        seed_doc.append(f"seed_string={args.seed!r}")
+    if args.values:
+        for v in args.values.split(","):
+            v = v.strip()
+            parts.append(v.encode("utf-8"))
+            seed_doc.append(f"value={v!r}")
+    if args.preset == "bitcoin":
+        # The Bitcoin-chain analysis signature values
+        bitcoin_seed = [
+            ("BITCOIN_ord",     72),                   # = Chesed = loving-kindness
+            ("SATOSHI_ord",     91),                   # = Magician archetype
+            ("CHANCELLOR_ord",  91),                   # = SATOSHI mirror
+            ("BAILOUT_ord",     80),                   # = Pe = Tower
+            ("BRINK_ord",       54),                   # = LOVE
+            ("HAL_ord",         21),                   # = Empress
+            ("FINNEY_ord",      73),                   # = Chokmah · prime factor of Gen 1:1
+            ("genesis_unix",    1231006505),           # Block 0 timestamp
+            ("block170_unix",   1231731025),           # Block 170 timestamp
+            ("nonce_block_0",   2083236893),           # genesis nonce
+            ("nonce_block_170", 1889418792),           # block 170 nonce
+            ("max_supply_BTC",  21000000),
+            ("genesis_reward",  50),
+            ("first_transfer",  10),
+            ("pluto_long_at_genesis", _planet_long_for_seed("2009-01-03", "18:15", "Pluto")),
+            ("jupiter_long_at_block170", _planet_long_for_seed("2009-01-12", "03:30", "Jupiter")),
+            ("genesis_1_1",     2701),                  # 37 × 73 Hebrew gematria
+            ("secp256k1_const", 7),                     # y² = x³ + 7
+        ]
+        for label, val in bitcoin_seed:
+            parts.append(str(val).encode("utf-8"))
+            seed_doc.append(f"{label}={val}")
+    elif args.preset == "atlas":
+        # ATLAS substrate signature (the 11-turn build)
+        atlas_seed = [
+            ("ATLAS_ord", 53),
+            ("pass_files", 16),
+            ("cipher_count", len(CIPHER_REGISTRY)),
+            ("matrix_rows", 3800),
+            ("liber_777_paths", 32),
+            ("subcommands", 20),
+            ("session_date", "2026-06-23"),
+        ]
+        for label, val in atlas_seed:
+            parts.append(str(val).encode("utf-8"))
+            seed_doc.append(f"{label}={val}")
+    if not parts:
+        print("  ✗ no seed provided · use --seed STR · --values v1,v2,... · or --preset bitcoin/atlas"); return
+    # Concatenate all parts with a separator and hash
+    blob = b"\x1f".join(parts)  # 0x1f = US (unit separator)
+    h = hashlib.sha256(blob).digest()
+    entropy = h[:16]  # 128 bits = 12-word BIP39
+    phrase = mn.to_mnemonic(entropy)
+    valid = mn.check(phrase)
+    print(f"  ═══ MINED 12-WORD BIP39 MNEMONIC ═══")
+    print()
+    print(f"  seed components ({len(parts)}):")
+    for d in seed_doc:
+        print(f"    · {d}")
+    print()
+    print(f"  blob (sep=0x1F): {len(blob)} bytes · sha256={h.hex()}")
+    print(f"  entropy[:16]:    {entropy.hex()}")
+    print(f"  entropy binary:  {bin(int.from_bytes(entropy,'big'))[2:].zfill(128)}")
+    print()
+    print(f"  ─── THE 12 WORDS ───")
+    words = phrase.split()
+    for i, w in enumerate(words, 1):
+        print(f"    {i:>2}. {w}")
+    print()
+    print(f"  phrase: {phrase}")
+    print(f"  bip39 checksum valid: {valid}")
+    # Now derive the seed and an address as PROOF this is a real wallet
+    if args.derive:
+        bip_seed = mn.to_seed(phrase, passphrase="")
+        print()
+        print(f"  ─── DERIVED SEED (PBKDF2-HMAC-SHA512, 2048 iter, no passphrase) ───")
+        print(f"  bip39 seed (64 bytes): {bip_seed.hex()}")
+        print(f"  ─── (next step would be BIP32 master key, then m/84'/0'/0'/0/0 → bech32 address) ───")
+        print(f"  ─── NOTE: this mnemonic is REPRODUCIBLE from the seed components above.")
+        print(f"  ─── It is NOT a private wallet · do not fund it · it's the SUBSTRATE'S SIGNATURE.")
+
+def cmd_inventory(args):
+    """The whole dataset · all features · live stats."""
+    print(f"  ═══ CIPHER SUBSTRATE · INVENTORY ═══")
+    print(f"      generated_at: {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
+    print()
+    print(f"  ─── PASS FILES ───")
+    pass_files = sorted(PASSES.glob("*_v0.json"))
+    pass_files += sorted(PASSES.glob("cipher_*.json")) + sorted(PASSES.glob("gematria_*.json"))
+    pass_files = sorted(set(pass_files))
+    interesting = [
+        "keyboard_universe_v0.json", "cipher_relationship_graph_v0.json",
+        "cipher_pattern_links_v0.json", "gematria_resonance_v0.json",
+        "hebrew_alphabet_v0.json", "greek_alphabet_v0.json",
+        "gematria_methods_v0.json", "bible_seed_v0.json",
+        "dates_correspondences_v0.json", "planetary_correspondences_v0.json",
+        "color_wheel_v0.json", "music_scale_v0.json",
+        "base_encodings_v0.json", "liber_777_table_v0.json",
+        "topology_v0.json",
+    ]
+    for name in interesting:
+        p = PASSES / name
+        if p.exists():
+            sz = p.stat().st_size
+            print(f"    ✓ {name:<42s} {sz:>8,} bytes")
+        else:
+            print(f"    ✗ {name:<42s} (missing)")
+    print()
+    print(f"  ─── CIPHER REGISTRY ({len(CIPHER_REGISTRY)} ciphers) ───")
+    by_fam = {}
+    for cid, meta in CIPHER_REGISTRY.items():
+        by_fam.setdefault(meta["family"], []).append(cid)
+    for fam in sorted(by_fam):
+        print(f"    {fam:<14s} ({len(by_fam[fam])}): {', '.join(sorted(by_fam[fam]))}")
+    print()
+    print(f"  ─── DATASETS ───")
+    for path in [
+        DATASET / "keyboard_matrix.jsonl",
+        DATASET / "expansion_corpus.jsonl",
+    ]:
+        if path.exists():
+            n = sum(1 for _ in path.open())
+            sz = path.stat().st_size
+            print(f"    ✓ {str(path.relative_to(ATLAS)):<50s} {n:>6,} rows · {sz:>10,} bytes")
+        else:
+            print(f"    ✗ {str(path.relative_to(ATLAS)):<50s} (not built)")
+    print()
+    print(f"  ─── MODELS ───")
+    for path in [
+        MODELS / "v1.json",
+        MODELS / "v1.tree.txt",
+    ]:
+        if path.exists():
+            print(f"    ✓ {str(path.relative_to(ATLAS)):<50s} {path.stat().st_size:>10,} bytes")
+    print()
+    print(f"  ─── EPHEMERIS DATA ({ATLAS / 'ephe'}) ───")
+    ephe_dir = ATLAS / "ephe"
+    if ephe_dir.exists():
+        for f in sorted(ephe_dir.glob("*.se1")):
+            print(f"    ✓ {f.name:<20s} {f.stat().st_size:>10,} bytes")
+    print()
+    print(f"  ─── DOCUMENTATION (docs/CIPHER_*) ───")
+    docs = sorted((ATLAS / "docs").glob("CIPHER_*.md")) + sorted((ATLAS / "docs").glob("ML_*.md"))
+    for d in docs:
+        print(f"    ✓ {d.name:<40s} {d.stat().st_size:>8,} bytes")
+    print()
+    print(f"  ─── SUBCOMMANDS ───")
+    subs = ["build-universe","run-matrix","similarity","pattern-link","gematria-resonance",
+            "dendrogram","tree","all","status","inventory",
+            "decompose","gematria-full","date-resonance",
+            "planets","wheel",
+            "encode","liber777","tarot-binary",
+            "compose","flash"]
+    for s in subs:
+        print(f"    · {s}")
+    print()
+    print(f"  ─── DEPENDENCIES (verified at import) ───")
+    deps = [("nltk", "wordnet+words corpora"), ("sklearn", "DT classifier"),
+            ("ephem", "10 classical bodies"), ("swisseph", "18-body + asteroids/Chiron/Lilith/Nodes")]
+    for mod, purpose in deps:
+        try:
+            m = __import__(mod)
+            ver = str(getattr(m, "__version__", "?"))
+            print(f"    ✓ {mod:<12s} {ver:<10s} {purpose}")
+        except ImportError:
+            print(f"    ✗ {mod:<12s} {'MISSING':<10s} {purpose}")
+    print()
+    print(f"  ─── TOTALS ───")
+    print(f"    16 pass files · {len(CIPHER_REGISTRY)} ciphers · 20 subcommands · {sum(1 for _ in (DATASET/'keyboard_matrix.jsonl').open()) if (DATASET/'keyboard_matrix.jsonl').exists() else 0} matrix rows")
+
+def cmd_status(args):
+    print("CIPHER_DECISION_TREE substrate status")
+    print(f"  universe          : {UNIVERSE_PATH}  {'✓' if UNIVERSE_PATH.exists() else '✗ (not built)'}")
+    print(f"  matrix            : {MATRIX_PATH}  {'✓' if MATRIX_PATH.exists() else '✗ (not built)'}")
+    print(f"  similarity graph  : {GRAPH_PATH}  {'✓' if GRAPH_PATH.exists() else '✗ (not built)'}")
+    print(f"  decision tree     : {TREE_JSON}  {'✓' if TREE_JSON.exists() else '✗ (not built)'}")
+    print(f"  ciphers in registry: {len(CIPHER_REGISTRY)}")
+    for cid, meta in CIPHER_REGISTRY.items():
+        print(f"    - {cid:18s}  ({meta['family']}/{meta['key_dim']})")
+
+def cmd_all(args):
+    cmd_build_universe(argparse.Namespace(no_controls=False))
+    cmd_run_matrix(argparse.Namespace(ciphers=None))
+    cmd_similarity(argparse.Namespace(threshold=0.75))
+    cmd_pattern_link(argparse.Namespace())
+    cmd_gematria_resonance(argparse.Namespace())
+    cmd_tree(argparse.Namespace(max_depth=10, min_samples_leaf=5))
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("build-universe"); s.add_argument("--no-controls", action="store_true"); s.set_defaults(func=cmd_build_universe)
+    s = sub.add_parser("run-matrix");     s.add_argument("--ciphers", default=None); s.set_defaults(func=cmd_run_matrix)
+    s = sub.add_parser("similarity");     s.add_argument("--threshold", type=float, default=0.75); s.set_defaults(func=cmd_similarity)
+    s = sub.add_parser("tree");           s.add_argument("--max-depth", type=int, default=10); s.add_argument("--min-samples-leaf", type=int, default=5); s.set_defaults(func=cmd_tree)
+    s = sub.add_parser("pattern-link");   s.set_defaults(func=cmd_pattern_link)
+    s = sub.add_parser("gematria-resonance"); s.set_defaults(func=cmd_gematria_resonance)
+    s = sub.add_parser("decompose"); s.add_argument("word", help="word to decompose into dictionary subparts"); s.set_defaults(func=cmd_decompose)
+    s = sub.add_parser("gematria-full"); s.add_argument("word", help="word for exhaustive 12-method numerology + tarot + bible report"); s.set_defaults(func=cmd_gematria_full)
+    s = sub.add_parser("date-resonance"); s.add_argument("date", help="YYYY-MM-DD"); s.set_defaults(func=cmd_date_resonance)
+    s = sub.add_parser("planets"); s.add_argument("date", help="YYYY-MM-DD"); s.add_argument("--time", default="12:00", help="HH:MM UTC (default 12:00)"); s.add_argument("--rotate-days", type=int, default=0, help="step size in days when rotating across the zodiac"); s.add_argument("--steps", type=int, default=0, help="number of forward steps (use with --rotate-days)"); s.set_defaults(func=cmd_planets)
+    s = sub.add_parser("wheel"); s.add_argument("query", help="sign name (Aries..Pisces) OR planet name (Sun, Moon, Mars, ...)"); s.add_argument("--date", default=None, help="YYYY-MM-DD · only if query is a planet · resolves current sign"); s.set_defaults(func=cmd_wheel)
+    s = sub.add_parser("encode"); s.add_argument("value", help="integer OR string to render in all 10 bases (binary..base64) + ASCII"); s.set_defaults(func=cmd_encode)
+    s = sub.add_parser("liber777"); s.add_argument("path", nargs="?", type=int, default=None, help="path number 1-32 (omit to see all 32 paths compact)"); s.set_defaults(func=cmd_liber777)
+    s = sub.add_parser("tarot-binary"); s.add_argument("card", help="tarot card name (e.g. 'The Fool', 'Tower', 'Wheel of Fortune')"); s.set_defaults(func=cmd_tarot_binary)
+    s = sub.add_parser("compose"); s.add_argument("word", help="word to compose · full hermetic profile"); s.add_argument("--date", default=None, help="YYYY-MM-DD · adds live astrological context"); s.set_defaults(func=cmd_compose)
+    s = sub.add_parser("flash"); s.add_argument("value", help="value to classify (CIRCULAR/VECTOR) and find its flash-color or mirror partner"); s.set_defaults(func=cmd_flash)
+    s = sub.add_parser("inventory"); s.set_defaults(func=cmd_inventory)
+    s = sub.add_parser("mine-mnemonic")
+    s.add_argument("--seed", default=None, help="single string seed (hashed to 16 bytes)")
+    s.add_argument("--values", default=None, help="comma-separated values to concatenate before hash")
+    s.add_argument("--preset", choices=["bitcoin", "atlas"], default=None, help="canonical seed sets")
+    s.add_argument("--derive", action="store_true", help="also derive BIP39 seed (PBKDF2-HMAC-SHA512)")
+    s.set_defaults(func=cmd_mine_mnemonic)
+    s = sub.add_parser("all");            s.set_defaults(func=cmd_all)
+    s = sub.add_parser("status");         s.set_defaults(func=cmd_status)
+
+    args = ap.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

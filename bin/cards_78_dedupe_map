@@ -1,0 +1,218 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cards_78_dedupe_map · 78 cards · each card's OWN deterministic position
+after removing what the block hash already claimed.
+
+Strategy:
+  Block hash gives ~10-32 bytes → some cards land there (the "present" cards).
+  Those bytes (their hex/binary/sha256) are CLAIMED.
+
+  For ALL 78 cards (including the present ones, but with their slots already
+  shown), compute the card's OWN deterministic signature:
+
+    sha256_card  = SHA-256(card_name)
+    bytes_card   = sha256_card as 32 bytes
+    hex_sig      = sha256_card hex prefix
+    binary_sig   = binary of first byte
+
+  Then: walk bytes_card[0], [1], [2], … picking the FIRST byte that
+    a) is not already in the block hash byte set (deduplicate vs claimed)
+    b) lands the card at its OWN position mod 78 (self-resonance) when possible
+       OR if no such byte exists, pick the first byte not-in-block-hash
+
+  Output 78 rows · one per card · showing:
+    POS · CARD · SHA-256 first 16 hex · hex_sig · binary_sig · landed_in_block?
+        · own_first_byte (mod 78 → card) · dedupe_index (which byte of card's
+          SHA-256 satisfies the non-collision constraint) · dedupe_byte · dedupe_card
+
+Subcommands:
+  full     [--height H]   all 78 rows · deterministic dedupe map
+  abridged [--height H]   78 rows · compact 1-line each
+  collisions [--height H] only rows where card's sha256 first byte collides
+                          with the block hash byte set
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-78-dedupe/1.0 (research)"
+BLOCK1_KNOWN = "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048"
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14
+    rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def all_cards():
+    return [(i, card_at(i)) for i in range(78)]
+
+
+def fetch_block_hash(height):
+    try:
+        if height == 1:
+            return BLOCK1_KNOWN
+        if height == "tip":
+            r = requests.get(f"{MEMPOOL}/blocks/tip/hash", headers={"User-Agent": UA}, timeout=15)
+        else:
+            r = requests.get(f"{MEMPOOL}/block-height/{height}", headers={"User-Agent": UA}, timeout=15)
+        r.raise_for_status()
+        return r.text.strip()
+    except Exception as e:
+        print(f"  fetch fail · using Block 1 fallback · {e}", file=sys.stderr)
+        return BLOCK1_KNOWN
+
+
+def hash_to_bytes(h):
+    return [int(h[i:i+2], 16) for i in range(0, len(h), 2)]
+
+
+def card_sha256(name):
+    return hashlib.sha256(name.encode("utf-8")).digest()
+
+
+def deterministic_dedupe_position(card_name, claimed_byte_values, my_card_pos):
+    """Walk card's SHA-256 bytes to find the first byte that
+       1. is NOT in claimed_byte_values
+       2. byte % 78 == my_card_pos  (perfect self-resonance · preferred)
+       If none satisfy both, fall back to:
+       3. first byte NOT in claimed_byte_values (any value)
+       Returns (byte_index_in_card_sha256, byte_value, mode)
+    """
+    digest = card_sha256(card_name)
+    # Phase 1 · look for byte that's both uncollided AND lands on self
+    for i, b in enumerate(digest):
+        if b in claimed_byte_values:
+            continue
+        if (b % 78) == my_card_pos:
+            return i, b, "self_resonant"
+    # Phase 2 · any uncollided byte
+    for i, b in enumerate(digest):
+        if b not in claimed_byte_values:
+            return i, b, "uncollided"
+    # Phase 3 · everything collides (impossible with 32 bytes and ≤32 claimed)
+    return 0, digest[0], "all_collided"
+
+
+def render_row(pos, name, sha, block_bytes_set, claimed_set):
+    first_byte = sha[0]
+    first_mod78 = first_byte % 78
+    first_byte_in_block = first_byte in block_bytes_set
+    own_landed = pos in {b % 78 for b in block_bytes_set}
+    dedupe_idx, dedupe_byte, mode = deterministic_dedupe_position(name, claimed_set, pos)
+    return {
+        "pos": pos,
+        "card": name,
+        "sha256_first16": sha[:8].hex(),
+        "first_byte_hex": f"0x{first_byte:02X}",
+        "first_byte_dec": first_byte,
+        "first_byte_bin": f"{first_byte:08b}",
+        "first_byte_mod78": first_mod78,
+        "first_byte_card": card_at(first_mod78),
+        "first_byte_collides_block_hash": first_byte_in_block,
+        "card_pos_landed_in_block": own_landed,
+        "dedupe_byte_idx_in_own_sha": dedupe_idx,
+        "dedupe_byte_hex": f"0x{dedupe_byte:02X}",
+        "dedupe_byte_mod78": dedupe_byte % 78,
+        "dedupe_card": card_at(dedupe_byte % 78),
+        "dedupe_mode": mode,
+    }
+
+
+def cmd_full(args):
+    h = fetch_block_hash(args.height)
+    block_bytes = hash_to_bytes(h)
+    block_bytes_set = set(block_bytes)
+    present_card_positions = {b % 78 for b in block_bytes}
+    # Claimed set = block hash bytes + sha256 first-bytes of cards already PRESENT in block
+    claimed = set(block_bytes_set)
+    for pos, name in all_cards():
+        if pos in present_card_positions:
+            claimed.add(card_sha256(name)[0])
+
+    print(f"\n  BLOCK {args.height} HASH:  {h}")
+    print(f"  claimed byte values (block hash ∪ sha256(present-card-name)[0]): {len(claimed)} distinct values\n")
+    print(json.dumps({
+        "block_height": args.height,
+        "block_hash": h,
+        "claimed_byte_count": len(claimed),
+        "claimed_bytes_hex": sorted(f"0x{b:02X}" for b in claimed),
+        "rows": [render_row(pos, name, card_sha256(name), block_bytes_set, claimed)
+                 for pos, name in all_cards()],
+    }, indent=2))
+
+
+def cmd_abridged(args):
+    h = fetch_block_hash(args.height)
+    block_bytes = hash_to_bytes(h)
+    block_bytes_set = set(block_bytes)
+    present_card_positions = {b % 78 for b in block_bytes}
+    claimed = set(block_bytes_set)
+    for pos, name in all_cards():
+        if pos in present_card_positions:
+            claimed.add(card_sha256(name)[0])
+
+    print(f"\n  BLOCK {args.height} HASH:  {h}\n")
+    print(f"  78 ROWS · deterministic dedupe map · removing claimed bytes from candidate pool\n")
+    print(f"  {'POS':>3}  {'CARD':<25s}  {'SHA prefix':<16}  {'1st-byte':>8s}  {'mod78':>5s} {'in-hash?':>8s}  {'landed?':>8s}  {'DEDUPE':>9s}  {'NEW MOD':>7s}  {'NEW CARD':<25s}  MODE")
+    print(f"  {'-'*3}  {'-'*25}  {'-'*16}  {'-'*8}  {'-'*5} {'-'*8}  {'-'*8}  {'-'*9}  {'-'*7}  {'-'*25}  -----")
+    for pos, name in all_cards():
+        sha = card_sha256(name)
+        row = render_row(pos, name, sha, block_bytes_set, claimed)
+        mark_coll = "YES" if row["first_byte_collides_block_hash"] else "no"
+        mark_landed = "YES" if row["card_pos_landed_in_block"] else "no"
+        print(f"  {pos:>3}  {name:<25s}  {row['sha256_first16']:<16}  "
+              f"{row['first_byte_hex']:>8s}  {row['first_byte_mod78']:>5d} {mark_coll:>8s}  "
+              f"{mark_landed:>8s}  [{row['dedupe_byte_idx_in_own_sha']:>2}]={row['dedupe_byte_hex']:<6s}  "
+              f"{row['dedupe_byte_mod78']:>7d}  {row['dedupe_card']:<25s}  {row['dedupe_mode']}")
+
+
+def cmd_collisions(args):
+    h = fetch_block_hash(args.height)
+    block_bytes = hash_to_bytes(h)
+    block_bytes_set = set(block_bytes)
+    present_card_positions = {b % 78 for b in block_bytes}
+    claimed = set(block_bytes_set)
+    for pos, name in all_cards():
+        if pos in present_card_positions:
+            claimed.add(card_sha256(name)[0])
+
+    print(f"\n  BLOCK {args.height} HASH:  {h}\n")
+    print(f"  CARDS WHOSE OWN SHA-256 FIRST-BYTE COLLIDES WITH BLOCK HASH:\n")
+    collisions = []
+    for pos, name in all_cards():
+        sha = card_sha256(name)
+        if sha[0] in block_bytes_set:
+            row = render_row(pos, name, sha, block_bytes_set, claimed)
+            collisions.append(row)
+    print(f"  {len(collisions)} of 78 cards collide on their own SHA first byte.\n")
+    print(f"  {'POS':>3}  {'CARD':<25s}  {'1st-byte':>8s}  {'COLLIDES WHERE':>14s}  →  {'DEDUPE WALK':<30s}")
+    for r in collisions:
+        idx_in_hash = [i for i, b in enumerate(block_bytes) if b == r["first_byte_dec"]]
+        loc = ",".join(str(i) for i in idx_in_hash[:5])
+        walk = f"[{r['dedupe_byte_idx_in_own_sha']}]={r['dedupe_byte_hex']} → {r['dedupe_card']} ({r['dedupe_mode']})"
+        print(f"  {r['pos']:>3}  {r['card']:<25s}  {r['first_byte_hex']:>8s}  {loc:>14s}  →  {walk:<30s}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("full", "abridged", "collisions"):
+        p = sub.add_parser(c)
+        p.add_argument("--height", default=1, type=lambda v: "tip" if v == "tip" else int(v))
+    args = ap.parse_args()
+    {"full": cmd_full, "abridged": cmd_abridged, "collisions": cmd_collisions}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

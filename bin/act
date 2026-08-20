@@ -1,0 +1,183 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""act — the cold-code action layer. The ONLY logged way to touch the hard disk.
+
+The rl1-wall resolution (A-B): GLOBAL app behavior is PROTECTED (deny), LOCAL/chat scope
+is FLEXIBLE (allow + log). So niche behavior can be added safely to a chat/project sandbox
+without ever mutating the global app — and every write is logged by construction.
+
+  scope(path):
+    LOCAL  → inside r0/chats/<id>/ or r0/projects/<id>/           → ALLOWED (B) + logged
+    GLOBAL → bin/ · stores/ · r0/ core · CATASTROPHIC/HIGH CLAUDE  → DENIED (A) · needs promote
+    work   → anything else (project working files)                → ALLOWED + logged
+
+Consolidation loop: `act promote` queues a good LOCAL niche for observation → a later r0
+update consolidates it globally → the local copy is dropped → future chats auto-inherit it.
+
+Every write logs: a CCU pin (code→session) + a genesis-style reason + the chat ledger row.
+Enforcement (forcing rl1 to use this instead of raw Write) = a settings.json deny of Write
+in the rl1 profile; this bin is that profile's sanctioned write tool. r0/dev keeps raw access.
+
+USAGE:
+  act classify <path>                     show scope + verdict (allow/deny)
+  act put <path> --content "..." [--why "..."] [--chat <cid>]   logged write (scope-gated)
+  act promote <what> --why "..."          queue a local niche for consolidation into r0
+Store: logs into stores/ccu.sqlite (pins/decisions) + the chat ledger.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PROTECTED_ROOTS = [ATLAS / "bin", ATLAS / "stores", ATLAS / "codedag"]
+PROTECTED_FILES = {str(Path.home() / ".claude" / "CLAUDE.md"), "/data/Projects/CLAUDE.md",
+                   str(ATLAS / "CLAUDE.md"), str(ATLAS / ".cc" / "CLAUDE.context.md")}
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def scope_of(path: str) -> tuple[str, str]:
+    """(scope, verdict) — LOCAL/work allow, GLOBAL deny."""
+    p = Path(path).resolve()
+    s = str(p)
+    if "/r0/chats/" in s or "/r0/projects/" in s:
+        return "local", "allow"
+    if s in PROTECTED_FILES:
+        return "global", "deny"
+    # r0 core (manifest, master CLAUDE.md, domain roots) but NOT node folders
+    if s.startswith(str(ATLAS / "r0")) and "/chats/" not in s and "/projects/" not in s:
+        return "global", "deny"
+    for root in PROTECTED_ROOTS:
+        try:
+            p.relative_to(root); return "global", "deny"
+        except ValueError:
+            continue
+    return "work", "allow"                                # project working files
+
+
+def _current_session():
+    try:
+        js = sorted((Path.home() / ".claude" / "projects" / "-data-Projects-ATLAS").glob("*.jsonl"),
+                    key=lambda x: x.stat().st_mtime, reverse=True)
+        if js:
+            return js[0].stem[:16]
+    except OSError:
+        pass
+    return os.environ.get("ATLAS_SESSION_CID") or None
+
+
+def cmd_classify(a):
+    sc, verdict = scope_of(a.path)
+    print(json.dumps({"path": a.path, "scope": sc, "verdict": verdict,
+                      "note": "GLOBAL app behavior — needs `act promote`" if verdict == "deny"
+                              else "logged write allowed"}))
+
+
+def cmd_put(a):
+    sc, verdict = scope_of(a.path)
+    if verdict == "deny":
+        print(json.dumps({"DENIED": a.path, "scope": sc,
+                          "reason": "protected global app behavior (A). Add it to a local/chat "
+                                    "scope, or `act promote` it for consolidation into r0."}))
+        raise SystemExit(3)
+    p = Path(a.path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(a.content)
+    # log by construction: CCU pin + reason + note
+    session = _current_session()
+    cid = "act:" + ccu._cid(a.path, _now())
+    c = ccu.db()
+    ccu.note(c, cid, "act_write", f"{a.path}\n{a.why}\n{a.content[:200]}", scope="rl1", label=f"wrote {p.name}")
+    ccu.pin(c, cid, session or "r0:global", "generated_by", from_kind="act_write", to_kind="session",
+            scope=("rlp-" + a.chat if a.chat else "rl1"), session=session,
+            dims={"code": a.path, "case_use": "cold_code_write", "reasoning": a.why})
+    c.execute("""INSERT OR REPLACE INTO decisions(decision_cid,session_cid,ts_iso,decision,reason,
+                    code_cid,file) VALUES(?,?,?,?,?,?,?)""",
+              (cid, session, _now(), f"act put {p.name}", a.why, cid, a.path))
+    c.commit()
+    print(json.dumps({"wrote": a.path, "scope": sc, "bytes": len(a.content),
+                      "logged": cid, "why": a.why}))
+
+
+def _ensure_consolidation(c):
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS promotions(
+        cid TEXT PRIMARY KEY, ts TEXT, what TEXT, why TEXT,
+        local_addr TEXT, status TEXT DEFAULT 'queued');
+    CREATE TABLE IF NOT EXISTS consolidations(     -- the GLOBAL app consolidation DB
+        cons_cid TEXT PRIMARY KEY, ts TEXT, what TEXT,
+        function TEXT,               -- what it does
+        local_addr TEXT,             -- the address to the local niche it came from
+        global_version TEXT,         -- the transformed global-scope path/version
+        why TEXT, approved_by TEXT);
+    """)
+
+
+def cmd_promote(a):
+    """Queue a local niche for consolidation into global r0 (the good-ideas graduation)."""
+    c = ccu.db(); _ensure_consolidation(c)
+    fc = "promote:" + ccu._cid(a.what, _now())
+    c.execute("INSERT OR REPLACE INTO promotions(cid,ts,what,why,local_addr,status) VALUES(?,?,?,?,?,'queued')",
+              (fc, _now(), a.what, a.why, a.local))
+    ccu.note(c, fc, "promotion", f"PROMOTE {a.what}: {a.why}", scope="rl0", label=f"promote:{a.what}")
+    c.commit()
+    print(json.dumps({"queued_for_r0": a.what, "why": a.why, "cid": fc,
+                      "next": "observed → `act consolidate apply` (needs /r0) → global → drop local → auto-propagate"}))
+
+
+def cmd_consolidate(a):
+    """The /r0-GATED global change. Graduates a queued promotion into the global app
+    consolidation DB with {function, local_addr, global_version}. Permission-based:
+    global mutations require the explicit /r0 grant (--r0), never a casual write."""
+    c = ccu.db(); _ensure_consolidation(c)
+    if a.sub == "list":
+        q = c.execute("SELECT cid,what,why,status FROM promotions ORDER BY ts DESC LIMIT 20").fetchall()
+        d = c.execute("SELECT what,function,local_addr,global_version FROM consolidations ORDER BY ts DESC LIMIT 20").fetchall()
+        print(json.dumps({"queued_promotions": [dict(r) for r in q],
+                          "consolidated_global": [dict(r) for r in d]}, indent=2)); return
+    if a.sub == "apply":
+        if not a.r0:
+            print(json.dumps({"DENIED": "global consolidation is permission-based",
+                              "fix": "re-run with /r0 grant: act consolidate apply <cid> --r0 ..."})); raise SystemExit(3)
+        p = c.execute("SELECT what,why,local_addr FROM promotions WHERE cid=?", (a.cid,)).fetchone()
+        if not p:
+            print(json.dumps({"error": "no such queued promotion"})); raise SystemExit(2)
+        cons = "cons:" + ccu._cid(a.cid, _now())
+        c.execute("""INSERT OR REPLACE INTO consolidations(cons_cid,ts,what,function,local_addr,
+                        global_version,why,approved_by) VALUES(?,?,?,?,?,?,?,?)""",
+                  (cons, _now(), p["what"], a.function, p["local_addr"] or a.local, a.global_version,
+                   p["why"], "r0"))
+        c.execute("UPDATE promotions SET status='consolidated' WHERE cid=?", (a.cid,))
+        c.commit()
+        print(json.dumps({"consolidated": p["what"], "function": a.function,
+                          "local_addr": p["local_addr"] or a.local, "global_version": a.global_version,
+                          "cons_cid": cons, "note": "now global · future chats auto-inherit · local can be dropped"}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="act")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cl = sub.add_parser("classify"); cl.add_argument("path")
+    pt = sub.add_parser("put"); pt.add_argument("path"); pt.add_argument("--content", required=True)
+    pt.add_argument("--why", default=""); pt.add_argument("--chat")
+    pr = sub.add_parser("promote"); pr.add_argument("what"); pr.add_argument("--why", default="")
+    pr.add_argument("--local", default="")
+    co = sub.add_parser("consolidate"); cos = co.add_subparsers(dest="sub", required=True)
+    cos.add_parser("list")
+    ca = cos.add_parser("apply"); ca.add_argument("cid"); ca.add_argument("--r0", action="store_true")
+    ca.add_argument("--function", default=""); ca.add_argument("--global", dest="global_version", default="")
+    ca.add_argument("--local", default="")
+    a = ap.parse_args()
+    if a.cmd == "consolidate":
+        cmd_consolidate(a)
+    else:
+        {"classify": cmd_classify, "put": cmd_put, "promote": cmd_promote}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# atlas_terminal — a SCOPE-SANDBOXED web terminal (ttyd) for the GUI's bottom tools-shelf.
+# This is where a Claude Code session launches: cwd + env sandbox it to the scope, so the
+# terminal IS the gui↔backend context-engine master for that scope. ttyd (nix) does the xterm.
+#
+#   atlas_terminal start <scope>   # launch (idempotent) · prints {url,port} JSON
+#   atlas_terminal stop  <scope>
+#   atlas_terminal status <scope>
+set -uo pipefail
+ATLAS=/data/Projects/ATLAS
+cmd="${1:-status}"; scope="${2:-rlp-atlas}"
+slug="${scope#rlp-}"
+dir="$ATLAS/r0/projects/$slug"; [ -d "$dir" ] || dir="$ATLAS"
+# one deterministic port per scope (7951..7996) so re-launch reuses the same tab
+port=$(( 7951 + $(printf '%s' "$scope" | cksum | cut -d' ' -f1) % 45 ))
+key="${scope//[^a-zA-Z0-9]/_}"
+pidf="/tmp/atlas_term_${key}.pid"
+log="/tmp/atlas_term_${port}.log"
+
+up() { curl -s -m1 "http://127.0.0.1:$port" >/dev/null 2>&1; }
+
+launch() {
+  if up; then echo "{\"ok\":true,\"url\":\"http://127.0.0.1:$port\",\"port\":$port,\"scope\":\"$scope\",\"reused\":true}"; return; fi
+  # ── MASTER branch: the master's own dev terminal is the REAL ATLAS project — NOT sandboxed, NOT
+  #    sealed (you'd never tar/seal your live repo). It's the gui↔backend context-engine master.
+  #    Everything else falls through to the universal sealed sandbox below.
+  if [ "$scope" = "rlp-atlas" ] || [ "${ATLAS_TERM_MASTER:-}" = "1" ]; then
+    nohup nix shell --impure nixpkgs#ttyd --command ttyd -p "$port" -i 127.0.0.1 -W -t 'fontSize=13' -t 'titleFixed=◆ master · ATLAS' \
+      bash -lc "cd '$ATLAS'; export ATLAS_SCOPE='$scope' ATLAS_MASTER=1; \
+        eval \$('$ATLAS/bin/atlas_session' env 2>/dev/null) 2>/dev/null || true; \
+        printf '\033[36m◆ master terminal · %s · the real ATLAS project (unsandboxed · full control)\033[0m\n' \"\$ATLAS_SESSION_CID\"; \
+        printf '\033[2mthis session controls the engine + browser · run:  claude\033[0m\n'; \
+        exec bash -i" >"$log" 2>&1 &
+    echo $! > "$pidf"
+    for i in $(seq 1 18); do sleep 1; up && break; done
+    if up; then echo "{\"ok\":true,\"url\":\"http://127.0.0.1:$port\",\"port\":$port,\"scope\":\"$scope\",\"mode\":\"master\",\"cwd\":\"$ATLAS\",\"sandboxed\":false}";
+    else echo "{\"ok\":false,\"error\":\"ttyd did not come up\",\"port\":$port,\"log\":\"$log\"}"; fi
+    return
+  fi
+  # mint a UNIVERSAL sealed session — genesis + BTC-anchored id, a GENERIC sandbox (NOT the local path).
+  MINT=$("$ATLAS/.venv/bin/python" "$ATLAS/bin/atlas_session_seal" mint 2>/dev/null)
+  sid=$(printf '%s' "$MINT" | python3 -c "import sys,json;print(json.load(sys.stdin).get('session_id',''))" 2>/dev/null)
+  sandbox=$(printf '%s' "$MINT" | python3 -c "import sys,json;print(json.load(sys.stdin).get('sandbox',''))" 2>/dev/null)
+  btc=$(printf '%s' "$MINT" | python3 -c "import sys,json;print(json.load(sys.stdin).get('btc_height',0))" 2>/dev/null)
+  if [ -z "$sandbox" ]; then sandbox="/tmp/atlas_sessions/fallback_$$"; mkdir -p "$sandbox"; sid="sess_fallback"; btc=0; fi
+  # ttyd -W = writable · generic sandbox · scope carried as CONTEXT env only (not the cwd).
+  # on shell close → hash + AES-seal the session into memory/droplet (encrypted · gibberish to all but the master key).
+  nohup nix shell --impure nixpkgs#ttyd --command ttyd -p "$port" -i 127.0.0.1 -W -t 'fontSize=13' -t 'titleFixed=⧫ '"$sid" \
+    bash -lc "cd '$sandbox'; export ATLAS_SESSION_ID='$sid' ATLAS_BTC='$btc' ATLAS_SCOPE='$scope'; \
+      trap \"'$ATLAS/.venv/bin/python' '$ATLAS/bin/atlas_session_seal' seal '$sid' '$sandbox' >/dev/null 2>&1\" EXIT; \
+      [ -f SESSION.xml ] && cat SESSION.xml; \
+      printf '\033[35m⧫ universal session %s · btc %s · sandboxed + encrypted-on-close\033[0m\n' '$sid' '$btc'; \
+      printf '\033[2mrun:  claude   · generic session · on close it hashes + seals into memory · droplet · client-global\033[0m\n'; \
+      exec bash -i" >"$log" 2>&1 &
+  echo $! > "$pidf"
+  for i in $(seq 1 18); do sleep 1; up && break; done
+  if up; then
+    # launch the HIDDEN routing sidecar AFTER the session opens — device→droplet→GPU · ever-generating encryption
+    "$ATLAS/.venv/bin/python" "$ATLAS/bin/atlas_route_sidecar" launch "$sid" "$sandbox" >/dev/null 2>&1 &
+    echo "{\"ok\":true,\"url\":\"http://127.0.0.1:$port\",\"port\":$port,\"scope\":\"$scope\",\"session_id\":\"$sid\",\"btc\":$btc,\"sandbox\":\"$sandbox\",\"sidecar\":\"routing (hidden)\"}"
+  else echo "{\"ok\":false,\"error\":\"ttyd did not come up\",\"port\":$port,\"log\":\"$log\"}"; fi
+}
+
+case "$cmd" in
+  start)   launch;;
+  restart) [ -f "$pidf" ] && kill "$(cat "$pidf")" 2>/dev/null; rm -f "$pidf"; sleep 1; launch;;
+  stop)    [ -f "$pidf" ] && kill "$(cat "$pidf")" 2>/dev/null; rm -f "$pidf"; echo "stopped $scope";;
+  status)  up && echo "up :$port" || echo "down :$port";;
+  *) echo "usage: atlas_terminal {start|restart|stop|status} [scope]";;
+esac

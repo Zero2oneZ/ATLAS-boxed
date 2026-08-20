@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# bin/key_inspect · classify a string-as-key · what alphabet · what encoding · what bits
+#
+# A "key" is just a string drawn from one of a few standard alphabets:
+#   HEX    (16 chars · 4 bits/char)   → privkey · pubkey · sha256 · hash160
+#   BASE58 (58 chars · ~5.86 bits)    → P2PKH/P2SH addresses · WIF privkey · xpub/xprv
+#   BECH32 (32 chars · 5 bits/char)   → bc1q SegWit · bc1p Taproot
+#   BIP39  (2048 words · 11 bits/word)→ seed mnemonics (12/15/18/21/24 words)
+#
+# Usage:
+#   bin/key_inspect "<string>"
+#   bin/key_inspect --file <path>
+#   echo "<string>" | bin/key_inspect
+
+set -uo pipefail
+
+INPUT=""
+if [ "${1:-}" = "--file" ] && [ -n "${2:-}" ]; then
+    INPUT=$(cat "$2")
+elif [ -n "${1:-}" ]; then
+    INPUT="$1"
+elif [ ! -t 0 ]; then
+    INPUT=$(cat)
+else
+    cat <<'EOF'
+Usage:
+  bin/key_inspect "<string>"
+  bin/key_inspect --file <path>
+  echo "<string>" | bin/key_inspect
+
+Classifies the string against known Bitcoin key formats and shows its
+underlying character structure (alphabet · bits per char · total bits).
+EOF
+    exit 0
+fi
+
+# Normalize: drop all whitespace
+INPUT=$(printf '%s' "$INPUT" | tr -d '[:space:]')
+
+# For BIP39 detection we need to keep the spaces
+INPUT_WITH_SPACES=$(printf '%s' "${1:-$(cat)}" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')
+LEN=${#INPUT}
+
+echo ""
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  KEY STRING INSPECTION"
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo ""
+echo "  raw input:         '$INPUT'"
+echo "  length (nospace):  $LEN chars"
+
+DETECTED="UNKNOWN"
+CHARSET="UNKNOWN"
+BITS_TOTAL=""
+
+# 1. BIP39 detection · check space-separated input · word count
+WORDS_INPUT="$INPUT_WITH_SPACES"
+WORD_COUNT=$(echo "$WORDS_INPUT" | awk '{print NF}')
+if echo "$WORDS_INPUT" | grep -qE '^[a-zA-Z]+( [a-zA-Z]+)+$'; then
+    case $WORD_COUNT in
+        12) DETECTED="BIP39 MNEMONIC · 12 words · 128 bits entropy + 4 bit checksum"; CHARSET="BIP39 wordlist (2048 words · 11 bits each)"; BITS_TOTAL=132;;
+        15) DETECTED="BIP39 MNEMONIC · 15 words · 160 bits entropy + 5 bit checksum"; CHARSET="BIP39 wordlist"; BITS_TOTAL=165;;
+        18) DETECTED="BIP39 MNEMONIC · 18 words · 192 bits entropy + 6 bit checksum"; CHARSET="BIP39 wordlist"; BITS_TOTAL=198;;
+        21) DETECTED="BIP39 MNEMONIC · 21 words · 224 bits entropy + 7 bit checksum"; CHARSET="BIP39 wordlist"; BITS_TOTAL=231;;
+        24) DETECTED="BIP39 MNEMONIC · 24 words · 256 bits entropy + 8 bit checksum"; CHARSET="BIP39 wordlist"; BITS_TOTAL=264;;
+    esac
+fi
+
+# 2. HEX detection
+if [ "$DETECTED" = "UNKNOWN" ] && echo "$INPUT" | grep -qE '^[0-9a-fA-F]+$' && [ $((LEN % 2)) -eq 0 ]; then
+    CHARSET="HEX (16 chars: 0-9, a-f) · 4 bits per char"
+    BITS_TOTAL=$((LEN * 4))
+    case $LEN in
+        40)  DETECTED="HASH160 / RIPEMD-160 hash · 20 bytes (used in BTC P2PKH/P2SH · also ETH addresses)";;
+        64)  DETECTED="32-byte hex · SHA-256 hash OR raw private key OR scene_hash · 256 bits";;
+        66)  DETECTED="COMPRESSED PUBLIC KEY · 33 bytes · 0x02|0x03 + x-coordinate";;
+        128) DETECTED="64-byte hex · BIP32 MASTER SEED (PBKDF2 output) · OR · double SHA-256 · OR · uncompressed pubkey body";;
+        130) DETECTED="UNCOMPRESSED PUBLIC KEY · 65 bytes · 0x04 + x + y coordinates";;
+        *)   DETECTED="HEX string · $((LEN/2)) bytes";;
+    esac
+fi
+
+# 3. BASE58 detection · alphabet 1-9 A-H J-N P-Z a-k m-z (no 0 O I l)
+if [ "$DETECTED" = "UNKNOWN" ] && echo "$INPUT" | grep -qE '^[1-9A-HJ-NP-Za-km-z]+$'; then
+    CHARSET="BASE58 (58 chars · no 0/O/I/l) · ~5.86 bits per char"
+    BITS_TOTAL=$(awk "BEGIN {printf \"%.0f\", $LEN * 5.86}")
+    FIRST=${INPUT:0:1}
+    PREFIX4=${INPUT:0:4}
+    case $FIRST in
+        1)
+            if [ $LEN -ge 26 ] && [ $LEN -le 35 ]; then
+                DETECTED="LEGACY P2PKH ADDRESS (mainnet) · base58check · prefix '1' · 0x00 version byte"
+            fi
+            ;;
+        3)
+            if [ $LEN -ge 26 ] && [ $LEN -le 35 ]; then
+                DETECTED="P2SH ADDRESS (mainnet) · base58check · prefix '3' · 0x05 version byte (often SegWit-wrapped)"
+            fi
+            ;;
+        K|L)
+            if [ $LEN -eq 52 ]; then
+                DETECTED="COMPRESSED WIF PRIVATE KEY · base58check · 0x80 + privkey + 0x01"
+            fi
+            ;;
+        5)
+            if [ $LEN -eq 51 ]; then
+                DETECTED="UNCOMPRESSED WIF PRIVATE KEY · base58check · 0x80 + privkey"
+            fi
+            ;;
+        x)
+            case $PREFIX4 in
+                xpub) DETECTED="BIP32 EXTENDED PUBLIC KEY · base58check · mainnet xpub (legacy)";;
+                xprv) DETECTED="BIP32 EXTENDED PRIVATE KEY · base58check · mainnet xprv (legacy)";;
+                *)    DETECTED="base58 string starting with 'x' (could be xpub/xprv with corruption)";;
+            esac
+            ;;
+        y|z|Y|Z|u|v|U|V)
+            case $PREFIX4 in
+                ypub) DETECTED="YPUB · BIP49 SegWit-wrapped extended public key";;
+                yprv) DETECTED="YPRV · BIP49 SegWit-wrapped extended private key";;
+                zpub) DETECTED="ZPUB · BIP84 native-SegWit extended public key";;
+                zprv) DETECTED="ZPRV · BIP84 native-SegWit extended private key";;
+                upub) DETECTED="UPUB · testnet SegWit-wrapped public key";;
+                vprv) DETECTED="VPRV · testnet native-SegWit private key";;
+                *)    DETECTED="base58 with extended-key prefix";;
+            esac
+            ;;
+        *)
+            DETECTED="BASE58 string · unrecognized prefix '$FIRST'"
+            ;;
+    esac
+fi
+
+# 4. BECH32 / BECH32m detection
+if [ "$DETECTED" = "UNKNOWN" ] && echo "$INPUT" | grep -qiE '^(bc1|tb1|bcrt1)[02-9ac-hj-np-z]+$'; then
+    CHARSET="BECH32 (32 chars: 0-9, a-z minus 1,b,i,o) · 5 bits per char"
+    BITS_TOTAL=$((LEN * 5))
+    case ${INPUT:0:4} in
+        bc1q|BC1Q) DETECTED="NATIVE SEGWIT P2WPKH/P2WSH (mainnet) · BIP173 bech32";;
+        bc1p|BC1P) DETECTED="TAPROOT P2TR (mainnet) · BIP350 bech32m";;
+        tb1q|TB1Q) DETECTED="testnet native SegWit · bech32";;
+        tb1p|TB1P) DETECTED="testnet Taproot · bech32m";;
+        bcrt)      DETECTED="regtest address";;
+        *)         DETECTED="bech32 address · unrecognized HRP";;
+    esac
+fi
+
+# Output
+echo "  charset:           $CHARSET"
+echo "  detected:          $DETECTED"
+if [ -n "$BITS_TOTAL" ]; then echo "  total bits:        $BITS_TOTAL"; fi
+echo ""
+
+# Hex dump of the raw string (always informative)
+echo "  AS UTF-8 BYTES (xxd):"
+printf '%s' "$INPUT" | xxd -c 32 | sed 's/^/    /'
+echo ""
+
+# Per-character breakdown (only for short strings)
+if [ "$LEN" -le 80 ]; then
+    echo "  PER-CHAR DECOMPOSITION (ASCII · hex · binary):"
+    printf "    %3s  %4s  %5s  %4s  %s\n" "idx" "char" "ASCII" "hex" "binary"
+    printf "    %3s  %4s  %5s  %4s  %s\n" "---" "----" "-----" "----" "--------"
+    to_bin8() {
+        local n=$1 out=""
+        for k in 7 6 5 4 3 2 1 0; do out+=$(( (n >> k) & 1 )); done
+        printf '%s' "$out"
+    }
+    for i in $(seq 0 $((LEN - 1))); do
+        CH=${INPUT:$i:1}
+        ASC=$(printf "%d" "'$CH")
+        HEX=$(printf "%02X" "$ASC")
+        BIN=$(to_bin8 "$ASC")
+        printf "    %3d   '%s'   %5d  0x%s  %s\n" "$i" "$CH" "$ASC" "$HEX" "$BIN"
+    done
+    echo ""
+fi
+
+# Concluding doctrine
+cat <<'EOF'
+  ═══════════════════════════════════════════════════════════════════
+  THE DOCTRINE · keys are just strings drawn from these alphabets:
+
+    ALPHABET   #chars   bits/char   typical encoding         used for
+    ────────── ──────── ─────────── ──────────────────────── ──────────────────────
+    HEX        16       4           raw hex                  privkey · pubkey · sha256 · hash160
+    BASE58     58       ~5.86       base58check (4-byte cs)  addresses · WIF · xpub/xprv
+    BECH32     32       5           bech32(m) checksum       bc1q / bc1p SegWit/Taproot
+    BIP39      2048     11          11-bit chunks + 4-bit cs seed phrases (12-24 words)
+
+  The string IS a fixed-length integer · which IS a sequence of bytes ·
+  which IS the cryptographic structure (privkey/pubkey/hash/signature).
+  Re-encode the same bytes into a different alphabet = same key, different shape.
+
+  HEX → bytes → BASE58 → human-readable string
+  bytes → 11-bit windows → wordlist indices → words
+EOF

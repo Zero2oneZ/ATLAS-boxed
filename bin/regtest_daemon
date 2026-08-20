@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# bin/regtest_daemon · spin up / stop / status a private bitcoind -regtest node
+#
+# Data dir : /data/Projects/ATLAS/.regtest/
+# RPC      : 127.0.0.1:18443  user=atlas pass=atlas
+# Wallet   : "default" (auto-loaded on start)
+#
+# Subcommands:
+#   start          launch bitcoind -regtest -daemon (idempotent · skip if already up)
+#   stop           graceful stop
+#   status         is it running? what's the chain height?
+#   cli <args...>  pass through to bitcoin-cli with regtest config baked in
+#   reset          stop + wipe datadir + start fresh (DESTRUCTIVE)
+#   logs           tail -F debug.log
+
+set -euo pipefail
+
+ATLAS=/data/Projects/ATLAS
+REGTEST_DIR=$ATLAS/.regtest
+RPC_USER=atlas
+RPC_PASS=atlas
+RPC_PORT=18443
+P2P_PORT=18444
+CONF=$REGTEST_DIR/bitcoin.conf
+PID=$REGTEST_DIR/regtest/bitcoind.pid
+
+mkdir -p "$REGTEST_DIR"
+
+# Write the conf if missing (idempotent)
+if [[ ! -f "$CONF" ]]; then
+    cat > "$CONF" <<EOF
+regtest=1
+server=1
+txindex=1
+fallbackfee=0.0002
+
+[regtest]
+rpcuser=$RPC_USER
+rpcpassword=$RPC_PASS
+rpcbind=127.0.0.1
+rpcport=$RPC_PORT
+rpcallowip=127.0.0.1
+port=$P2P_PORT
+EOF
+fi
+
+CLI=(bitcoin-cli -datadir="$REGTEST_DIR" -conf="$CONF" -regtest)
+
+case "${1:-status}" in
+    start)
+        if [[ -f "$PID" ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+            echo "  ✓ regtest already running · pid=$(cat $PID)"
+        else
+            bitcoind -datadir="$REGTEST_DIR" -conf="$CONF" -regtest -daemon
+            sleep 2
+            # Wait until RPC ready
+            for i in $(seq 1 10); do
+                if "${CLI[@]}" getblockchaininfo &>/dev/null; then break; fi
+                sleep 1
+            done
+            echo "  ✓ regtest started · pid=$(cat $PID)"
+            # Create + load default wallet
+            "${CLI[@]}" createwallet "default" 2>/dev/null \
+                || "${CLI[@]}" loadwallet "default" 2>/dev/null \
+                || true
+            echo "  ✓ wallet 'default' ready"
+        fi
+        "${CLI[@]}" getblockchaininfo | grep -E '"chain"|"blocks"|"bestblockhash"' || true
+        ;;
+    stop)
+        "${CLI[@]}" stop 2>/dev/null && echo "  ✓ stopping..." || echo "  (already stopped)"
+        ;;
+    status)
+        if [[ -f "$PID" ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+            echo "  ✓ RUNNING · pid=$(cat $PID) · datadir=$REGTEST_DIR"
+            "${CLI[@]}" getblockchaininfo | grep -E '"chain"|"blocks"|"bestblockhash"|"difficulty"' || true
+            echo "  wallet balance:"
+            "${CLI[@]}" -rpcwallet=default getbalance 2>/dev/null | sed 's/^/    /' || true
+        else
+            echo "  ✗ NOT running"
+        fi
+        ;;
+    cli)
+        shift; "${CLI[@]}" "$@"
+        ;;
+    reset)
+        echo "  ⚠ WIPING regtest state in $REGTEST_DIR/regtest"
+        "${CLI[@]}" stop 2>/dev/null || true
+        sleep 2
+        rm -rf "$REGTEST_DIR/regtest"
+        "$0" start
+        ;;
+    logs)
+        tail -F "$REGTEST_DIR/regtest/debug.log"
+        ;;
+    *)
+        cat <<EOF
+Usage: $(basename "$0") {start|stop|status|cli <args>|reset|logs}
+
+Quick start:
+  $(basename "$0") start
+  $(basename "$0") status
+  $(basename "$0") cli getblockchaininfo
+  $(basename "$0") cli getnewaddress "" bech32
+EOF
+        ;;
+esac

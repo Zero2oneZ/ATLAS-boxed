@@ -1,0 +1,449 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""planner — the LIVING master-plan engine (self-referential).
+
+A plan loop that SCANS progress, REORDERS by readiness, builds DYNAMIC subagent prompts per node,
+runs tiny FREE-LOCAL inference passes (the swarm), FOLDS results back, and repeats. Deterministic
+exit = the ordered array of READY nodes empties. The plan graph IS the app's nodegraph
+(r0/preplan/<scope>.json), so the GUI renders it live and the planner plans itself as a node.
+
+  planner seed  <scope>                 bootstrap/refresh the master plan graph (idempotent)
+  planner scan  <scope> [--json]        ready / blocked / done · completeness · coverage
+  planner reorder <scope>               re-score roll-up + topological readiness sort
+  planner prompt <scope> <node>         build one node's dynamic subagent prompt
+  planner step  <scope> [--json]        one loop iteration over the top ready node
+  planner loop  <scope> [--rounds N]    the living loop until ready==[] (or N rounds)
+  planner mark  <scope> <node> <status> a subagent completed a node → re-score
+
+Doctrine: docs/LIVING_MASTER_PLANNER_2026-07-21.md. Never fakes progress — green requires a MARKED
+checkpoint. $0 by default (free-local). Every stage graceful (try/except → skip).
+"""
+from __future__ import annotations
+import argparse, json, os, re, subprocess, sys, datetime
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+PRE = ATLAS / "r0" / "preplan"   # the plan graph store the GUI renders (/api/nodegraph)
+sys.path.insert(0, str(BIN))
+try:
+    import atlaslib
+except Exception:
+    atlaslib = None
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _sh(args, timeout=30, env=None):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    try:
+        return subprocess.run([str(a) for a in args], capture_output=True, text=True,
+                              timeout=timeout, env=e).stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _local(prompt, timeout=90):
+    """One FREE local inference turn (ROUTE_LOCAL_ONLY=1 → qwen2.5:3b, $0)."""
+    out = _sh([BIN / "route_api", "once", json.dumps({"text": prompt, "task_kind": "CHAT"})],
+              timeout=timeout, env={"ROUTE_LOCAL_ONLY": "1"})
+    try:
+        d = json.loads(out)
+        return (d.get("answer") or "").strip(), float(d.get("est_cost_usd") or 0.0)
+    except Exception:
+        return "", 0.0
+
+
+# ── the app-area registry · every stone (grounded in real state) ────────────────────────────────
+# status: green=done · yellow=partial/ready · red=not started.  steps become child nodes.
+AREAS = [
+    ("scene",      "Unified scene engine",       "green",  ["renderScene driver", "SCENES registry", "Chat on engine"]),
+    ("viz3",       "3-tier visualization card",  "green",  ["context tier", "element tier", "graph method", "chat method", "org method"]),
+    ("chat",       "Chat builder card",          "green",  ["nested collapsibles", "checkable options", "launch scoped chat", "launched stack"]),
+    ("history",    "History category chevrons",  "green",  ["/api/history", "collapsible cats", "sub-groups"]),
+    ("pills",      "Node-kind pills",            "green",  ["counts", "stash tag", "creatable kinds"]),
+    ("name",       "AIA project name",           "green",  ["preplan display_name", "tier-strip header"]),
+    ("tabs",       "Tab architecture",           "red",    ["port grouped tabs", "launch-builds-tabs", "frozen primitive",
+                                                            "edit-graph tab", "tools tab", "external tab", "cross-tab bus"]),
+    ("dock",       "Dock task-stack",            "red",    ["task.progress contract", "dock task-card", "emit from loops",
+                                                            "color-binding", "job_id correlation"]),
+    ("tools",      "Tool scenes (outer calls)",  "yellow", ["DAG launcher form", "scribe docx", "image/video studio", "set/stack builder"]),
+    ("external",   "External browse/automation", "red",    ["browse-a-node via claw", "macro/scrape", "multi-site view"]),
+    ("executor",   "Executor-runner",            "red",    ["consume compiled loop", "run step bin", "mark on complete"]),
+    ("selfplan",   "Master-planner (self)",      "yellow", ["seed", "scan/reorder", "dynamic prompt", "living loop", "swarm dispatch"]),
+]
+DONE = {"green": 1.0, "yellow": 0.5, "red": 0.15}
+
+# the CHAT-DRIVES-EVERYTHING plan (from the 3-agent control-surface scan) — the chat as full-control gateway
+CHAT_CONTROL = [
+    ("enginepost",    "Shell→engine POST bridge",      "red",    ["enginePost() in main.js (mirror read-only engineGet)", "atlas.engine.post in preload", "facade method backing runTool"]),
+    ("controlq",      "/api/control command queue",    "red",    ["do_control_push → r0/control/<scope>.json (seq)", "api_control since=seq", "POST+GET routes (mirror focus/dock_feed)"]),
+    ("explorer-live", "Explorer in-place live client", "red",    ["poll /api/control since=seq", "CONTROL dispatch table", "render IN PLACE (no full reload)", "reset NODECACHE/KCSCOPE"]),
+    ("tool-surface",  "Full-control tool surface",     "red",    ["buildTools() schemas for the 17-op vocab", "runTool() dispatch → enginePost + control push", "scene/node/spec/action/launch/focus ops"]),
+    ("scene-drive",   "Main→renderer scene-drive IPC", "red",    ["dock:drive webContents.send into the explorer BrowserView", "renderer openView/setWorkScope", "scene.switch without reload"]),
+    ("safety",        "Safety veto gate",              "red",    ["capability tiers read/page/app/destructive", "tool_confirm approval chip (reuse setContext UI)", "route via claude-gate", "server actor check at :7900"]),
+    ("shared-vision", "Shared-vision loop",            "yellow", ["scope-color coherence", "focus reflection", "control-queue re-render", "model-did-X pulse in explorer"]),
+    ("push-channel",  "Push channel (fast drive)",     "red",    ["publish state to :7799 /events or SSE :7900", "explorer EventSource live client", "slow-poll fallback 10-15s"]),
+]
+# scene-refactor — from the 3-lens UI/UX scan (scene-inventory + creation-loop + visual-css) 2026-07-21.
+# Root cause: 3 color systems collide, the same node data drawn 8+ ways, 22 surfaces on 4 tiers, dead controls.
+# Target scenes: Timeline (temporal) · Graph (structural) · Inspector (detail/action) · Add (launcher). One token system.
+SCENE_REFACTOR = [
+    ("design-tokens",  "One design system (fix 3 colliding)",  "red", [
+        "extract ONE shared token file: alias --acc↔--accent, --ln↔--line, --bad↔--danger to identical values",
+        "reserve scope-hue arc so --scope can't land in the ok/warn/bad band (constrain hue or drop to distinct L/C)",
+        "split --acc2's ~9 meanings → --info (metadata/%) vs --ai (managed) vs a neutral category hue",
+        "one radius token (12), one card bg (bg2), status ALWAYS border-left, status-colored completeness ring",
+        "one spacing scale + one type scale (kill 0.5px sizes, 11 radii, 5 label letter-spacings)"]),
+    ("timeline-scene", "Chat → one ordered Timeline feed",     "red", [
+        "collapse builder + History(HCATS) + Context-segments into ONE column, sections ≤1 deep (kill triple-nesting)",
+        "de-chrome the context window (drop corner LEDs / doubled counts / dual-launch around empty '—' segments)",
+        "one create affordance (not 3: new-node input + Launch + New-chat card)"]),
+    ("graph-canonical","Graph = the canonical structure view", "red", [
+        "keep renderRoadmap as THE spatial view; status-color the completeness ring (not always-green)",
+        "rehome the (dead) kind-pill filter here as graph filter chips",
+        "stop the infinite red-node flash; one 'selected' affordance"]),
+    ("inspector-unify","One node Inspector (detail + action)",  "red", [
+        "merge visualize3 tier-2 + showNodePanel into ONE inspector (mark/action/spec/inject) — kill the 2nd node-edit UI",
+        "ALL mutations refresh IN PLACE (reuse the drive-loop _refresh; stop node-mark full-rebuilding the scene)",
+        "reflect the inspected node in the dock (shared-vision, already wired via /api/focus)",
+        "delete visualize3's 3 mini-mirror tabs (graph/chat/org thumbnails of other scenes)"]),
+    ("org-deprecate",  "Deprecate the cramped Org board",      "red", [
+        "remove the 8-column CRM board (unreadable at width) — its job = graph filter or a real grouped list",
+        "rehome Sets/Assets/Changes as a reachable Files access (they're orphaned: declared, no tab)",
+        "delete dead: kind-pill machinery, Agents empty tier, DAG devgraph duplicate, ORG_SUB/FOLDERS unused config"]),
+    ("entry-loop",     "One entry point + coherent loop",      "red", [
+        "unify view↔tier vocab (shell emits chat/graph/…, not 'explorer'/'node') → same landing scene both paths",
+        "make breadcrumb + scope-pill actually navigate, or drop the clickable look; project-chip = the 'up'",
+        "no full BrowserView reload on scope switch — swap scope in-place (reuse control-queue _refresh)",
+        "activate or hide inert Search + view-toggle per scene (dead in Chat/Org/Graph/Add)"]),
+    ("creation-fix",   "Fix project creation + registry",      "red", [
+        "chat.new must NOT re-run full project.new (double-create → stray 'project start' chats)",
+        "label projects from the goal, not 'project start'; add dedupe + a prune/delete path",
+        "one project registry (reconcile chat-list vs r0/projects dir vs CCU pin; today launcher = chat list only)",
+        "split context_inject vs launch-scoped channels (they race on one file)"]),
+    ("honesty-pass",   "Remove live-looking dead-ends",        "red", [
+        "wire or remove Tools/Automations/Messages stub scenes (full builder UIs that only toast 'wire next')",
+        "delete the hidden 0px subsystems still populated by JS (rail/shelf2/scopebar/appbar + 2nd breadcrumb)",
+        "Compile writes r0/compiled/* that nothing reads → surface it or remove the action"]),
+]
+# social-app — Twitter-style left category rail + AI-rendered feed + app-builder (2026-07-21).
+# Left vertical icon rail swaps the main feed by category; the "App" category is an AIA-driven builder
+# where the user describes needs+scope → AIA reasons → builds a graph the chat walks them through;
+# notifications/workflows are all SUB-GRAPHS inside nodes of higher-order graphs (recursive/fractal).
+SOCIAL_APP = [
+    ("catrail",       "Left vertical category rail (Twitter-style)", "red", [
+        "#catrail fixed ~60px left icon column; offset #content/#tb/#segtabs right",
+        "CATS registry {icon,label,render} + selectCat(k) dispatch (mirror selectTier)",
+        "selecting a category SWAPS the main feed; active-state scope-colored; state var CAT"]),
+    ("app-builder",   "The 'App' category — AIA needs→scope→graph", "red", [
+        "step 1: describe the NEEDS + scope + what to include (a rich intake, forces a robust description)",
+        "AIA reasons everything to build/manage/maintain (reuse bin/preplan → problem/criteria/questions/nodes/workflows)",
+        "builds a GRAPH the chat walks the user through (drive loop /api/control + node.mark/roadmap.add)",
+        "the AI determines the management surface with SIMPLICITY (curate, not dump)"]),
+    ("nested-graphs", "Higher-order graphs · sub-graphs in nodes", "red", [
+        "a node can hold a SUB-graph (recursive) — notifications/workflows/tools are sub-graphs inside nodes",
+        "new engine op/endpoint: create a sub-graph under a node (extend do_control_push / nodegraph)",
+        "render: expand a higher-order node → its sub-graph (reuse igcard hero + renderRoadmap scoped)",
+        "walk with the cascade/russian-doll primitive (bin/unode · recipe_cid)"]),
+    ("feed-cat",      "AI-rendered card feed (as a category)",       "yellow", [
+        "reuse the igcard Instagram feed as the 'Feed' category",
+        "per-card sub-graph heroes (not the same scope graph on every card)",
+        "the feed is rendered/curated by the AIA per category"]),
+    ("marketplace",   "Apps — social marketplace category",          "red", [
+        "port legacy MarketplaceSection/NixPortal card grid + /api/marketplace.json|portal feed",
+        "social layer: author/avatar/publish/install; app cards with thumbnail+stats",
+        "install an app → it becomes a higher-order graph node in the user's scope"]),
+    ("profile",       "Profile — user-card builder category",        "red", [
+        "port legacy profile/account card; a user-card BUILDER (avatar/bio/fields, live preview)",
+        "persist via /api/asset/meta or a profile endpoint; the profile is itself a graph node"]),
+    ("notifications", "Notifications category",                      "red", [
+        "port legacy NotificationsView + /api/notifications (poll · kind→icon · filter · dismiss · click-jump)",
+        "each notification is a sub-graph node under its source higher-order graph",
+        "actionable lane (approve/reject/jump), not just a count"]),
+    ("top-tools",     "Top tabs — lateral design tools (slide)",     "red", [
+        "top tabs per category = lateral design tools/GUI; slide up/down + left/right",
+        "keep the Graph full-view reachable; the chat dock stays the universal driver"]),
+]
+PRESETS = {"atlas-gui": AREAS, "chat-control": CHAT_CONTROL, "scene-refactor": SCENE_REFACTOR, "social-app": SOCIAL_APP}
+
+
+def _score(nodes):
+    by = {n["id"]: n for n in nodes}
+    kids = {}
+    for n in nodes:
+        for d in n.get("depends_on", []):
+            kids.setdefault(d, []).append(n["id"])
+    memo = {}
+
+    def sc(nid, seen):
+        if nid in memo:
+            return memo[nid]
+        n = by.get(nid, {})
+        own = DONE.get(n.get("status"), 0.5)
+        if nid in seen:
+            return own
+        ch = kids.get(nid, [])
+        v = own if not ch else 0.5 * own + 0.5 * (sum(sc(k, seen | {nid}) for k in ch) / len(ch))
+        memo[nid] = round(v, 2)
+        return memo[nid]
+
+    for n in nodes:
+        n["completeness"] = sc(n["id"], set())
+        n["fanout"] = len(kids.get(n["id"], []))
+    return nodes
+
+
+def _rollup_areas(nodes):
+    """Area completeness = avg of its OWN steps (not the downstream chain); root = avg of areas."""
+    by_area = {}
+    for n in nodes:
+        if n.get("kind") == "node" and n.get("area"):
+            by_area.setdefault(n["area"], []).append(n.get("completeness", 0.0))
+    for n in nodes:
+        if n.get("kind") == "area" and by_area.get(n.get("area")):
+            vals = by_area[n["area"]]
+            n["completeness"] = round(sum(vals) / len(vals), 2)
+    areas = [n["completeness"] for n in nodes if n.get("kind") == "area"]
+    for n in nodes:
+        if n.get("kind") == "root" and areas:
+            n["completeness"] = round(sum(areas) / len(areas), 2)
+    return nodes
+
+
+def _load(scope):
+    f = PRE / f"{scope}.json"
+    if f.exists():
+        try:
+            return json.loads(f.read_text())
+        except Exception:
+            pass
+    return None
+
+
+def _save(scope, d):
+    PRE.mkdir(parents=True, exist_ok=True)
+    (PRE / f"{scope}.json").write_text(json.dumps(d, indent=1))
+
+
+def _pin(key, kind, text, scope, dims):
+    if not atlaslib:
+        return
+    try:
+        atlaslib.register_root(key, kind, text, dims=dims, scope=scope, label=(text or "")[:40])
+    except Exception:
+        pass
+
+
+# ── seed · build the master plan graph (idempotent merge) ───────────────────────────────────────
+def seed(scope, preset="atlas-gui"):
+    d = _load(scope) or {}
+    graph = d.get("graph") or {}
+    existing = {n["id"]: n for n in graph.get("nodes", [])}
+    nodes = []
+    root = existing.get("n0") or {"id": "n0", "order": 0, "title": "Build the ATLAS GUI (master plan)",
+                                  "status": "yellow", "kind": "root", "depends_on": [],
+                                  "checkpoint": "every app-area green", "reason": "the whole, logical build"}
+    nodes.append(root)
+    order = 1
+    for aid, title, status, steps in PRESETS.get(preset, AREAS):
+        # areas are INDEPENDENT workstreams under root → their first steps are all ready in parallel
+        anode = existing.get(f"a-{aid}") or {}
+        anode.update({"id": f"a-{aid}", "order": order, "title": title,
+                      "status": anode.get("status", status), "kind": "area", "area": aid,
+                      "depends_on": [], "checkpoint": f"{title} complete",
+                      "reason": "app-area · must be touched + considered"})
+        nodes.append(anode); order += 1
+        prev_step = None
+        for i, s in enumerate(steps):
+            sid = f"s-{aid}-{i}"
+            snode = existing.get(sid) or {}
+            # first step of each area depends on nothing → ready now; rest chain within the area
+            snode.update({"id": sid, "order": order, "title": s,
+                          "status": snode.get("status", "green" if status == "green" else "red"),
+                          "kind": "node", "area": aid, "depends_on": ([prev_step] if prev_step else []),
+                          "checkpoint": f"done: {s}", "reason": f"step of {title}"})
+            nodes.append(snode); order += 1
+            prev_step = sid
+    _score(nodes); _rollup_areas(nodes)
+    d.update({"scope": scope, "problem": "Build the ATLAS GUI as a whole, logical, living plan",
+              "display_name": "ATLAS-GUI Master Plan", "graph": {"root": "n0", "nodes": nodes},
+              "spec_questions": d.get("spec_questions", []),
+              "status_legend": {"green": "done", "yellow": "ready/partial", "red": "not started"},
+              "seeded": _now()})
+    _save(scope, d)
+    _pin(f"masterplan:{scope}", "master_plan", "ATLAS-GUI master plan", scope,
+         {"case_use": "seed", "areas": len(AREAS)})
+    return d
+
+
+# ── scan · classify every node ──────────────────────────────────────────────────────────────────
+def _classify(nodes):
+    by = {n["id"]: n for n in nodes}
+    done, ready, blocked = [], [], []
+    for n in nodes:
+        if n.get("kind") in ("root", "area"):
+            continue   # grouping/summary nodes — the swarm works on steps
+        st = n.get("status")
+        deps_green = all(by.get(d, {}).get("status") == "green" for d in n.get("depends_on", []))
+        if st == "green":
+            done.append(n)
+        elif deps_green:
+            ready.append(n)   # deps satisfied, self not green → the parallel frontier
+        else:
+            blocked.append(n)
+    ready.sort(key=lambda x: x.get("order", 0))
+    return done, ready, blocked
+
+
+def scan(scope):
+    d = _load(scope) or seed(scope)
+    nodes = d.get("graph", {}).get("nodes", [])
+    _score(nodes); _rollup_areas(nodes)
+    done, ready, blocked = _classify(nodes)
+    root = next((n for n in nodes if n.get("kind") == "root"), {})
+    areas = [n for n in nodes if n.get("kind") == "area"]
+    coverage = {a["area"]: a.get("completeness") for a in areas}
+    return {"scope": scope, "overall": root.get("completeness"), "nodes": len(nodes),
+            "done": len(done), "ready": len(ready), "blocked": len(blocked),
+            "next": [{"id": n["id"], "title": n["title"], "area": n.get("area")} for n in ready[:8]],
+            "coverage": coverage}
+
+
+def reorder(scope):
+    d = _load(scope) or seed(scope)
+    nodes = d.get("graph", {}).get("nodes", [])
+    _score(nodes); _rollup_areas(nodes)
+    # topological readiness: ready first (by order), then blocked, then done — stable re-index
+    done, ready, blocked = _classify(nodes)
+    root = [n for n in nodes if n.get("kind") == "root"]
+    seq = root + ready + blocked + done
+    for i, n in enumerate(seq):
+        n["order"] = i
+    d["graph"]["nodes"] = seq
+    _save(scope, d)
+    return {"scope": scope, "reordered": len(seq), "ready_first": [n["id"] for n in ready[:6]]}
+
+
+# ── prompt · build a node's DYNAMIC subagent prompt (node + ctx + invariant + contract) ──────────
+def build_prompt(scope, node):
+    ctx = _sh([BIN / "ctx", "build", node.get("title", ""), "--current-scope", scope, "--json"], timeout=40)
+    handles = ""
+    try:
+        h = json.loads(ctx).get("handles", [])
+        handles = "\n".join("  · " + str(x.get("cid")) + " (" + str(round(x.get("score", 0), 2)) + ")" for x in h[:5])
+    except Exception:
+        pass
+    area = node.get("area", "?")
+    return (
+        f"You are a focused subagent advancing ONE node of the ATLAS-GUI master plan.\n"
+        f"AREA: {area}\nNODE: {node.get('title')}\nWHY: {node.get('reason','')}\n"
+        f"CHECKPOINT (done means): {node.get('checkpoint','')}\n"
+        f"INVARIANT: it has to work or the app does not work — keep the whole plan logical.\n"
+        + (f"RELATED CONTEXT CHAINS:\n{handles}\n" if handles else "")
+        + "Return the single next actionable step to advance this node, whether it is executable now, "
+          "and any blocking risk. Be concrete."
+    )
+
+
+def prompt(scope, node_id):
+    d = _load(scope) or seed(scope)
+    node = next((n for n in d.get("graph", {}).get("nodes", []) if n["id"] == node_id), None)
+    if not node:
+        return {"error": "no such node " + node_id}
+    return {"node": node_id, "prompt": build_prompt(scope, node)}
+
+
+# ── step · one loop iteration over the top ready node (tiny free-local pass, folds a subagent prompt) ─
+def _plan_node(scope, node):
+    """The tiny swarm task: dynamic prompt → free-local pass → fold next_action + subagent_prompt."""
+    p = build_prompt(scope, node)
+    ans, cost = _local(p)
+    node["next_action"] = (ans.splitlines()[0].strip() if ans else "")[:240]
+    node["subagent_prompt"] = p
+    node["planned_at"] = _now()
+    if node.get("status") == "red":
+        node["status"] = "yellow"   # planned + prompted (ready for a subagent) — NOT done
+    _pin(f"plannerstep:{scope}:{node['id']}", "planner_step", node.get("next_action") or node["title"], scope,
+         {"case_use": "plan_prompt", "node": node["id"], "area": node.get("area")})
+    return cost
+
+
+def step(scope):
+    d = _load(scope) or seed(scope)
+    nodes = d.get("graph", {}).get("nodes", [])
+    _score(nodes); _rollup_areas(nodes)
+    _done, ready, _blocked = _classify(nodes)
+    if not ready:
+        return {"scope": scope, "ready": 0, "note": "plan complete or fully blocked — living loop exit"}
+    node = ready[0]
+    cost = _plan_node(scope, node)
+    _score(nodes); _rollup_areas(nodes); _save(scope, d)
+    return {"scope": scope, "node": node["id"], "area": node.get("area"), "title": node["title"],
+            "next_action": node["next_action"], "cost_usd": round(cost, 6), "ready_left": len(ready) - 1}
+
+
+def loop(scope, rounds=6):
+    """The living loop: ONE pass over the parallel ready frontier — a tiny dynamically-prompted task
+    per ready node (the swarm). Re-run to refresh prompts as the frontier advances (subagents mark green)."""
+    d = _load(scope) or seed(scope)
+    nodes = d.get("graph", {}).get("nodes", [])
+    _score(nodes); _rollup_areas(nodes)
+    _done, ready, _blocked = _classify(nodes)
+    out, cost = [], 0.0
+    for node in ready[:rounds]:
+        cost += _plan_node(scope, node)
+        out.append({"node": node["id"], "area": node.get("area"), "next_action": node["next_action"]})
+    _score(nodes); _rollup_areas(nodes); _save(scope, d)
+    return {"scope": scope, "iterations": len(out), "ready_total": len(ready), "cost_usd": round(cost, 6),
+            "steps": out, "note": "living loop · one pass over the parallel ready frontier"}
+
+
+def mark(scope, node_id, status):
+    if status not in ("green", "yellow", "red"):
+        return {"error": "status must be green/yellow/red"}
+    d = _load(scope) or seed(scope)
+    node = next((n for n in d.get("graph", {}).get("nodes", []) if n["id"] == node_id), None)
+    if not node:
+        return {"error": "no such node " + node_id}
+    node["status"] = status
+    _score(d["graph"]["nodes"]); _rollup_areas(d["graph"]["nodes"])
+    _save(scope, d)
+    _pin(f"plannermark:{scope}:{node_id}:{status}", "planner_mark", node.get("title", node_id), scope,
+         {"case_use": "mark", "node": node_id, "status": status})
+    return {"ok": True, "node": node_id, "status": status, "scan": scan(scope)}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="planner")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sd = sub.add_parser("seed"); sd.add_argument("scope"); sd.add_argument("--preset", default="atlas-gui")
+    for c in ("reorder",):
+        p = sub.add_parser(c); p.add_argument("scope")
+    sc = sub.add_parser("scan"); sc.add_argument("scope"); sc.add_argument("--json", action="store_true")
+    pr = sub.add_parser("prompt"); pr.add_argument("scope"); pr.add_argument("node")
+    st = sub.add_parser("step"); st.add_argument("scope"); st.add_argument("--json", action="store_true")
+    lp = sub.add_parser("loop"); lp.add_argument("scope"); lp.add_argument("--rounds", type=int, default=6)
+    mk = sub.add_parser("mark"); mk.add_argument("scope"); mk.add_argument("node"); mk.add_argument("status")
+    a = ap.parse_args()
+    if a.cmd == "seed":
+        r = seed(a.scope, a.preset); print(json.dumps({"scope": a.scope, "preset": a.preset, "nodes": len(r["graph"]["nodes"]), "seeded": r["seeded"]}, indent=1))
+    elif a.cmd == "scan":
+        print(json.dumps(scan(a.scope), indent=1))
+    elif a.cmd == "reorder":
+        print(json.dumps(reorder(a.scope), indent=1))
+    elif a.cmd == "prompt":
+        print(json.dumps(prompt(a.scope, a.node), indent=1))
+    elif a.cmd == "step":
+        print(json.dumps(step(a.scope), indent=1))
+    elif a.cmd == "loop":
+        print(json.dumps(loop(a.scope, a.rounds), indent=1))
+    elif a.cmd == "mark":
+        print(json.dumps(mark(a.scope, a.node, a.status), indent=1))
+
+
+if __name__ == "__main__":
+    main()

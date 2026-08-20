@@ -1,0 +1,143 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""web — the research/automation/browser CATEGORY. Web data as addressable dag nodes.
+
+The browser is its own category (research · automation · customs · appgui-in-a-tab). This bin
+is the INTEGRATION layer: a web SESSION carries a direction (intent + a set of URLs), and every
+tab / collected datum / DOM snapshot becomes a CONTENT-ADDRESSED node pinned into the CCU dag —
+so browser data is first-class alongside code, chats, and decisions (the "unison tree" property).
+Collected nodes mix + match into operations (basket / tween), and automations link to the scope.
+
+The prompt that launches the browser links to a direction, e.g.:
+    web new --intent "collect signups" --urls "www.data.com,www.tabtwo.com,gmail.com"
+
+ACTUAL BROWSER DRIVING (launch · tab control · DOM scrape · intercept) is the DEEP-DIVE:
+EXPERIMENTAL_WEBBROSWSER (the WASM full-control browser). This layer models + addresses what it
+collects; `web launch` is the stub that will hand the direction to it.
+
+USAGE:
+  web new --intent "..." --urls "a,b,c" [--scope rlp-research]   open a session (a direction)
+  web tab <session> --url U [--data "..." | --dom "..."]         register a collected node
+  web collect <session>                                          cross-tab collected context
+  web pipe <session>                                             mix collected → basket (for ops)
+  web launch <session>                                           [DEEP-DIVE] hand direction to the browser
+  web list
+Store: stores/web.sqlite (sessions) + CCU pins (the addressable nodes). Scope: rlp-research.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, sqlite3, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "web.sqlite"
+BROWSER = ATLAS / "EXPERIMENTAL_WEBBROSWSER"
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS sessions(cid TEXT PRIMARY KEY, intent TEXT, urls TEXT, scope TEXT, ts TEXT);
+    CREATE TABLE IF NOT EXISTS nodes(cid TEXT PRIMARY KEY, session TEXT, url TEXT, kind TEXT, data TEXT, ts TEXT);
+    """)
+    return c
+
+
+def cmd_new(a):
+    c = _db()
+    cid = ccu._cid(a.intent, a.urls)
+    c.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?)", (cid, a.intent, a.urls, a.scope, _now()))
+    c.commit()
+    cc = ccu.db()
+    ccu.note(cc, f"web:{cid}", "web_session", f"{a.intent} · {a.urls}", scope=a.scope, label=f"web:{a.intent[:40]}")
+    ccu.pin(cc, f"web:{cid}", "r0:global", "part_of_idea", from_kind="web_session", to_kind="r0_root",
+            scope=a.scope, dims={"application": "research", "case_use": "web_ingest", "reasoning": a.intent})
+    cc.commit()
+    print(json.dumps({"session": cid, "intent": a.intent, "direction": a.urls.split(","),
+                      "scope": a.scope, "launch_with": f"web launch {cid}"}))
+
+
+def cmd_tab(a):
+    c = _db()
+    payload = a.data or a.dom or ""
+    kind = "dom" if a.dom else "data"
+    node = ccu._cid(a.url, payload[:200])
+    c.execute("INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?)", (node, a.session, a.url, kind, payload, _now()))
+    c.commit()
+    # addressable in the dag: pin the web node to its session, note its content for recall
+    cc = ccu.db()
+    ccu.note(cc, f"web:{node}", f"web_{kind}", f"{a.url}\n{payload[:400]}", scope="rlp-research", label=f"tab:{a.url[:40]}")
+    ccu.pin(cc, f"web:{node}", f"web:{a.session}", "part_of_idea", from_kind=f"web_{kind}", to_kind="web_session",
+            scope="rlp-research", dims={"code": a.url, "case_use": "web_ingest"})
+    cc.commit()
+    print(json.dumps({"node": node, "url": a.url, "kind": kind, "chars": len(payload), "pinned_to": a.session}))
+
+
+def cmd_collect(a):
+    c = _db()
+    rows = c.execute("SELECT url,kind,data FROM nodes WHERE session=? ORDER BY ts", (a.session,)).fetchall()
+    s = c.execute("SELECT intent,urls FROM sessions WHERE cid=?", (a.session,)).fetchone()
+    print(f"── cross-tab context · {s['intent'] if s else a.session} · {len(rows)} nodes ──")
+    for r in rows:
+        print(f"  [{r['kind']}] {r['url']}")
+        if r["data"]:
+            print(f"      {r['data'][:100].strip()}")
+
+
+def cmd_pipe(a):
+    """Mix the collected web nodes into the basket → they ride into the next operation."""
+    c = _db()
+    rows = c.execute("SELECT cid,url FROM nodes WHERE session=?", (a.session,)).fetchall()
+    n = 0
+    for r in rows:
+        subprocess.run([str(ATLAS / "bin" / "basket"), "check", f"web:{r['cid']}", "--kind", "web",
+                        "--label", f"web: {r['url'][:40]}"], capture_output=True)
+        n += 1
+    print(json.dumps({"piped_to_basket": n, "next": "basket build → into the next prompt/operation"}))
+
+
+def cmd_launch(a):
+    c = _db()
+    s = c.execute("SELECT intent,urls,scope FROM sessions WHERE cid=?", (a.session,)).fetchone()
+    if not s:
+        raise SystemExit("no such session")
+    print(json.dumps({
+        "session": a.session, "status": "DEEP-DIVE LATER — driver not yet wired",
+        "direction": {"intent": s["intent"], "urls": s["urls"].split(",")},
+        "would": "hand this direction to EXPERIMENTAL_WEBBROSWSER (WASM full-control browser): "
+                 "open the tabs, aia drives across tabs, scrape DOM → `web tab` auto-registers each "
+                 "node into the dag → instant context/tool-use, intercept + artifact launcher",
+        "target": str(BROWSER),
+    }, indent=2))
+
+
+def cmd_list(a):
+    c = _db()
+    for r in c.execute("SELECT cid,intent,urls,scope FROM sessions ORDER BY ts DESC LIMIT 15"):
+        n = c.execute("SELECT COUNT(*) FROM nodes WHERE session=?", (r["cid"],)).fetchone()[0]
+        print(f"  {r['cid']}  [{r['scope']}] {r['intent'][:40]} · {n} nodes · {r['urls'][:40]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="web")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("--intent", required=True); n.add_argument("--urls", required=True)
+    n.add_argument("--scope", default="rlp-research")
+    t = sub.add_parser("tab"); t.add_argument("session"); t.add_argument("--url", required=True)
+    t.add_argument("--data"); t.add_argument("--dom")
+    for cmd in ("collect", "pipe", "launch"):
+        sub.add_parser(cmd).add_argument("session")
+    sub.add_parser("list")
+    a = ap.parse_args()
+    {"new": cmd_new, "tab": cmd_tab, "collect": cmd_collect, "pipe": cmd_pipe,
+     "launch": cmd_launch, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

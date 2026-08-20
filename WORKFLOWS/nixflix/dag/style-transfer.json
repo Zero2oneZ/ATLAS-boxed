@@ -1,0 +1,111 @@
+{
+  "__id": "style-transfer",
+  "__name": "Restyle",
+  "__stage": "image",
+  "__kind": "img2img_style_transfer",
+  "__version": "1.0.1",
+  "__verified": "2026-08-17 live re-check against :8188 — all 5 model names present in /models/{diffusion_models,text_encoders,vae,controlnet}; all node schemas + union-CN type enum confirmed via /object_info; style_models/ confirmed empty (Redux gap stands).",
+  "__comment": "NIxFlix stage-lane style transfer: FLUX-dev (fp8) img2img + Shakker union ControlNet (canny) structure lock. Style comes from the text prompt/preset; the target image provides structure and composition. SUBMIT CONTRACT: strip every top-level key starting with '__' before POSTing as the job payload — ComfyUI /prompt 500s on non-node keys (verified 2026-08-15). LoadImage reads from ComfyUI's input dir: the GUI must stage the target asset there first and patch node 6 'image' to the staged filename. Reference-style-IMAGE input is not consumed by this graph (no Redux style model / IPAdapter installed) — see spec caveats.",
+  "__submit": {
+    "endpoint": "POST http://127.0.0.1:7830/api/jobs/render",
+    "job_type": "comfyui",
+    "model_id": "flux-dev",
+    "strip_keys_prefix": "__"
+  },
+  "__inputs": {
+    "target_image": { "kind": "image_asset", "node": "6", "field": "image", "note": "staged into ComfyUI input/ by the GUI; parent_id lineage anchor" },
+    "style_prompt": { "kind": "text_or_preset", "node": "4", "field": "text", "note": "style preset chips inject curated fragments here" }
+  },
+  "__outputs": {
+    "image": { "kind": "image_asset", "node": "16", "via": "MEDIA/generated/{job_id}/ result_json.files[0]" }
+  },
+  "__pass_chips": {
+    "style-prompt":      { "node": "4",  "field": "text" },
+    "style-strength":    { "node": "14", "field": "denoise", "min": 0.35, "max": 0.85, "default": 0.62 },
+    "structure-lock":    { "node": "13", "fields": ["strength", "end_percent"], "min": 0.0, "max": 1.0, "default": [0.7, 0.75] },
+    "structure-mode":    { "node": "11", "field": "type", "choices": ["canny", "depth", "pose", "tile", "auto"], "default": "canny", "note": "depth/pose require a preprocessor swap on node 12 (Zoe/DWPose auto-download)" },
+    "edge-detail":       { "node": "12", "fields": ["low_threshold", "high_threshold"], "default": [0.4, 0.8] },
+    "prompt-adherence":  { "node": "9",  "field": "guidance", "min": 2.0, "max": 5.0, "default": 3.5 },
+    "engine-quality":    { "preset_patch": { "1.unet_name": "flux-schnell/flux1-schnell.safetensors", "1.weight_dtype": "fp8_e4m3fn", "14.steps": 4, "14.denoise": 0.65, "9.guidance": 1.0 }, "note": "fast preset ~5s; style fidelity drops at partial denoise. fp8 cast kept ON — schnell bf16 (23.8GB) + union-CN (6.6GB) would OOM a 24GB card" },
+    "seed":              { "node": "14", "field": "seed" }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "flux-dev/flux1-dev.safetensors", "weight_dtype": "fp8_e4m3fn" },
+    "_meta": { "title": "Engine — FLUX dev fp8 (bf16 file is 23.8GB; fp8 cast at load keeps 24GB card safe with controlnet resident)" }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": { "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux" },
+    "_meta": { "title": "Text encoders (verified names from /models/text_encoders)" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "flux-schnell/ae.safetensors" },
+    "_meta": { "title": "FLUX VAE (flux-dev's own ae.safetensors is NOT in the VAELoader list — schnell's is the canonical alias)" }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "watercolor illustration style, soft washes, visible paper texture, gentle pigment bleeds, keep the same subject and composition", "clip": ["2", 0] },
+    "_meta": { "title": "STYLE PROMPT — describes the desired output style (+ any content notes). Preset chips overwrite this text." }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "", "clip": ["2", 0] },
+    "_meta": { "title": "Negative (FLUX ignores at cfg 1.0 — kept as the controlnet negative tap)" }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "nixflix_target.png" },
+    "_meta": { "title": "TARGET IMAGE — GUI stages the chosen asset into ComfyUI input/ and patches this filename" }
+  },
+  "7": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": { "image": ["6", 0], "upscale_method": "lanczos", "megapixels": 1.0, "resolution_steps": 64 },
+    "_meta": { "title": "Normalize to ~1MP, dims snapped to 64 (VAE/FLUX friendly; stable shapes help ComfyUI's intermediate cache on chip re-runs)" }
+  },
+  "8": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["7", 0], "vae": ["3", 0] },
+    "_meta": { "title": "Target image -> latent (img2img start point)" }
+  },
+  "9": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["4", 0], "guidance": 3.5 },
+    "_meta": { "title": "PASS CHIP: prompt-adherence (2.0 loose … 5.0 strict)" }
+  },
+  "10": {
+    "class_type": "ControlNetLoader",
+    "inputs": { "control_net_name": "flux1-dev-controlnet-union.safetensors" },
+    "_meta": { "title": "Shakker union controlnet (6.6GB, verified in /models/controlnet)" }
+  },
+  "11": {
+    "class_type": "SetShakkerLabsUnionControlNetType",
+    "inputs": { "control_net": ["10", 0], "type": "canny" },
+    "_meta": { "title": "PASS CHIP: structure-mode — canny | depth | pose | tile | auto" }
+  },
+  "12": {
+    "class_type": "Canny",
+    "inputs": { "image": ["7", 0], "low_threshold": 0.4, "high_threshold": 0.8 },
+    "_meta": { "title": "Core Canny edge map — zero downloads. PASS CHIP: edge-detail thresholds" }
+  },
+  "13": {
+    "class_type": "ControlNetApplyAdvanced",
+    "inputs": { "positive": ["9", 0], "negative": ["5", 0], "control_net": ["11", 0], "image": ["12", 0], "strength": 0.7, "start_percent": 0.0, "end_percent": 0.75, "vae": ["3", 0] },
+    "_meta": { "title": "PASS CHIP: structure-lock — strength 0..1; ends at 75% so the final quarter of sampling is free to form new texture" }
+  },
+  "14": {
+    "class_type": "KSampler",
+    "inputs": { "model": ["1", 0], "positive": ["13", 0], "negative": ["13", 1], "latent_image": ["8", 0], "seed": 0, "steps": 24, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 0.62 },
+    "_meta": { "title": "PASS CHIPS: style-strength (denoise) + seed. dev recipe: cfg 1.0 + FluxGuidance" }
+  },
+  "15": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["14", 0], "vae": ["3", 0] }
+  },
+  "16": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["15", 0], "filename_prefix": "nixflix/style_transfer" },
+    "_meta": { "title": "Output — worker collects into MEDIA/generated/{job_id}/, registers parent_id = target asset" }
+  }
+}

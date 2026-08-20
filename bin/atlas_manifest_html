@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# atlas_manifest_html — Inject CL (ClAude/ATLAS control layer) into every <div>,
+# assign z-depth + OKLCH color, and inject a manifest script that brings layers
+# forward from depth rather than just rendering them statically.
+#
+# Usage:
+#   python3 atlas_manifest_html /path/to/page.html [out.html]
+#   # If out.html omitted, writes to {stem}_manifest.html
+
+import sys, re, hashlib, json, os
+from pathlib import Path
+from html.parser import HTMLParser
+
+# ---------------------------------------------------------------------------
+# OKLCH color palette by semantic role
+_ROLE_COLORS = {
+    "header":   "oklch(0.82 0.08 200)",   # cyan-blue
+    "nav":      "oklch(0.78 0.09 220)",   # blue
+    "hero":     "oklch(0.80 0.12 145)",   # green
+    "content":  "oklch(0.85 0.06 250)",   # lavender
+    "footer":   "oklch(0.75 0.05 30)",    # warm dim
+    "sidebar":  "oklch(0.83 0.07 280)",   # violet
+    "form":     "oklch(0.80 0.10 95)",    # yellow-green
+    "cta":      "oklch(0.78 0.11 30)",    # amber
+    "default":  "oklch(0.82 0.05 200)",   # neutral cyan
+}
+
+def _infer_role(tag_class: str, attrs: dict, depth: int) -> str:
+    """Infer semantic role from class name and attributes."""
+    text = " ".join([tag_class, str(attrs.get("id", "")), str(attrs.get("role", ""))]).lower()
+    if any(k in text for k in ("header", "masthead", "top-bar")):
+        return "header"
+    if any(k in text for k in ("nav", "menu", "navigation")):
+        return "nav"
+    if any(k in text for k in ("hero", "banner", "splash")):
+        return "hero"
+    if any(k in text for k in ("footer", "bottom", "copyright")):
+        return "footer"
+    if any(k in text for k in ("sidebar", "widget", "aside")):
+        return "sidebar"
+    if any(k in text for k in ("form", "field", "input", "contact", "request")):
+        return "form"
+    if any(k in text for k in ("cta", "button", "action", "call")):
+        return "cta"
+    if depth <= 2:
+        return "hero"
+    return "content"
+
+
+def _oklch_to_rgb(oklch: str) -> str:
+    """Minimal OKLCH->rgb for box-shadow usage (fallback)."""
+    # We keep OKLCH in CSS var; this is only for inline quick preview
+    return oklch
+
+# ---------------------------------------------------------------------------
+# HTML rewriter that walks tags, tracks depth, and rewrites <div> open tags.
+class ManifestParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.output = []
+        self._skip_raw = False
+        self._in_script_or_style = False
+        self._tag_buffer = []
+        self.modified_count = 0
+
+    def _write(self, s):
+        self.output.append(s)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("script", "style"):
+            self._in_script_or_style = True
+            raw = self._reconstruct_tag(tag, attrs)
+            self._write(raw)
+            return
+
+        if tag == "div":
+            self.depth += 1
+            role = _infer_role(attrs.get("class", ""), attrs, self.depth)
+            color = _ROLE_COLORS.get(role, _ROLE_COLORS["default"])
+            z = self.depth * 12
+
+            # Inject CL attrs
+            attrs["data-cl"] = "manifest"
+            attrs["data-cl-role"] = role
+            attrs["data-cl-z"] = str(z)
+            attrs["data-cl-color"] = color
+            attrs["data-cl-depth"] = str(self.depth)
+            self.modified_count += 1
+
+        raw = self._reconstruct_tag(tag, attrs)
+        self._write(raw)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._in_script_or_style = False
+        if tag == "div":
+            self.depth = max(0, self.depth - 1)
+        self._write(f"</{tag}>")
+
+    def handle_data(self, data):
+        self._write(data)
+
+    def handle_comment(self, data):
+        self._write(f"<!--{data}-->")
+
+    def handle_decl(self, decl):
+        self._write(f"<!{decl}>")
+
+    def unknown_decl(self, data):
+        self._write(f"<!{data}>")
+
+    def _reconstruct_tag(self, tag, attrs):
+        parts = [f"<{tag}"]
+        for k, v in attrs.items():
+            if v is None:
+                parts.append(f" {k}")
+            else:
+                # Escape quotes safely
+                v_escaped = v.replace('"', '&quot;')
+                parts.append(f' {k}="{v_escaped}"')
+        parts.append(">")
+        return "".join(parts)
+
+# ---------------------------------------------------------------------------
+MANIFEST_SCRIPT = """
+<script type="text/javascript">
+/* ATLAS MANIFEST — layers emerge from depth */
+(function() {
+  'use strict';
+  const CONTAINER_ID = 'atlas-manifest-container';
+
+  // Already manifested?
+  if (document.getElementById(CONTAINER_ID)) return;
+
+  // Wrap body contents so perspective works
+  const wrapper = document.createElement('div');
+  wrapper.id = CONTAINER_ID;
+  wrapper.style.cssText = 'position:relative; perspective:1200px; perspective-origin:50% 0%; overflow-x:hidden;';
+
+  // Move body children into wrapper
+  const body = document.body;
+  while (body.firstChild) {
+    wrapper.appendChild(body.firstChild);
+  }
+  body.appendChild(wrapper);
+
+  const divs = Array.from(document.querySelectorAll('div[data-cl="manifest"]'));
+  const roles = [...new Set(divs.map(d => d.dataset.clRole))];
+
+  // Assign manifest delays based on document order
+  divs.forEach((div, i) => {
+    const z = parseInt(div.dataset.clZ || '0', 10);
+    const depth = parseInt(div.dataset.clDepth || '0', 10);
+    const color = div.dataset.clColor || 'oklch(0.82 0.05 200)';
+
+    // Initial state: recessed, invisible
+    div.style.transition = 'transform 0.8s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.8s ease, box-shadow 1s ease';
+    div.style.transform = `translateZ(${-z}px) scale(${1 - z/3000})`;
+    div.style.opacity = '0';
+    // OKLCH in box-shadow is modern; fall back to a computed translucent version via opacity trick
+    div.style.boxShadow = `0 ${depth*2}px ${depth*8}px -4px ${color}`;
+    div.style.transformStyle = 'preserve-3d';
+
+    // Staggered manifest via IntersectionObserver
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          setTimeout(() => {
+            entry.target.style.transform = 'translateZ(0px) scale(1)';
+            entry.target.style.opacity = '1';
+            entry.target.dataset.clManifested = 'true';
+          }, Math.min(i * 40, 1200));
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.05 });
+    observer.observe(div);
+  });
+
+  // Expose control surface
+  window.atlasManifest = {
+    filter: (role) => {
+      divs.forEach(d => {
+        d.style.display = (role === 'all' || d.dataset.clRole === role) ? '' : 'none';
+      });
+    },
+    roles: () => roles,
+    reanimate: () => {
+      divs.forEach((d,i) => {
+        d.style.opacity = '0';
+        d.style.transform = `translateZ(${-parseInt(d.dataset.clZ)}px) scale(${1 - parseInt(d.dataset.clZ)/3000})`;
+        setTimeout(() => {
+          d.style.transform = 'translateZ(0px) scale(1)';
+          d.style.opacity = '1';
+        }, Math.min(i*40, 1200));
+      });
+    },
+    state: () => divs.filter(d => d.dataset.clManifested === 'true').length + '/' + divs.length
+  };
+
+  console.log('[ATLAS MANIFEST] ' + divs.length + ' divs ready. Use atlasManifest.filter("header") / atlasManifest.reanimate()');
+})();
+</script>
+"""
+
+# ---------------------------------------------------------------------------
+def manifest_file(src: Path, dst: Path):
+    raw = src.read_text(errors='replace')
+    parser = ManifestParser()
+    parser.feed(raw)
+    out = "".join(parser.output)
+
+    # Inject script before closing </body> if present, else append
+    if '</body>' in out.lower():
+        out = out.replace('</body>', MANIFEST_SCRIPT + '\n</body>', 1)
+    elif '</BODY>' in out:
+        out = out.replace('</BODY>', MANIFEST_SCRIPT + '\n</BODY>', 1)
+    else:
+        out = out + MANIFEST_SCRIPT
+
+    dst.write_text(out, errors='replace')
+    print(f"[manifest] {src.name} → {dst.name}")
+    print(f"[manifest] Injected CL attrs into {parser.modified_count} divs")
+    print(f"[manifest] Roles detected: {set(_ROLE_COLORS.keys())}")
+    return dst
+
+# ---------------------------------------------------------------------------
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: python3 atlas_manifest_html <input.html> [output.html]")
+        sys.exit(1)
+
+    src = Path(sys.argv[1])
+    if not src.exists():
+        print(f"Error: file not found: {src}")
+        sys.exit(1)
+
+    if len(sys.argv) >= 3:
+        dst = Path(sys.argv[2])
+    else:
+        dst = src.with_suffix("").parent / (src.stem + "_manifest.html")
+
+    manifest_file(src, dst)
+
+
+if __name__ == "__main__":
+    main()

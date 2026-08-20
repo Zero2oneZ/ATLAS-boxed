@@ -1,0 +1,231 @@
+{
+  "__comment": "NIxFlix tattoo-overlay — digital ink try-on: composite a flat tattoo design (PNG w/ alpha) onto a skin/club photo at a chosen position+size, then re-diffuse ONLY the tattoo zone so the ink reads as under-the-skin (skin grain, sheen, ambient club lighting wrap) instead of a sticker. Pure core-node graph: no IPAdapter, no FLUX Fill needed. Trick: the placement mask is rebuilt full-frame by pasting the tattoo's alpha-as-image (MaskToImage = white shape on black) onto a black EmptyImage canvas sized to the capped photo (GetImageSize), then ImageToMask(red) — so SetLatentNoiseMask restricts the sampler to exactly the ink zone, and ImageCompositeMasked pastes only that zone back (photo pixels elsewhere stay bit-identical). Loader chain (nodes 1-3) and euler/simple/cfg-1.0 recipe match the proven txt2img reference in web/app.jsx runGeneration (job-35d529bcca). Payload for POST :7830/api/jobs/render {job_type:'comfyui', model_id:'tattoo-overlay', payload:<this file with tokens substituted>}.",
+  "__stage": "commerce",
+  "__kind": "tattoo-overlay",
+  "__id": "tattoo-overlay",
+  "__name": "Try This Ink",
+  "__version": "1.0.0",
+  "__changelog": "1.0.0 (2026-08-17): initial graph. All 18 node classes verified live against :8188 /object_info (incl. ImageScaleBy, MaskToImage, GetImageSize output order width/height/batch_size, EmptyImage, SetLatentNoiseMask, ImageCompositeMasked, GrowMaskWithBlur). Model names verbatim from /models endpoints.",
+  "__lane_position": "commerce stage — input is a skin/club photo (any image asset by parent_id) plus a tattoo design (asset from MEDIA/pool or an earlier txt2img/output of the image stage); output is the try-on preview asset consumed by the Meta-glasses / AR preview surface and the storefront listing card",
+  "__worker_note": "comfyui_worker.py strips top-level '__' keys before POSTing to ComfyUI /prompt (BACKEND/logic/gpu_pool/comfyui_worker.py:98) — submit payload verbatim. Submitter MUST: (1) stage BOTH images into the ComfyUI input dir (/home/tom/models/LTX2.3-Studio/comfyui/input/) — GUI uploads land in MEDIA/comfy_inputs, copy over and pass BARE filenames as __INPUT_SKIN_IMAGE__ / __INPUT_TATTOO_IMAGE__; (2) substitute __PROMPT__ (or accept the documented default), __NEGATIVE__ (usually empty), __SEED__ (random int), __POS_X__/__POS_Y__ (ink top-left corner in CAPPED-photo pixels — GUI maps its drag position to the 1MP-capped frame), __TATTOO_SCALE__ (float multiplier on the design's native size). Tattoo PNG must have a real alpha channel; a JPEG 'tattoo on white' gives an all-ink mask and paints a white rectangle — reject non-alpha designs in the GUI or key them first.",
+  "__inputs": {
+    "skin_photo": {"kind": "image", "token": "__INPUT_SKIN_IMAGE__", "node": "10", "field": "image", "source": "MEDIA/comfyui_inputs (staged to ComfyUI input/) or parent asset by parent_id — arm/shoulder/club photo"},
+    "tattoo_design": {"kind": "image+alpha", "token": "__INPUT_TATTOO_IMAGE__", "node": "11", "field": "image", "source": "PNG with transparent background — from MEDIA/pool, storefront design asset, or earlier image-stage output"},
+    "prompt": {"kind": "text", "token": "__PROMPT__", "node": "4", "field": "text", "default": "professional photograph of a healed tattoo on skin, ink settled under the skin surface, natural skin texture and pores visible over the ink, subtle skin sheen, ambient lighting wrapping the tattoo, photorealistic", "note": "blend prompt — describes how the ink sits IN skin, not what the design depicts (shape comes from the pasted image)"},
+    "negative": {"kind": "text", "token": "__NEGATIVE__", "node": "5", "field": "text", "optional": true},
+    "seed": {"kind": "int", "token": "__SEED__", "node": "7", "field": "seed"},
+    "pos_x": {"kind": "int", "token": "__POS_X__", "node": "18+21", "field": "x", "note": "ink top-left x in capped-photo pixels; BOTH composite nodes (18 mask canvas, 21 color paste) must receive the same value"},
+    "pos_y": {"kind": "int", "token": "__POS_Y__", "node": "18+21", "field": "y", "note": "ink top-left y; same dual-substitution rule as pos_x"},
+    "tattoo_scale": {"kind": "float", "token": "__TATTOO_SCALE__", "node": "14", "field": "scale_by", "default": 0.35, "note": "multiplier on the design's native pixel size (0.35 of a 1024px design ≈ 358px ink on a ~1MP frame)"}
+  },
+  "__outputs": {
+    "image": {"kind": "image", "node": "9", "lands": "MEDIA/generated/{job_id}/", "lineage": "parent_id = skin photo asset id; tattoo design id recorded as secondary parent in the asset registry", "note": "photo with blended ink zone; unmasked pixels bit-identical to the capped input. This is the asset the Meta-glasses preview surface and listing card consume"}
+  },
+  "__pass_chips": {
+    "placement": {"node": "18+21", "fields": ["x", "y"], "ui": "drag the ink on the photo preview", "hero": true, "note": "drives both composite nodes together"},
+    "size": {"node": "14", "fields": ["scale_by"], "ui": "slider 0.05-1.5, default 0.35"},
+    "prompt": {"node": "4", "fields": ["text"], "ui": "textarea prefilled with the default blend prompt"},
+    "reroll": {"node": "7", "fields": ["seed"], "ui": "dice button — new random seed, same everything else"},
+    "blend_strength": {"node": "7", "fields": ["denoise"], "ui": "slider 0.35-0.8, default 0.55", "note": "LOW = crisper ink, more sticker-like; HIGH = deeper in-skin blend, shape can drift"},
+    "edge_feather": {"node": "20", "fields": ["expand", "blur_radius"], "ui": "two sliders 0-32 / 0-24", "note": "raise if a hard seam shows around the ink zone"},
+    "guidance": {"node": "6", "fields": ["guidance"], "ui": "slider 1.5-6.0, default 3.5"},
+    "sampler": {"node": "7", "fields": ["steps", "sampler_name", "scheduler"], "ui": "stepper 8-40 + combos"},
+    "model": {"node": "1", "fields": ["unet_name", "weight_dtype"], "ui": "combo: flux-dev/flux1-dev.safetensors (quality, default) | flux-schnell/flux1-schnell.safetensors (fast — set node 7 steps=4); dtype default|fp8_e4m3fn"},
+    "resolution_cap": {"node": "12", "fields": ["megapixels"], "ui": "slider 0.5-2.0, default 1.0"}
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux-dev/flux1-dev.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": {
+      "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+      "clip_name2": "flux-dev/clip_l.safetensors",
+      "type": "flux"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux-schnell/ae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["2", 0]
+    }
+  },
+  "6": {
+    "class_type": "FluxGuidance",
+    "inputs": {
+      "conditioning": ["4", 0],
+      "guidance": 3.5
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["6", 0],
+      "negative": ["5", 0],
+      "latent_image": ["23", 0],
+      "seed": "__SEED__",
+      "steps": 20,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 0.55
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["7", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["24", 0],
+      "filename_prefix": "nixflix/tattoo-overlay"
+    }
+  },
+  "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__INPUT_SKIN_IMAGE__"
+    }
+  },
+  "11": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__INPUT_TATTOO_IMAGE__"
+    }
+  },
+  "12": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["10", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0,
+      "resolution_steps": 1
+    }
+  },
+  "13": {
+    "class_type": "GetImageSize",
+    "inputs": {
+      "image": ["12", 0]
+    }
+  },
+  "14": {
+    "class_type": "ImageScaleBy",
+    "inputs": {
+      "image": ["11", 0],
+      "upscale_method": "lanczos",
+      "scale_by": "__TATTOO_SCALE__"
+    }
+  },
+  "15": {
+    "class_type": "ImageToMask",
+    "inputs": {
+      "image": ["14", 0],
+      "channel": "alpha"
+    }
+  },
+  "16": {
+    "class_type": "MaskToImage",
+    "inputs": {
+      "mask": ["15", 0]
+    }
+  },
+  "17": {
+    "class_type": "EmptyImage",
+    "inputs": {
+      "width": ["13", 0],
+      "height": ["13", 1],
+      "batch_size": 1,
+      "color": 0
+    }
+  },
+  "18": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["17", 0],
+      "source": ["16", 0],
+      "x": "__POS_X__",
+      "y": "__POS_Y__",
+      "resize_source": false
+    }
+  },
+  "19": {
+    "class_type": "ImageToMask",
+    "inputs": {
+      "image": ["18", 0],
+      "channel": "red"
+    }
+  },
+  "20": {
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": ["19", 0],
+      "expand": 6,
+      "incremental_expandrate": 0.0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": 8.0,
+      "lerp_alpha": 1.0,
+      "decay_factor": 1.0,
+      "fill_holes": false
+    }
+  },
+  "21": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["12", 0],
+      "source": ["14", 0],
+      "x": "__POS_X__",
+      "y": "__POS_Y__",
+      "resize_source": false,
+      "mask": ["15", 0]
+    }
+  },
+  "22": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": ["21", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "23": {
+    "class_type": "SetLatentNoiseMask",
+    "inputs": {
+      "samples": ["22", 0],
+      "mask": ["20", 0]
+    }
+  },
+  "24": {
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["12", 0],
+      "source": ["8", 0],
+      "x": 0,
+      "y": 0,
+      "resize_source": false,
+      "mask": ["20", 0]
+    }
+  }
+}

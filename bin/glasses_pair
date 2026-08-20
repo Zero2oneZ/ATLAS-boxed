@@ -1,0 +1,72 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""glasses_pair — register a glasses / headset device pairing with HORUS.
+
+Looks up the device kind in passes/glasses_devices_v0.json, prints the
+required SDK + pair protocol + stream protocol, and writes a pairing
+record HORUS can later read to authorize capture sessions.
+
+Vendor SDK bridges are TBD — this bin documents the contract; live pairing
+will land once each SDK is integrated (or ARGUS browser scrape is wired).
+
+Usage:
+  bin/glasses_pair <device_id>  [--operator-wallet 0x…] [--label TXT] [--dry]
+  bin/glasses_pair --list
+"""
+import argparse, json, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, cid_from, write_manifest, emit_log, atlas_log_emit,
+                         now_iso, load_pass)
+
+PAIRINGS = ATLAS / "glasses_pairings"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("device_id", nargs="?", help="entry id from passes/glasses_devices_v0.json")
+    ap.add_argument("--operator-wallet", default="")
+    ap.add_argument("--label", default="")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    gd = load_pass("glasses_devices")
+    if not gd: sys.exit("✗ passes/glasses_devices_v0.json missing")
+
+    if args.list:
+        for d in gd.get("devices", []):
+            print(f"  {d['id']:25s}  vendor={d['vendor']:15s}  form={d['form']}")
+        return
+
+    if not args.device_id: ap.error("provide device_id or --list")
+    match = next((d for d in gd.get("devices", []) if d["id"] == args.device_id), None)
+    if not match: sys.exit(f"✗ unknown device: {args.device_id}  · run --list")
+
+    pair_cid = cid_from(f"{args.device_id}|{args.operator_wallet}|{int(time.time())}", 12)
+    record = {
+        "schema": "glasses_pair_v0",
+        "pair_cid": pair_cid,
+        "device_id": args.device_id,
+        "vendor":   match["vendor"],
+        "form":     match["form"],
+        "capture": match["capture"],
+        "overlay": match["overlay"],
+        "bridge":  match["bridge"],
+        "operator_wallet": args.operator_wallet,
+        "label": args.label,
+        "status": "needs_bridge",
+        "next_step": f"integrate vendor SDK: {match['bridge'].get('sdk')}",
+        "created_at": now_iso(),
+    }
+    print(json.dumps(record, indent=2))
+    if args.dry: return
+
+    out_p = PAIRINGS / f"{pair_cid}.json"
+    write_manifest(out_p, record)
+    emit_log("glasses_pair.jsonl", "needs_bridge", **{k: record[k] for k in
+             ("pair_cid","device_id","vendor","operator_wallet","status")})
+    atlas_log_emit("glasses_pair", "needs_bridge", path=str(out_p), cid_=pair_cid)
+
+
+if __name__ == "__main__":
+    main()

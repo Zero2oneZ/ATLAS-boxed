@@ -1,0 +1,462 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""asset — canonical asset registry for ATLAS.
+
+Every artifact (image · layer · LoRA · mesh · rig · scene · video · bundle ·
+manifest) gets ONE identity (CID = sha256[:16] of bytes, matching media_pool).
+Alt paths (symlinks · copies · references) live in asset_alts. Deterministic
+re-runs hit the recipes cache (same workflow+inputs+params → same recipe_cid
+→ existing output_cid without re-running the heavy bin).
+
+USAGE:
+  asset register <path> [--workflow K] [--kind K] [--cid C] [--recipe-cid R] [--plan P] [--chain C] [--parent CID] [--bin B] [--meta JSON]
+  asset find <cid_or_name>                  # cid OR substring of basename
+  asset where <cid>                         # canonical path + all alts
+  asset alt <cid> <alt_path> [--kind symlink|copy|reference]
+  asset lineage <cid>                       # parent_cid walk (max 20)
+  asset by-workflow <workflow_kind>         # all assets a workflow produced
+  asset by-recipe <recipe_cid>              # the asset for a recipe (cache hit)
+  asset recipe <workflow_kind> --input CID --input CID --params '{...}'    # compute recipe_cid (NO run)
+  asset cache <recipe_cid> [--set-output CID]   # cache lookup / cache fill
+  asset cid <path>                          # just compute the cid of a file
+  asset scan [--root D] [--workflow K] [--kind K] [--limit N] [--dry]     # walk a tree + register
+  asset backfill                            # ingest media_pool/index.db + layer_packs + bundles
+  asset stats                               # counts per kind · per workflow · per bin
+
+Schema: passes/asset_registry_schema_v0.json
+Vocab:  passes/workflow_kinds_v0.json
+Companion: bin/atlas_log (auto-upserts asset row) · bin/atlas_where (read API)
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, mimetypes, os, re, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+MEDIA_DB = ATLAS / "media_pool" / "index.db"
+PASSES = ATLAS / "passes"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+# Loader: bin/_atlas_db_init.apply_schema(conn, sections=['events']) creates
+# assets / asset_alts / recipes / hash_bridge and runs ALTER TABLE migrations
+# (session_cid, cid_v2, plan_id/step_id/chain_id, recipes gen_cache cols).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Hash bridge per passes/hash_bridge_v0.json (Track A · step A4).
+# file_cid() returns LEGACY 16-hex for back-compat with the existing 1619 assets +
+# 33K events rows. canonical_file_cid() returns 32-hex BLAKE3 for the cid_v2 column
+# (populated by step A6 on-touch backfill). recipe_cid() now uses canonical_cid
+# (32-hex BLAKE3) since the recipes table is post-2026-06-22 substrate and the Rust
+# atlas-prompt-pipe::recipe_cid expects 32-hex.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _hash import canonical_cid as _b3, recipe_cid as _recipe_b3, legacy_sha16 as _sha16
+
+
+def file_cid(path: str | Path) -> str:
+    """LEGACY · returns sha256[:16] for back-compat with the cid column.
+    Use canonical_file_cid() for new artifacts / the cid_v2 column."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+    # Note: stays sha256 directly (not via _hash.legacy_sha16) because that
+    # function expects bytes-in-memory; we stream the file here for large blobs.
+    # Algorithm identical · output identical · validated by Track A round-trip.
+    return h.hexdigest()[:16]
+
+
+def canonical_file_cid(path: str | Path) -> str:
+    """CANONICAL · returns blake3[:32] (blake2b(16) fallback) for the cid_v2 column."""
+    with open(path, "rb") as f:
+        return _b3(f.read())
+
+
+def recipe_cid(workflow_kind: str, input_cids: list[str], params: dict | None) -> str:
+    """Canonical recipe identity · BLAKE3[:32] via bin/_hash. Matches Rust ::recipe_cid."""
+    return _recipe_b3(workflow_kind, input_cids or [], params or {})
+
+
+_KIND_BY_EXT = {
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".gif": "image", ".heic": "image",
+    ".mp4": "video", ".webm": "video", ".mov": "video",
+    ".glb": "mesh", ".obj": "mesh", ".fbx": "mesh", ".ply": "mesh",
+    ".blend": "rig",
+    ".safetensors": "lora", ".ckpt": "lora", ".bin": "lora",
+    ".json": "manifest",
+    ".bb": "bb_program",
+}
+
+
+def infer_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _KIND_BY_EXT: return _KIND_BY_EXT[ext]
+    p = str(path).lower()
+    if "/layers/" in p: return "layer"
+    if "/textures/" in p: return "texture"
+    if "/bundles/" in p: return "bundle"
+    if "/scenes/" in p: return "scene"
+    return "other"
+
+
+def _img_dims(path: Path) -> tuple[int | None, int | None]:
+    try:
+        from PIL import Image
+        with Image.open(path) as im: return im.size
+    except Exception: return None, None
+
+
+def _upsert_asset(c: sqlite3.Connection, *, cid, path, kind, workflow_kind=None,
+                  workflow_step=None, recipe_cid_=None, plan_id=None, chain_id=None,
+                  bin_name=None, parent_cid=None, parents=None, meta=None,
+                  session_cid=None) -> dict:
+    if session_cid is None: session_cid = os.environ.get("ATLAS_SESSION_CID") or None
+    pp = Path(path)
+    st = pp.stat() if pp.exists() else None
+    mime = mimetypes.guess_type(str(pp))[0] or None
+    w, h = (None, None)
+    if kind == "image" and pp.exists(): w, h = _img_dims(pp)
+    parents_json = json.dumps(parents) if parents else None
+    meta_json = json.dumps(meta) if meta else None
+    existing = c.execute("SELECT cid FROM assets WHERE cid=?", (cid,)).fetchone()
+    if existing:
+        c.execute("""UPDATE assets SET path=COALESCE(?,path), kind=COALESCE(?,kind),
+                     workflow_kind=COALESCE(?,workflow_kind), workflow_step=COALESCE(?,workflow_step),
+                     recipe_cid=COALESCE(?,recipe_cid), plan_id=COALESCE(?,plan_id),
+                     chain_id=COALESCE(?,chain_id), bin=COALESCE(?,bin),
+                     parent_cid=COALESCE(?,parent_cid), parents_json=COALESCE(?,parents_json),
+                     bytes=COALESCE(?,bytes), mime=COALESCE(?,mime),
+                     width=COALESCE(?,width), height=COALESCE(?,height),
+                     meta_json=COALESCE(?,meta_json), session_cid=COALESCE(?,session_cid) WHERE cid=?""",
+                  (str(pp), kind, workflow_kind, workflow_step, recipe_cid_, plan_id,
+                   chain_id, bin_name, parent_cid, parents_json,
+                   (st.st_size if st else None), mime, w, h, meta_json, session_cid, cid))
+        action = "updated"
+    else:
+        c.execute("""INSERT INTO assets (cid, path, kind, workflow_kind, workflow_step, recipe_cid,
+                     plan_id, chain_id, bin, parent_cid, parents_json, bytes, mime, width, height,
+                     created_at, meta_json, session_cid) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (cid, str(pp), kind, workflow_kind, workflow_step, recipe_cid_,
+                   plan_id, chain_id, bin_name, parent_cid, parents_json,
+                   (st.st_size if st else None), mime, w, h, _iso(), meta_json, session_cid))
+        action = "inserted"
+    if recipe_cid_:
+        c.execute("UPDATE recipes SET output_cid=COALESCE(output_cid,?) WHERE recipe_cid=?",
+                  (cid, recipe_cid_))
+    c.commit()
+    return {"action": action, "cid": cid, "path": str(pp), "kind": kind}
+
+
+def upsert_asset(*, path, cid=None, kind=None, **kw) -> dict:
+    pp = Path(path)
+    if cid is None: cid = file_cid(pp)
+    if kind is None: kind = infer_kind(pp)
+    c = _conn()
+    try: return _upsert_asset(c, cid=cid, path=str(pp), kind=kind, **kw)
+    finally: c.close()
+
+
+def cmd_register(args):
+    meta = json.loads(args.meta) if args.meta else None
+    out = upsert_asset(path=args.path, cid=args.cid, kind=args.kind,
+                       workflow_kind=args.workflow, workflow_step=args.step,
+                       recipe_cid_=args.recipe_cid, plan_id=args.plan,
+                       chain_id=args.chain, bin_name=args.bin,
+                       parent_cid=args.parent,
+                       parents=args.parents.split(",") if args.parents else None,
+                       meta=meta, session_cid=args.session)
+    print(json.dumps(out, indent=2))
+
+
+# ── hash_bridge: on-touch backfill (Track A · step A6) ─────────────────────
+# Per passes/hash_bridge_v0.json backfill_policy: when a legacy 16-hex cid
+# is read, compute canonical_cid from the same bytes, INSERT INTO hash_bridge,
+# UPDATE assets.cid_v2. Best-effort: skip silently if path is missing or unreadable.
+
+# Phase D: hash_bridge schema now lives in master.sql §2 · created automatically
+# by apply_schema in _conn(). _ensure_bridge() kept as a thin compat shim.
+def _ensure_bridge(c: sqlite3.Connection) -> None:
+    _apply_schema(c, sections=["events"])
+
+
+def _backfill_one(c: sqlite3.Connection, cid: str, path: str | None,
+                  source: str = "assets") -> str | None:
+    """On-touch backfill: returns canonical_cid if computed/found · None if skipped.
+    Idempotent. Silent on missing files (path may have moved · don't break reads)."""
+    if not cid or len(cid) != 16:
+        return None  # already canonical or invalid · noop
+    _ensure_bridge(c)
+    row = c.execute("SELECT canonical_cid FROM hash_bridge WHERE legacy_cid=? LIMIT 1",
+                    (cid,)).fetchone()
+    if row:
+        return row[0]
+    if not path or not os.path.isfile(path):
+        return None  # can't compute · skip silently
+    try:
+        cv2 = canonical_file_cid(path)
+    except Exception:
+        return None
+    c.execute("""INSERT OR IGNORE INTO hash_bridge
+                 (legacy_cid, canonical_cid, source, computed_at)
+                 VALUES (?,?,?,?)""", (cid, cv2, source, _iso()))
+    c.execute("UPDATE assets SET cid_v2=? WHERE cid=? AND (cid_v2 IS NULL OR cid_v2='')",
+              (cv2, cid))
+    c.commit()
+    return cv2
+
+
+def cmd_find(args):
+    c = _conn()
+    rows = c.execute("SELECT * FROM assets WHERE cid=? OR path=? OR path LIKE ? ORDER BY created_at DESC LIMIT 20",
+                     (args.q, args.q, f"%{args.q}%")).fetchall()
+    # On-touch backfill for legacy CIDs in the result set
+    backfilled = 0
+    for r in rows:
+        if _backfill_one(c, r["cid"], r["path"], "assets:find"):
+            backfilled += 1
+    out_rows = [dict(c.execute("SELECT * FROM assets WHERE cid=?", (r["cid"],)).fetchone()) for r in rows]
+    print(json.dumps({"count": len(out_rows), "backfilled": backfilled, "rows": out_rows}, indent=2, default=str))
+
+
+def cmd_where(args):
+    c = _conn()
+    row = c.execute("SELECT * FROM assets WHERE cid=?", (args.cid,)).fetchone()
+    if not row:
+        print(json.dumps({"error": "not_found", "cid": args.cid})); sys.exit(2)
+    cv2 = _backfill_one(c, row["cid"], row["path"], "assets:where")
+    if cv2:
+        row = c.execute("SELECT * FROM assets WHERE cid=?", (args.cid,)).fetchone()
+    alts = [dict(r) for r in c.execute("SELECT * FROM asset_alts WHERE cid=?", (args.cid,)).fetchall()]
+    print(json.dumps({
+        "canonical": dict(row), "alts": alts, "alt_count": len(alts),
+        "backfilled_cid_v2": cv2,
+    }, indent=2, default=str))
+
+
+def cmd_alt(args):
+    c = _conn()
+    c.execute("INSERT OR REPLACE INTO asset_alts (cid, alt_path, alt_kind, noted_at) VALUES (?,?,?,?)",
+              (args.cid, args.alt_path, args.kind or "reference", _iso()))
+    c.commit()
+    print(json.dumps({"ok": True, "cid": args.cid, "alt_path": args.alt_path, "kind": args.kind or "reference"}, indent=2))
+
+
+def cmd_lineage(args):
+    c = _conn()
+    chain, seen, current = [], set(), args.cid
+    for _ in range(args.depth):
+        if not current or current in seen: break
+        seen.add(current)
+        r = c.execute("SELECT cid, path, kind, workflow_kind, parent_cid FROM assets WHERE cid=?", (current,)).fetchone()
+        if not r: break
+        chain.append(dict(r))
+        current = r["parent_cid"]
+    print(json.dumps({"cid": args.cid, "depth": len(chain), "chain": chain}, indent=2, default=str))
+
+
+def cmd_by_workflow(args):
+    c = _conn()
+    rows = c.execute("SELECT * FROM assets WHERE workflow_kind=? ORDER BY created_at DESC LIMIT ?",
+                     (args.workflow, args.limit)).fetchall()
+    print(json.dumps({"workflow": args.workflow, "count": len(rows),
+                      "rows": [dict(r) for r in rows]}, indent=2, default=str))
+
+
+def cmd_by_recipe(args):
+    c = _conn()
+    rec = c.execute("SELECT * FROM recipes WHERE recipe_cid=?", (args.recipe_cid,)).fetchone()
+    out = c.execute("SELECT * FROM assets WHERE recipe_cid=?", (args.recipe_cid,)).fetchall()
+    print(json.dumps({"recipe": dict(rec) if rec else None,
+                      "outputs": [dict(r) for r in out]}, indent=2, default=str))
+
+
+def cmd_recipe(args):
+    params = json.loads(args.params) if args.params else None
+    rcid = recipe_cid(args.workflow, args.input or [], params)
+    c = _conn()
+    existing = c.execute("SELECT * FROM recipes WHERE recipe_cid=?", (rcid,)).fetchone()
+    if not existing:
+        c.execute("INSERT OR IGNORE INTO recipes (recipe_cid, workflow_kind, inputs_json, params_json) VALUES (?,?,?,?)",
+                  (rcid, args.workflow, json.dumps(args.input or []), json.dumps(params or {}, sort_keys=True)))
+        c.commit()
+    print(json.dumps({"recipe_cid": rcid,
+                      "cache_hit": bool(existing and existing["output_cid"]),
+                      "output_cid": existing["output_cid"] if existing else None}, indent=2))
+
+
+def cmd_cache(args):
+    c = _conn()
+    if args.set_output:
+        c.execute("UPDATE recipes SET output_cid=?, computed_at=?, dt_ms=COALESCE(?,dt_ms) WHERE recipe_cid=?",
+                  (args.set_output, _iso(), args.dt_ms, args.recipe_cid))
+        c.commit()
+    r = c.execute("SELECT * FROM recipes WHERE recipe_cid=?", (args.recipe_cid,)).fetchone()
+    print(json.dumps(dict(r) if r else {"error": "not_found", "recipe_cid": args.recipe_cid}, indent=2, default=str))
+
+
+def cmd_cid(args):
+    p = Path(args.path)
+    print(file_cid(p))
+
+
+def cmd_scan(args):
+    root = Path(args.root)
+    n_inserted = n_updated = n_skipped = 0
+    c = _conn()
+    try:
+        for p in root.rglob("*"):
+            if not p.is_file(): continue
+            if any(part.startswith(".") for part in p.parts): continue
+            if p.suffix.lower() in {".pyc", ".tmp"}: continue
+            if args.kind and infer_kind(p) != args.kind: continue
+            try: cid = file_cid(p)
+            except Exception: n_skipped += 1; continue
+            if args.dry:
+                print(f"DRY: {cid}  {infer_kind(p):>10}  {p}")
+                continue
+            res = _upsert_asset(c, cid=cid, path=str(p), kind=infer_kind(p),
+                                workflow_kind=args.workflow, bin_name="asset_scan")
+            if res["action"] == "inserted": n_inserted += 1
+            else: n_updated += 1
+            if (n_inserted + n_updated) >= args.limit: break
+    finally: c.close()
+    print(json.dumps({"root": str(root), "inserted": n_inserted, "updated": n_updated,
+                      "skipped": n_skipped, "dry": args.dry}, indent=2))
+
+
+def cmd_backfill(args):
+    out = {"media_pool": 0, "layer_packs": 0, "bundles": 0, "skipped": 0}
+    c = _conn()
+    try:
+        if MEDIA_DB.exists():
+            m = sqlite3.connect(str(MEDIA_DB))
+            m.row_factory = sqlite3.Row
+            for r in m.execute("SELECT * FROM items"):
+                lib = ATLAS / "media_pool" / "library" / f"{r['hash']}{r['ext'] or ''}"
+                if not lib.exists():
+                    out["skipped"] += 1; continue
+                try:
+                    res = _upsert_asset(c, cid=r["hash"], path=str(lib), kind="image",
+                                        workflow_kind="image_ingest", bin_name="media_ingest",
+                                        meta={"src_path": r["src_path"], "source": r["source"]})
+                    if res["action"] == "inserted": out["media_pool"] += 1
+                    if r["src_path"]:
+                        c.execute("INSERT OR IGNORE INTO asset_alts (cid, alt_path, alt_kind, noted_at) VALUES (?,?,?,?)",
+                                  (r["hash"], r["src_path"], "reference", _iso()))
+                except Exception: out["skipped"] += 1
+            m.close()
+            c.commit()
+
+        for manifest in (ATLAS / "layers").rglob("manifest.json"):
+            try:
+                m = json.loads(manifest.read_text())
+                if m.get("_schema") not in ("layer_pack_v0", "layer_pack_v1"): continue
+                parent = None
+                if m.get("glb") and Path(m["glb"]).exists():
+                    try: parent = file_cid(m["glb"])
+                    except Exception: pass
+                for layer_kind, lpath in (m.get("layers") or {}).items():
+                    if not isinstance(lpath, str) or not Path(lpath).exists(): continue
+                    try:
+                        cid = file_cid(lpath)
+                        _upsert_asset(c, cid=cid, path=lpath, kind="layer",
+                                      workflow_kind="image_to_layers", workflow_step=layer_kind,
+                                      parent_cid=parent, bin_name="image_to_layers",
+                                      meta={"layer_kind": layer_kind, "frame_index": m.get("frame_index")})
+                        out["layer_packs"] += 1
+                    except Exception: out["skipped"] += 1
+            except Exception: out["skipped"] += 1
+        c.commit()
+
+        for bjson in (ATLAS / "bundles").rglob("*.json"):
+            try:
+                m = json.loads(bjson.read_text())
+                if not m.get("_schema", "").startswith("scene_bundle"): continue
+                bcid = m.get("cid") or file_cid(bjson)
+                parents = []
+                for k, vp in (m.get("artifacts") or {}).items():
+                    if not isinstance(vp, str): continue
+                    full = ATLAS / vp if not vp.startswith("/") else Path(vp)
+                    if full.exists():
+                        try: parents.append(file_cid(full))
+                        except Exception: pass
+                _upsert_asset(c, cid=bcid, path=str(bjson), kind="bundle",
+                              workflow_kind="bundle_compose", parents=parents,
+                              bin_name="bundle", meta={"schema": m.get("_schema")})
+                out["bundles"] += 1
+            except Exception: out["skipped"] += 1
+        c.commit()
+    finally: c.close()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_stats(_):
+    c = _conn()
+    out = {
+        "total_assets":    c.execute("SELECT COUNT(*) FROM assets").fetchone()[0],
+        "total_alts":      c.execute("SELECT COUNT(*) FROM asset_alts").fetchone()[0],
+        "total_recipes":   c.execute("SELECT COUNT(*) FROM recipes").fetchone()[0],
+        "recipes_cached":  c.execute("SELECT COUNT(*) FROM recipes WHERE output_cid IS NOT NULL").fetchone()[0],
+        "per_kind":        dict(c.execute("SELECT kind, COUNT(*) FROM assets GROUP BY kind ORDER BY 2 DESC").fetchall()),
+        "per_workflow":    dict(c.execute("SELECT COALESCE(workflow_kind,'_unknown'), COUNT(*) FROM assets GROUP BY workflow_kind ORDER BY 2 DESC LIMIT 30").fetchall()),
+        "per_bin":         dict(c.execute("SELECT COALESCE(bin,'_unknown'), COUNT(*) FROM assets GROUP BY bin ORDER BY 2 DESC LIMIT 20").fetchall()),
+        "total_bytes":     c.execute("SELECT COALESCE(SUM(bytes),0) FROM assets").fetchone()[0],
+    }
+    c.close()
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("register"); p.add_argument("path"); p.add_argument("--cid")
+    p.add_argument("--kind"); p.add_argument("--workflow"); p.add_argument("--step")
+    p.add_argument("--recipe-cid", dest="recipe_cid"); p.add_argument("--plan")
+    p.add_argument("--chain"); p.add_argument("--bin"); p.add_argument("--parent")
+    p.add_argument("--parents"); p.add_argument("--meta"); p.add_argument("--session")
+    p.set_defaults(func=cmd_register)
+
+    p = sub.add_parser("find"); p.add_argument("q"); p.set_defaults(func=cmd_find)
+    p = sub.add_parser("where"); p.add_argument("cid"); p.set_defaults(func=cmd_where)
+    p = sub.add_parser("alt"); p.add_argument("cid"); p.add_argument("alt_path"); p.add_argument("--kind")
+    p.set_defaults(func=cmd_alt)
+    p = sub.add_parser("lineage"); p.add_argument("cid"); p.add_argument("--depth", type=int, default=20)
+    p.set_defaults(func=cmd_lineage)
+    p = sub.add_parser("by-workflow"); p.add_argument("workflow"); p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_by_workflow)
+    p = sub.add_parser("by-recipe"); p.add_argument("recipe_cid"); p.set_defaults(func=cmd_by_recipe)
+
+    p = sub.add_parser("recipe"); p.add_argument("workflow"); p.add_argument("--input", action="append")
+    p.add_argument("--params"); p.set_defaults(func=cmd_recipe)
+    p = sub.add_parser("cache"); p.add_argument("recipe_cid"); p.add_argument("--set-output", dest="set_output")
+    p.add_argument("--dt-ms", type=int, dest="dt_ms"); p.set_defaults(func=cmd_cache)
+
+    p = sub.add_parser("cid"); p.add_argument("path"); p.set_defaults(func=cmd_cid)
+
+    p = sub.add_parser("scan"); p.add_argument("--root", default=str(ATLAS / "artifacts"))
+    p.add_argument("--workflow"); p.add_argument("--kind")
+    p.add_argument("--limit", type=int, default=10000); p.add_argument("--dry", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    sub.add_parser("backfill").set_defaults(func=cmd_backfill)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""comfyui_to_dag — CLI bridge: ComfyUI workflow JSON → ATLAS DAG substrate.
+
+Usage:
+    bin/comfyui_to_dag workflow.json [--asset-kind image] [--engine comfyui]
+    bin/comfyui_to_dag --list          # list previously imported comfyui workflows
+    bin/comfyui_to_dag --dry-run workflow.json   # parse only, don't insert
+
+Prints the minted workflow_cid on success.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS / "BACKEND" / "logic" / "comfyui_bridge"))
+
+import comfyui_parser
+import dag_inserter
+
+
+def main():
+    ap = argparse.ArgumentParser(description="ComfyUI workflow JSON → ATLAS DAG")
+    ap.add_argument("json_file", nargs="?", help="ComfyUI workflow JSON path")
+    ap.add_argument("--asset-kind", default="image", choices=["image", "video", "audio", "mesh", "edit"])
+    ap.add_argument("--engine", default="comfyui")
+    ap.add_argument("--dry-run", action="store_true", help="parse only, do not insert")
+    ap.add_argument("--list", action="store_true", help="list comfyui_dag_registry rows")
+    args = ap.parse_args()
+
+    if args.list:
+        import sqlite3
+        db = ATLAS / "stores" / "bot_memory.sqlite"
+        c = sqlite3.connect(str(db), isolation_level=None)
+        c.row_factory = sqlite3.Row
+        rows = c.execute("SELECT * FROM comfyui_dag_registry ORDER BY imported_at DESC").fetchall()
+        print(f"{'registry_id':<20} {'comfyui_name':<30} {'dag_cid':<20} {'nodes':>6} {'edges':>6} {'imported_at':>12}")
+        for r in rows:
+            print(f"{r['registry_id']:<20} {r['comfyui_workflow_name']:<30} {r['dag_workflow_cid']:<20} {r['node_count']:>6} {r['edge_count']:>6} {int(r['imported_at']):>12}")
+        c.close()
+        return
+
+    if not args.json_file:
+        ap.error("json_file required (or use --list)")
+
+    path = Path(args.json_file)
+    if not path.is_file():
+        print(f"error: file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    result = comfyui_parser.parse_json(path)
+    if not result.get("ok"):
+        print(f"error: {result.get('error')}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Parsed: {result['workflow_name']} — {result['node_count']} nodes, {result['edge_count']} edges")
+    print(f"Inferred asset_kind: {result['asset_kind']}")
+
+    if args.dry_run:
+        print("(dry-run: not inserting)")
+        print(json.dumps({"nodes": result["nodes"], "edges": result["edges"]}, indent=2))
+        return
+
+    insert = dag_inserter.insert_workflow(
+        name=result["workflow_name"],
+        nodes=result["nodes"],
+        edges=result["edges"],
+        asset_kind=args.asset_kind,
+        engine=args.engine,
+    )
+    if insert.get("error"):
+        print(f"error: {insert['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"✓ Inserted as workflow_cid: {insert['workflow_cid']}")
+    print(f"  nodes: {insert['nodes']}  edges: {insert['edges']}")
+
+
+if __name__ == "__main__":
+    main()

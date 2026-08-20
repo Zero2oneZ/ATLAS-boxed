@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""ancestry — find + deprecate ancestors of canonical §1 manifest pieces.
+
+DEFAULT: dry-run survey. Prints what it would do, logs to ancestors.db.
+--apply: actually mutate.
+         · identical-content ancestors → renamed to *.pre_dedup, symlinked to canonical
+         · divergent ancestors          → prepend a "# DEPRECATED: superseded by <CANONICAL>" header
+--scope DIR        : limit search to this directory.
+--only BASENAME    : only consider this one canonical entry.
+--semantic         : conceptual-ancestor mode. Queries ssot_db for files that touch
+                     the same idea as each canonical (regardless of filename). Read-only
+                     survey — writes to a separate conceptual_ancestors table; verdicts
+                     are set by hand (UPDATE … SET verdict='deprecate'|'sibling').
+
+The "§1 canonical names" list below is the manifest-derived ground truth.
+Anything OUTSIDE the canonical path with one of these basenames is an ancestor.
+"""
+import argparse, hashlib, os, re, sqlite3, subprocess, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+SEARCH_ROOTS = [Path("/data/Projects"), Path.home() / "Projects"]
+SKIP_PARTS = {".git", "node_modules", "__pycache__", ".venv", ".next", ".turbo",
+              "target", "build", "dist", "godot-cpp", ".import", ".consolidation",
+              "site-packages", ".cache"}
+DB_PATH = Path("/data/Projects/MySpace++/studio/godot/build/databases/ancestors.db")
+
+# § canonical names — basename → canonical path (the one §1 trusts)
+CANONICAL = {
+    "factory":              "/data/Projects/ATLAS/bin/factory",
+    "relaunch":             "/data/Projects/ATLAS/bin/relaunch",
+    "vidplay":              "/data/Projects/ATLAS/bin/vidplay",
+    "assets":               "/data/Projects/ATLAS/bin/assets",
+    "tscn2tsx":             "/data/Projects/ATLAS/bin/tscn2tsx",
+    "chain":                "/data/Projects/ATLAS/bin/chain",
+    "conductor":            "/data/Projects/ATLAS/bin/conductor",
+    "gpud":                 "/data/Projects/ATLAS/bin/gpud",
+    "forge":                "/data/Projects/ATLAS/bin/forge",
+    "atomize":              "/data/Projects/ATLAS/bin/atomize",
+    "ssot_db.py":           "/data/Projects/ATLAS/ssot_db.py",
+    "scene_to_godot.py":    "/data/Projects/MySpace++/studio/scene_to_godot.py",
+    "scene_spine.json":     "/data/Projects/MySpace++/studio/scene_spine.json",
+    "floorplan_to_spine.py":"/data/Projects/MySpace++/studio/floorplan_to_spine.py",
+    "spine_ops.py":         "/data/Projects/MySpace++/studio/spine_ops.py",
+    "skeleton_to_spine.py": "/data/Projects/MySpace++/studio/skeleton_to_spine.py",
+    "fused_depth.py":       "/data/Projects/MySpace++/studio/passes/fused_depth.py",
+    "svg_layers.py":        "/data/Projects/MySpace++/studio/passes/svg_layers.py",
+    "avatar_bake.py":       "/data/Projects/MySpace++/studio/blender/scripts/avatar_bake.py",
+    "mcp_server.py":        "/data/Projects/MySpace++/studio/blender/mcp_server.py",
+    "pipeline_ml.py":       "/data/Projects/MediaLab/studio/pipeline_ml.py",
+    "paperdoll3d.py":       "/data/Projects/MySpace++/studio/paperdoll3d.py",
+    "wardrobe_studio.py":   "/data/Projects/MySpace++/studio/wardrobe_studio.py",
+    "registry.py":          "/data/Projects/MySpace++/studio/passes/registry.py",
+}
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def cid_short(path):
+    h = hashlib.sha256()
+    size = path.stat().st_size
+    h.update(str(size).encode())
+    with open(path, "rb") as f: h.update(f.read(8192))
+    return h.hexdigest()[:16], size
+
+def has_skip_part(p):
+    return any(part in SKIP_PARTS for part in p.parts)
+
+def walk_basename(basename, scopes):
+    for root in scopes:
+        if not root.exists(): continue
+        try:
+            r = subprocess.run(
+                ["find", str(root), "-name", basename, "-type", "f"],
+                capture_output=True, text=True, timeout=60)
+            for line in r.stdout.splitlines():
+                p = Path(line)
+                if has_skip_part(p): continue
+                if p.is_symlink(): continue
+                yield p
+        except Exception: pass
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §18 (ancestry).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH)
+    _apply_schema(c, sections=["ancestry"])
+    return c
+
+
+# ── semantic mode ────────────────────────────────────────────────────────────
+SSOT_DB = ATLAS / "ssot_db.py"
+ATLAS_ROOT_STR = str(ATLAS)
+
+# parses ssot_db.py query stdout lines like:
+#   [0.789] bin      [{[-1,A]{[0,bin]{[1,assets]{}}}}]
+#           bin/assets  ·  def emit_three_scene(base, assets):     ...
+QUERY_HEAD_RE = re.compile(r"^\s*\[(\-?\d+\.\d+)\]\s+(\S+)\s+(\[\{.+\}\])\s*$")
+QUERY_BODY_RE = re.compile(r"^\s{8,}(\S+)\s+·")
+
+def extract_query_text(canonical_path: Path) -> str:
+    """For .py: module docstring. Otherwise: top 30 lines stripped of comments/shebang.
+    Returns a string suitable for `ssot_db query`. Empty if nothing meaningful."""
+    try:
+        txt = canonical_path.read_text(errors="ignore")
+    except Exception:
+        return ""
+    if canonical_path.suffix == ".py":
+        # find first triple-quoted string (module docstring)
+        m = re.search(r'^\s*([rRbBuU]*)(?P<q>"""|\'\'\')(?P<body>.*?)(?P=q)',
+                      txt, re.DOTALL | re.MULTILINE)
+        if m:
+            body = m.group("body").strip()
+            if len(body) >= 12:
+                return body[:1800]
+        # fallback to top-30 strategy if no docstring
+    # generic: top 30 lines, drop shebang + #-comments + blank
+    out = []
+    for ln in txt.splitlines()[:30]:
+        s = ln.strip()
+        if not s: continue
+        if s.startswith("#!"): continue
+        if s.startswith("#"): continue
+        out.append(ln)
+    return "\n".join(out)[:1800]
+
+def parse_ssot_query(stdout: str):
+    """yield (similarity, region, coord, path) tuples from ssot_db.py query output."""
+    lines = stdout.splitlines()
+    i = 0
+    while i < len(lines):
+        m = QUERY_HEAD_RE.match(lines[i])
+        if m:
+            sim = float(m.group(1)); region = m.group(2); coord = m.group(3)
+            path = None
+            if i + 1 < len(lines):
+                bm = QUERY_BODY_RE.match(lines[i+1])
+                if bm: path = bm.group(1)
+            if path:
+                yield sim, region, coord, path
+            i += 2
+        else:
+            i += 1
+
+def run_ssot_query(query_text: str, k: int = 15):
+    """Subprocess into ssot_db.py query. Returns list[(sim, region, coord, path)]."""
+    if not query_text.strip(): return []
+    try:
+        r = subprocess.run(
+            [sys.executable, str(SSOT_DB), "query", query_text, "-k", str(k)],
+            capture_output=True, text=True, timeout=90,
+            cwd=str(ATLAS),
+        )
+        if r.returncode != 0:
+            print(f"    ! ssot_db query rc={r.returncode}: {r.stderr.strip()[:200]}")
+            return []
+        return list(parse_ssot_query(r.stdout))
+    except Exception as e:
+        print(f"    ! ssot_db query failed: {e}")
+        return []
+
+def resolve_candidate_path(rel_or_abs: str) -> Path | None:
+    """ssot_db emits paths relative to ATLAS (or 'chats' absolute, or 'path#turn').
+    Strip turn suffix, resolve relative paths against ATLAS, return Path or None."""
+    p = rel_or_abs.split("#", 1)[0]
+    if not p: return None
+    if os.path.isabs(p):
+        cand = Path(p)
+    else:
+        cand = ATLAS / p
+    try:
+        if cand.exists() and cand.is_file():
+            return cand
+    except OSError:
+        pass
+    return None
+
+def semantic_survey(only=None):
+    """For each canonical, query ssot_db for nearest-k, dedup + skip-list filter,
+    insert into conceptual_ancestors. Prints a clustered tabular report."""
+    if not SSOT_DB.exists():
+        print(f"! ssot_db.py missing at {SSOT_DB}"); return 0, {}
+    idx = ATLAS / "ssot.index.jsonl"
+    if not idx.exists() or idx.stat().st_size < 1_000_000:
+        print(f"! ssot.index.jsonl unhealthy ({idx})"); return 0, {}
+
+    c = init_db()
+    inserted = 0
+    by_name = {}   # canonical_name → list[(sim, path, cid, size)]
+    ts = now()
+
+    for name, canonical in sorted(CANONICAL.items()):
+        if only and only != name: continue
+        cp = Path(canonical)
+        if not cp.exists():
+            print(f"  ! canonical missing: {name} → {canonical}"); continue
+        q = extract_query_text(cp)
+        if not q:
+            print(f"  ! no query text for {name} (empty docstring/top)"); continue
+        results = run_ssot_query(q, k=15)
+        if not results:
+            print(f"  · {name}: ssot_db returned 0 results"); continue
+
+        # dedup by candidate path (ssot may emit multiple chunks of same file)
+        seen, kept = set(), []
+        try: canon_resolved = cp.resolve()
+        except OSError: canon_resolved = cp
+
+        for sim, region, coord, rawpath in results:
+            cand = resolve_candidate_path(rawpath)
+            if cand is None: continue
+            if has_skip_part(cand): continue
+            try:
+                if cand.resolve() == canon_resolved: continue
+            except OSError: continue
+            key = str(cand.resolve()) if cand.exists() else str(cand)
+            if key in seen: continue
+            seen.add(key)
+            try: cid, size = cid_short(cand)
+            except Exception: continue
+            kept.append((sim, cand, cid, size))
+
+        if not kept: continue
+        by_name[name] = kept
+        for sim, cand, cid, size in kept:
+            c.execute("""INSERT INTO conceptual_ancestors
+                (ts, canonical_name, canonical_path, candidate_path,
+                 similarity, candidate_cid, candidate_size, verdict, reviewed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)""",
+                (ts, name, canonical, str(cand), sim, cid, size))
+            inserted += 1
+
+    c.commit(); c.close()
+
+    # tabular report
+    print(f"\n═══ conceptual ancestry report (SEMANTIC) ═══")
+    for name, kept in sorted(by_name.items(), key=lambda kv: -len(kv[1])):
+        print(f"\n▸ {name}  canonical = {CANONICAL[name]}")
+        for sim, cand, cid, size in kept:
+            rel = str(cand).replace("/data/Projects/", "").replace(str(Path.home())+"/", "~/")
+            print(f"    {sim:.3f}  {cand.name:<30s}  {rel}")
+    print(f"\nsummary: {inserted} conceptual candidates across {len(by_name)} canonical names")
+    print(f"  logged to: {DB_PATH}  (table: conceptual_ancestors)")
+    print(f"  review with:  sqlite3 {DB_PATH} 'SELECT canonical_name, candidate_path, similarity FROM conceptual_ancestors ORDER BY canonical_name, similarity DESC;'")
+    return inserted, by_name
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apply", action="store_true", help="actually mutate (default: dry run)")
+    ap.add_argument("--scope", help="limit search to this directory")
+    ap.add_argument("--only", help="only consider this canonical basename")
+    ap.add_argument("--identical-only", action="store_true",
+                    help="with --apply, only symlink identical content; skip deprecation headers")
+    ap.add_argument("--semantic", action="store_true",
+                    help="conceptual ancestry via ssot_db (read-only survey)")
+    args = ap.parse_args()
+
+    if args.semantic:
+        semantic_survey(only=args.only)
+        return
+
+    scopes = [Path(args.scope)] if args.scope else SEARCH_ROOTS
+    c = init_db()
+    by_name = {}; total = sym = dep = 0
+
+    for name, canonical in sorted(CANONICAL.items()):
+        if args.only and args.only != name: continue
+        cp = Path(canonical)
+        if not cp.exists():
+            print(f"  ! canonical missing: {name} → {canonical}")
+            continue
+        try: c_cid, c_size = cid_short(cp)
+        except: c_cid, c_size = "?", 0
+        ancs = []
+        for p in walk_basename(name, scopes):
+            try:
+                if p.resolve() == cp.resolve(): continue
+            except OSError: continue
+            try: a_cid, a_size = cid_short(p)
+            except: continue
+            ancs.append({"path": p, "size": a_size, "cid": a_cid,
+                         "identical": (a_cid == c_cid)})
+        if not ancs: continue
+        by_name[name] = ancs
+        for a in ancs:
+            total += 1
+            action = "symlink_to_canonical" if a["identical"] else "flag_deprecated"
+            c.execute("INSERT INTO ancestors(ts,name,canonical_path,ancestor_path,size,cid,canonical_cid,identical,action) VALUES (?,?,?,?,?,?,?,?,?)",
+                      (now(), name, canonical, str(a["path"]), a["size"], a["cid"],
+                       c_cid, int(a["identical"]), action))
+            row_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            if args.apply:
+                try:
+                    if a["identical"]:
+                        backup = a["path"].with_suffix(a["path"].suffix + ".pre_dedup")
+                        a["path"].rename(backup)
+                        os.symlink(cp, a["path"])
+                        sym += 1
+                        c.execute("UPDATE ancestors SET applied=1 WHERE id=?", (row_id,))
+                    elif not args.identical_only:
+                        txt = a["path"].read_text(errors="ignore")
+                        if "# DEPRECATED:" in txt[:400]: continue
+                        hdr = (f"# DEPRECATED: superseded by {canonical} as of {now()}\n"
+                               f"# Manifest §1 canonical lookup for '{name}' resolves to the path above.\n"
+                               f"# Do not edit this file; edit the canonical.\n")
+                        if txt.startswith("#!"):
+                            sh, _, rest = txt.partition("\n")
+                            a["path"].write_text(sh + "\n" + hdr + rest)
+                        else:
+                            a["path"].write_text(hdr + txt)
+                        dep += 1
+                        c.execute("UPDATE ancestors SET applied=1 WHERE id=?", (row_id,))
+                except Exception as e:
+                    print(f"  apply failed for {a['path']}: {e}")
+    c.commit(); c.close()
+
+    mode = "APPLY" if args.apply else "DRY RUN"
+    print(f"\n═══ ancestry report ({mode}) ═══")
+    for name, ancs in sorted(by_name.items()):
+        print(f"\n  {name}  canonical = {CANONICAL[name]}")
+        for a in ancs:
+            tag = "= IDENTICAL → would symlink" if a["identical"] else "≠ DIVERGED  → would flag deprecated"
+            print(f"    {tag}\n      {a['path']}  ({a['size']}b, cid={a['cid']})")
+    print(f"\nsummary: {total} ancestors across {len(by_name)} canonical names")
+    if args.apply:
+        print(f"  symlinked (identical): {sym}")
+        print(f"  deprecated (diverged): {dep}")
+    else:
+        print(f"  (dry run — pass --apply to mutate; --identical-only for the safe subset)")
+    print(f"  logged to: {DB_PATH}")
+
+if __name__ == "__main__": main()

@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""atlas-mcp — Claude-native MCP server exposing ATLAS bin/ tools as native tools.
+
+Each tool wraps an existing CLI in bin/ with a typed argument schema. Output is
+whatever the CLI prints to stdout, captured and returned. Errors include the
+CLI's stderr for debugging.
+
+Registered tools (all hard-tested in the bin/ chain):
+
+  atlas_render_audit      — vision-LLM critique pass (S032)
+  atlas_biped_rig         — Rigify chain in headless Blender (S028)
+  atlas_biped_locate      — yolov8-pose triangulation (S027)
+  atlas_reverse_engineer  — GLB → cascade cell with labels (S030)
+  atlas_rig_template      — class-aware rig dispatcher (S031)
+  atlas_cell_label        — read/write entity labels
+  atlas_cell_layer        — surface_layers stack management
+  atlas_cellbehavior      — class taxonomy + behaviors labelling
+  atlas_hull_to_mesh      — visual hull from 6 ortho views → GLB (marching cubes)
+  atlas_scene_to_image    — Blender wrapper → FLUX render
+
+Run as Claude MCP via ~/.claude/mcp.json:
+  "atlas": {"command": "/data/Projects/ATLAS/bin/atlas-mcp"}
+
+Transport: line-delimited JSON-RPC 2.0 over stdio (MCP 2024-11-05).
+"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN   = ATLAS / "bin"
+
+MCP_PROTO = "2024-11-05"
+SERVER_INFO = {"name": "atlas-tools", "version": "0.1.0"}
+
+# Each tool: (binary_name, description, input_schema, arg_builder)
+# arg_builder takes the MCP arguments dict and returns a list of CLI args.
+TOOLS = {}
+
+def tool(name, desc, schema, build):
+    TOOLS[name] = (desc, schema, build)
+
+# ── tool registrations ───────────────────────────────────────────────────
+
+def _flags(args, *opts):
+    """Build CLI args. Each opt is ('flag', 'arg_key', is_bool?)."""
+    out = []
+    for o in opts:
+        flag, key = o[0], o[1]; is_bool = len(o) > 2 and o[2]
+        if key not in args: continue
+        if is_bool:
+            if args[key]: out.append(flag)
+        else:
+            out += [flag, str(args[key])]
+    return out
+
+tool("atlas_render_audit",
+    "Vision-LLM critique pass: compares a FLUX render to the originating prompt, "
+    "labels missing/spurious/spatial-drift, emits negative_prompt for next render.",
+    {"type": "object", "properties": {
+        "scene": {"type": "string", "description": "scene cid (preferred — auto-finds preview)"},
+        "png": {"type": "string", "description": "explicit PNG path"},
+        "prompt": {"type": "string", "description": "natural-language prompt (overrides resolver)"},
+        "all": {"type": "boolean", "description": "audit all previews/*_flux.png"},
+        "dry": {"type": "boolean", "description": "do not write labels"},
+        "limit": {"type": "integer"},
+    }},
+    lambda a: ["bin/render_audit"] + _flags(a,
+        ("--scene","scene"),("--png","png"),("--prompt","prompt"),
+        ("--limit","limit"),("--all","all",True),("--dry","dry",True),
+        ("--show-description","show_description",True)))
+
+tool("atlas_biped_rig",
+    "Rigify chain in headless Blender: decimate → quadflow → rigify → skin → export skinned GLB.",
+    {"type": "object", "properties": {
+        "input": {"type": "string", "description": "input mesh path (GLB/OBJ)"},
+        "output": {"type": "string", "description": "output skinned GLB path"},
+        "joint_anchors": {"type": "string", "description": "JSON file of 3D joint positions (from biped_locate)"},
+    }, "required": ["input", "output"]},
+    lambda a: ["bin/biped_rig"] + _flags(a,
+        ("--input","input"),("--output","output"),("--joint-anchors","joint_anchors")))
+
+tool("atlas_biped_locate",
+    "Triangulate 3D COCO-17 joint anchors from 6 orbital views via yolov8-pose.",
+    {"type": "object", "properties": {
+        "scene": {"type": "string", "description": "scene cid"},
+        "output": {"type": "string", "description": "anchor JSON output path"},
+    }, "required": ["scene"]},
+    lambda a: ["bin/biped_locate"] + _flags(a,
+        ("--scene","scene"),("--output","output")))
+
+tool("atlas_reverse_engineer",
+    "Round-trip any GLB into the cascade label graph: renders 6 ortho views, runs the "
+    "forward chain, post-stamps Phase-8 provenance on every produced label.",
+    {"type": "object", "properties": {
+        "glb": {"type": "string", "description": "path to GLB asset"},
+        "name": {"type": "string", "description": "entity name (e.g. 'rabbit')"},
+        "session": {"type": "string", "description": "cascade_session label"},
+    }, "required": ["glb", "name"]},
+    lambda a: ["bin/reverse_engineer"] + _flags(a,
+        ("--glb","glb"),("--name","name"),("--session","session")))
+
+tool("atlas_rig_template",
+    "Class-aware rig dispatcher: reads labels.behaviors.value.rig and routes to "
+    "humanoid (S028) / quadruped (custom 20-bone) / static (skip).",
+    {"type": "object", "properties": {
+        "scene": {"type": "string", "description": "scene cid"},
+        "entity": {"type": "string", "description": "entity name"},
+        "output": {"type": "string", "description": "output skinned GLB path"},
+    }, "required": ["scene"]},
+    lambda a: ["bin/rig_template"] + _flags(a,
+        ("--scene","scene"),("--entity","entity"),("--output","output")))
+
+tool("atlas_cell_label",
+    "Read/write entity labels on a scene cell (CRUD on scene.entities[].labels).",
+    {"type": "object", "properties": {
+        "scene": {"type": "string"}, "entity": {"type": "string"},
+        "key": {"type": "string"}, "value": {"type": "string", "description": "JSON-encoded value"},
+        "action": {"type": "string", "enum": ["get", "set", "list", "delete"]},
+    }, "required": ["scene"]},
+    lambda a: ["bin/cell_label"] + _flags(a,
+        ("--scene","scene"),("--entity","entity"),("--key","key"),
+        ("--value","value"),("--action","action")))
+
+tool("atlas_cell_layer",
+    "Manage labels.surface_layers stack per entity (PBR texture layering).",
+    {"type": "object", "properties": {
+        "scene": {"type": "string"}, "entity": {"type": "string"},
+        "action": {"type": "string", "enum": ["add", "list", "remove", "reorder"]},
+        "channel": {"type": "string", "enum": ["albedo","normal","ao","emission","roughness","metallic"]},
+        "texture": {"type": "string"}, "blend": {"type": "string"},
+        "z_order": {"type": "integer"},
+    }, "required": ["scene", "action"]},
+    lambda a: ["bin/cell_layer", a.get("action", "list")] + _flags(a,
+        ("--scene","scene"),("--entity","entity"),("--channel","channel"),
+        ("--texture","texture"),("--blend","blend"),("--z-order","z_order")))
+
+tool("atlas_cellbehavior",
+    "Apply class taxonomy + behaviors labels (sets behaviors.rig for downstream dispatch).",
+    {"type": "object", "properties": {
+        "scene": {"type": "string"}, "entity": {"type": "string"},
+    }, "required": ["scene"]},
+    lambda a: ["bin/cellbehavior"] + _flags(a,
+        ("--scene","scene"),("--entity","entity")))
+
+tool("atlas_hull_to_mesh",
+    "Visual hull from 6 orthographic alpha views → marching-cubes GLB.",
+    {"type": "object", "properties": {
+        "scene": {"type": "string"},
+        "entity": {"type": "string"},
+        "output": {"type": "string"},
+        "resolution": {"type": "integer", "description": "voxel grid size (default 128)"},
+    }, "required": ["scene"]},
+    lambda a: ["bin/hull_to_mesh"] + _flags(a,
+        ("--scene","scene"),("--entity","entity"),("--output","output"),
+        ("--resolution","resolution")))
+
+tool("atlas_scene_to_image",
+    "Render a scene cell → image via the existing pipeline (Blender wrapper + FLUX).",
+    {"type": "object", "properties": {
+        "scene": {"type": "string"},
+        "session": {"type": "string"},
+        "output": {"type": "string"},
+        "mode": {"type": "string", "enum": ["flux", "blockout", "img2img"]},
+    }, "required": ["scene"]},
+    lambda a: ["bin/scene_to_image"] + _flags(a,
+        ("--scene","scene"),("--session","session"),("--output","output"),
+        ("--mode","mode")))
+
+# ── MCP protocol handlers ────────────────────────────────────────────────
+
+def _tool_listing():
+    return [{
+        "name": name,
+        "description": desc,
+        "inputSchema": schema,
+    } for name, (desc, schema, _) in TOOLS.items()]
+
+def _exec_tool(name, arguments):
+    if name not in TOOLS:
+        return {"isError": True,
+                "content": [{"type": "text",
+                             "text": f"unknown tool: {name} (known: {list(TOOLS)})"}]}
+    _, _, build = TOOLS[name]
+    args = arguments or {}
+    cmd = build(args)
+    # resolve bin paths relative to ATLAS
+    cmd[0] = str(BIN / Path(cmd[0]).name)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              cwd=str(ATLAS), timeout=1800)
+        body = proc.stdout
+        if proc.returncode != 0:
+            body = f"[exit {proc.returncode}]\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        return {"isError": proc.returncode != 0,
+                "content": [{"type": "text", "text": body[:50000]}]}
+    except subprocess.TimeoutExpired:
+        return {"isError": True,
+                "content": [{"type": "text", "text": f"timeout after 1800s: {' '.join(cmd)}"}]}
+    except Exception as e:
+        return {"isError": True,
+                "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}
+
+def handle(req):
+    rid = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params", {}) or {}
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": MCP_PROTO,
+            "capabilities": {"tools": {}},
+            "serverInfo": SERVER_INFO,
+        }}
+    if method == "notifications/initialized":
+        return None
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": _tool_listing()}}
+    if method == "tools/call":
+        result = _exec_tool(params.get("name", ""), params.get("arguments") or {})
+        return {"jsonrpc": "2.0", "id": rid, "result": result}
+    return {"jsonrpc": "2.0", "id": rid,
+            "error": {"code": -32601, "message": f"method not implemented: {method}"}}
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line: continue
+        try: req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": f"parse: {e}"}}) + "\n")
+            sys.stdout.flush(); continue
+        resp = handle(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, default=str) + "\n")
+            sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

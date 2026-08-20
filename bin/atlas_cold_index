@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+bin/atlas_cold_index — On-demand cold-label indexer for ATLAS.
+
+Usage:
+  atlas_cold_index scan [PATH]          # index .md/.py/.sql/.json/.html under PATH
+  atlas_cold_index scan --git-diff      # index only files changed since last commit
+  atlas_cold_index link [COLD_HASH]     # force re-link a specific label
+  atlas_cold_index prune [DAYS]         # prune embeddings older than N days
+  atlas_cold_index status               # show label counts, link counts, embedding cache size
+  atlas_cold_index grab COLD_HASH       # show grab-bag for a seed hash
+  atlas_cold_index perspective MASK     # reconstruct mask from history
+
+Design:
+  - Recursive walk, content-address each file block
+  - Store as cold_labels with slot="file", type=file extension
+  - Auto-link via auto_linker.enqueue
+  - Fast path: skip unchanged files via mtime + size cache in SQLite
+"""
+import sys, os, json, time, sqlite3, hashlib, re, subprocess
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+DB_PATH = f"{ATLAS}/stores/bot_memory.sqlite"
+INDEXED_FILES_TABLE = "indexed_files_cache"
+
+sys.path.insert(0, ATLAS)
+from BACKEND.logic.atlas.cold_cache import ColdCache
+from BACKEND.logic.atlas.auto_linker import get_linker
+
+def _ensure_indexed_table():
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {INDEXED_FILES_TABLE} (
+            path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            cold_hash TEXT,
+            ts REAL NOT NULL
+        )
+    """)
+    conn.close()
+
+def _file_changed(path: str, conn: sqlite3.Connection) -> bool:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    row = conn.execute(
+        f"SELECT mtime, size FROM {INDEXED_FILES_TABLE} WHERE path=?", (path,)
+    ).fetchone()
+    if row and abs(row[0] - st.st_mtime) < 0.001 and row[1] == st.st_size:
+        return False
+    return True
+
+def _index_file(path: str, cache: ColdCache, conn: sqlite3.Connection) -> str:
+    """Index one file into cold_labels. Return cold_hash."""
+    ext = os.path.splitext(path)[1].lower()
+    slot = "file"
+    type_ = ext if ext else "text"
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+    except Exception:
+        return None
+
+    # Chunk large files into section blocks
+    blocks = []
+    if ext == ".md":
+        # Split by ## headers
+        sections = re.split(r"(\n##\s+.+\n)", content)
+        for i in range(0, len(sections), 2):
+            header = sections[i] if i < len(sections) else ""
+            body = sections[i+1] if i+1 < len(sections) else ""
+            blocks.append(header + body[:2000])
+        if not blocks:
+            blocks = [content[:4000]]
+    elif ext in (".py", ".js", ".sql"):
+        # Split by function/class definitions
+        blocks = re.split(r"\n(def |class |CREATE TABLE|INSERT INTO|# ──)", content)
+        blocks = [b[:2000] for b in blocks if len(b) > 50]
+        if not blocks:
+            blocks = [content[:4000]]
+    else:
+        blocks = [content[:4000]]
+
+    hashes = []
+    for block in blocks:
+        snippet = block[:200].replace("\n", " ")
+        label = cache.label(
+            slot=slot, type_=type_, stream_id="index",
+            payload={"path": path, "size": len(content), "block": block[:500]},
+            snippet=snippet,
+            meta={"path": path, "ext": ext, "blocks": len(blocks)}
+        )
+        hashes.append(label.cold_hash)
+        # Auto-link this file label
+        get_linker().enqueue(label.to_dict())
+
+    # Update index cache
+    st = os.stat(path)
+    conn.execute(f"""
+        INSERT OR REPLACE INTO {INDEXED_FILES_TABLE}(path, mtime, size, cold_hash, ts)
+        VALUES(?,?,?,?,?)
+    """, (path, st.st_mtime, st.st_size, hashes[0] if hashes else "", time.time()))
+    # Do NOT close conn here — caller manages it
+    return hashes[0] if hashes else None
+
+def cmd_scan(args):
+    path = ATLAS
+    git_diff = False
+    for a in args:
+        if a == "--git-diff":
+            git_diff = True
+        elif not a.startswith("-"):
+            path = a
+
+    _ensure_indexed_table()
+    cache = ColdCache(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+
+    if git_diff:
+        # Only files changed in last commit
+        try:
+            result = subprocess.run(
+                ["git", "-C", ATLAS, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                capture_output=True, text=True, timeout=10
+            )
+            files = [os.path.join(ATLAS, f.strip()) for f in result.stdout.strip().split("\n") if f.strip()]
+        except Exception as e:
+            print(f"git diff failed: {e}")
+            sys.exit(1)
+    else:
+        # Recursive walk
+        files = []
+        for root, _, fnames in os.walk(path):
+            for fname in fnames:
+                if fname.endswith((".md", ".py", ".js", ".sql", ".json", ".html", ".css", ".txt")):
+                    files.append(os.path.join(root, fname))
+
+    indexed = 0
+    skipped = 0
+    for fp in files:
+        if not _file_changed(fp, conn):
+            skipped += 1
+            continue
+        h = _index_file(fp, cache, conn)
+        if h:
+            indexed += 1
+
+    conn.close()
+    print(f"Indexed: {indexed}  Skipped: {skipped}  Total scanned: {len(files)}")
+
+def cmd_status():
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    def _count(table):
+        try:
+            return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        except sqlite3.OperationalError:
+            return 0
+    labels = _count("cold_labels")
+    links = _count("nonlinear_links")
+    embeddings = _count("embedding_cache")
+    perspectives = _count("perspectives")
+    indexed = _count(INDEXED_FILES_TABLE)
+    conn.close()
+    print(f"cold_labels:      {labels}")
+    print(f"nonlinear_links:  {links}")
+    print(f"embedding_cache:  {embeddings}")
+    print(f"perspectives:     {perspectives}")
+    print(f"indexed_files:    {indexed}")
+
+def cmd_grab(args):
+    if not args:
+        print("Usage: atlas_cold_index grab COLD_HASH")
+        sys.exit(1)
+    seed = args[0]
+    cache = ColdCache(DB_PATH)
+    bag = cache.grab_bag([seed], depth=2, max_items=20)
+    print(f"Grab bag from {seed} ({len(bag)} items):")
+    for item in bag[:10]:
+        print(f"  [{item['slot']}:{item['type']}] {item['snippet'][:60]}… (score:{item['score']})")
+
+def cmd_perspective(args):
+    if not args:
+        print("Usage: atlas_cold_index perspective MASK [GOAL_HASH]")
+        sys.exit(1)
+    mask = args[0]
+    goal = args[1] if len(args) > 1 else ""
+    cache = ColdCache(DB_PATH)
+    result = cache.reconstruct_mask(mask, goal)
+    print(json.dumps(result, indent=2, default=str))
+
+def cmd_prune(args):
+    days = int(args[0]) if args else 30
+    get_linker().prune_embeddings(older_than=days * 86400)
+    print(f"Pruned embeddings older than {days} days")
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+    if cmd == "scan":
+        cmd_scan(args)
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "grab":
+        cmd_grab(args)
+    elif cmd == "perspective":
+        cmd_perspective(args)
+    elif cmd == "prune":
+        cmd_prune(args)
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

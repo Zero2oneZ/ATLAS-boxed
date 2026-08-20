@@ -1,0 +1,436 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""sen — ATLAS Sentinel Scanner
+Part of the sen→cc→mm triadic loop.
+Scans ATLAS health (domains, services, code markers, git state, plan tasks)
+and emits structured JSONL tickets to MASTERMIND/sen_output.jsonl.
+
+Each ticket carries an `agent` field routing it to either:
+  • "mm" → headless MASTERMIND command (bash/orchestrator_loop)
+  • "cc" → Claude Code coding task (requires agentic execution)
+
+USAGE:
+  bin/sen --once --clear          # single scan, clear previous output
+  bin/sen --interval 300          # loop every 5 minutes
+  bin/sen --list                  # show last scan summary
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# ── paths ──────────────────────────────────────────────────────────────
+ATLAS = Path("/data/Projects/ATLAS")
+MASTERMIND = ATLAS / "MASTERMIND"
+OUTPUT = MASTERMIND / "sen_output.jsonl"
+
+# ── ANSI stripper ──────────────────────────────────────────────────────
+ANSI_RE = re.compile(rb"\x1b\[[0-9;]*m")
+
+# ── helpers ────────────────────────────────────────────────────────────
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def strip_ansi(raw: bytes) -> str:
+    clean = ANSI_RE.sub(b"", raw)
+    # strip control chars except tab/newline
+    clean = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", b"", clean)
+    return clean.decode("utf-8", errors="replace")
+
+
+def run(cmd: str, cwd: Path | None = None, timeout: int = 30) -> tuple[str, str, int]:
+    """Run a shell command inside ATLAS. Returns (stdout, stderr, rc)."""
+    try:
+        result = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(cwd or ATLAS),
+            capture_output=True,
+            timeout=timeout,
+        )
+        return (
+            strip_ansi(result.stdout),
+            strip_ansi(result.stderr),
+            result.returncode,
+        )
+    except subprocess.TimeoutExpired:
+        return "", "timeout", -1
+    except Exception as exc:
+        return "", str(exc), -1
+
+
+def emit_ticket(ticket: dict) -> None:
+    MASTERMIND.mkdir(parents=True, exist_ok=True)
+    with open(OUTPUT, "a") as f:
+        f.write(json.dumps(ticket, default=str) + "\n")
+
+
+def read_plan_tasks() -> list[dict]:
+    """Return open checklist items from .claude/plan.md."""
+    plan = ATLAS / ".claude" / "plan.md"
+    if not plan.exists():
+        return []
+    items = []
+    try:
+        text = plan.read_text()
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- [ ]") or stripped.startswith("* [ ]"):
+                items.append({"line": stripped, "context": "plan.md"})
+    except Exception:
+        pass
+    return items
+
+
+# ── scanners ─────────────────────────────────────────────────────────────
+
+def scan_orchestrator() -> None:
+    """Run orchestrator_loop status and emit stale-domain tickets."""
+    stdout, stderr, rc = run("python3 bin/orchestrator_loop status 2>/dev/null", timeout=30)
+    if rc != 0:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "orchestrator_error",
+            "severity": "warning",
+            "agent": "mm",
+            "cmd": "orchestrator_loop status",
+            "reason": f"orchestrator_loop status failed (rc={rc}): {stderr[:200]}",
+        })
+        return
+
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "orchestrator_parse_error",
+            "severity": "warning",
+            "agent": "mm",
+            "cmd": "orchestrator_loop status",
+            "reason": "Could not parse orchestrator_loop status JSON",
+            "detail": stdout[:500],
+        })
+        return
+
+    stale = data.get("stale_domains", [])
+    if not stale:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "all_domains_fresh",
+            "severity": "info",
+            "agent": "mm",
+            "cmd": "",
+            "reason": "All domains reported fresh by orchestrator_loop",
+        })
+        return
+
+    for dom in stale:
+        if not dom.get("stale"):
+            continue
+        domain_name = dom.get("domain", "unknown")
+        loops = dom.get("loops", [])
+        for loop in loops:
+            loop_name = loop.split(":")[0].strip() if ":" in loop else loop.strip()
+            emit_ticket({
+                "t": now_iso(),
+                "type": "stale_domain",
+                "domain": domain_name,
+                "loop": loop_name,
+                "severity": "warning",
+                "agent": "mm",
+                "cmd": f"orchestrator_loop tick {domain_name} {loop_name}",
+                "reason": (
+                    f"Domain '{domain_name}' loop '{loop_name}' is stale "
+                    f"(last_tick={dom.get('last_tick')}, hours_ago={dom.get('hours_ago')})"
+                ),
+            })
+
+
+def scan_launch_status() -> None:
+    """Parse ./launch status for DOWN services."""
+    stdout, stderr, rc = run("./launch status 2>/dev/null", timeout=15)
+    if rc != 0:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "launch_status_error",
+            "severity": "warning",
+            "agent": "mm",
+            "cmd": "./launch status",
+            "reason": f"launch status failed (rc={rc}): {stderr[:200]}",
+        })
+        return
+
+    down_count = 0
+    for line in stdout.splitlines():
+        m = re.search(r"(\d{3,5})\s+(DOWN|UP)", line)
+        if not m:
+            continue
+        port_str, status = m.groups()
+        if status != "DOWN":
+            continue
+        port = int(port_str)
+        down_count += 1
+
+        # Infer service name from port (canonical ATLAS port map)
+        svc_map = {
+            3100: "watchdog_mcp",
+            7392: "scope_explorer",
+            7681: "claude_terminal",
+            7778: "companion_server",
+            7779: "companion_bridge",
+            7780: "embed_server",
+            7800: "proxy_matrix",
+            7802: "arena_server",
+            8080: "trollz_api",
+            8090: "zero2onez_crosspost",
+            8091: "mcp_host",
+        }
+        service = svc_map.get(port, "unknown")
+
+        emit_ticket({
+            "t": now_iso(),
+            "type": "service_down",
+            "port": port,
+            "service": service,
+            "severity": "critical",
+            "agent": "mm",
+            "cmd": f"! ./launch {service}",
+            "reason": f"Port {port} ({service}) is DOWN",
+        })
+
+    if down_count == 0:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "all_services_up",
+            "severity": "info",
+            "agent": "mm",
+            "cmd": "",
+            "reason": "All ATLAS services reported UP",
+        })
+
+
+def scan_todos() -> None:
+    """Grep for TODO/FIXME/HACK/XXX in core source dirs. Capped to 20."""
+    dirs = ["ARENA", "BACKEND", "FRONTEND", "BRAIN", "INFRA", "WORKFLOWS", "HUBS"]
+    patterns = ["*.py", "*.js", "*.rs", "*.md", "*.ts", "*.jsx", "*.tsx"]
+    found = 0
+    MAX = 20
+
+    for d in dirs:
+        p = ATLAS / d
+        if not p.exists():
+            continue
+        for pat in patterns:
+            if found >= MAX:
+                break
+            stdout, _, rc = run(
+                f'grep -rn --exclude-dir={{node_modules,__pycache__,.git,dist,build,vendor}} '
+                f'--include="{pat}" -E "TODO|FIXME|HACK|XXX" "{p}" 2>/dev/null',
+                timeout=15,
+            )
+            if rc != 0:
+                continue
+            for line in stdout.splitlines():
+                if found >= MAX:
+                    break
+                parts = line.split(":", 2)
+                if len(parts) < 3:
+                    continue
+                filepath, lineno, text = parts
+                # Guard against minified/broken grep lines
+                if not re.match(r'^\d+$', lineno):
+                    continue
+                try:
+                    rel = str(Path(filepath).relative_to(ATLAS))
+                except ValueError:
+                    rel = filepath
+
+                severity = "info"
+                if "HACK" in text or "XXX" in text:
+                    severity = "warning"
+                elif "FIXME" in text:
+                    severity = "warning"
+
+                emit_ticket({
+                    "t": now_iso(),
+                    "type": "todo_marker",
+                    "file": rel,
+                    "line": int(lineno),
+                    "marker": text.strip()[:120],
+                    "severity": severity,
+                    "agent": "cc",
+                    "task": f"Address marker in {rel}:{lineno}",
+                    "reason": f"Found '{text.strip()[:80]}' in {rel}:{lineno}",
+                })
+                found += 1
+
+    if found == 0:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "no_todos",
+            "severity": "info",
+            "agent": "cc",
+            "task": "",
+            "reason": "No TODO/FIXME/HACK/XXX markers found in core dirs",
+        })
+
+
+def scan_git() -> None:
+    """Check git porcelain for uncommitted work."""
+    stdout, stderr, rc = run("git status --porcelain 2>/dev/null", timeout=10)
+    if rc != 0:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "git_status_error",
+            "severity": "warning",
+            "agent": "mm",
+            "cmd": "git status",
+            "reason": f"git status failed (rc={rc}): {stderr[:200]}",
+        })
+        return
+
+    lines = [l for l in stdout.splitlines() if l.strip()]
+    if not lines:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "git_clean",
+            "severity": "info",
+            "agent": "cc",
+            "task": "",
+            "reason": "Git workspace is clean",
+        })
+        return
+
+    modified = [l for l in lines if l.startswith(" M") or l.startswith("M ")]
+    added = [l for l in lines if l.startswith("A ") or l.startswith("??")]
+    deleted = [l for l in lines if l.startswith(" D")]
+    renamed = [l for l in lines if l.startswith("R ")]
+
+    # Summarise files per bucket
+    buckets: dict[str, list[str]] = {
+        "modified": [l[3:].strip() for l in modified],
+        "added": [l[3:].strip() for l in added],
+        "deleted": [l[3:].strip() for l in deleted],
+        "renamed": [l[3:].strip() for l in renamed],
+    }
+
+    # If the workspace is extremely dirty, route to mm (summary reminder)
+    # rather than cc (which would be overwhelmed by a single giant task).
+    if len(lines) > 50:
+        agent = "mm"
+        task = f"! echo 'Git dirty: {len(lines)} files — review before next cc batch'"
+        severity = "warning"
+    else:
+        agent = "cc"
+        task = f"Review and commit {len(lines)} uncommitted change(s)"
+        severity = "warning"
+
+    emit_ticket({
+        "t": now_iso(),
+        "type": "uncommitted",
+        "modified": len(modified),
+        "added": len(added),
+        "deleted": len(deleted),
+        "renamed": len(renamed),
+        "total": len(lines),
+        "severity": severity,
+        "agent": agent,
+        "task": task,
+        "reason": f"Git workspace has {len(lines)} uncommitted item(s)",
+        "buckets": buckets,
+    })
+
+
+def scan_plan() -> None:
+    """Check .claude/plan.md for open tasks."""
+    items = read_plan_tasks()
+    if not items:
+        emit_ticket({
+            "t": now_iso(),
+            "type": "plan_clean",
+            "severity": "info",
+            "agent": "cc",
+            "task": "",
+            "reason": "No open checklist items in .claude/plan.md",
+        })
+        return
+
+    emit_ticket({
+        "t": now_iso(),
+        "type": "open_plan_tasks",
+        "count": len(items),
+        "severity": "info",
+        "agent": "cc",
+        "task": f"Address {len(items)} open task(s) in .claude/plan.md",
+        "reason": f"Plan has {len(items)} unchecked item(s)",
+        "items": items[:10],  # cap detail
+    })
+
+
+# ── main ─────────────────────────────────────────────────────────────────
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ATLAS Sentinel Scanner (sen)")
+    ap.add_argument("--once", action="store_true", help="Run one scan and exit")
+    ap.add_argument("--interval", type=int, default=300, help="Seconds between scans")
+    ap.add_argument("--clear", action="store_true", help="Clear sen_output.jsonl before scanning")
+    ap.add_argument("--list", action="store_true", help="Show last scan summary and exit")
+    args = ap.parse_args()
+
+    MASTERMIND.mkdir(parents=True, exist_ok=True)
+
+    if args.list:
+        if not OUTPUT.exists():
+            print("[sen] No scan output yet.")
+            return 0
+        tickets = []
+        with open(OUTPUT, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    tickets.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        by_agent: dict[str, int] = {}
+        by_type: dict[str, int] = {}
+        for t in tickets:
+            by_agent[t.get("agent", "?")] = by_agent.get(t.get("agent"), 0) + 1
+            by_type[t.get("type", "?")] = by_type.get(t.get("type"), 0) + 1
+        print(f"[sen] Last scan tickets: {len(tickets)}")
+        print(f"  By agent: {by_agent}")
+        print(f"  By type:  {by_type}")
+        return 0
+
+    if args.clear and OUTPUT.exists():
+        OUTPUT.unlink()
+
+    while True:
+        print(f"[sen] Scanning @ {now_iso()} ...")
+        scan_orchestrator()
+        scan_launch_status()
+        scan_todos()
+        scan_git()
+        scan_plan()
+        print(f"[sen] Scan complete. Output: {OUTPUT}")
+
+        if args.once:
+            break
+        time.sleep(args.interval)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

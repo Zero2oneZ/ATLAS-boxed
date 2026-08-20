@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""hull_to_normal — bake tangent-space normal map from silhouette gradient.
+
+Distance-field-gradient approximation. Smooth the alpha's distance transform,
+take its 2D gradient, convert (gx, gy, bump_scale) → tangent-space normal,
+encode as RGB. Background gets neutral (128, 128, 255). Cheap visual relief
+that works as a normal_overlay layer on top of base PBR.
+
+For a real normal map: bake from the hull's surface gradient (voxel ∇occupancy
+at the front-view raycast hit) — that's the wants_for upgrade path.
+
+USAGE:
+  bin/hull_to_normal --scene <cid>                    # bake from front view
+  bin/hull_to_normal --scene <cid> --view right       # different orbital view
+  bin/hull_to_normal --scene <cid> --bump-scale 2.0   # stronger relief
+"""
+import os, sys
+if not os.environ.get("ATLAS_HULL_NORMAL_BOOTSTRAPPED"):
+    try: import numpy, PIL, scipy
+    except ImportError:
+        os.environ["ATLAS_HULL_NORMAL_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.pillow",
+                                "python3Packages.scipy",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, json, time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+ATLAS = Path("/data/Projects/ATLAS")
+TEXTURES_DIR = ATLAS / "textures"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def extract_alpha(img_path):
+    arr = np.array(Image.open(img_path).convert("RGB")).astype(np.float32)
+    H, W = arr.shape[:2]
+    corners = np.array([arr[0, 0], arr[0, W-1], arr[H-1, 0], arr[H-1, W-1]])
+    bg = corners.mean(axis=0)
+    return np.clip(np.linalg.norm(arr - bg, axis=-1) / 60.0, 0.0, 1.0)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--view", default="front")
+    ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--strength", type=float, default=0.5)
+    ap.add_argument("--smooth", type=float, default=2.0)
+    ap.add_argument("--bump-scale", type=float, default=3.0,
+                    help="Z component scale: higher = flatter normal (less bump)")
+    ap.add_argument("--no-add-layer", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    cid = args.scene
+    src = ATLAS / "previews" / f"{cid}_orbit_{args.view}.png"
+    if not src.exists():
+        sys.exit(f"  ✗ orbital view not found: {src}")
+
+    t0 = time.time()
+    alpha = extract_alpha(src)
+    binary = (alpha > 0.5).astype(np.uint8)
+    dist = distance_transform_edt(binary).astype(np.float32)
+    dist = gaussian_filter(dist, args.smooth)
+
+    # Tangent-space normal from height gradient
+    gy, gx = np.gradient(dist)
+    nx, ny, nz = -gx, -gy, np.full_like(gx, args.bump_scale)
+    length = np.sqrt(nx*nx + ny*ny + nz*nz + 1e-6)
+    nx /= length; ny /= length; nz /= length
+
+    rgb = np.dstack([
+        ((nx + 1.0) * 127.5).clip(0, 255),
+        ((ny + 1.0) * 127.5).clip(0, 255),
+        ((nz + 1.0) * 127.5).clip(0, 255),
+        np.full_like(nx, 255.0),
+    ]).astype(np.uint8)
+
+    # Background → neutral normal
+    rgb[alpha < 0.5] = [128, 128, 255, 255]
+
+    img = Image.fromarray(rgb).resize((args.size, args.size), Image.LANCZOS)
+    out_dir = TEXTURES_DIR / cid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "_hull_normal.png"
+    img.save(out_path)
+    dt = time.time() - t0
+
+    if not args.quiet:
+        print(f"  ✓ {dt:.2f}s · {out_path}  ({out_path.stat().st_size:,} bytes)")
+
+    n_added = 0
+    if not args.no_add_layer:
+        sp = ATLAS / "scenes" / f"{cid}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            now = _now()
+            for entity in (scene.get("entities") or []):
+                entity.setdefault("labels", {}).setdefault(
+                    "surface_layers", {"value": [], "by": "hull_to_normal", "at": now})
+                stack = entity["labels"]["surface_layers"]["value"]
+                stack = [l for l in stack if l.get("name") != "hull_normal"]
+                stack.append({
+                    "name": "hull_normal", "source": str(out_path),
+                    "channel": "normal", "blend": "normal_overlay",
+                    "strength": args.strength, "region": "everywhere",
+                    "z_order": -9, "by": "hull_to_normal", "added_at": now,
+                })
+                stack.sort(key=lambda l: l.get("z_order", 0))
+                entity["labels"]["surface_layers"]["value"] = stack
+                entity["labels"]["surface_layers"]["at"] = now
+                n_added += 1
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(scene, indent=2))
+            tmp.replace(sp)
+            if not args.quiet:
+                print(f"  ✓ added hull_normal to {n_added} entit{'y' if n_added==1 else 'ies'}")
+
+    _log("hull_to_normal_run", scene_cid=cid, png=str(out_path),
+         view=args.view, strength=args.strength, n_entities=n_added,
+         elapsed_s=round(dt, 2))
+
+if __name__ == "__main__":
+    main()

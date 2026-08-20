@@ -1,0 +1,51 @@
+{
+  "__comment": "NIxFlix style-lora-train — dataset-prep stage of the style LoRA pipeline: load a folder of style reference images (+ same-named .txt captions) from ComfyUI's input dir, normalize to ~2MP, center-crop to the 1024x1024 FLUX training bucket, and save kohya-ready image/caption pairs to the output dir. THE ACTUAL TRAINING IS NOT A COMFYUI GRAPH — the kohya/fluxgym training contract (trigger word, steps, rank, lr) lives in spec/style-lora-train.md; this DAG is the pixel/caption prep that feeds it. Lane position: style refs -> dataset prep (this) -> external kohya train -> .safetensors LoRA -> LoraLoader in any image DAG. Consumer contract: POST :7830/api/jobs/render {job_type:'comfyui', model_id:'style-lora-train', payload:<this file>}; comfyui_worker strips all top-level keys starting with '__' before POSTing to ComfyUI /prompt (it 400/500s on them — patched 2026-08-15). VERIFIED LIVE on :8188 2026-08-18: graph posted + executed green end-to-end (prompt cfb87c6a rerun) against a 3-image probe dataset — crops + kohya-ready png/txt pairs + collectable previews all landed. Two probe findings baked in: (1) ImageScaleToTotalPixels REQUIRES resolution_steps on this build (first POST 400'd without it); (2) AddTextPrefix -> SaveImageTextDataSetToFolder double-nests captions (TypeError: write() argument must be str, not list — upstream experimental-node quirk in comfy_extras/nodes_dataset.py), so the trigger word is NOT injected in-graph: captions must already carry it when the folder is staged.",
+  "__stage": "train",
+  "__kind": "comfyui.dataset_prep",
+  "__id": "style-lora-train",
+  "__name": "Train a Style LoRA",
+  "__lane_position": "style refs -> dataset prep (THIS) -> external kohya/fluxgym train -> lora .safetensors -> LoraLoader in txt2img-hq / img2img / character-sheet",
+  "__sibling": "style-transfer (one-shot img2img restyle of a single image — no training, no trigger word, no reusable artifact)",
+  "__worker_note": "Submitter MUST: (1) strip all top-level '__' keys (comfyui_worker does this); (2) stage the dataset folder into ComfyUI's input dir BEFORE submit and patch node 1 'folder' to its bare subfolder name — LoadImageTextDataSetFromFolder validates folder against live input/ subfolders at POST time, exactly like LoadImage filenames; kohya-style N_repeat_name subfolders inside the dataset folder are honored by the loader; (3) write the .txt captions NEXT TO the images before submit, each starting '<TRIGGER_WORD> style, ...' — in-graph trigger injection was probed and FAILS on this build (AddTextPrefix output_is_list=null double-nests into the is_input_list saver), so the graph passes loader captions through verbatim; (4) node 4 folder_name is where the kohya-ready pairs land under ComfyUI output/. Worker file collection rides on node 5 (SaveImage) — the dataset saver (node 4) writes directly to output/<folder_name>/ and emits no history files, so without node 5 the job falsely reports 'No output files found'. The .txt caption files are NOT collected by the worker — pull the full pairs from ComfyUI output/<folder_name>/ for the training step.",
+  "__inputs": {
+    "dataset_folder": { "kind": "folder", "node": "1", "field": "folder", "source": "subfolder of ComfyUI input/ — staged by the lane from MEDIA/import or a curated asset set", "default": "style_dataset" },
+    "captions": { "kind": "text-files", "source": "same-named .txt beside each image in the dataset folder (missing -> saved as empty string)", "note": "must already start with the trigger word — the graph passes them through verbatim" },
+    "bucket": { "kind": "int", "node": "3", "fields": ["width", "height"], "default": [1024, 1024], "note": "FLUX LoRA bucket; use 512x512 only for SD-scale bases" }
+  },
+  "__outputs": {
+    "dataset": { "kind": "folder", "node": "4", "lands": "ComfyUI output/<folder_name>/ as PREFIX_000NN.png + .txt pairs — kohya-ready; NOT collected into MEDIA/generated (worker only sees node 5 files)" },
+    "preview": { "kind": "image[]", "node": "5", "lands": "MEDIA/generated/{job_id}/ via worker collection", "lineage": "parent_id = source asset set / dataset folder" }
+  },
+  "__pass_chips": {
+    "1": { "label": "Dataset folder", "hint": "subfolder of ComfyUI input/ holding the raw style refs + same-named .txt captions (kohya N_name repeat subfolders supported)" },
+    "2": { "label": "Normalize", "hint": "megapixels 2.0 lanczos — brings phone/scan-sized refs down before crop; drop to 1.0 for a tighter bucket, bypass to keep native sizes; resolution_steps is required on this build" },
+    "3": { "label": "Bucket crop", "hint": "1024x1024 center crop = the FLUX LoRA training bucket; images smaller than the bucket pass through UNDERSIZED (no pad, no error) — pre-flight refs at >=1024px" },
+    "4": { "label": "Output folder", "hint": "kohya-ready pairs land in ComfyUI output/<folder_name>/; rename per style (e.g. the lora slug); captions pass through verbatim — trigger word must already be in them" },
+    "5": { "label": "Preview save", "hint": "exists so the worker has files to collect and the lane shows the prepped set — do not bypass" }
+  },
+  "1": {
+    "class_type": "LoadImageTextDataSetFromFolder",
+    "inputs": { "folder": "style_dataset" },
+    "_meta": { "title": "DATASET — style refs + captions from ComfyUI input/<folder> (lane patches folder name)" }
+  },
+  "2": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": { "image": ["1", 0], "upscale_method": "lanczos", "megapixels": 2.0, "resolution_steps": 1 },
+    "_meta": { "title": "NORMALIZE — down-scale oversized refs to ~2MP before crop (resolution_steps required on this build)" }
+  },
+  "3": {
+    "class_type": "CenterCropImages",
+    "inputs": { "images": ["2", 0], "width": 1024, "height": 1024 },
+    "_meta": { "title": "BUCKET — center crop to the 1024x1024 FLUX training bucket (undersized images pass through at native size)" }
+  },
+  "4": {
+    "class_type": "SaveImageTextDataSetToFolder",
+    "inputs": { "images": ["3", 0], "texts": ["1", 1], "folder_name": "style_dataset_prepped", "filename_prefix": "style" },
+    "_meta": { "title": "OUTPUT — kohya-ready image/caption pairs -> ComfyUI output/<folder_name>/" }
+  },
+  "5": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["3", 0], "filename_prefix": "nixflix/style-dataset/preview" },
+    "_meta": { "title": "PREVIEW — per-image save so history carries files the worker collects" }
+  }
+}

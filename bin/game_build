@@ -1,0 +1,119 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""game_build — HEPHAESTUS dispatcher: pick engine + route to GAEA / PROMETHEUS.
+
+Reads a game_brief_v0 record · arbitrates between Godot (GAEA) and Unreal
+(PROMETHEUS) based on engine_hint + target_platforms + aesthetic_tags ·
+calls the appropriate engine-master bins to assemble + cook + package.
+
+Usage:
+  bin/game_build <brief_cid_or_path>  [--platform <p>]  [--dry]
+  bin/game_build <brief_cid_or_path>  --force-engine godot|unreal
+
+Engine pick (when engine_hint == unspecified):
+  • Unreal if any of: aesthetic_tags contains "photoreal"/"cinematic"/"AAA",
+                      target_platforms contains "ps5"/"xb"/"quest" w/ "VR" tag,
+                      duration_minutes >= 60.
+  • Godot otherwise (preferred for mobile · web · 2D · indie · prototype).
+"""
+import argparse, json, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BIN, GAME_BRIEFS, BUILDS, cid_from, write_manifest,
+                         emit_log, atlas_log_emit, now_iso)
+
+
+def load_brief(arg):
+    p = Path(arg)
+    if p.is_file(): return json.loads(p.read_text())
+    p = GAME_BRIEFS / f"{arg}.json"
+    if p.is_file(): return json.loads(p.read_text())
+    sys.exit(f"✗ brief not found: {arg}")
+
+
+def pick_engine(brief):
+    if brief.get("engine_hint") in ("godot","unreal","unity","bevy","web"):
+        return brief["engine_hint"]
+    plats = set(brief.get("target_platforms") or [])
+    tags  = set((brief.get("aesthetic_tags") or []))
+    dur   = int(brief.get("duration_minutes") or 0)
+    if (tags & {"photoreal","cinematic","AAA"}) or (plats & {"ps5","xb"}) or dur >= 60:
+        return "unreal"
+    return "godot"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief", help="brief_cid OR path to brief JSON")
+    ap.add_argument("--platform", help="override target platform")
+    ap.add_argument("--force-engine", choices=("godot","unreal","unity","bevy","web"))
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    brief = load_brief(args.brief)
+    engine = args.force_engine or pick_engine(brief)
+    plat = args.platform or (brief.get("target_platforms") or ["linux"])[0]
+
+    build_cid = cid_from(f"{brief['brief_cid']}|{engine}|{plat}|{int(time.time())}", 16)
+    out_dir = BUILDS / engine / build_cid
+    record = {
+        "schema": "game_build_v0",
+        "build_cid": build_cid,
+        "brief_cid": brief["brief_cid"],
+        "engine": engine,
+        "platform": plat,
+        "agent": "GAEA" if engine == "godot" else ("PROMETHEUS" if engine == "unreal" else None),
+        "agent_id": "lurker-ca444aef" if engine == "godot" else ("lurker-2e451e81" if engine == "unreal" else None),
+        "out_dir": str(out_dir),
+        "status": "dispatched_planned" if args.dry else "dispatched",
+        "started_at": now_iso(),
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Dispatch to engine-specific scaffolder
+    dispatch_steps = []
+    try:
+        if engine == "godot":
+            for step, cmd in [
+                ("uproject",  [str(BIN/"gaea_tscn"),     str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("npc_stubs", [str(BIN/"gaea_npc"),      str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("materials", [str(BIN/"gaea_material"), str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("build",     [str(BIN/"gaea_build"),    str(brief["brief_cid"]), "--platform", plat, "--out", str(out_dir)]),
+            ]:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                dispatch_steps.append({"step": step, "rc": r.returncode,
+                                        "stdout": r.stdout[-300:], "stderr": r.stderr[-300:]})
+        elif engine == "unreal":
+            for step, cmd in [
+                ("uproject", [str(BIN/"prom_uproject"), str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("metahuman",[str(BIN/"prom_metahuman"), str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("nanite",   [str(BIN/"prom_nanite"),   str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("lumen",    [str(BIN/"prom_lumen"),    str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("blueprint",[str(BIN/"prom_bp"),       str(brief["brief_cid"]), "--out", str(out_dir)]),
+                ("build",    [str(BIN/"prom_build"),    str(brief["brief_cid"]), "--platform", plat, "--out", str(out_dir)]),
+            ]:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                dispatch_steps.append({"step": step, "rc": r.returncode,
+                                        "stdout": r.stdout[-300:], "stderr": r.stderr[-300:]})
+        else:
+            record["status"] = "engine_unsupported_yet"
+    except FileNotFoundError as e:
+        record["status"] = "engine_bins_missing"
+        record["error"] = str(e)
+
+    record["dispatch_steps"] = dispatch_steps
+    record["status"] = "dispatched_complete" if all(s["rc"] == 0 for s in dispatch_steps) else record.get("status","dispatched_with_errors")
+    record["ended_at"] = now_iso()
+
+    write_manifest(out_dir / "build.json", record)
+    emit_log("game_build.jsonl", record["status"], **{k: record[k] for k in
+             ("build_cid","brief_cid","engine","platform","agent","status")})
+    atlas_log_emit("game_build", record["status"], path=str(out_dir / "build.json"), cid_=build_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

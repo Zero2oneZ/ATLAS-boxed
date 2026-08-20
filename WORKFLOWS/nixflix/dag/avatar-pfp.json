@@ -1,0 +1,111 @@
+{
+  "__comment": "NIxFlix avatar-pfp — one selfie -> one stylized 1024x1024 profile picture (+ a 256px platform tile), identity-locked with the PuLID stack on FLUX.1-dev. Commerce lane: consumes a face photo (MEDIA/comfyui_inputs or an upstream image asset by parent_id) and emits a storefront/social-ready avatar; the 256 tile is the size platforms actually serve (Discord/Mastodon/store avatars), so no upscale pass is needed and none is possible today anyway (upscale_models/ is EMPTY on :8188 — 4x-UltraSharp/RealESRGAN would need downloading first, and a pfp never wants 4x). Consumer contract: POST :7830/api/jobs/render {job_type:'comfyui', model_id:'avatar-pfp', payload:<this file>} — the submitter (dag_runner / comfyui_worker) MUST strip all top-level keys starting with '__' before ComfyUI /prompt (comfyui_worker.py does this as of 2026-08-15) and substitute tokens: __INPUT_IMAGE__ = staged selfie filename, __PROMPT__ = style direction (lane UI wraps it in the portrait scaffold from the spec), __NEGATIVE__ = optional, __SEED__ = int. Loader chain (nodes 1-3) is byte-identical to the proven txt2img reference (job-35d529bcca); the PuLID leg (10-13) + FluxGuidance recipe mirrors the character-sheet dag whose signatures were probed live. VERIFIED 2026-08-18 against live :8188 /object_info: all 16 node classes present (incl. ImageScale w/h/crop signature) and all 6 model files on disk. NEVER co-schedule with an LTX-22B video job — fp8-dev + T5 + PuLID stack peaks ~20GB VRAM; gpu_pool serializes GPU jobs. Text-only avatars (no selfie) belong to the txt2img-hq sibling, not this graph — LoadImage hard-errors without a staged image.",
+  "__stage": "image",
+  "__kind": "avatar-pfp",
+  "__id": "avatar-pfp",
+  "__lane_position": "selfie/upload -> avatar-pfp (identity-locked 1024 sq master + 256 platform tile) -> store profile / social-pack / account identity surfaces",
+  "__sibling": "txt2img-hq (text-only portrait, no identity lock) + character-sheet (same PuLID leg, multi-view sheet instead of a single pfp)",
+  "__pass_chips": {
+    "40": { "label": "Selfie", "hint": "one clear, roughly frontal face photo (>=64px face) — staged via MEDIA/comfyui_inputs; the identity source" },
+    "4": { "label": "Style prompt", "hint": "the avatar direction ('lilac cyberpunk', 'watercolor bard') — lane UI wraps it in the portrait scaffold; hero chip" },
+    "5": { "label": "Negative", "hint": "optional; FLUX-dev under FluxGuidance barely reads it — kept for parity" },
+    "13": { "label": "Identity lock", "hint": "weight 0..5 (default 1.0) + start/end window; higher = more likeness, flatter style. Node 11 provider CPU<->CUDA (CPU default = ~1GB VRAM headroom)" },
+    "14": { "label": "Guidance", "hint": "3.5 default; 1.5..6.0 — higher obeys the style prompt harder" },
+    "7": { "label": "Sampler", "hint": "seed (dice re-roll), steps 20 (schnell swap -> 4), euler/simple, denoise 1.0 fixed (full generation)" },
+    "1": { "label": "Engine", "hint": "flux-dev fp8 default (~20GB peak w/ PuLID); weight_dtype 'default' = bf16 quality mode (tight), schnell swap = ~15s fast mode with weaker identity" },
+    "6": { "label": "Canvas", "hint": "1024x1024 fixed square — the pfp target; do not go non-square, node 15 assumes 1:1" },
+    "15": { "label": "Platform tile", "hint": "256x256 lanczos downscale of the master — the size social/store platforms actually serve" }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "flux-dev/flux1-dev.safetensors", "weight_dtype": "fp8_e4m3fn" },
+    "_meta": { "title": "ENGINE — FLUX.1-dev fp8 (headroom for the PuLID stack)" }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": { "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux" },
+    "_meta": { "title": "text encoders (T5 fp8 + CLIP-L)" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "flux-schnell/ae.safetensors" },
+    "_meta": { "title": "FLUX VAE — the only loadable one; never flux-dev/ae.safetensors" }
+  },
+  "40": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "__INPUT_IMAGE__" },
+    "_meta": { "title": "SELFIE — staged into ComfyUI input dir; REQUIRED (no face -> PuLID errors)" }
+  },
+  "10": {
+    "class_type": "PulidFluxModelLoader",
+    "inputs": { "pulid_file": "pulid_flux_v0.9.1.safetensors" },
+    "_meta": { "title": "PuLID identity model" }
+  },
+  "11": {
+    "class_type": "PulidFluxInsightFaceLoader",
+    "inputs": { "provider": "CPU" },
+    "_meta": { "title": "face detector (antelopev2) — CPU default keeps ~1GB VRAM headroom; chip may set CUDA (~1s faster)" }
+  },
+  "12": {
+    "class_type": "PulidFluxEvaClipLoader",
+    "inputs": {},
+    "_meta": { "title": "EVA02 clip (identity encoder)" }
+  },
+  "13": {
+    "class_type": "ApplyPulidFlux",
+    "inputs": {
+      "model": ["1", 0], "pulid_flux": ["10", 0], "eva_clip": ["12", 0], "face_analysis": ["11", 0], "image": ["40", 0],
+      "weight": 1.0, "start_at": 0.0, "end_at": 1.0, "fusion": "mean",
+      "fusion_weight_max": 1.0, "fusion_weight_min": 0.0, "train_step": 1000, "use_gray": true
+    },
+    "_meta": { "title": "IDENTITY LOCK — face from node 40 into FLUX" }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "__PROMPT__", "clip": ["2", 0] },
+    "_meta": { "title": "STYLE PROMPT — lane UI wraps user text in the portrait scaffold (see spec)" }
+  },
+  "14": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["4", 0], "guidance": 3.5 },
+    "_meta": { "title": "dev guidance 3.5" }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "__NEGATIVE__", "clip": ["2", 0] },
+    "_meta": { "title": "negative (mostly inert at cfg 1.0 + FluxGuidance — parity slot)" }
+  },
+  "6": {
+    "class_type": "EmptyLatentImage",
+    "inputs": { "width": 1024, "height": 1024, "batch_size": 1 },
+    "_meta": { "title": "CANVAS — 1024 sq, the pfp target" }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["13", 0], "positive": ["14", 0], "negative": ["5", 0], "latent_image": ["6", 0],
+      "seed": "__SEED__", "steps": 20, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+    },
+    "_meta": { "title": "SAMPLER — dev recipe 20 steps via PuLID-locked model (schnell fast mode: 4)" }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["7", 0], "vae": ["3", 0] },
+    "_meta": { "title": "decode" }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["8", 0], "filename_prefix": "nixflix/avatar-pfp/pfp_1024" },
+    "_meta": { "title": "OUTPUT — 1024 sq master (primary)" }
+  },
+  "15": {
+    "class_type": "ImageScale",
+    "inputs": { "image": ["8", 0], "upscale_method": "lanczos", "width": 256, "height": 256, "crop": "disabled" },
+    "_meta": { "title": "PLATFORM TILE — 256 sq (square canvas, so crop stays disabled)" }
+  },
+  "16": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["15", 0], "filename_prefix": "nixflix/avatar-pfp/pfp_256" },
+    "_meta": { "title": "OUTPUT — 256 sq platform tile" }
+  }
+}

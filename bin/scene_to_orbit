@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""scene_to_orbit — generate 6 orthographic views of a scene's subject.
+
+The constraint-propagation orbital pattern. Front view is text2img; every
+subsequent view is img2img seeded from the previously-rendered view's color
+at high denoise so visual style + lighting + palette propagate around the
+subject while FLUX paints the new angle's detail.
+
+Output: 6 PNGs at previews/<cid>_orbit_<view>.png, with the paths labeled
+onto every entity in the scene as labels.orbit_<view>_color. Together these
+six views are the input substrate for visual-hull mesh reconstruction
+(bin/hull_to_mesh, future), giving you a real 3D mesh from FLUX renders
+alone — no neural multi-view model needed.
+
+USAGE:
+  bin/scene_to_orbit --scene <cid>                     # all 6 views
+  bin/scene_to_orbit --scene <cid> --views front,right,back   # subset
+  bin/scene_to_orbit --scene <cid> --denoise 0.80      # tighter composition lock
+  bin/scene_to_orbit --scene <cid> --width 768 --height 768   # faster
+  bin/scene_to_orbit --scene <cid> --dry               # show what would render
+"""
+import argparse, datetime, hashlib, json, re, sys, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+# Each view's prompt directive. Designed to read as a continuation of the
+# cascade's encoded_prompt: "<existing scene description>, <view directive>".
+VIEW_SUFFIX = {
+    "front":  "front view, facing camera directly, centered subject, full-body shot",
+    "right":  "right-side profile view, viewed from the right, full-body silhouette",
+    "back":   "back view, viewed from directly behind, rear angle, full-body",
+    "left":   "left-side profile view, viewed from the left, full-body silhouette",
+    "top":    "top-down orthographic view from directly above, plan view, full body visible",
+    "bottom": "bottom-up orthographic view from below, underbelly visible, full body",
+}
+
+# Which previously-rendered view to use as img2img seed for each. Front has
+# no seed (pure text2img). Sequential orbital propagation: front→right→back→left
+# share the Y-axis silhouette; top/bottom branch from front directly.
+INIT_VIEW = {
+    "front":  None,
+    "right":  "front",
+    "back":   "right",
+    "left":   "back",
+    "top":    "front",
+    "bottom": "front",
+}
+
+ORDER = ["front", "right", "back", "left", "top", "bottom"]
+
+# Stable Zero123 camera angles per orthographic view. elevation = pitch (deg up
+# from horizon), azimuth = yaw (deg clockwise around the subject, 0 = front).
+Z123_ANGLES = {
+    "front":  (0,     0),
+    "right":  (0,    90),
+    "back":   (0,   180),
+    "left":   (0,   -90),  # Zero123 wants azimuth ∈ [-180, 180]
+    "top":    (90,    0),
+    "bottom": (-90,   0),
+}
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _load_s2i():
+    """Load scene_to_image as a module so we can reuse its FLUX workflow helpers."""
+    return SourceFileLoader("scene_to_image",
+                            str(ATLAS / "bin" / "scene_to_image")).load_module()
+
+# strip the cascade's camera-specific hints — they conflict with the per-view directive
+_CAM_PATS = [
+    re.compile(r",?\s*camera at [^,]*,?", re.I),
+    re.compile(r",?\s*FOV \d+(\.\d+)?[°,]?", re.I),
+    re.compile(r",?\s*look-at \[[^\]]+\][,]?", re.I),
+    re.compile(r",?\s*facing camera[,]?", re.I),
+    re.compile(r",?\s*foreground|midground|background[,]?", re.I),
+    re.compile(r",?\s*z=-?\d+\.\d+m[,]?", re.I),
+    re.compile(r",?\s*fills \d+%[^,]*,?", re.I),
+]
+
+def derive_view_prompt(base, view):
+    cleaned = base
+    for pat in _CAM_PATS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r",\s*,", ",", cleaned).strip().rstrip(",").strip()
+    return f"{cleaned}, {VIEW_SUFFIX[view]}"
+
+def render_orbit(cid, denoise=0.85, steps_t2i=4, steps_i2i=8,
+                 width=1024, height=1024, seed_base=42,
+                 views=None, dry=False, quiet=False,
+                 use_controlnet=False, cn_strength=0.5,
+                 use_zero123=False, z123_init=None, z123_size=256, z123_cfg=4.0):
+    s2i = _load_s2i()
+    sp = ATLAS / "scenes" / f"{cid}.json"
+    if not sp.exists():
+        return None, f"scene not found: {cid}"
+    scene = json.loads(sp.read_text())
+    enc = scene.get("encoded_prompt") or scene.get("user_prompt") or ""
+    if not enc:
+        return None, "no encoded_prompt on scene"
+    base = enc[:550]
+    PREVIEWS.mkdir(exist_ok=True)
+    views = views or ORDER
+
+    # Zero123 mode: the SAME init image (Blender proxy) drives every view.
+    # Determine the source up front.
+    z123_source = None
+    if use_zero123:
+        z123_source = Path(z123_init) if z123_init else (PREVIEWS / f"{cid}.png")
+        if not z123_source.exists():
+            # fall back to the existing blockout preview names
+            for nm in (f"{cid}_preview.png", f"{cid}.png"):
+                p = PREVIEWS / nm
+                if p.exists(): z123_source = p; break
+        if not z123_source or not z123_source.exists():
+            return None, (f"--zero123 needs a Blender proxy preview at "
+                          f"previews/{cid}.png — generate via "
+                          f"bin/scene_to_spine + bin/spine_to_blender first")
+
+    paths = {}
+    for i, view in enumerate(views):
+        out = PREVIEWS / f"{cid}_orbit_{view}.png"
+        prompt = derive_view_prompt(base, view)
+        seed = seed_base + i
+
+        if use_zero123:
+            init = z123_source
+        else:
+            init_view = INIT_VIEW.get(view)
+            init = paths.get(init_view) if init_view else None
+            if init is None and init_view:
+                disk_init = PREVIEWS / f"{cid}_orbit_{init_view}.png"
+                if disk_init.exists():
+                    init = disk_init
+
+        if dry:
+            print(f"  [dry] {view:6s}  init={init.name if init else 'none':30s}  "
+                  f"prompt={prompt[:70]!r}")
+            paths[view] = out
+            continue
+
+        t0 = time.time()
+        if use_zero123:
+            elev, azim = Z123_ANGLES.get(view, (0, 0))
+            uploaded = s2i.upload_image(init)
+            wf = s2i.workflow_zero123(uploaded, elevation=float(elev), azimuth=float(azim),
+                                       seed=seed, steps=20, width=z123_size, height=z123_size,
+                                       cfg=z123_cfg)
+            mode = f"z123(e={elev},a={azim})"
+        elif init is None or not init.exists():
+            wf = s2i.workflow_flux_schnell(prompt, seed=seed, steps=steps_t2i,
+                                            width=width, height=height)
+            mode = "t2i"
+        elif use_controlnet:
+            uploaded = s2i.upload_image(init)
+            wf = s2i.workflow_flux_canny_controlnet(
+                prompt, uploaded, cn_strength=cn_strength,
+                seed=seed, steps=steps_i2i, width=width, height=height)
+            mode = f"cn{cn_strength}"
+        else:
+            uploaded = s2i.upload_image(init)
+            wf = s2i.workflow_flux_img2img(prompt, uploaded, seed=seed, steps=steps_i2i,
+                                            denoise=denoise, width=width, height=height)
+            mode = "i2i"
+
+        try:
+            r = s2i.submit(wf)
+            pid = r["prompt_id"]
+            h = s2i.poll_history(pid)
+        except Exception as e:
+            print(f"  ✗ {view}: comfy error: {e}")
+            continue
+        dt = time.time() - t0
+
+        img_info = None
+        for _, o in (h.get("outputs") or {}).items():
+            if "images" in o and o["images"]:
+                img_info = o["images"][0]; break
+        if not img_info:
+            print(f"  ✗ {view}: no image returned")
+            continue
+        out.write_bytes(s2i.fetch_image(img_info["filename"], img_info.get("subfolder", "")))
+        paths[view] = out
+        if not quiet:
+            print(f"  ✓ {view:6s}  {mode}  {dt:5.1f}s  {out.stat().st_size:>8} bytes  "
+                  f"→ {out.name}")
+
+    # broadcast labels on every entity in the scene
+    if not dry and paths:
+        now = _now()
+        for e in (scene.get("entities") or []):
+            e.setdefault("labels", {})
+            for view, p in paths.items():
+                k = f"orbit_{view}_color"
+                e["labels"][k] = {"value": str(p), "by": "scene_to_orbit",
+                                  "view": view, "at": now}
+                e[k] = str(p)
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+
+    _log("scene_to_orbit_run", scene_cid=cid, views=list(paths.keys()),
+         denoise=denoise, dry=bool(dry))
+    return paths, None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--session")
+    ap.add_argument("--denoise", type=float, default=0.85,
+                    help="img2img denoise for non-front views (default 0.85)")
+    ap.add_argument("--controlnet", action="store_true",
+                    help="use FLUX-Canny Union ControlNet for non-front views "
+                         "(silhouette-locked view rotation; needs flux1-dev-controlnet-union.safetensors)")
+    ap.add_argument("--cn-strength", type=float, default=0.5,
+                    help="ControlNet strength: 0.3-0.5 = looser/more rotation, 0.7-0.9 = stricter silhouette")
+    ap.add_argument("--zero123", action="store_true",
+                    help="use Stable Zero123 with the Blender proxy preview as source — "
+                         "true orthographic rotation. Needs stable_zero123.ckpt loaded in ComfyUI.")
+    ap.add_argument("--z123-init", help="explicit init image (defaults to previews/<cid>.png)")
+    ap.add_argument("--z123-size", type=int, default=256,
+                    help="Zero123 output size (256 = training res; higher = aliasing)")
+    ap.add_argument("--z123-cfg", type=float, default=4.0, help="CFG scale (3-5 typical)")
+    ap.add_argument("--steps-t2i", type=int, default=4)
+    ap.add_argument("--steps-i2i", type=int, default=8)
+    ap.add_argument("--width", type=int, default=1024)
+    ap.add_argument("--height", type=int, default=1024)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--views", help="comma-separated subset of: " + ",".join(ORDER))
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        args.scene = (st.get("stage2") or {}).get("cid")
+        if not args.scene: sys.exit("session has no stage 2 scene")
+
+    if not args.scene:
+        sys.exit("provide --scene <cid> or --session '<prompt>'")
+
+    views = [v.strip() for v in args.views.split(",")] if args.views else ORDER
+    bad = [v for v in views if v not in ORDER]
+    if bad: sys.exit(f"unknown views: {bad}; valid: {ORDER}")
+
+    paths, err = render_orbit(args.scene, denoise=args.denoise,
+                               steps_t2i=args.steps_t2i, steps_i2i=args.steps_i2i,
+                               width=args.width, height=args.height, seed_base=args.seed,
+                               views=views, dry=args.dry, quiet=args.quiet,
+                               use_controlnet=args.controlnet, cn_strength=args.cn_strength,
+                               use_zero123=args.zero123, z123_init=args.z123_init,
+                               z123_size=args.z123_size, z123_cfg=args.z123_cfg)
+    if err: sys.exit(err)
+    print(f"\n  done. {len(paths)} view(s) rendered for {args.scene}.")
+
+if __name__ == "__main__":
+    main()

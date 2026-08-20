@@ -1,0 +1,146 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""horus_capture — ingest a livestream/recording source as a HORUS capture.
+
+Source kinds (from passes/livestream_sources_v0.json):
+  • file://<path>             — local mp4/webm/mkv
+  • https://… (yt-dlp)        — YouTube/Twitch/IG-Live/TikTok-Live/etc.
+  • rtmp://… / rtsp://…       — live ingest via ffmpeg
+  • <vendor>:<device-id>      — registered glass/headset/drone (TBD bridges)
+
+Usage:
+  bin/horus_capture <source> [--label TXT] [--source-kind SK]
+                             [--out media_pool/captures/<channel>/]
+                             [--audio-only] [--seconds N] [--dry]
+
+Writes:
+  captures/<capture_cid>/manifest.json    — canonical record
+  captures/<capture_cid>/source.<ext>     — the captured file (mp4/mp3/etc.)
+  logs/horus_capture.jsonl                — append-only event log
+  atlas_log event(kind=horus_capture)     — central index
+
+RECREATE NOTES:
+  - For RTMP/RTSP/file/URL, ffmpeg is the workhorse. yt-dlp wraps URLs first.
+  - For vendor:device-id sources, the actual bridge (Snap/Meta SDK) is TBD;
+    today we write a manifest stub + emit a "needs_bridge" status so AURELIA
+    can render a "pair this device" prompt.
+"""
+import argparse, json, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, CAPTURES, BIN, comfy_env, cid_from, slug,
+                         write_manifest, emit_log, atlas_log_emit, now_iso, load_pass)
+
+YTDLP = ATLAS / ".venv" / "bin" / "yt-dlp"
+
+
+def kind_of(source):
+    s = source.strip()
+    if s.startswith(("rtmp://", "rtmps://", "rtsp://")): return "live_protocol"
+    if s.startswith(("http://", "https://")):            return "url"
+    if s.startswith("file://"):                          return "file"
+    if Path(s).is_file():                                return "file"
+    if ":" in s and not s.startswith("/"):               return "vendor_device"
+    return "unknown"
+
+
+def grab_url(url, dst_dir, audio_only):
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [str(YTDLP)]
+    if audio_only: cmd += ["-x", "--audio-format", "mp3", "-o", str(dst_dir / "source.%(ext)s")]
+    else:          cmd += ["-f", "bv*[ext=mp4]+ba/b[ext=mp4]/b", "-o", str(dst_dir / "source.%(ext)s")]
+    cmd.append(url)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0: raise RuntimeError(f"yt-dlp: {r.stderr[-300:]}")
+    out = next(iter(sorted(dst_dir.glob("source.*"))), None)
+    if not out: raise RuntimeError("yt-dlp returned no file")
+    return out
+
+
+def grab_live(uri, dst_dir, seconds=60, audio_only=False):
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    ext = "mp3" if audio_only else "mp4"
+    out = dst_dir / f"source.{ext}"
+    base = ["ffmpeg", "-y", "-loglevel", "error", "-i", uri, "-t", str(seconds)]
+    if audio_only: cmd = base + ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(out)]
+    else:          cmd = base + ["-c", "copy", str(out)]
+    r = subprocess.run(cmd, env=comfy_env(), capture_output=True, text=True, timeout=seconds + 60)
+    if r.returncode != 0: raise RuntimeError(f"ffmpeg: {r.stderr[-300:]}")
+    return out
+
+
+def grab_file(path, dst_dir):
+    """Copy a local file into the capture dir for content-addressed archive."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src = Path(path[7:] if path.startswith("file://") else path)
+    if not src.is_file(): raise RuntimeError(f"missing: {src}")
+    dst = dst_dir / f"source{src.suffix.lower()}"
+    dst.write_bytes(src.read_bytes())
+    return dst
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("source", help="URL · RTMP · file path · vendor:device-id")
+    ap.add_argument("--label", default="")
+    ap.add_argument("--source-kind")
+    ap.add_argument("--audio-only", action="store_true")
+    ap.add_argument("--seconds", type=int, default=60, help="record duration for live sources")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    sk = args.source_kind or kind_of(args.source)
+    if sk == "unknown": sys.exit(f"✗ unknown source kind: {args.source}")
+
+    seed = f"{args.source}|{args.label}|{int(time.time())}"
+    capture_cid = cid_from(seed, 16)
+    dst_dir = CAPTURES / capture_cid
+
+    record = {
+        "schema": "horus_capture_v0",
+        "cid": capture_cid,
+        "source": args.source,
+        "source_kind": sk,
+        "label": args.label,
+        "audio_only": args.audio_only,
+        "captured_at": now_iso(),
+        "status": "planned",
+    }
+
+    if args.dry:
+        print(json.dumps(record, indent=2)); return
+
+    try:
+        if   sk == "url":           f = grab_url(args.source, dst_dir, args.audio_only)
+        elif sk == "live_protocol": f = grab_live(args.source, dst_dir, args.seconds, args.audio_only)
+        elif sk == "file":          f = grab_file(args.source, dst_dir)
+        elif sk == "vendor_device":
+            # Bridge SDK not yet wired — write a "needs_bridge" stub so AURELIA can prompt the user.
+            vendor, device = args.source.split(":", 1)
+            record["status"] = "needs_bridge"
+            record["bridge_for"] = {"vendor": vendor, "device": device}
+            ls = load_pass("livestream_sources") or {}
+            matches = [s for s in ls.get("sources", []) if s.get("id") == device or s.get("vendor") == vendor]
+            record["registry_matches"] = matches
+            manifest_p = write_manifest(dst_dir / "manifest.json", record)
+            emit_log("horus_capture.jsonl", "needs_bridge", **record)
+            print(json.dumps(record, indent=2)); return
+        else:
+            sys.exit(f"✗ unsupported source kind: {sk}")
+        record["status"] = "captured"
+        record["captured_path"] = str(f)
+        record["bytes"] = f.stat().st_size
+    except Exception as e:
+        record["status"] = "failed"
+        record["error"] = str(e)
+        write_manifest(dst_dir / "manifest.json", record)
+        emit_log("horus_capture.jsonl", "failed", **record)
+        sys.exit(json.dumps(record, indent=2))
+
+    manifest_p = write_manifest(dst_dir / "manifest.json", record)
+    emit_log("horus_capture.jsonl", "captured", **record)
+    atlas_log_emit("horus_capture", "emit_capture", path=record["captured_path"], cid_=capture_cid)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

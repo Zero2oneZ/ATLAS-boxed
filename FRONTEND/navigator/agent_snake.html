@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>agent_snake — ASCII identity map ↔ DCC</title>
+<script src="https://unpkg.com/htmx.org@1.9.12"></script>
+<style>
+  :root {
+    --bg: #0b0c15; --fg: #c8cce0; --dim: #6b7094;
+    --green: #00b894; --red: #ff7675; --yellow: #fdcb6e; --blue: #74b9ff; --magenta: #a29bfe;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg);
+    font-family: 'SF Mono','Fira Code',Consolas,monospace; font-size: 13px; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  #header { padding: 10px 14px; border-bottom: 1px solid #1e2038; display: flex; gap: 16px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
+  #header h1 { font-size: 13px; color: var(--dim); letter-spacing: .5px; }
+  #header .key { color: var(--dim); font-size: 11px; }
+  #header .key span { margin-right: 10px; }
+  #dccpill { font-size: 11px; color: var(--dim); padding: 3px 9px; border: 1px solid #1e2038; border-radius: 10px; }
+  #dccpill .bad { color: var(--red); } #dccpill b { color: var(--fg); }
+  #body { flex: 1; display: flex; min-height: 0; }
+  #map { flex: 1; padding: 14px; overflow: auto; white-space: pre; line-height: 1.35; }
+  #panel { width: 340px; flex-shrink: 0; border-left: 1px solid #1e2038; padding: 12px; overflow: auto; background: #0c0d18; }
+  #panel h2 { font-size: 12px; color: var(--dim); margin-bottom: 8px; letter-spacing: .5px; }
+  #panel .scope { color: var(--green); font-size: 12px; margin-bottom: 8px; word-break: break-all; }
+  #panel .claim { border-left: 2px solid #1e2038; padding: 6px 8px; margin-bottom: 6px; font-size: 11px; }
+  #panel .claim .meta { color: var(--dim); }
+  #panel .claim .body { color: var(--fg); margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
+  #panel .act { display: block; width: 100%; margin-top: 6px; background: #11121f; border: 1px solid #1e2038; color: var(--fg);
+    padding: 6px 8px; cursor: pointer; font-family: inherit; font-size: 11px; text-align: left; }
+  #panel .act:hover { border-color: var(--blue); }
+  #panel .act.danger { color: var(--red); }
+  #panel input, #panel textarea { width: 100%; background: #0b0c15; border: 1px solid #1e2038; color: var(--fg);
+    font-family: inherit; font-size: 11px; padding: 5px 6px; margin-top: 6px; }
+  #panel textarea { resize: vertical; }
+  .line { display: block; position: relative; }
+  .node { color: var(--fg); cursor: pointer; text-decoration: none; }
+  .node:hover { background: rgba(116,185,255,0.12); }
+  .node.active { color: var(--green); }
+  .node.draft { color: var(--dim); }
+  .node.conflict { color: var(--red); }
+  .node.sealed { color: var(--yellow); }
+  .bang { color: var(--blue); cursor: pointer; }
+  .bang:hover { background: rgba(116,185,255,0.2); }
+  .artifact { color: var(--magenta); cursor: pointer; }
+  .conflict { color: var(--red); }
+  .status { color: var(--dim); }
+  .edge { color: var(--dim); }
+  #toast { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); padding: 6px 12px;
+    background: #11121f; border: 1px solid #1e2038; font-size: 11px; color: var(--dim); opacity: 0; transition: opacity .2s; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="header">
+    <h1>agent_snake</h1>
+    <div class="key">
+      <span>&lt;&gt; node</span><span># bang</span><span>{file} artifact</span><span>[ ] conflict</span>
+      <span>click node = DCC panel</span><span>click # = expand/collapse</span>
+    </div>
+    <div id="dccpill" class="bad">dcc…</div>
+    <button style="margin-left:auto;background:#11121f;border:1px solid #1e2038;color:var(--dim);padding:4px 10px;cursor:pointer;font-family:inherit;font-size:11px;"
+            hx-post="/api/agent_snake/bang?kind=all" hx-target="#map" hx-swap="innerHTML">expand all</button>
+  </div>
+  <div id="body">
+    <div id="map" hx-get="/api/agent_snake/grid" hx-trigger="load" hx-target="#map" hx-swap="innerHTML">loading...</div>
+    <div id="panel">
+      <h2>DCC PANEL</h2>
+      <div class="scope" id="panel-scope">click a &lt;node&gt; to see its DCC claims</div>
+      <div id="panel-claims"></div>
+      <div id="panel-actions"></div>
+    </div>
+  </div>
+  <div id="toast"></div>
+</div>
+
+<script>
+let SELECTED = null, SELECTED_SCOPE = null;
+const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function showToast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1800); }
+
+async function refreshDcc(){
+  try{
+    const r = await fetch('/api/agent_snake/dcc'); const d = await r.json();
+    const p = document.getElementById('dccpill');
+    if(!d || d.online === false){ p.className='bad'; p.innerHTML='dcc <span class="bad">offline</span>'; return; }
+    p.className='';
+    const oc = (d.open_conflict_list||[]).length;
+    p.innerHTML = `dcc <b>${d.agents}</b> agents · <b>${d.claims}</b> claims · <b style="color:${oc?'var(--red)':'var(--green)'}">${oc}</b> open`;
+  }catch(e){ document.getElementById('dccpill').innerHTML='dcc <span class="bad">offline</span>'; }
+}
+
+function renderGrid(resp){
+  const data = typeof resp === 'string' ? JSON.parse(resp) : resp;
+  const map = document.getElementById('map'); map.innerHTML = '';
+  const lines = data.lines || [], clickMap = data.click_map || [];
+  lines.forEach((rawLine,rowIdx)=>{
+    const rowClicks = (clickMap[rowIdx] && clickMap[rowIdx].cells) ? clickMap[rowIdx].cells : [];
+    const div = document.createElement('div'); div.className = 'line';
+    let last = 0; const safe = esc(rawLine); const segments = [];
+    for(const c of rowClicks){ if(c.start>last) segments.push({text:safe.slice(last,c.start)}); segments.push({...c,text:safe.slice(c.start,c.end)}); last=c.end; }
+    if(last < safe.length) segments.push({text:safe.slice(last)});
+    if(segments.length===0) segments.push({text:safe});
+    for(const seg of segments){
+      const span = document.createElement('span'); span.textContent = seg.text;
+      if(seg.id){
+        span.className = seg.kind;
+        if(seg.kind === 'node'){
+          const m = seg.text.match(/\[(active|claimed|draft|conflict|sealed|error)\]/);
+          span.className = 'node ' + (m ? m[1] : 'active');
+        }
+        span.dataset.id = seg.id; span.dataset.kind = seg.kind;
+        span.onclick = (e) => handleClick(e, seg.id, seg.kind);
+      } else { span.className = 'edge'; }
+      div.appendChild(span);
+    }
+    map.appendChild(div);
+  });
+}
+
+async function openPanel(nodeLabel, scope){
+  SELECTED = nodeLabel; SELECTED_SCOPE = scope || nodeLabel;
+  document.getElementById('panel-scope').textContent = SELECTED_SCOPE;
+  const cl = document.getElementById('panel-claims'); cl.innerHTML = 'loading…';
+  try{
+    const r = await fetch('/api/agent_snake/node_claims?scope=' + encodeURIComponent(SELECTED_SCOPE));
+    const d = await r.json();
+    const claims = d.claims || [];
+    if(!claims.length) cl.innerHTML = '<div class="claim"><span class="meta">no DCC claims for this scope yet</span></div>';
+    else cl.innerHTML = claims.map(c =>
+      `<div class="claim"><span class="meta">#${c.id} ${c.kind} · ${c.agent_id} · ${c.ts||''}</span><div class="body">${esc(JSON.stringify(c.body))}</div></div>`
+    ).join('');
+  }catch(e){ cl.innerHTML = '<div class="claim"><span class="meta">failed: '+esc(e.message)+'</span></div>'; }
+  renderActions();
+}
+
+function renderActions(){
+  const a = document.getElementById('panel-actions'); if(!SELECTED_SCOPE){ a.innerHTML=''; return; }
+  a.innerHTML = `
+    <input id="act-kind" placeholder="claim kind (intent / state / checkpoint)" value="intent">
+    <textarea id="act-body" rows="2" placeholder='claim body JSON, e.g. {"note":"owns this scope"}'>{}</textarea>
+    <button class="act" onclick="actClaim()">↗ post claim to DCC</button>
+    <input id="act-conf" placeholder="tri-1 conflict summary" style="margin-top:10px">
+    <button class="act danger" onclick="actOpenConflict()">⚠ open tri-1 conflict for this scope</button>
+    <div style="margin-top:10px;color:var(--dim);font-size:10px">open conflicts reconcile via the CLAUDE.md process: read_claude_md → proposed → reviewed → applied → verified</div>
+  `;
+}
+
+async function actClaim(){
+  const kind = document.getElementById('act-kind').value || 'intent';
+  let body = document.getElementById('act-body').value || '{}';
+  try{ JSON.parse(body); }catch(e){ showToast('body is not valid JSON'); return; }
+  const r = await fetch('/api/agent_snake/claim',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({kind, scope:SELECTED_SCOPE, body})}).then(r=>r.json());
+  showToast(r.ok ? 'claim posted to DCC' : ('failed: '+(r.output||'').slice(0,80)));
+  if(r.ok){ openPanel(SELECTED, SELECTED_SCOPE); refreshDcc(); }
+}
+
+async function actOpenConflict(){
+  const summary = document.getElementById('act-conf').value || ('tri-1 on '+SELECTED_SCOPE);
+  const r = await fetch('/api/agent_snake/open-conflict',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({scope:SELECTED_SCOPE, summary})}).then(r=>r.json());
+  showToast(r.ok ? 'tri-1 conflict opened' : ('failed: '+(r.output||'').slice(0,80)));
+  if(r.ok){ refreshDcc(); htmx.ajax('GET','/api/agent_snake/grid',{target:'#map',swap:'innerHTML'}); }
+}
+
+function handleClick(ev, id, kind){
+  ev.preventDefault();
+  if(kind === 'bang'){ htmx.ajax('POST','/api/agent_snake/expand?label='+encodeURIComponent(id),{target:'#map',swap:'innerHTML'}); showToast('bang '+id); }
+  else if(kind === 'node'){ openPanel(id, id); }
+  else if(kind === 'artifact'){ const [label,path] = id.split('::',2); showToast(path||label); }
+}
+
+htmx.on('htmx:afterSwap', function(evt){
+  if(evt.detail.target.id === 'map' && evt.detail.xhr){
+    try{ renderGrid(JSON.parse(evt.detail.xhr.responseText)); }catch(e){}
+  }
+});
+
+refreshDcc();
+setInterval(refreshDcc, 5000);
+</script>
+</body>
+</html>

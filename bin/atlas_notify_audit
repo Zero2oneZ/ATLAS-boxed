@@ -1,0 +1,567 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_notify_audit — bidirectional notify flow per agent.
+
+Wave 6 agent 13/30. Audit harness for ATLAS's notify substrate:
+joins three independent state stores into one operator view per agent.
+
+USAGE:
+  bin/atlas_notify_audit summary [--format table|json] [--silent-days N] [--noisy-24h N]
+  bin/atlas_notify_audit agent <cid_or_name> [--format table|json]
+  bin/atlas_notify_audit dead_subscriptions [--format table|json]
+
+Sources joined per agent:
+  emits_sent          .shared/cleanly/cleanly_changes.sqlite : changes.source_agent
+  subscriptions_held  .shared/cleanly/cleanly_changes.sqlite : consumers.consumer_folder
+                                                              + stores/events.sqlite : notif_subscriptions
+  notifies_received   stores/events.sqlite : notifications.to_session
+
+Surfaces:
+  SILENT  emits_sent in last N days = 0          (default N=7) — abandonment signal
+  NOISY   emits_sent in last 24h    > T          (default T=1000) — debounce candidate
+  DEAD    consumer folder OR target agent no longer exists on disk / in registry
+
+Schema: docs/HUB_DOCTRINE_2026-06-23.md (claude-cleaner bidirectional wire)
+        docs/ATLAS_OS_DOCTRINE_2026-06-21.md Part 3 (cross-terminal notify)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path("/data/Projects/ATLAS")
+CLEANLY_DB = ATLAS / ".shared" / "cleanly" / "cleanly_changes.sqlite"
+EVENTS_DB = ATLAS / "stores" / "events.sqlite"
+REGISTRY_JSON = ATLAS / ".shared" / "agent_registry.json"
+
+# Phase F1 (2026-06-24): schema lives in db/schema/000_master.sql.
+# Reader-only bin · defensive apply_schema for the regression guard.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+# ---------- shared helpers ----------
+
+# DB → section map (reader-only · idempotent)
+_SECTIONS = {
+    str(CLEANLY_DB): ["cleanly"],
+    str(EVENTS_DB):  ["events"],
+}
+
+
+def _conn(p: Path) -> sqlite3.Connection:
+    if not p.exists():
+        raise SystemExit(f"missing db: {p}")
+    c = sqlite3.connect(str(p), timeout=15)
+    secs = _SECTIONS.get(str(p))
+    if secs:
+        _apply_schema(c, sections=secs)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _parse_ts(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    s = s.strip()
+    if not s:
+        return None
+    # tolerate both '...Z' and '...+00:00'
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def load_registry() -> dict[str, dict[str, Any]]:
+    """Return {agent_cid: {human_name, scope, tier, owned_bins, ...}}."""
+    if not REGISTRY_JSON.exists():
+        return {}
+    j = json.loads(REGISTRY_JSON.read_text())
+    out: dict[str, dict[str, Any]] = {}
+    for a in j.get("agents", []):
+        cid = a.get("agent_cid")
+        if cid:
+            out[cid] = a
+    return out
+
+
+def resolve_agent(cid_or_name: str, registry: dict[str, dict[str, Any]]) -> str | None:
+    if cid_or_name in registry:
+        return cid_or_name
+    needle = cid_or_name.lower()
+    for cid, meta in registry.items():
+        if (meta.get("human_name") or "").lower() == needle:
+            return cid
+        if cid.lower().startswith(needle):
+            return cid
+    return None
+
+
+# ---------- emit aggregations ----------
+
+def emits_per_agent(*, since: datetime | None = None) -> dict[str, int]:
+    """source_agent → COUNT(*) optionally restricted to ts >= since."""
+    c = _conn(CLEANLY_DB)
+    try:
+        if since is None:
+            rows = c.execute(
+                "SELECT COALESCE(source_agent,'_unknown') AS sa, COUNT(*) "
+                "FROM changes GROUP BY sa"
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT COALESCE(source_agent,'_unknown') AS sa, COUNT(*) "
+                "FROM changes WHERE ts >= ? GROUP BY sa",
+                (since.isoformat(),),
+            ).fetchall()
+        return {r[0]: r[1] for r in rows}
+    finally:
+        c.close()
+
+
+def emits_recent(agent_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+    c = _conn(CLEANLY_DB)
+    try:
+        rows = c.execute(
+            "SELECT change_id, path, kind, ts, summary FROM changes "
+            "WHERE source_agent = ? OR COALESCE(emitted_by,'') = ? "
+            "ORDER BY ts DESC LIMIT ?",
+            (agent_id, agent_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        c.close()
+
+
+# ---------- subscription aggregations ----------
+
+def subs_per_folder() -> dict[str, int]:
+    c = _conn(CLEANLY_DB)
+    try:
+        rows = c.execute(
+            "SELECT consumer_folder, COUNT(*) FROM consumers "
+            "GROUP BY consumer_folder"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+    finally:
+        c.close()
+
+
+def folder_owner_map() -> dict[str, str]:
+    """folder_path → owning_agent_cid (filtered to non-empty cids)."""
+    c = _conn(CLEANLY_DB)
+    try:
+        rows = c.execute(
+            "SELECT folder_path, COALESCE(owning_agent_cid,'') FROM folders"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows if r[1]}
+    finally:
+        c.close()
+
+
+def subs_per_agent() -> dict[str, int]:
+    """Map agent → subscription count by attributing each consumer.consumer_folder
+    to its owning agent via folders.owning_agent_cid. Folders without owners
+    accumulate under '_unowned'."""
+    folder_subs = subs_per_folder()
+    owners = folder_owner_map()
+    agg: dict[str, int] = {}
+    for folder, n in folder_subs.items():
+        owner = owners.get(folder, "_unowned")
+        agg[owner] = agg.get(owner, 0) + n
+    # also count notif_subscriptions by session_cid (live-wire subs)
+    if EVENTS_DB.exists():
+        ec = _conn(EVENTS_DB)
+        try:
+            for r in ec.execute(
+                "SELECT session_cid, COUNT(*) FROM notif_subscriptions "
+                "WHERE unsubscribed_at IS NULL "
+                "GROUP BY session_cid"
+            ):
+                agg[r[0]] = agg.get(r[0], 0) + r[1]
+        finally:
+            ec.close()
+    return agg
+
+
+def subscriptions_for_agent(agent_id: str) -> list[dict[str, Any]]:
+    """Folders + APIs the agent (via its owned folders OR session_cid) subscribes to."""
+    out: list[dict[str, Any]] = []
+    c = _conn(CLEANLY_DB)
+    try:
+        # owned folders
+        owned = [
+            r[0] for r in c.execute(
+                "SELECT folder_path FROM folders WHERE owning_agent_cid = ?",
+                (agent_id,),
+            ).fetchall()
+        ]
+        if owned:
+            qmarks = ",".join("?" * len(owned))
+            for r in c.execute(
+                f"SELECT consumer_folder, consumed_folder, consumed_api_id, detection_method "
+                f"FROM consumers WHERE consumer_folder IN ({qmarks})",
+                owned,
+            ):
+                out.append({
+                    "consumer_folder": r[0],
+                    "consumed_folder": r[1],
+                    "consumed_api_id": r[2],
+                    "detection_method": r[3],
+                })
+    finally:
+        c.close()
+    if EVENTS_DB.exists():
+        ec = _conn(EVENTS_DB)
+        try:
+            for r in ec.execute(
+                "SELECT kind, filter_json, subscribed_at FROM notif_subscriptions "
+                "WHERE session_cid = ? AND unsubscribed_at IS NULL",
+                (agent_id,),
+            ):
+                out.append({
+                    "live_wire_kind": r[0],
+                    "filter_json": r[1],
+                    "subscribed_at": r[2],
+                })
+        finally:
+            ec.close()
+    return out
+
+
+# ---------- notifications received ----------
+
+def notifies_per_recipient() -> dict[str, int]:
+    if not EVENTS_DB.exists():
+        return {}
+    c = _conn(EVENTS_DB)
+    try:
+        rows = c.execute(
+            "SELECT COALESCE(to_session,'_broadcast') AS rcpt, COUNT(*) "
+            "FROM notifications GROUP BY rcpt"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+    finally:
+        c.close()
+
+
+def notifies_for_agent(agent_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+    if not EVENTS_DB.exists():
+        return []
+    c = _conn(EVENTS_DB)
+    try:
+        rows = c.execute(
+            "SELECT id, ts_iso, from_session, kind, payload_json, read_at "
+            "FROM notifications WHERE to_session = ? OR to_session IS NULL "
+            "ORDER BY id DESC LIMIT ?",
+            (agent_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        c.close()
+
+
+# ---------- subcommand: summary ----------
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    registry = load_registry()
+    since_silent = _now() - timedelta(days=args.silent_days)
+    since_noisy = _now() - timedelta(hours=24)
+
+    emits_all = emits_per_agent()
+    emits_silent_window = emits_per_agent(since=since_silent)
+    emits_24h = emits_per_agent(since=since_noisy)
+    subs_all = subs_per_agent()
+    notifs_all = notifies_per_recipient()
+
+    # union of all agent ids appearing anywhere
+    all_ids: set[str] = set()
+    all_ids.update(registry.keys())
+    all_ids.update(emits_all.keys())
+    all_ids.update(subs_all.keys())
+    all_ids.update(notifs_all.keys())
+    all_ids.discard("_unknown")
+    all_ids.discard("_unowned")
+    all_ids.discard("_broadcast")
+
+    rows = []
+    silent = []
+    noisy = []
+    for aid in sorted(all_ids):
+        meta = registry.get(aid, {})
+        name = meta.get("human_name") or ""
+        es = emits_all.get(aid, 0)
+        es_recent = emits_silent_window.get(aid, 0)
+        es_24h = emits_24h.get(aid, 0)
+        sh = subs_all.get(aid, 0)
+        nr = notifs_all.get(aid, 0)
+        in_registry = aid in registry
+        is_silent = (es_recent == 0) and (es > 0 or in_registry)
+        is_noisy = es_24h > args.noisy_24h
+        row = {
+            "agent_cid": aid,
+            "human_name": name,
+            "in_registry": in_registry,
+            "emits_sent_total": es,
+            f"emits_last_{args.silent_days}d": es_recent,
+            "emits_last_24h": es_24h,
+            "subscriptions_held": sh,
+            "notifies_received": nr,
+            "silent": is_silent,
+            "noisy": is_noisy,
+        }
+        rows.append(row)
+        if is_silent:
+            silent.append(aid)
+        if is_noisy:
+            noisy.append(aid)
+
+    # also surface orphan emits (source_agent not in registry)
+    orphan_emitters = sorted(
+        a for a in emits_all
+        if a not in registry and a not in {"_unknown", "_unowned", "_broadcast"}
+    )
+
+    if args.format == "json":
+        print(json.dumps({
+            "generated_at": _now().isoformat(),
+            "n_rows": len(rows),
+            "silent_days_window": args.silent_days,
+            "noisy_24h_threshold": args.noisy_24h,
+            "rows": rows,
+            "silent_agents": silent,
+            "noisy_agents": noisy,
+            "orphan_emitters": orphan_emitters,
+        }, indent=2))
+        return 0
+
+    # table
+    hdr = f"{'AGENT':36} {'NAME':22} {'EMITS':>7} {'7d':>5} {'24h':>5} {'SUBS':>5} {'RCVD':>5} {'FLAG'}"
+    print(hdr)
+    print("-" * len(hdr))
+    for r in rows:
+        flag_bits = []
+        if r["silent"]:
+            flag_bits.append("SILENT")
+        if r["noisy"]:
+            flag_bits.append("NOISY")
+        if not r["in_registry"]:
+            flag_bits.append("ORPHAN")
+        flag = ",".join(flag_bits)
+        print(f"{r['agent_cid'][:36]:36} "
+              f"{(r['human_name'] or '')[:22]:22} "
+              f"{r['emits_sent_total']:>7} "
+              f"{r[f'emits_last_{args.silent_days}d']:>5} "
+              f"{r['emits_last_24h']:>5} "
+              f"{r['subscriptions_held']:>5} "
+              f"{r['notifies_received']:>5} "
+              f"{flag}")
+    print()
+    print(f"SUMMARY  rows={len(rows)}  silent={len(silent)}  noisy={len(noisy)}  "
+          f"orphan_emitters={len(orphan_emitters)}  "
+          f"(silent_window={args.silent_days}d  noisy_threshold>{args.noisy_24h}/24h)")
+    return 0
+
+
+# ---------- subcommand: agent ----------
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    registry = load_registry()
+    agent_id = resolve_agent(args.cid, registry) or args.cid
+    meta = registry.get(agent_id, {})
+    emits = emits_recent(agent_id, limit=args.limit)
+    subs = subscriptions_for_agent(agent_id)
+    notifs = notifies_for_agent(agent_id, limit=args.limit)
+    emits_total = emits_per_agent().get(agent_id, 0)
+    emits_24h = emits_per_agent(since=_now() - timedelta(hours=24)).get(agent_id, 0)
+    subs_count = subs_per_agent().get(agent_id, 0)
+    notifs_count = notifies_per_recipient().get(agent_id, 0)
+
+    payload = {
+        "agent_cid": agent_id,
+        "registry": meta or None,
+        "counts": {
+            "emits_sent_total": emits_total,
+            "emits_last_24h": emits_24h,
+            "subscriptions_held": subs_count,
+            "notifies_received": notifs_count,
+        },
+        "recent_emits": emits,
+        "subscriptions": subs,
+        "recent_notifications": notifs,
+    }
+
+    if args.format == "json":
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    print(f"AGENT  {agent_id}")
+    if meta:
+        print(f"  name      : {meta.get('human_name')}")
+        print(f"  scope     : {meta.get('scope')}")
+        print(f"  tier      : {meta.get('tier')}")
+    else:
+        print("  (NOT in agent_registry.json — orphan / inferred)")
+    print()
+    print(f"COUNTS    emits_total={emits_total}  emits_24h={emits_24h}  "
+          f"subs_held={subs_count}  notifies_received={notifs_count}")
+    print()
+    print(f"RECENT EMITS ({len(emits)})")
+    for e in emits[:args.limit]:
+        ts = (e.get("ts") or "")[:19]
+        print(f"  {ts}  {e.get('kind','?'):20.20}  {e.get('path','')[:80]}")
+    print()
+    print(f"SUBSCRIPTIONS ({len(subs)})")
+    for s in subs[:args.limit]:
+        if "consumed_folder" in s:
+            print(f"  cleanly:  {s['consumer_folder'][:50]} -> {s['consumed_folder'][:50]} "
+                  f"[{s.get('detection_method','?')}]")
+        else:
+            print(f"  live:     kind={s.get('live_wire_kind')} at={s.get('subscribed_at')}")
+    print()
+    print(f"RECENT NOTIFICATIONS ({len(notifs)})")
+    for n in notifs[:args.limit]:
+        ts = (n.get("ts_iso") or "")[:19]
+        unread = "" if n.get("read_at") else " (unread)"
+        print(f"  {ts}  from={(n.get('from_session') or '?')[:10]:10}  "
+              f"kind={n.get('kind','?'):20.20}{unread}")
+    return 0
+
+
+# ---------- subcommand: dead_subscriptions ----------
+
+def cmd_dead_subscriptions(args: argparse.Namespace) -> int:
+    """Subscribers pointing at folders/agents that no longer exist."""
+    registry = load_registry()
+    c = _conn(CLEANLY_DB)
+    try:
+        # collect all known folders for fast membership
+        known_folders = {
+            r[0] for r in c.execute("SELECT folder_path FROM folders").fetchall()
+        }
+        consumer_rows = c.execute(
+            "SELECT consumer_id, consumer_folder, consumed_folder, consumed_api_id, "
+            "detected_at, detection_method FROM consumers"
+        ).fetchall()
+    finally:
+        c.close()
+
+    dead: list[dict[str, Any]] = []
+    for r in consumer_rows:
+        cid_, consumer_folder, consumed_folder, api_id, detected_at, method = r
+        reasons = []
+        # folder missing on disk
+        if consumer_folder and not Path(consumer_folder).exists():
+            reasons.append("consumer_folder_missing_on_disk")
+        if consumed_folder and not Path(consumed_folder).exists():
+            reasons.append("consumed_folder_missing_on_disk")
+        # folder unknown to cleanly registry
+        if consumer_folder and consumer_folder not in known_folders:
+            reasons.append("consumer_folder_not_in_cleanly_registry")
+        if consumed_folder and consumed_folder not in known_folders:
+            reasons.append("consumed_folder_not_in_cleanly_registry")
+        if reasons:
+            dead.append({
+                "consumer_id": cid_,
+                "consumer_folder": consumer_folder,
+                "consumed_folder": consumed_folder,
+                "consumed_api_id": api_id,
+                "detected_at": detected_at,
+                "detection_method": method,
+                "reasons": reasons,
+            })
+
+    # live-wire subs: session_cid no longer present as a known agent in registry
+    if EVENTS_DB.exists():
+        ec = _conn(EVENTS_DB)
+        try:
+            for r in ec.execute(
+                "SELECT session_cid, kind, subscribed_at FROM notif_subscriptions "
+                "WHERE unsubscribed_at IS NULL"
+            ):
+                sid, kind, at = r
+                if sid not in registry:
+                    dead.append({
+                        "session_cid": sid,
+                        "kind": kind,
+                        "subscribed_at": at,
+                        "reasons": ["session_cid_not_in_agent_registry"],
+                    })
+        finally:
+            ec.close()
+
+    if args.format == "json":
+        print(json.dumps({
+            "generated_at": _now().isoformat(),
+            "n_dead": len(dead),
+            "dead_subscriptions": dead,
+        }, indent=2))
+        return 0
+
+    print(f"DEAD SUBSCRIPTIONS  ({len(dead)})")
+    print("-" * 80)
+    for d in dead[: args.limit]:
+        if "consumer_id" in d:
+            print(f"  cid={d['consumer_id'][:12]}  "
+                  f"{(d.get('consumer_folder') or '?')[:40]:40} -> "
+                  f"{(d.get('consumed_folder') or '?')[:40]:40}  "
+                  f"{','.join(d['reasons'])}")
+        else:
+            print(f"  live  session={d['session_cid'][:12]}  kind={d['kind']:20.20}  "
+                  f"{','.join(d['reasons'])}")
+    if len(dead) > args.limit:
+        print(f"  ... +{len(dead) - args.limit} more (use --limit / --format json)")
+    return 0
+
+
+# ---------- argparse ----------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="atlas_notify_audit",
+        description="Bidirectional notify-flow audit per agent.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("summary", help="per-agent emits / subs / notifies")
+    s.add_argument("--format", choices=("table", "json"), default="table")
+    s.add_argument("--silent-days", type=int, default=7,
+                   help="window for SILENT flag (default 7 days)")
+    s.add_argument("--noisy-24h", type=int, default=1000,
+                   help="emits/24h threshold for NOISY flag (default 1000)")
+    s.set_defaults(fn=cmd_summary)
+
+    a = sub.add_parser("agent", help="detail view for one agent")
+    a.add_argument("cid", help="agent_cid OR human name OR cid prefix")
+    a.add_argument("--format", choices=("table", "json"), default="table")
+    a.add_argument("--limit", type=int, default=15)
+    a.set_defaults(fn=cmd_agent)
+
+    d = sub.add_parser("dead_subscriptions",
+                       help="subscribers pointing at missing folders/agents")
+    d.add_argument("--format", choices=("table", "json"), default="table")
+    d.add_argument("--limit", type=int, default=40)
+    d.set_defaults(fn=cmd_dead_subscriptions)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

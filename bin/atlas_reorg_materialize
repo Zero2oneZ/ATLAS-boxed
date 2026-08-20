@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""atlas_reorg_materialize — apply a layout.json as a symlink farm.
+
+Reads layout_proposal_v3.json (or any atlas_layout output) and materializes
+the tree as symlinks under a target root. Original files are NEVER moved.
+Only symlinks, mkdir, and ln -s are used.
+
+Supports cross-root symlinks via `source_map` in layout.json.
+
+Usage:
+    atlas_reorg_materialize --layout layout_proposal_v3.json --target /data/Projects/ATLAS/view
+    atlas_reorg_materialize --layout layout_proposal_v3.json --target /data/Projects/ATLAS --apply --launch
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PROJECTS = Path("/data/Projects")
+
+# Soft-link folder pattern: description contains "SOFT LINK → path"
+SOFT_LINK_RE = re.compile(r"SOFT LINK\s*→\s*([A-Za-z0-9_/]+)")
+CROSS_ROOT_RE = re.compile(r"CROSS-ROOT\s*→\s*(.+?)(?:\s+—|$)")
+
+
+def resolve_soft_link(node: dict) -> str | None:
+    """Parse a 'SOFT LINK → path' description and return the target path."""
+    desc = node.get("description", "")
+    m = SOFT_LINK_RE.search(desc)
+    if m:
+        return m.group(1)
+    return None
+
+
+def resolve_cross_root(node: dict) -> str | None:
+    """Parse a 'CROSS-ROOT → /path' description and return absolute target path."""
+    desc = node.get("description", "")
+    m = CROSS_ROOT_RE.search(desc)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def resolve_source(name: str, parent_path: str, atlas_root: Path, source_map: dict) -> Path | None:
+    """Map a layout node name to its real source path using source_map and heuristics."""
+    # Direct lookup in source_map
+    if name in source_map:
+        val = source_map[name]
+        if isinstance(val, list):
+            # multiple sources — take first existing one
+            for v in val:
+                p = atlas_root / v if not v.startswith("/") else Path(v)
+                if p.exists():
+                    return p
+            # none exist, return first as placeholder
+            return atlas_root / val[0] if not val[0].startswith("/") else Path(val[0])
+        else:
+            p = atlas_root / val if not val.startswith("/") else Path(val)
+            return p
+
+    # Heuristic: if name matches a top-level dir in ATLAS, use it
+    candidate = atlas_root / name
+    if candidate.exists():
+        return candidate
+
+    return None
+
+
+def materialize(node: dict, parent_dir: Path, atlas_root: Path, dry_run: bool, skip_existing: bool, cmds: list, source_map: dict):
+    name = node["name"]
+    kind = node.get("kind", "folder")
+    target = parent_dir / name
+
+    # Detect soft-link folders (SOFT LINK → path, no children)
+    soft_link_target = resolve_soft_link(node) if kind == "folder" and not node.get("children") else None
+    # Detect cross-root folders (CROSS-ROOT → /path)
+    cross_root_target = resolve_cross_root(node)
+
+    if kind == "folder" and soft_link_target:
+        # Folder with SOFT LINK description → create dir + "live" symlink inside
+        live_target = target / "live"
+        live_src = atlas_root / soft_link_target
+        if dry_run:
+            cmds.append(f"mkdir -p {target}")
+            cmds.append(f"ln -s {live_src} {live_target}")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+            if live_target.exists() or live_target.is_symlink():
+                if skip_existing:
+                    cmds.append(f"# SKIP (exists): {live_target}")
+                else:
+                    live_target.unlink()
+                    live_target.symlink_to(live_src, target_is_directory=live_src.is_dir())
+            else:
+                live_target.symlink_to(live_src, target_is_directory=live_src.is_dir())
+                cmds.append(f"ln -s {live_src} {live_target}")
+
+    elif kind == "folder" and cross_root_target:
+        # Cross-root symlink — link directly to absolute path
+        cross_path = Path(cross_root_target)
+        if dry_run:
+            cmds.append(f"ln -s {cross_path} {target}")
+        else:
+            if target.exists() or target.is_symlink():
+                if skip_existing:
+                    cmds.append(f"# SKIP (exists): {target}")
+                else:
+                    target.unlink()
+                    target.symlink_to(cross_path, target_is_directory=cross_path.is_dir())
+            else:
+                target.symlink_to(cross_path, target_is_directory=cross_path.is_dir())
+            cmds.append(f"ln -s {cross_path} {target}")
+
+    elif kind == "folder":
+        # Normal directory
+        if dry_run:
+            cmds.append(f"mkdir -p {target}")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+
+        children = node.get("children", [])
+        for child in children:
+            materialize(child, target, atlas_root, dry_run, skip_existing, cmds, source_map)
+    else:
+        # File = symlink to real source
+        src = resolve_source(name, str(parent_dir), atlas_root, source_map)
+        if src is None:
+            cmds.append(f"# SKIP (no source): {name} at {parent_dir}")
+            return
+
+        if dry_run:
+            cmds.append(f"ln -s {src} {target}")
+        else:
+            if target.exists() or target.is_symlink():
+                if skip_existing:
+                    cmds.append(f"# SKIP (exists): {target}")
+                    return
+                target.unlink()
+            target.symlink_to(src, target_is_directory=src.is_dir())
+            cmds.append(f"ln -s {src} {target}")
+
+
+def generate_launch_script(target_root: Path, layout_path: Path) -> Path:
+    """Generate a `launch` gateway script at target_root."""
+    launch = target_root / "launch"
+    content = f'''#!/usr/bin/env bash
+# ATLAS Master Gateway — generated by atlas_reorg_materialize
+# Layout source: {layout_path.name}
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+ATLAS="$(cd "$(dirname "$0")" && pwd)"
+OLLAMA_URL="${{OLLAMA_URL:-http://localhost:11434}}"
+
+C_RESET="\\033[0m"
+C_BOLD="\\033[1m"
+C_CYAN="\\033[36m"
+C_YELLOW="\\033[33m"
+C_GREEN="\\033[32m"
+C_RED="\\033[31m"
+
+banner() {{
+    echo ""
+    echo "${{C_BOLD}}${{C_CYAN}}  ╔═══════════════════════════════════════╗${{C_RESET}}"
+    echo "${{C_BOLD}}${{C_CYAN}}  ║     ATLAS MASTERMIND_ARENA_PROXY      ║${{C_RESET}}"
+    echo "${{C_BOLD}}${{C_CYAN}}  ╚═══════════════════════════════════════╝${{C_RESET}}"
+    echo ""
+}}
+
+help() {{
+    banner
+    cat <<'EOF'
+Usage: launch <cmd> [args]
+
+Gateway commands:
+  arena                    Start arena_server on :7802
+  proxy                    Start proxy_matrix on :7800
+  shell                    Launch EXPERIMENTAL_WEBBROSWSER Electron shell
+  web                      Start nixstring web frontend
+  media                    Open MEDIA/ pool + import + export
+  hub <name>               Enter a hub directory (nixstring|lennox|xonnel|homerender3d)
+  workflow <name>          Enter a workflow directory (mcp_tools|integrations|...)
+  layout                   Open atlas_layout designer
+  cluster <path>           Run atlas_layout_cluster on path
+  navigator                Open ATLAS Navigator dashboard (file:// or python3 http.server)
+  status                   Show running services + port map
+  tree                     Show virtual directory tree
+  docs                     Open docs/ index
+
+Shortcuts:
+  @                        cd to ARENA/shell/src (browser app core)
+  @web                     cd to HUBS/nixstring/web
+  @media                   cd to MEDIA/pool
+  @brain                   cd to ARENA/mastermind
+  @backend                 cd to BACKEND/logic
+
+EOF
+}}
+
+arena() {{
+    echo "${{C_GREEN}}→ Starting arena_server on :7802${{C_RESET}}"
+    cd "$ATLAS" && python3 BACKEND/api/arena_server --port 7802 &
+}}
+
+proxy() {{
+    echo "${{C_GREEN}}→ Starting proxy_matrix on :7800${{C_RESET}}"
+    cd "$ATLAS" && python3 BACKEND/api/proxy_matrix serve --port 7800 &
+}}
+
+shell() {{
+    echo "${{C_GREEN}}→ Launching EXPERIMENTAL_WEBBROSWSER shell${{C_RESET}}"
+    cd "$ATLAS/ARENA/shell" && ./launch_ollama.sh 2>/dev/null || true
+}}
+
+web() {{
+    echo "${{C_GREEN}}→ Starting nixstring web frontend${{C_RESET}}"
+    cd "$ATLAS/FRONTEND/web/live" && python3 server.py &
+}}
+
+media() {{
+    echo "${{C_YELLOW}}MEDIA surface:${{C_RESET}}"
+    ls -la "$ATLAS/MEDIA/"
+}}
+
+hub() {{
+    local name="${{1:-nixstring}}"
+    if [ -d "$ATLAS/HUBS/$name" ]; then
+        cd "$ATLAS/HUBS/$name"
+        echo "${{C_GREEN}}→ HUBS/$name${{C_RESET}}"
+        ls -la
+    else
+        echo "${{C_RED}}Hub not found: $name${{C_RESET}}"
+        echo "Available: nixstring lennox xonnel homerender3d satellites"
+    fi
+}}
+
+workflow() {{
+    local name="${{1:-mcp_tools}}"
+    if [ -d "$ATLAS/WORKFLOWS/$name" ]; then
+        cd "$ATLAS/WORKFLOWS/$name"
+        echo "${{C_GREEN}}→ WORKFLOWS/$name${{C_RESET}}"
+        ls -la
+    else
+        echo "${{C_RED}}Workflow not found: $name${{C_RESET}}"
+    fi
+}}
+
+layout() {{
+    cd "$ATLAS" && ./bin/atlas_layout new
+}}
+
+cluster() {{
+    local path="${{1:-.}}"
+    cd "$ATLAS" && ./bin/atlas_layout cluster "$path"
+}}
+
+navigator() {{
+    local port="${{1:-7999}}"
+    local url="http://localhost:$port/"
+    echo "${{C_GREEN}}→ ATLAS Navigator on $url${{C_RESET}}"
+    echo "  (opens in default browser, or visit the URL above)"
+    cd "$ATLAS/FRONTEND/navigator" && python3 server.py --port "$port" &
+    sleep 1
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url"
+    elif command -v open >/dev/null 2>&1; then
+        open "$url"
+    else
+        echo "  Open manually: $url"
+    fi
+}}
+
+status() {{
+    echo "${{C_BOLD}}ATLAS Service Status${{C_RESET}}"
+    echo ""
+    echo "Port   Service"
+    echo "─────  ─────────────────────────────"
+    for port in 7800 7802 7780 7681 7778 7779 7392 3100 8080 8090 8091; do
+        if curl -s "http://localhost:$port/health" >/dev/null 2>&1 || curl -s "http://localhost:$port" >/dev/null 2>&1; then
+            printf "${{C_GREEN}}%5s  UP${{C_RESET}}\\n" "$port"
+        else
+            printf "${{C_RED}}%5s  DOWN${{C_RESET}}\\n" "$port"
+        fi
+    done
+}}
+
+tree() {{
+    if command -v tree >/dev/null 2>&1; then
+        tree -L 2 "$ATLAS"
+    else
+        find "$ATLAS" -maxdepth 2 -type d | sort
+    fi
+}}
+
+docs() {{
+    cd "$ATLAS" && ls DOCS/
+}}
+
+# Dispatch
+cmd="${{1:-help}}"
+shift || true
+
+case "$cmd" in
+    arena)     arena "$@" ;;
+    proxy)     proxy "$@" ;;
+    shell)     shell "$@" ;;
+    web)       web "$@" ;;
+    media)     media "$@" ;;
+    hub)       hub "$@" ;;
+    workflow)  workflow "$@" ;;
+    layout)    layout "$@" ;;
+    cluster)   cluster "$@" ;;
+    navigator) navigator "$@" ;;
+    status)    status "$@" ;;
+    tree)      tree "$@" ;;
+    docs)      docs "$@" ;;
+    @)         cd "$ATLAS/ARENA/shell/src" ;;
+    @web)      cd "$ATLAS/FRONTEND/web/live" ;;
+    @media)     cd "$ATLAS/MEDIA/pool/live" ;;
+    @brain)     cd "$ATLAS/ARENA/mastermind" ;;
+    @backend)    cd "$ATLAS/BACKEND/logic" ;;
+    help|--help|-h) help ;;
+    *) echo "Unknown command: $cmd"; help; exit 1 ;;
+esac
+'''
+    launch.write_text(content, encoding="utf-8")
+    launch.chmod(0o755)
+    return launch
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Materialize an ATLAS layout as symlinks")
+    parser.add_argument("--layout", default=str(ATLAS / "layout_proposal_v3.json"), help="layout.json path")
+    parser.add_argument("--target", default=str(ATLAS / "view"), help="target root for symlink farm")
+    parser.add_argument("--apply", action="store_true", help="actually create dirs/symlinks")
+    parser.add_argument("--skip-existing", action="store_true", help="skip existing targets")
+    parser.add_argument("--launch", action="store_true", help="generate launch gateway script")
+    parser.add_argument("--source-root", default=str(ATLAS), help="ATLAS root path")
+    args = parser.parse_args()
+
+    layout_path = Path(args.layout).resolve()
+    target_root = Path(args.target).resolve()
+    atlas_root = Path(args.source_root).resolve()
+    dry_run = not args.apply
+
+    if not layout_path.exists():
+        print(f"ERROR: layout not found: {layout_path}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(layout_path, "r", encoding="utf-8") as f:
+        layout = json.load(f)
+
+    tree = layout.get("tree", layout)
+    source_map = layout.get("source_map", {}).get("ATLAS", {})
+    cmds = []
+
+    if dry_run:
+        print(f"# DRY RUN — target: {target_root}")
+        print(f"# Layout:  {layout_path}")
+        print(f"# Source:  {atlas_root}")
+        print(f"# Cross-root: /data/Projects")
+        print()
+
+    # Ensure target root exists
+    if not dry_run:
+        target_root.mkdir(parents=True, exist_ok=True)
+
+    # If root is the ATLAS container node, materialize children directly into target_root
+    if tree.get("name") == "ATLAS":
+        for child in tree.get("children", []):
+            materialize(child, target_root, atlas_root, dry_run, args.skip_existing, cmds, source_map)
+    else:
+        materialize(tree, target_root, atlas_root, dry_run, args.skip_existing, cmds, source_map)
+
+    if dry_run:
+        print("\n".join(cmds))
+        print()
+        print(f"# To apply: {sys.argv[0]} --layout {layout_path} --target {target_root} --apply")
+    else:
+        print(f"Applied {len(cmds)} operations to {target_root}")
+
+    if args.launch:
+        launch_path = generate_launch_script(target_root, layout_path)
+        print(f"Generated gateway script: {launch_path}")
+
+
+if __name__ == "__main__":
+    main()

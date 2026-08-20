@@ -1,0 +1,46 @@
+#!/data/Projects/MySpace++/studio/.venv/bin/python
+"""chainrun — EXECUTE a chain of rigged HF-Space nodes. Each step calls a Space's gradio API and pipes
+its output into the next ($PREV). Remote (.hf.space) or local (your GPU :7860) — same API. Runs workflows.
+  chainrun api <owner/space>     introspect (prove the connection + list callable endpoints)
+  chainrun <chain.json>          run the chain end-to-end
+chain.json = [ {"space":"owner/name","api":"/predict","args":[...,"$PREV",...]}, ... ]
+"""
+import os, sys, json
+# NixOS: gradio_client needs libstdc++ on the path → re-exec self with it set, once.
+LIBDIR="/nix/store/0jf26qg8pg73dcal8iirdk8rlplkxb3l-gcc-14.3.0-lib/lib"
+if LIBDIR not in os.environ.get("LD_LIBRARY_PATH",""):
+    os.environ["LD_LIBRARY_PATH"]=LIBDIR+os.pathsep+os.environ.get("LD_LIBRARY_PATH","")
+    os.execv(sys.executable,[sys.executable]+sys.argv)
+
+from gradio_client import Client, handle_file
+IMG=(".png",".jpg",".jpeg",".webp",".bmp",".mp4",".webm")
+def wrap(a):                                        # wrap image/file args so gradio accepts them
+    if isinstance(a,str) and (a.startswith("http") or a.lower().endswith(IMG)):
+        return handle_file(a)
+    if isinstance(a,dict) and "background" in a:    # ImageEditor component (e.g. IDM-VTON human)
+        a=dict(a)
+        if a.get("background"): a["background"]=handle_file(a["background"])
+        if a.get("composite"): a["composite"]=handle_file(a["composite"])
+        a["layers"]=[handle_file(x) for x in a.get("layers",[])]
+        return a
+    return a
+
+def run(chain):
+    prev=None
+    for i,step in enumerate(chain):
+        src=step.get("url") or step["space"]; api=step.get("api","/predict")
+        args=[wrap(prev if a=="$PREV" else a) for a in step.get("args",[])]
+        print(f"[{i+1}/{len(chain)}] {src} {api}", flush=True)
+        out=Client(src).predict(*args, api_name=api)
+        prev=out[0] if isinstance(out,(list,tuple)) and out else out
+        print(f"    → {prev}", flush=True)
+    return prev
+
+if __name__=="__main__":
+    a=sys.argv[1:]
+    if not a: print(__doc__); sys.exit()
+    if a[0]=="api":
+        c=Client(a[1]); print(f"connected to {a[1]} ✓\nendpoints:"); print(c.view_api(return_format="dict"))
+    else:
+        spec=json.load(open(a[0]))
+        print("RESULT:", run(spec))

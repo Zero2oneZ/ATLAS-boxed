@@ -1,0 +1,181 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""substrate_compile — merge ALL passes/ into one content-addressed JSON blob.
+
+The .bb fold-up endpoint (per memory `liber777-is-the-tree-of-codie`): once the
+substrate is in one canonical artifact, every avatar/scene/video/3D/economy job
+loads ONE file and has the WHOLE correspondence table. Assets become "free" —
+zero per-pass fetches, zero scans, zero coordination cost.
+
+Output structure:
+{
+  "_schema": "substrate.merged",
+  "_version": "v0",
+  "_substrate_hash":   "<BLAKE3[:32] of canonical-json of `passes`>",
+  "_substrate_hash_full":"<BLAKE3 full 64-hex>",
+  "_compiled_at":      "<ISO8601 UTC>",
+  "_compiled_from":    "/data/Projects/ATLAS/passes/",
+  "_pass_count":       N,
+  "_total_bytes_in":   M,
+  "_doctrine_links":   [memory/*.md citations],
+  "passes": {
+    "<schema_name_1>": {  ... full JSON content ... },
+    "<schema_name_2>": {  ...                     },
+    ...
+  },
+  "docs": {
+    "<doc_name>": "<markdown body or _path>"
+  }
+}
+
+The hash IS the substrate-version identity. Drop the substrate.merged.json into
+any agent's context, hash it, you have the version it consumed. Two runs with
+the same hash render byte-identical avatars under identical clock+input.
+
+USAGE:
+  bin/substrate_compile                                 # write passes/substrate.merged{,.min}.json
+  bin/substrate_compile --out /tmp/sub.json             # custom output
+  bin/substrate_compile --include-docs                  # embed *.md bodies under `docs`
+  bin/substrate_compile --strip-notes                   # drop `_note` keys to shrink the min file
+  bin/substrate_compile --print-hash-only               # just the substrate_hash
+"""
+import argparse, hashlib, json, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASS  = ATLAS / "passes"
+
+
+def _canonical_json(obj) -> str:
+    """Deterministic JSON · sorted keys · no extra whitespace."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _strip_notes(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_notes(v) for k, v in obj.items()
+                if not (k.startswith("_note") or k == "_role_note")}
+    if isinstance(obj, list):
+        return [_strip_notes(x) for x in obj]
+    return obj
+
+
+def load_passes(include_docs: bool = False, strip_notes: bool = False) -> dict:
+    """Scan passes/*.json + optionally *.md. Return {passes:{}, docs:{}, sources:[...]}."""
+    passes, docs, sources = {}, {}, []
+    SELF_PREFIX = "substrate.merged"  # skip our own outputs to avoid self-ingestion
+    for p in sorted(PASS.glob("*.json")):
+        if p.name.startswith(SELF_PREFIX):
+            continue
+        try:
+            body = json.loads(p.read_text())
+        except json.JSONDecodeError as e:
+            sys.stderr.write(f"  ✗ skip invalid JSON {p.name}: {e}\n")
+            continue
+        # Determine schema key
+        schema = body.get("_schema") or body.get("schema") or p.stem
+        if isinstance(schema, str) and schema.endswith(".schema"):
+            schema = schema  # keep `.schema` suffix for scene_hash_v0.schema
+        if strip_notes:
+            body = _strip_notes(body)
+        if schema in passes:
+            sys.stderr.write(f"  ⚠ duplicate _schema '{schema}' (file {p.name}) — keeping first\n")
+            continue
+        passes[schema] = body
+        sources.append({"file": p.name, "schema": schema, "bytes": p.stat().st_size})
+
+    if include_docs:
+        for p in sorted(PASS.glob("*.md")):
+            docs[p.stem] = p.read_text()
+            sources.append({"file": p.name, "schema": "doc:" + p.stem, "bytes": p.stat().st_size})
+
+    return {"passes": passes, "docs": docs, "sources": sources}
+
+
+def compile_substrate(include_docs: bool, strip_notes: bool) -> dict:
+    raw = load_passes(include_docs=include_docs, strip_notes=strip_notes)
+    passes = raw["passes"]
+    docs   = raw["docs"]
+    sources = raw["sources"]
+
+    # The substrate hash is BLAKE3 over canonical(passes + docs) — content-only,
+    # not metadata, so the hash is stable across recompiles when nothing changed.
+    canonical = _canonical_json({"passes": passes, "docs": docs})
+    h_full = hashlib.blake2b(canonical.encode("utf-8"), digest_size=32).hexdigest()
+    h32   = h_full[:32]
+
+    total_in = sum(s["bytes"] for s in sources)
+
+    return {
+        "_schema":              "substrate.merged",
+        "_version":             "v0",
+        "_substrate_hash":      h32,
+        "_substrate_hash_full": h_full,
+        "_compiled_at":         datetime.now(timezone.utc).isoformat(),
+        "_compiled_from":       str(PASS),
+        "_pass_count":          len(passes),
+        "_doc_count":           len(docs),
+        "_total_bytes_in":      total_in,
+        "_sources":             sources,
+        "_doctrine_links": [
+            "memory/substrate-merge-the-whole.md",
+            "memory/liber777-is-the-tree-of-codie.md",
+            "memory/hash-as-trinity.md (5-face quintuple)",
+            "memory/no-judge-only-field.md",
+            "memory/polar-bundles-generative-embedding.md",
+            "memory/temporal-cycles-field.md",
+            "memory/codie-real-vs-shim.md"
+        ],
+        "_use_as":              "Single-file substrate. Load this in any agent/bin/renderer to have the WHOLE correspondence table (chemistry · horoscope · liber777 · gematria · polar_bundles · temporal_cycles · field_v0 · behaviors · face/hair/fibonacci/particle/animation/wearable · scene_hash schema · economy · ops) in one fs read.",
+        "passes":               passes,
+        "docs":                 docs,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", help="output path (default: passes/substrate.merged.json)")
+    ap.add_argument("--include-docs", action="store_true", help="embed *.md doctrine bodies")
+    ap.add_argument("--strip-notes",  action="store_true", help="drop _note/_role_note keys (for the min file)")
+    ap.add_argument("--print-hash-only", action="store_true", help="just print the substrate_hash")
+    ap.add_argument("--no-min", action="store_true", help="skip writing the .min variant")
+    args = ap.parse_args()
+
+    full = compile_substrate(include_docs=args.include_docs, strip_notes=False)
+
+    if args.print_hash_only:
+        print(full["_substrate_hash"]); return
+
+    out = Path(args.out) if args.out else (PASS / "substrate.merged.json")
+    out.write_text(json.dumps(full, indent=2, ensure_ascii=False))
+    print(f"  ✓ {out}  ({out.stat().st_size//1024} KB · {full['_pass_count']} passes · {full['_doc_count']} docs)")
+    print(f"    substrate_hash: {full['_substrate_hash']}")
+
+    if not args.no_min:
+        # Always emit a notes-stripped variant for embedding in agent contexts
+        min_full = compile_substrate(include_docs=args.include_docs, strip_notes=True)
+        min_out = out.with_suffix(".min.json").with_name(out.stem + ".min.json")
+        # Use the unstripped substrate_hash as the canonical version — min is a *projection*
+        min_full["_substrate_hash"]      = full["_substrate_hash"]
+        min_full["_substrate_hash_full"] = full["_substrate_hash_full"]
+        min_full["_min_of"]              = out.name
+        min_out.write_text(json.dumps(min_full, separators=(",", ":"), ensure_ascii=False))
+        print(f"  ✓ {min_out}  ({min_out.stat().st_size//1024} KB · stripped notes · minified)")
+
+    # Quick coverage report
+    print(f"\n  passes by role (from substrate_v0):")
+    sv = full["passes"].get("substrate_v0", {})
+    if sv:
+        roles = {}
+        for name, info in sv.get("passes", {}).items():
+            r = info.get("role", "?")
+            roles[r] = roles.get(r, 0) + 1
+        for r, n in sorted(roles.items(), key=lambda kv: -kv[1]):
+            print(f"    {r:<14s} {n}")
+    print(f"\n  substrate_hash = {full['_substrate_hash']}")
+    print(f"  (drop substrate.merged.json into any context · this hash IS the version)")
+
+
+if __name__ == "__main__":
+    main()

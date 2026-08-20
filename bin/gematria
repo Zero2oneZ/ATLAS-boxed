@@ -1,0 +1,275 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/gematria · admin-gated gematria computation + cataloging
+
+Usage:
+  bin/gematria <text>                          single var
+  bin/gematria --file <path>                   list/array (one per line OR JSON array)
+  bin/gematria --stdin                         pipe in
+  bin/gematria <text> --scrape                 also fetch gematrix.org matches
+  bin/gematria <text> --no-catalog             skip catalog write (default: write)
+  bin/gematria <text> --unlock-token <token>   bypass admin if token valid
+
+Admin gate: requires env ATLAS_CAPABILITY=admin OR ORC_CAPABILITY=admin
+            OR a signed --unlock-token from bin/gematria_grant.
+
+Catalog: appends to .shared/gematria_catalog.jsonl (BLAKE3-keyed entries).
+Scrape:  GET gematrix.org · 3s rate limit · 30-day cache at .shared/gematria_scrape_cache/.
+"""
+import argparse, hashlib, hmac, json, os, sys, time, urllib.parse, urllib.request, re
+from pathlib import Path
+from datetime import datetime, timezone
+
+ATLAS = Path("/data/Projects/ATLAS")
+PASSES = ATLAS / "passes" / "gematria_ciphers_v0.json"
+LIBER_777 = ATLAS / "passes" / "liber777_v0.json"
+CATALOG = ATLAS / ".shared" / "gematria_catalog.jsonl"
+SCRAPE_CACHE = ATLAS / ".shared" / "gematria_scrape_cache"
+SCRAPE_CACHE.mkdir(parents=True, exist_ok=True)
+CATALOG.parent.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, str(ATLAS))
+from secrets_store import secret_get  # noqa: E402
+
+UNLOCK_SECRET_NAME = "gematria_unlock_master"
+DEFAULT_TENANT = "ATLAS"
+
+
+def _blake3_short(*parts: str, n: int = 32) -> str:
+    try:
+        import blake3
+        h = blake3.blake3()
+    except ImportError:
+        h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+    return h.hexdigest()[:n]
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"[^A-Z]", "", text.upper())
+
+
+def _digraph_aware_letters(text: str, digraphs: list[str]) -> list[str]:
+    out, i = [], 0
+    while i < len(text):
+        matched = False
+        for dg in digraphs:
+            if text[i:i + len(dg)] == dg:
+                out.append(dg)
+                i += len(dg)
+                matched = True
+                break
+        if not matched:
+            out.append(text[i])
+            i += 1
+    return out
+
+
+def _reduce_to_single_digit(n: int) -> int:
+    while n > 9 and n not in (11, 22, 33):
+        n = sum(int(d) for d in str(n))
+    return n
+
+
+def compute_ciphers(text: str, cfg: dict) -> dict:
+    norm = _normalize(text)
+    result = {}
+
+    ord_tbl = cfg["CIPHERS"]["ordinal_english"]["table"]
+    result["ordinal_english"] = sum(ord_tbl.get(c, 0) for c in norm)
+
+    red_tbl = cfg["CIPHERS"]["reduction_english"]["table"]
+    raw_red_sum = sum(red_tbl.get(c, 0) for c in norm)
+    result["reduction_english"] = _reduce_to_single_digit(raw_red_sum)
+    result["_reduction_raw_sum"] = raw_red_sum
+
+    rev_tbl = cfg["CIPHERS"]["reverse_ordinal_english"]["table"]
+    result["reverse_ordinal_english"] = sum(rev_tbl.get(c, 0) for c in norm)
+
+    heb_cfg = cfg["CIPHERS"]["hebrew_via_transliteration"]
+    heb_letters = _digraph_aware_letters(norm, heb_cfg["digraph_priority"])
+    heb_total = 0
+    for lg in heb_letters:
+        heb_name = heb_cfg["transliteration"].get(lg)
+        if heb_name:
+            heb_total += heb_cfg["letter_values"].get(heb_name, 0)
+    result["hebrew_via_transliteration"] = heb_total
+
+    grk_cfg = cfg["CIPHERS"]["greek_isopsephy_via_transliteration"]
+    grk_letters = _digraph_aware_letters(norm, grk_cfg["digraph_priority"])
+    grk_total = 0
+    for lg in grk_letters:
+        grk_name = grk_cfg["transliteration"].get(lg)
+        if grk_name:
+            grk_total += grk_cfg["letter_values"].get(grk_name, 0)
+    result["greek_isopsephy_via_transliteration"] = grk_total
+
+    paths_matched = []
+    if LIBER_777.exists():
+        liber = json.loads(LIBER_777.read_text())
+        paths = liber.get("paths", {})
+        for cipher_name, val in [
+            ("ordinal_english", result["ordinal_english"]),
+            ("reduction_english", result["reduction_english"]),
+            ("hebrew_via_transliteration", result["hebrew_via_transliteration"]),
+            ("greek_isopsephy_via_transliteration", result["greek_isopsephy_via_transliteration"]),
+        ]:
+            key = str(val)
+            if key in paths:
+                p = paths[key]
+                paths_matched.append({
+                    "path_number": val,
+                    "hebrew": p.get("hebrew"),
+                    "letter": p.get("letter"),
+                    "tarot": p.get("tarot"),
+                    "attribution": p.get("attribution"),
+                    "upper": p.get("upper"),
+                    "lower": p.get("lower"),
+                    "source_cipher": cipher_name,
+                })
+    result["liber_777_paths_matched"] = paths_matched
+    return result
+
+
+def scrape_gematrix(text: str, cfg: dict, ttl_days: int = 30) -> list | None:
+    cache_key = _blake3_short(text)
+    cache_path = SCRAPE_CACHE / f"{cache_key}.json"
+    if cache_path.exists():
+        age_days = (time.time() - cache_path.stat().st_mtime) / 86400
+        if age_days < ttl_days:
+            return json.loads(cache_path.read_text())
+
+    src = cfg["EXTERNAL_SCRAPE_SOURCES"]["gematrix_org"]
+    url = src["url_template"].format(text_urlencoded=urllib.parse.quote_plus(text))
+    req = urllib.request.Request(url, headers={"User-Agent": src["user_agent"]})
+    try:
+        time.sleep(src["rate_limit_seconds"])
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        return [{"source": "gematrix_org", "error": str(e), "fetched_at": datetime.now(timezone.utc).isoformat()}]
+
+    rows = []
+    for m in re.finditer(r"<td[^>]*>(\d+)</td>\s*<td[^>]*>([^<]+)</td>", html):
+        rows.append({"value": int(m.group(1)), "word_or_phrase": m.group(2).strip()})
+
+    out = [{"source": "gematrix_org", "url": url, "rows": rows[:50], "fetched_at": datetime.now(timezone.utc).isoformat()}]
+    cache_path.write_text(json.dumps(out, indent=2))
+    return out
+
+
+def _verify_unlock_token(token: str) -> dict | None:
+    try:
+        user_cid, expiry_ts, scope, sig = token.split(".")
+        expiry = int(expiry_ts)
+    except (ValueError, AttributeError):
+        return None
+    if time.time() > expiry:
+        return None
+    secret = secret_get(UNLOCK_SECRET_NAME, tenant=DEFAULT_TENANT)
+    if not secret:
+        return None
+    msg = f"{user_cid}.{expiry_ts}.{scope}".encode()
+    expected = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(expected, sig):
+        return None
+    return {"user_cid": user_cid, "expiry": expiry, "scope": scope}
+
+
+def admin_gate_check(unlock_token: str | None) -> tuple[bool, str]:
+    cap = os.environ.get("ATLAS_CAPABILITY") or os.environ.get("ORC_CAPABILITY")
+    if cap == "admin":
+        return True, "admin"
+    if unlock_token:
+        ok = _verify_unlock_token(unlock_token)
+        if ok:
+            return True, f"gematria_unlock_token({ok['user_cid'][:8]}..exp={ok['expiry']})"
+    return False, ""
+
+
+def load_inputs(args) -> list[tuple[str, str]]:
+    """Returns [(text, input_kind)] · input_kind = var | array_item"""
+    if args.text:
+        return [(args.text, "var")]
+    if args.stdin:
+        raw = sys.stdin.read().strip()
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                return [(str(x), "array_item") for x in arr]
+        except json.JSONDecodeError:
+            pass
+        return [(line.strip(), "array_item") for line in raw.splitlines() if line.strip()]
+    if args.file:
+        raw = Path(args.file).read_text().strip()
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                return [(str(x), "array_item") for x in arr]
+        except json.JSONDecodeError:
+            pass
+        return [(line.strip(), "array_item") for line in raw.splitlines() if line.strip()]
+    return []
+
+
+def main():
+    ap = argparse.ArgumentParser(description="admin-gated gematria · catalog + optional scrape")
+    ap.add_argument("text", nargs="?", help="single text input")
+    ap.add_argument("--file", help="path to file (one entry per line or JSON array)")
+    ap.add_argument("--stdin", action="store_true", help="read from stdin")
+    ap.add_argument("--scrape", action="store_true", help="also fetch gematrix.org matches (rate-limited)")
+    ap.add_argument("--no-catalog", action="store_true", help="skip catalog write")
+    ap.add_argument("--unlock-token", help="bypass admin gate via signed token")
+    ap.add_argument("--quiet", action="store_true", help="suppress human-readable summary")
+    args = ap.parse_args()
+
+    ok, gate_passed = admin_gate_check(args.unlock_token)
+    if not ok:
+        cfg = json.loads(PASSES.read_text())
+        print(cfg["ADMIN_GATE"]["refuse_message_template"], file=sys.stderr)
+        sys.exit(2)
+
+    cfg = json.loads(PASSES.read_text())
+    inputs = load_inputs(args)
+    if not inputs:
+        ap.error("no input · provide <text>, --file <path>, or --stdin")
+
+    array_context_cid = _blake3_short(json.dumps([t for t, _ in inputs], sort_keys=True)) if len(inputs) > 1 else None
+    results = []
+    requestor_cid = os.environ.get("ATLAS_USER_CID", "anonymous-admin")
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for text, kind in inputs:
+        ciphers = compute_ciphers(text, cfg)
+        scrape_matches = scrape_gematrix(text, cfg) if args.scrape else None
+        entry_cid = _blake3_short(text, json.dumps(ciphers, sort_keys=True), now_iso)
+        entry = {
+            "entry_cid": entry_cid,
+            "text": text,
+            "text_normalized": _normalize(text),
+            "input_kind": kind,
+            "array_context_cid": array_context_cid if kind == "array_item" else None,
+            "ciphers": ciphers,
+            "scrape_matches": scrape_matches,
+            "field_coord_resonance": [],
+            "requestor_cid": requestor_cid,
+            "capability_gate_passed": gate_passed,
+            "timestamp": now_iso,
+        }
+        results.append(entry)
+        if not args.no_catalog:
+            with CATALOG.open("a") as f:
+                f.write(json.dumps(entry) + "\n")
+
+    print(json.dumps(results, indent=2))
+    if not args.quiet:
+        print("", file=sys.stderr)
+        for r in results:
+            c = r["ciphers"]
+            print(f"  {r['text']!r:40s} ord={c['ordinal_english']:>4}  red={c['reduction_english']:>2} (raw={c['_reduction_raw_sum']})  rev={c['reverse_ordinal_english']:>4}  heb={c['hebrew_via_transliteration']:>4}  grk={c['greek_isopsephy_via_transliteration']:>4}  777_paths={len(c['liber_777_paths_matched'])}", file=sys.stderr)
+        if not args.no_catalog:
+            print(f"\n  → cataloged {len(results)} entries to {CATALOG}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

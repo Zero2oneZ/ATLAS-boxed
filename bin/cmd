@@ -1,0 +1,287 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cmd — the regex command language. The default app command grammar.
+
+A tiny DSL: the user (or the aia) types `scan (x)` / `research (x)` / `git (x)` etc. and cmd
+matches it against a REGEX GRAMMAR and dispatches to the right built tool. The grammar IS the
+app's command surface — add a row to add a command. Everything routes into the 20-tool
+substrate; the AI drives the terminal by emitting these.
+
+GRAMMAR (regex → tool):
+  scan (x)        → ccu recall x            (what do we know about x)
+  recall (x)      → ccu recall x
+  focus (x)       → casc list / open        (the focus envelope)
+  todo (x)        → r2 stem                 (add a checkpoint)
+  route (x)       → loop run x              (full orchestration pass)
+  git (x)         → gitops                  (commit/branch/worktree)
+  pick (x)        → basket                  (manual context tree)
+  websearch (x)   → [DEEP-DIVE LATER] the ATLAS WASM browser (EXPERIMENTAL_WEBBROSWSER)
+  research (x)    → [DEEP-DIVE LATER] browser-driven research + artifact launcher
+  browse (x)      → [DEEP-DIVE LATER] full-control tabbed browser automation
+
+USAGE:  cmd "<input>"    parse + dispatch   ·   cmd list   the grammar   ·   cmd grammar --json
+"""
+from __future__ import annotations
+import argparse, hashlib, json, re, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+# the WASM/burpsuite-like browser we already built — driven by the aia LATER
+BROWSER = ATLAS / "EXPERIMENTAL_WEBBROSWSER"
+
+# (regex, tool_argv_template | DEEP_DIVE marker). {x} = captured arg.
+GRAMMAR = [
+    (r"^scan\s+(.+)",        ["ccu", "recall", "{x}"]),
+    (r"^recall\s+(.+)",      ["ccu", "recall", "{x}"]),
+    (r"^focus\s+(.+)",       ["casc", "list"]),
+    (r"^todo\s+(.+)",        ["r2", "stem", "atlas", "{x}"]),
+    (r"^route\s+(.+)",       ["loop", "run", "{x}"]),
+    (r"^git\s+(.+)",         ["gitops", "{x}"]),          # {x} splits into gitops args
+    (r"^pick\s+(.*)",        ["basket", "tree"]),
+    (r"^triage\s+(.+)",      ["triage", "triage", "{x}"]),
+    # ── DEEP-DIVE LATER: the ATLAS WASM browser (full control · all tabs · deep driver) ──
+    (r"^websearch\s+(.+)",   "DEEP_DIVE"),
+    (r"^research\s+(.+)",    "DEEP_DIVE"),
+    (r"^browse\s+(.+)",      "DEEP_DIVE"),
+]
+
+
+# ── the operator grammar (special terminal commands) ────────────────────────────
+SEMANTICS = {
+    "|":        "independent instructions — before/after the pipe are separate ideas",
+    "()":       "deeper explanation / added context for the instruction it's attached to",
+    "[]":       "ordered operation · FILO (last-in executes first)",
+    "{}":       "reasoned set · the AI builds the hierarchy → ONE operation",
+    "\\foreach": "iterate · each array element is its own prompt/command (agentic)",
+    "?":        "websearch each",
+    ">>":       "navigate to → perform operation",
+    "<<":       "monitor + collect (webhook / DOM change)",
+    "\\\\":     "a single inference loop — one reasoning pass",
+    "::":       "dependent chain — when the previous CONCLUDES, take that knowledge and act on it (recompile on the previous result)",
+    "...":      "inductive continuation — infer the pattern from the examples and continue the relationship until the task is done (and so on)",
+    ">$'name'": "named execution · GLOBAL — this set is added to the app global tool set + the global updates cache (via /r0 consolidate)",
+    "<$'name'": "named execution · LOCAL — a named set scoped to the local project/chat",
+    "~ … ~":    "shorthand block — the opening ~ ACTIVATES the instructions, the closing ~ ENDS them (on/off)",
+}
+
+_NAMED = re.compile(r"([<>])\$'([^']*)'")           # >$'name' global · <$'name' local
+_SHORT = re.compile(r"~([^~]+)~")                    # ~ shorthand ~
+
+
+def _split_top(s, seps="|"):
+    """Split on seps at bracket-depth 0 (respects (), [], {})."""
+    parts, depth, cur = [], 0, ""
+    for ch in s:
+        if ch in "([{": depth += 1
+        elif ch in ")]}": depth = max(0, depth - 1)
+        if ch in seps and depth == 0:
+            parts.append(cur); cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _inner(s, o, c):
+    i = s.find(o)
+    if i < 0:
+        return ""
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == o: depth += 1
+        elif s[j] == c:
+            depth -= 1
+            if depth == 0:
+                return s[i + 1:j]
+    return s[i + 1:]
+
+
+def _body(body):
+    body = body.strip()
+    if body.startswith("{"):
+        inner = _inner(body, "{", "}")
+        if inner.strip().startswith("array="):
+            return {"array": inner.split("=", 1)[1].strip()}
+        subs = _split_top(inner)
+        return {"set": [_parse(x) for x in subs]} if len(subs) > 1 else _parse(inner)
+    return {"raw": body}
+
+
+def _parse(s):
+    s = s.strip()
+    for sym, name in [("\\foreach", "foreach"), (">>", "navigate"), ("<<", "monitor"), ("?", "websearch")]:
+        if s.startswith(sym):
+            return {"op": name, "means": SEMANTICS[sym if sym in SEMANTICS else "?"], "body": _body(s[len(sym):])}
+    if s.startswith("["):
+        return {"ordered_filo": [_parse(x) for x in _split_top(_inner(s, "[", "]"))], "means": SEMANTICS["[]"]}
+    if s.startswith("{"):
+        return {"reasoned_set": [_parse(x) for x in _split_top(_inner(s, "{", "}"))], "means": SEMANTICS["{}"]}
+    if s.startswith("("):
+        return {"context": _inner(s, "(", ")"), "means": SEMANTICS["()"]}
+    node = {"instruction": s}
+    if "(" in s and s.rstrip().endswith(")"):
+        node = {"instruction": s[:s.find("(")].strip(), "context": _inner(s, "(", ")")}
+    return node
+
+
+def _split_seq(s, sep):
+    """Split on a multi-char sep (`::`, `...`) at bracket-depth 0."""
+    parts, depth, cur, i = [], 0, "", 0
+    while i < len(s):
+        ch = s[i]
+        if ch in "([{": depth += 1
+        elif ch in ")]}": depth = max(0, depth - 1)
+        if depth == 0 and s[i:i + len(sep)] == sep:
+            parts.append(cur); cur = ""; i += len(sep); continue
+        cur += ch; i += 1
+    if cur.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _unit(seg):
+    """One independent instruction — may be an inference loop (\\\\), a dependent chain
+    (::), or an inductive continuation (...)."""
+    seg = seg.strip()
+    loop = seg.startswith("\\\\")
+    if loop:
+        seg = seg[2:].strip()
+    cont = _split_seq(seg, "...")
+    if len(cont) > 1:
+        inner = {"inductive_continuation": {"pattern_seed": cont[0],
+                                            "continue_rule": " ; ".join(cont[1:]) or None},
+                 "means": SEMANTICS["..."]}
+    else:
+        chain = _split_seq(seg, "::")
+        if len(chain) > 1:
+            inner = {"dependent_chain": [_parse(x) for x in chain], "means": SEMANTICS["::"]}
+        else:
+            inner = _parse(seg)
+    return {"inference_loop": inner, "means": SEMANTICS["\\\\"]} if loop else inner
+
+
+def _extract_meta(expr):
+    named = [{"name": m.group(2), "scope": "global" if m.group(1) == ">" else "local"}
+             for m in _NAMED.finditer(expr)]
+    shorthands = [s.strip() for s in _SHORT.findall(expr)]
+    clean = _SHORT.sub(lambda m: m.group(1), _NAMED.sub("", expr)).strip()
+    return named, shorthands, clean
+
+
+def cmd_parse(a):
+    """ONE watchdog, not two systems. The symbols are CAUGHT here (deterministic, $0) — the
+    MEANING is NOT re-encoded; it lives once in `cmd defs`, injected into the model's prompt.
+    The model reads the contract, sees the caught structure, and delegates to the small model
+    ('break this up / contextualize this way'). Deterministic prompting: a shared vocabulary."""
+    named, shorthands, clean = _extract_meta(a.expr)
+    pipeline = [_unit(seg) for seg in _split_top(clean, "|")]
+    print(json.dumps({
+        "expr": a.expr,
+        "watchdog_catch": {                              # the ONE catch — no second system
+            "pipeline": pipeline,
+            "named_executions": named,                   # >$ global · <$ local
+            "shorthand_blocks": shorthands,              # ~ … ~  (activates + closes)
+        },
+        "meaning": "defined ONCE in `cmd defs` (the injected contract the model reads). "
+                   "This catch is deterministic; the model interprets + may delegate to the small model.",
+    }, indent=2, ensure_ascii=False))
+
+
+def cmd_defs(a):
+    """The deterministic-prompting CONTRACT — inject this into the model's prompt. It tells the
+    model these symbols have fixed meanings, so it can issue instructions back to the small/local
+    model to break up + contextualize. One source of truth (SEMANTICS); one watchdog (`cmd parse`)."""
+    print("# ATLAS grammar — deterministic prompting contract (inject into the system prompt)\n")
+    print("These shorthand symbols have FIXED meanings. When you (the reasoning model) see them in a")
+    print("prompt, you may issue instructions to the small/local model to break up and contextualize")
+    print("accordingly — a shared deterministic vocabulary. One watchdog (`cmd parse`) catches them; you")
+    print("interpret. You do not need a second system — the catch is structure, this contract is meaning.\n")
+    for k, v in SEMANTICS.items():
+        print(f"  {k:12} {v}")
+    print("\nDelegation examples (reasoning model → small model):")
+    print("  \\foreach{array=…}  → 'iterate: run each element as its own prompt'")
+    print("  a :: b             → 'do a, take its concluded result, then do b on it'")
+    print("  1,2,3 ... rule     → 'induce the pattern and continue until the task is done'")
+    print("  ~ … ~              → an on/off block: the ~ ACTIVATES the instructions and the closing ~ ENDS them")
+    print("  >$'name'           → this set is GLOBAL: after running, consolidate to the app (act --r0)")
+    print("\nCALLBACKS — you are NOT one-shot. Mid-reasoning you MAY fetch more and RETURN before answering:")
+    print("  dig \"<condition>\"       → shallow WALK the chat history for a retrieval condition")
+    print("  dig deep \"<condition>\"  → CALLBACK: compile the FULL question→reason history and return it")
+    print("  casc open <cid> --depth N → expand a focus by level of detail")
+    print("  tween plan <run>          → dispatch sub-tasks to the small model; results return to you")
+    print("So: reason → realize you need context → dig/callback → RETURN → continue. Retrieval is recursive.")
+
+
+def _deep_dive(verb, arg):
+    print(json.dumps({
+        "command": f"{verb} {arg}",
+        "status": "DEEP-DIVE LATER (noted, not yet wired)",
+        "target": str(BROWSER),
+        "what_it_is": "ATLAS WASM full-control browser (BurpSuite-like) · /webapp · artifact "
+                      "launcher · web automation · full context across tabs + deep-driver hooks",
+        "plan": "rig launch + aia control (regex websearch, tab context, intercept) in a later pass",
+        "docs": "EXPERIMENTAL_WEBBROSWSER/docs/{DOCTRINE,ARCHITECTURE,HARNESS}.md",
+    }, indent=2))
+
+
+def cmd_run(a):
+    text = a.input.strip()
+    for pat, tool in GRAMMAR:
+        m = re.match(pat, text, re.I)
+        if not m:
+            continue
+        arg = m.group(1).strip()
+        if tool == "DEEP_DIVE":
+            _deep_dive(text.split()[0], arg); return
+        argv = []
+        for part in tool:
+            if part == "{x}":
+                # `git commit ...` needs the arg split into words; others take it whole
+                argv.extend(arg.split() if text.lower().startswith("git ") else [arg])
+            else:
+                argv.append(part)
+        print(f"→ dispatch: {argv[0]} {' '.join(argv[1:])}", file=sys.stderr)
+        r = subprocess.run([str(ATLAS / "bin" / argv[0])] + argv[1:], capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        if r.returncode:
+            sys.stderr.write(r.stderr)
+        return
+    print(json.dumps({"no_match": text, "hint": "cmd list — see the grammar"}))
+
+
+def cmd_list(a):
+    print("── command grammar (regex → tool) ──")
+    for pat, tool in GRAMMAR:
+        verb = pat.replace(r"^", "").replace(r"\s+(.+)", " (x)").replace(r"\s+(.*)", " (x)")
+        dest = "[DEEP-DIVE LATER · WASM browser]" if tool == "DEEP_DIVE" else " ".join(tool)
+        print(f"  {verb:22} → {dest}")
+
+
+def cmd_grammar(a):
+    print(json.dumps([{"pattern": p, "tool": t} for p, t in GRAMMAR], indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="cmd")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run"); r.add_argument("input")
+    pp = sub.add_parser("parse"); pp.add_argument("expr")
+    sub.add_parser("defs"); sub.add_parser("list"); sub.add_parser("grammar")
+    a, extra = ap.parse_known_args()
+    if a.cmd == "run":
+        cmd_run(a)
+    elif a.cmd == "parse":
+        cmd_parse(a)
+    elif a.cmd == "defs":
+        cmd_defs(a)
+    elif a.cmd == "list":
+        cmd_list(a)
+    else:
+        cmd_grammar(a)
+
+
+if __name__ == "__main__":
+    import sys as _s
+    if len(_s.argv) == 2 and _s.argv[1] not in ("list", "grammar", "defs"):
+        _s.argv.insert(1, "run")                          # `cmd "scan x"` shorthand
+    main()

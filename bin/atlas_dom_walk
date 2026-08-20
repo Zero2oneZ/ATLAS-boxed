@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""
+atlas_dom_walk — DOM/code walk every app to extract connection points.
+
+Scans source files for:
+  - Port bindings ( :7000-7999 )
+  - API endpoint definitions (/api/...)
+  - Import/require dependencies
+  - Database connection strings
+  - IPC / WebSocket URLs
+  - Service references
+
+Outputs:
+  stores/atlas_connections.json — machine-readable connection graph
+  stores/atlas_connections.md   — human-readable report
+  stores/atlas_connections.svg  — visual graph
+
+Usage:
+  python3 bin/atlas_dom_walk
+  python3 bin/atlas_dom_walk --scope /data/Projects/ATLAS/web
+"""
+from __future__ import annotations
+import os, sys, json, re, argparse
+from pathlib import Path
+from collections import defaultdict
+from dataclasses import dataclass, field, asdict
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+STORES = os.path.join(ATLAS, "stores")
+
+# Patterns
+PORT_RE = re.compile(r"[:\"'](\d{4,5})[/\"']")
+API_RE = re.compile(r"['\"](GET|POST|PUT|DELETE|PATCH)\s+(/api/[a-zA-Z0-9_/\-{}:]+)")
+API_RE2 = re.compile(r"['\"](/api/[a-zA-Z0-9_/\-{}:]+)['\"]")
+WS_RE = re.compile(r"(ws://|wss://|http://|https://)([^\"'\s]+)")
+IMPORT_RE = re.compile(r"(?:import|from|require)\s+['\"]([^'\"]+)['\"]")
+DB_RE = re.compile(r"(sqlite|postgres|mysql|mongodb)://([^\"'\s;]+)", re.I)
+ENV_RE = re.compile(r"os\.environ\.get\(['\"]([A-Z_]+)['\"]")
+IPCRE = re.compile(r"ipc.*\(['\"]([^'\"]+)['\"]")
+
+@dataclass
+class Connection:
+    kind: str
+    source: str
+    target: str
+    line: int = 0
+    context: str = ""
+
+@dataclass
+class AppGraph:
+    app_name: str
+    app_path: str
+    files_scanned: int = 0
+    ports: set = field(default_factory=set)
+    endpoints: list = field(default_factory=list)
+    deps: set = field(default_factory=set)
+    dbs: set = field(default_factory=set)
+    websockets: set = field(default_factory=set)
+    env_vars: set = field(default_factory=set)
+    ipc: set = field(default_factory=set)
+    connections: list = field(default_factory=list)
+
+class DOMWalker:
+    def __init__(self, root: str, max_files: int = 5000):
+        self.root = Path(root)
+        self.max_files = max_files
+        self.apps: dict[str, AppGraph] = {}
+        self.cross_refs: list[Connection] = []
+
+    def _detect_app(self, path: Path) -> str:
+        rel = path.relative_to(self.root)
+        parts = rel.parts
+        # App name is first meaningful dir
+        for p in parts:
+            if p.startswith(".") or p in ("__pycache__", "node_modules"):
+                continue
+            return p
+        return "root"
+
+    def _scan_file(self, path: Path, app: AppGraph):
+        try:
+            text = path.read_text(errors="ignore", encoding="utf-8")
+            lines = text.splitlines()
+        except Exception:
+            return
+
+        app.files_scanned += 1
+        rel = str(path.relative_to(self.root))
+
+        for i, line in enumerate(lines, 1):
+            # Ports
+            for m in PORT_RE.finditer(line):
+                port = m.group(1)
+                if 3000 <= int(port) <= 9999:
+                    app.ports.add(port)
+                    self.cross_refs.append(Connection("port", rel, port, i, line.strip()[:80]))
+
+            # API endpoints
+            for m in API_RE.finditer(line):
+                app.endpoints.append({"method": m.group(1), "path": m.group(2), "file": rel, "line": i})
+            for m in API_RE2.finditer(line):
+                app.endpoints.append({"method": "ANY", "path": m.group(1), "file": rel, "line": i})
+
+            # WebSockets / URLs
+            for m in WS_RE.finditer(line):
+                app.websockets.add(m.group(0))
+
+            # Imports
+            for m in IMPORT_RE.finditer(line):
+                app.deps.add(m.group(1))
+
+            # DB connections
+            for m in DB_RE.finditer(line):
+                app.dbs.add(m.group(0))
+
+            # Env vars
+            for m in ENV_RE.finditer(line):
+                app.env_vars.add(m.group(1))
+
+            # IPC
+            for m in IPCRE.finditer(line):
+                app.ipc.add(m.group(1))
+
+    def walk(self):
+        scanned = 0
+        for path in self.root.rglob("*"):
+            if scanned >= self.max_files:
+                break
+            if not path.is_file():
+                continue
+            # Skip binary / huge / hidden
+            if path.stat().st_size > 500_000:
+                continue
+            if any(p.startswith(".") for p in path.parts):
+                continue
+            if "__pycache__" in str(path) or "node_modules" in str(path) or ".venv" in str(path):
+                continue
+            ext = path.suffix.lower()
+            if ext not in (".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".json", ".sh", ".md", ".bb"):
+                continue
+
+            app_name = self._detect_app(path)
+            if app_name not in self.apps:
+                self.apps[app_name] = AppGraph(app_name, str(self.root / app_name))
+
+            self._scan_file(path, self.apps[app_name])
+            scanned += 1
+
+    def to_json(self) -> dict:
+        return {
+            "meta": {
+                "root": str(self.root),
+                "apps": len(self.apps),
+                "files_scanned": sum(a.files_scanned for a in self.apps.values()),
+                "connections": len(self.cross_refs),
+            },
+            "apps": {
+                name: {
+                    "path": a.app_path,
+                    "files": a.files_scanned,
+                    "ports": sorted(a.ports),
+                    "endpoints": a.endpoints[:30],
+                    "deps": sorted(a.deps)[:50],
+                    "dbs": sorted(a.dbs),
+                    "websockets": sorted(a.websockets)[:20],
+                    "env_vars": sorted(a.env_vars),
+                    "ipc": sorted(a.ipc),
+                }
+                for name, a in self.apps.items()
+            },
+            "cross_refs": [
+                {"kind": c.kind, "source": c.source, "target": c.target, "line": c.line, "context": c.context}
+                for c in self.cross_refs[:500]
+            ],
+            "port_map": self._build_port_map(),
+        }
+
+    def _build_port_map(self) -> dict:
+        pmap = defaultdict(list)
+        for a in self.apps.values():
+            for p in a.ports:
+                pmap[p].append(a.app_name)
+        return {p: list(set(apps)) for p, apps in pmap.items()}
+
+    def to_md(self) -> str:
+        j = self.to_json()
+        lines = [
+            "# ATLAS DOM Walk Report — App Connection Map",
+            f"**Root**: `{self.root}`  ",
+            f"**Apps**: {j['meta']['apps']} | **Files**: {j['meta']['files_scanned']:,} | **Connections**: {j['meta']['connections']}",
+            "",
+            "## Port Map (What listens where)",
+            "",
+            "| Port | Apps |",
+            "|------|------|",
+        ]
+        for port in sorted(j["port_map"].keys(), key=lambda x: int(x)):
+            apps = ", ".join(j["port_map"][port][:5])
+            lines.append(f"| {port} | {apps} |")
+
+        lines += [
+            "",
+            "## Apps",
+            "",
+        ]
+        for name, a in j["apps"].items():
+            lines.append(f"### {name}")
+            lines.append(f"- **Path**: `{a['path']}`")
+            lines.append(f"- **Files scanned**: {a['files']}")
+            if a["ports"]:
+                lines.append(f"- **Ports**: {', '.join(a['ports'])}")
+            if a["endpoints"]:
+                lines.append(f"- **Endpoints**: {len(a['endpoints'])} found")
+                for ep in a["endpoints"][:8]:
+                    lines.append(f"  - `{ep['method']} {ep['path']}` ({ep['file']}:{ep['line']})")
+            if a["env_vars"]:
+                lines.append(f"- **Env vars**: {', '.join(a['env_vars'][:10])}")
+            if a["dbs"]:
+                lines.append(f"- **Databases**: {', '.join(a['dbs'])}")
+            if a["ipc"]:
+                lines.append(f"- **IPC**: {', '.join(a['ipc'])}")
+            lines.append("")
+
+        lines += [
+            "## Cross-References",
+            "",
+        ]
+        for c in j["cross_refs"][:50]:
+            lines.append(f"- `{c['kind']}`: {c['source']} → **{c['target']}** (line {c['line']}) `{c['context']}`")
+
+        return "\n".join(lines)
+
+    def draw_svg(self) -> str:
+        j = self.to_json()
+        apps = list(j["apps"].keys())
+        width = max(1200, len(apps) * 120 + 200)
+        height = 800
+
+        svg = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">',
+            f'  <rect width="{width}" height="{height}" fill="#0f172a"/>',
+            '  <text x="20" y="30" fill="#94a3b8" font-size="14" font-family="monospace">ATLAS App Connection Map</text>',
+        ]
+
+        # Draw app nodes
+        colors = ["#8b5cf6", "#f59e0b", "#06b6d4", "#22c55e", "#f43f5e", "#ec4899", "#d946ef", "#6366f1"]
+        y = 100
+        for i, name in enumerate(apps[:40]):
+            x = 50 + (i % 8) * 140
+            y = 100 + (i // 8) * 120
+            color = colors[i % len(colors)]
+            a = j["apps"][name]
+            svg.append(f'  <rect x="{x}" y="{y}" width="120" height="80" rx="6" fill="{color}" opacity="0.7"/>')
+            svg.append(f'  <text x="{x+60}" y="{y+25}" text-anchor="middle" fill="white" font-size="10" font-family="monospace">{name[:16]}</text>')
+            if a["ports"]:
+                svg.append(f'  <text x="{x+60}" y="{y+45}" text-anchor="middle" fill="#e2e8f0" font-size="8" font-family="monospace">:{ ",".join(a["ports"][:3]) }</text>')
+            svg.append(f'  <text x="{x+60}" y="{y+60}" text-anchor="middle" fill="#cbd5e1" font-size="8" font-family="monospace">{a["files"]} files</text>')
+
+        svg.append('</svg>')
+        return "\n".join(svg)
+
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS DOM Walker")
+    p.add_argument("--scope", default=ATLAS, help="Root directory to scan")
+    p.add_argument("--max-files", type=int, default=5000)
+    p.add_argument("--json-out", default=os.path.join(STORES, "atlas_connections.json"))
+    p.add_argument("--md-out", default=os.path.join(STORES, "atlas_connections.md"))
+    p.add_argument("--svg-out", default=os.path.join(STORES, "atlas_connections.svg"))
+    args = p.parse_args()
+
+    walker = DOMWalker(args.scope, max_files=args.max_files)
+    walker.walk()
+
+    # JSON
+    with open(args.json_out, "w", encoding="utf-8") as f:
+        json.dump(walker.to_json(), f, indent=2, ensure_ascii=False)
+    print(f"[out] {args.json_out}")
+
+    # Markdown
+    with open(args.md_out, "w", encoding="utf-8") as f:
+        f.write(walker.to_md())
+    print(f"[out] {args.md_out}")
+
+    # SVG
+    with open(args.svg_out, "w", encoding="utf-8") as f:
+        f.write(walker.draw_svg())
+    print(f"[out] {args.svg_out}")
+
+    j = walker.to_json()
+    print(f"\n{'='*50}")
+    print(f"  DOM WALK COMPLETE")
+    print(f"{'='*50}")
+    print(f"  Apps  : {j['meta']['apps']}")
+    print(f"  Files : {j['meta']['files_scanned']:,}")
+    print(f"  Conns : {j['meta']['connections']}")
+    print(f"{'='*50}")
+
+
+if __name__ == "__main__":
+    main()

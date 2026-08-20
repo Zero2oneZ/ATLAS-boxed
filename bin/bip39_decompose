@@ -1,0 +1,164 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/bip39_decompose · the bit-by-bit BIP39 rearrangement
+
+CLARIFICATION FIRST:
+  The 64-byte master seed (hex) is NOT where the words come from.
+  The 64-byte seed is the OUTPUT of:
+     PBKDF2-HMAC-SHA512( mnemonic_phrase + "mnemonic" + passphrase,
+                          2048 iterations,
+                          64-byte output )
+  Words → seed is ONE-WAY · cannot be reversed.
+
+  The words DO come from a rearrangement · but of the 128-bit (or 256-bit) ENTROPY
+  that came BEFORE PBKDF2. That's a much smaller, reversible structure.
+
+THE FORWARD CHAIN (which IS a rearrangement):
+   128-bit entropy (16 bytes)
+        ↓ append 4-bit checksum (SHA256(entropy)[:4 bits])
+   132-bit stream
+        ↓ slice into 12 chunks of 11 bits each
+   12 indices (0..2047)
+        ↓ lookup in the 2048-word BIP39 English wordlist
+   12 words · "index split advance funny cry body depth imitate green gasp rent boss"
+
+This bin shows BOTH:
+  1. char-by-char decomposition of any hex string (the 64-byte seed if you give it)
+  2. the bit-rearrangement that produces the 12 words (from the entropy)
+
+Subcommands:
+  hex-bytes HEX            decompose a hex string · per-char + per-byte view
+  reveal-words WORDS...    given 12 words · reverse-derive the entropy + show the
+                           bit-rearrangement that produced them
+  seed-to-words HEX        if you have the 64-byte seed AND know the original words,
+                           cross-validate · NOTE: this cannot recover words from seed
+                           alone (one-way function · documented)
+"""
+import argparse, hashlib, sys
+from pathlib import Path
+
+
+def hex_to_byte_decomp(h):
+    """Per-hex-char and per-byte decomposition"""
+    h = h.replace(" ", "").replace("\n", "").lower()
+    if len(h) % 2 != 0:
+        return None, "odd hex length"
+    bytes_arr = bytes.fromhex(h)
+    chars = list(h)
+    return {
+        "hex_string": h,
+        "char_count": len(chars),
+        "byte_count": len(bytes_arr),
+        "per_char": [{"idx": i, "char": c, "ascii": ord(c), "binary_4bit": f"{int(c,16):04b}", "nibble_value": int(c, 16)} for i, c in enumerate(chars)],
+        "per_byte": [{"idx": i, "byte_hex": f"0x{b:02X}", "dec": b, "binary_8bit": f"{b:08b}"} for i, b in enumerate(bytes_arr)],
+        "full_binary": "".join(f"{b:08b}" for b in bytes_arr),
+    }, None
+
+
+def cmd_hex_bytes(args):
+    d, err = hex_to_byte_decomp(args.hex)
+    if err: sys.exit(f"  {err}")
+    print(f"\n  HEX STRING: {d['hex_string']}")
+    print(f"  char count: {d['char_count']} hex chars")
+    print(f"  byte count: {d['byte_count']} bytes ({d['char_count']*4} bits)\n")
+    print(f"  PER-CHARACTER (4 bits each):")
+    print(f"  {'idx':>3}  {'char':<4s} {'ascii':>5s}  {'bin4':<6s}  {'val':>4s}")
+    for i, r in enumerate(d["per_char"]):
+        if i < 8 or i >= len(d["per_char"]) - 8:
+            print(f"  {r['idx']:>3d}  '{r['char']}'   {r['ascii']:>5d}  {r['binary_4bit']:<6s}  {r['nibble_value']:>4d}")
+        elif i == 8:
+            print(f"  ...  ... (showing first 8 + last 8) ...")
+    print(f"\n  PER-BYTE (8 bits each):")
+    print(f"  {'idx':>3}  {'byte':>5s}  {'dec':>4s}  {'binary':<10s}")
+    for i, r in enumerate(d["per_byte"]):
+        if i < 16 or i >= len(d["per_byte"]) - 16:
+            print(f"  {r['idx']:>3d}  {r['byte_hex']:>5s}  {r['dec']:>4d}  {r['binary_8bit']:<10s}")
+        elif i == 16:
+            print(f"  ...  ... (showing first 16 + last 16 bytes) ...")
+    print(f"\n  TOTAL BINARY STREAM ({len(d['full_binary'])} bits):")
+    # Show first and last 64 bits
+    fb = d["full_binary"]
+    print(f"    first 64 bits: {fb[:64]}")
+    print(f"    last  64 bits: {fb[-64:]}")
+    print(f"    ones:  {fb.count('1')}  ({100*fb.count('1')/len(fb):.1f}% Magicians)")
+    print(f"    zeros: {fb.count('0')}  ({100*fb.count('0')/len(fb):.1f}% Fools)")
+
+
+def cmd_reveal_words(args):
+    """Run the BIP39 forward derivation explicitly · entropy → bit stream → 11-bit chunks → words"""
+    words = args.words
+    if len(words) not in (12, 15, 18, 21, 24):
+        sys.exit(f"  word count must be 12/15/18/21/24 · got {len(words)}")
+    try:
+        from mnemonic import Mnemonic
+    except ImportError:
+        sys.exit("  pip install mnemonic")
+    mnemo = Mnemonic("english")
+    phrase = " ".join(words)
+    if not mnemo.check(phrase):
+        sys.exit(f"  invalid BIP39 phrase (failed checksum)")
+
+    entropy = mnemo.to_entropy(phrase)
+    entropy_bits = "".join(f"{b:08b}" for b in entropy)
+    ent_len = len(entropy_bits)
+    cs_len = ent_len // 32
+    cs_full = "".join(f"{b:08b}" for b in hashlib.sha256(entropy).digest())
+    checksum_bits = cs_full[:cs_len]
+    full_stream = entropy_bits + checksum_bits
+
+    print(f"\n  BIP39 REARRANGEMENT · derived from the phrase you provided\n")
+    print(f"  PHRASE: {phrase}\n")
+    print(f"  STEP 1 · ENTROPY ({ent_len} bits = {len(entropy)} bytes):")
+    print(f"    hex:   {entropy.hex()}")
+    print(f"    bin:   {entropy_bits}\n")
+    print(f"  STEP 2 · CHECKSUM ({cs_len} bits · first {cs_len} bits of SHA-256(entropy)):")
+    print(f"    sha256(entropy)[:1]: 0x{hashlib.sha256(entropy).digest()[0]:02X}")
+    print(f"    first {cs_len} bits:  {checksum_bits}\n")
+    print(f"  STEP 3 · FULL BIT STREAM (entropy ‖ checksum = {len(full_stream)} bits):")
+    # Render the stream in groups of 11 bits
+    print(f"    full: {full_stream}\n")
+    print(f"  STEP 4 · SLICE INTO 11-BIT CHUNKS (= {len(words)} chunks):")
+    print(f"    {'#':>3}  {'11-bit chunk':<12s}  {'decimal':>7s}  {'word from BIP39 list':<22s}")
+    print(f"    {'-'*3}  {'-'*12}  {'-'*7}  {'-'*22}")
+    wordlist = mnemo.wordlist
+    for i in range(len(words)):
+        chunk = full_stream[i*11:(i+1)*11]
+        idx = int(chunk, 2)
+        word = wordlist[idx]
+        match_mark = "✓" if word == words[i] else "✗"
+        print(f"    {i+1:>3d}  {chunk:<12s}  {idx:>7d}  {word:<22s} {match_mark}")
+    print(f"\n  STEP 5 · THE 12 WORDS reconstructed from pure bit-rearrangement:")
+    print(f"    {' '.join(words)}\n")
+    print(f"  THAT is the rearrangement. The bits ARE the words.")
+    print(f"  128 bits of entropy + 4 checksum bits = 132 bits = 12 × 11 = 12 words.")
+
+
+def cmd_seed_to_words(args):
+    print(f"\n  ⚠  HONEST ANSWER · words CANNOT be derived from the 64-byte seed.")
+    print(f"     The 64-byte seed is the output of PBKDF2-HMAC-SHA512(2048 iter)")
+    print(f"     which is intentionally ONE-WAY. Reversing it would require")
+    print(f"     brute-forcing all possible phrases · 2^128 work · infeasible.\n")
+    print(f"  What you CAN do · IF you also have the words:")
+    print(f"     bin/bip39_decompose reveal-words <12 words>")
+    print(f"     → shows how the 16-byte entropy bits rearrange into the words\n")
+    print(f"  Why · because words → seed is one-way, but words ↔ entropy IS reversible:")
+    print(f"     entropy → words:  direct lookup (11-bit chunks · 2048 wordlist)")
+    print(f"     words → entropy:  inverse lookup")
+    print(f"     entropy → seed:   PBKDF2 (ONE WAY)")
+    print(f"     seed → entropy:   IMPOSSIBLE (computationally infeasible)\n")
+    # Still show the seed hex decomposition since user asked
+    print(f"  But you asked for the hex decomposition · here it is:")
+    cmd_hex_bytes(args)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("hex-bytes"); p.add_argument("hex")
+    p = sub.add_parser("reveal-words"); p.add_argument("words", nargs="+")
+    p = sub.add_parser("seed-to-words"); p.add_argument("hex")
+    args = ap.parse_args()
+    {"hex-bytes": cmd_hex_bytes, "reveal-words": cmd_reveal_words, "seed-to-words": cmd_seed_to_words}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

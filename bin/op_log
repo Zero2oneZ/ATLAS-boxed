@@ -1,0 +1,155 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""op_log — append one row to operations/<case_id>.jsonl per chain step.
+
+Every transform run against a case's media writes one structured row here.
+The result is a per-case audit ledger of every image/3D/video/LoRA
+operation, content-addressed and DAG-linkable via op_id ↔ parent_op.
+
+Usage (library):
+    from op_log import write_op
+    op_id = write_op(case_id="model_alpha",
+                     chain_id="bg_then_reclothe",
+                     chain_run_id="abcd1234",
+                     parent_op="prev_op_hex",
+                     step_index=2,
+                     tool="reclothe",
+                     inputs={"image": "/path/to/clean.png"},
+                     outputs={"out":  "/path/to/reclothed.png"},
+                     params={"wardrobe": "white blouse"},
+                     elapsed_s=78.4,
+                     status="ok")
+
+Usage (CLI):
+    bin/op_log --case <id> --chain <id> --tool <name> [--input k=path ...]
+               [--output k=path ...] [--params k=v ...] [--parent <op>] [--ok|--err MSG]
+
+RECREATE NOTES:
+  - Each row carries sha256[:16] of every input/output file path so artifacts
+    can be re-found later by content hash even if filesystem layout shifts.
+  - op_id = sha256(case_id + chain_run_id + step_index + tool + ts)[:12]
+  - parent_op is the previous step's op_id in the same chain_run. The root
+    step in a run has parent_op=null.
+  - operations/<case>.jsonl is append-only. Never edit in place. Compaction
+    (if ever needed) happens via a separate roll-up tool.
+"""
+import argparse, hashlib, json, sys, time
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path("/data/Projects/ATLAS")
+OPS = ATLAS / "operations"
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _sha16(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except Exception:
+        return None
+
+
+def _hash_paths(d):
+    """Replace each value with {path, sha256_16}. Handles str/list/dict input."""
+    if not d: return {}
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, list):
+            out[k] = [{"path": p, "sha256_16": _sha16(p)} for p in v]
+        elif isinstance(v, str):
+            out[k] = {"path": v, "sha256_16": _sha16(v)}
+        else:
+            out[k] = v
+    return out
+
+
+def write_op(*, case_id: str, chain_id: str, chain_run_id: str,
+             step_index: int, tool: str,
+             inputs: dict | None = None, outputs: dict | None = None,
+             params: dict | None = None, parent_op: str | None = None,
+             elapsed_s: float | None = None, status: str = "ok",
+             error: str | None = None,
+             extras: dict | None = None) -> str:
+    OPS.mkdir(parents=True, exist_ok=True)
+    ts = _now()
+    op_id = hashlib.sha256(
+        f"{case_id}|{chain_run_id}|{step_index}|{tool}|{ts}".encode()
+    ).hexdigest()[:12]
+    row = {
+        "ts": ts,
+        "case_id": case_id,
+        "op_id": op_id,
+        "parent_op": parent_op,
+        "chain_id": chain_id,
+        "chain_run_id": chain_run_id,
+        "step_index": int(step_index),
+        "tool": tool,
+        "inputs":  _hash_paths(inputs),
+        "outputs": _hash_paths(outputs),
+        "params":  params or {},
+        "elapsed_s": elapsed_s,
+        "status": status,
+        "error": error,
+    }
+    if extras:
+        row.update(extras)
+    out_p = OPS / f"{case_id}.jsonl"
+    with open(out_p, "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+    return op_id
+
+
+def begin_run(case_id: str, chain_id: str) -> str:
+    """Mint a new chain_run_id (sha256 of case+chain+now)[:12]."""
+    return hashlib.sha256(
+        f"{case_id}|{chain_id}|{time.time_ns()}".encode()
+    ).hexdigest()[:12]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--case", required=True)
+    ap.add_argument("--chain", required=True)
+    ap.add_argument("--run", help="chain_run_id (omit → mint a new one)")
+    ap.add_argument("--step", type=int, default=0)
+    ap.add_argument("--tool", required=True)
+    ap.add_argument("--parent", default=None)
+    ap.add_argument("--input", action="append", default=[],
+                    help="k=path; can repeat")
+    ap.add_argument("--output", action="append", default=[],
+                    help="k=path; can repeat")
+    ap.add_argument("--param", action="append", default=[],
+                    help="k=v; can repeat")
+    ap.add_argument("--elapsed", type=float, default=None)
+    ap.add_argument("--ok", action="store_true")
+    ap.add_argument("--err", help="mark op as error with this message")
+    args = ap.parse_args()
+
+    def _kv(pairs):
+        out = {}
+        for p in pairs:
+            if "=" in p:
+                k, v = p.split("=", 1); out[k] = v
+        return out
+
+    run_id = args.run or begin_run(args.case, args.chain)
+    op_id = write_op(
+        case_id=args.case, chain_id=args.chain, chain_run_id=run_id,
+        step_index=args.step, tool=args.tool,
+        inputs=_kv(args.input), outputs=_kv(args.output),
+        params=_kv(args.param), parent_op=args.parent,
+        elapsed_s=args.elapsed,
+        status="error" if args.err else "ok", error=args.err,
+    )
+    print(json.dumps({"op_id": op_id, "chain_run_id": run_id,
+                      "case_id": args.case}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

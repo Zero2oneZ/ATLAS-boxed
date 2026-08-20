@@ -1,0 +1,161 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""canvas — the multidimensional DAG cache for browser sessions → consolidated tools.
+
+As the user draws boxes (input.boxtool → box.drawn events) and the browser acts, each box +
+its DOM elements + the tab + a timestamp becomes a NODE in a DAG. The DAG is CACHED (ephemeral,
+unconfirmed) until the user saves. On confirm, the cached DAG + a chosen intent is CONSOLIDATED
+into something usable: a macro (recipe), a scrape task, a canary-trigger (wait-for-change), or an
+agent. Nothing is committed to the real graph until confirmation — the "popup + confirm" gate.
+
+  canvas start [--name N]                       open a cached DAG session
+  canvas add <cv> --kind box --region x,y,w,h --elements a,b --action screenshot --tab T
+  canvas ingest <cv>                            pull browser box.drawn events (via claw) into the DAG
+  canvas show <cv>                              the cached multidimensional DAG (unconfirmed)
+  canvas confirm <cv> --as macro|scrape|canary|agent [--name N]   consolidate → usable artifact
+  canvas discard <cv>                           drop the unconfirmed cache
+Store: stores/canvas.sqlite (ephemeral until confirm; then pinned into CCU + written).
+"""
+from __future__ import annotations
+import argparse, hashlib, importlib.util, json, sqlite3, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "canvas.sqlite"
+import atlaslib
+_cid, _now = atlaslib.cid, atlaslib.now
+
+
+def db():
+    return atlaslib.connect(DB, """
+    CREATE TABLE IF NOT EXISTS canvases(cid TEXT PRIMARY KEY, name TEXT, status TEXT DEFAULT 'open', created TEXT);
+    CREATE TABLE IF NOT EXISTS cnodes(node_cid TEXT PRIMARY KEY, canvas TEXT, seq INTEGER, kind TEXT,
+        region TEXT, elements_json TEXT, action TEXT, tab TEXT, ts TEXT);
+    """)
+
+
+def cmd_start(a):
+    c = db(); cid = _cid(a.name or "canvas", _now()[:16])
+    c.execute("INSERT OR REPLACE INTO canvases(cid,name,status,created) VALUES(?,?,'open',?)",
+              (cid, a.name or cid, _now())); c.commit()
+    print(json.dumps({"canvas": cid, "name": a.name or cid, "status": "open (cached, unconfirmed)"}))
+
+
+def _add(c, cv, kind, region, elements, action, tab):
+    seq = c.execute("SELECT COALESCE(MAX(seq),-1)+1 FROM cnodes WHERE canvas=?", (cv,)).fetchone()[0]
+    nc = _cid(cv, seq, kind, region or "", action or "")
+    c.execute("""INSERT OR REPLACE INTO cnodes(node_cid,canvas,seq,kind,region,elements_json,action,tab,ts)
+                 VALUES(?,?,?,?,?,?,?,?,?)""",
+              (nc, cv, seq, kind, region, json.dumps(elements), action, tab, _now()))
+    return nc, seq
+
+
+def cmd_add(a):
+    c = db()
+    els = a.elements.split(",") if a.elements else []
+    nc, seq = _add(c, a.cv, a.kind, a.region, els, a.action, a.tab); c.commit()
+    print(json.dumps({"node": nc, "seq": seq, "kind": a.kind, "action": a.action, "elements": len(els)}))
+
+
+def cmd_ingest(a):
+    """Pull browser box.drawn events (via claw) into the DAG — the live capture path."""
+    c = db()
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "claw"), "events", "--limit", "50"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        out = ""
+    n = 0
+    for line in out.splitlines():
+        if "box.drawn" in line:  # a drawn box event
+            _add(c, a.cv, "box", "from_event", ["(from browser)"], "captured", None); n += 1
+    c.commit()
+    print(json.dumps({"ingested_box_events": n, "note": "needs the browser bridge up (claw events)"}))
+
+
+def cmd_show(a):
+    c = db()
+    cv = c.execute("SELECT * FROM canvases WHERE cid=?", (a.cv,)).fetchone()
+    nodes = c.execute("SELECT * FROM cnodes WHERE canvas=? ORDER BY seq", (a.cv,)).fetchall()
+    print(f"── canvas {a.cv} · {cv['name'] if cv else '?'} · {cv['status'] if cv else '?'} · {len(nodes)} nodes ──")
+    print("  (multidimensional DAG: temporal seq × region × tab × action — CACHED until confirm)")
+    for n in nodes:
+        els = json.loads(n["elements_json"] or "[]")
+        print(f"  [{n['seq']}] {n['kind']:5} · box={n['region']} · action={n['action']} · "
+              f"{len(els)} elements · tab={n['tab']} · {n['ts'][11:19]}")
+
+
+CONSOLIDATE = {
+    "macro":  "a replayable recipe (sequence of verbs) — the drawn actions as a macro",
+    "scrape": "a data-scrape task — the boxed elements as extraction targets",
+    "canary": "a canary-trigger — wait for the boxed region to change, then fire",
+    "agent":  "a companion agent scoped to this canvas' goal",
+}
+
+
+def cmd_confirm(a):
+    """The save/confirm gate — consolidate the cached DAG into a usable artifact + pin to CCU."""
+    c = db()
+    nodes = c.execute("SELECT * FROM cnodes WHERE canvas=? ORDER BY seq", (a.cv,)).fetchall()
+    if not nodes:
+        print(json.dumps({"error": "empty canvas"})); return
+    name = a.name or f"{a.cv}-{a.as_}"
+    artifact = {"kind": a.as_, "from_canvas": a.cv, "name": name, "means": CONSOLIDATE.get(a.as_, "")}
+    if a.as_ == "macro":
+        artifact["recipe"] = [{"verb": _action_verb(n["action"]), "region": n["region"],
+                               "elements": len(json.loads(n["elements_json"] or "[]"))} for n in nodes]
+    elif a.as_ == "scrape":
+        artifact["targets"] = [{"region": n["region"], "elements": json.loads(n["elements_json"] or "[]")}
+                               for n in nodes if n["action"] in ("scrape", "note", "context", "captured")]
+    elif a.as_ == "canary":
+        artifact["watch"] = [{"region": n["region"], "tab": n["tab"], "on": "change", "then": n["action"]}
+                             for n in nodes]
+    elif a.as_ == "agent":
+        goal = f"operate the {name} canvas ({len(nodes)} boxed steps)"
+        subprocess.run([str(ATLAS / "bin" / "chat"), "companion", goal, "--parent",
+                        "atlas~session~" + time.strftime("%Y%m%d", time.gmtime()) + "~x", "--kind", "automation"],
+                       capture_output=True)
+        artifact["agent_goal"] = goal
+    # consolidate: mark confirmed + pin the artifact into CCU (now it joins the real graph)
+    c.execute("UPDATE canvases SET status='confirmed' WHERE cid=?", (a.cv,))
+    acid = "canvas:" + _cid(a.cv, a.as_)
+    atlaslib.register_root(acid, "canvas_artifact", f"{a.as_} '{name}': " + json.dumps(artifact)[:300],
+                           label=f"{a.as_}:{name}", dims={"case_use": a.as_, "reasoning": artifact["means"]})
+    c.commit()
+    (ATLAS / "r0" / "cascs").mkdir(parents=True, exist_ok=True)
+    (ATLAS / "r0" / "cascs" / f"canvas-{name}.json").write_text(json.dumps(artifact, indent=2))
+    print(json.dumps({"confirmed": name, "as": a.as_, "consolidated": artifact["means"],
+                      "artifact": f"r0/cascs/canvas-{name}.json", "pinned_to_ccu": acid,
+                      "detail": {k: v for k, v in artifact.items() if k in ("recipe", "targets", "watch", "agent_goal")}}, indent=2))
+
+
+def _action_verb(action):
+    return {"screenshot": "capture.screenshot", "click": "input.click", "note": "capture.hold",
+            "context": "capture.hold", "download": "capture.body", "scrape": "select.box",
+            "monitor": "wait.change"}.get(action, "select.box")
+
+
+def cmd_discard(a):
+    c = db(); c.execute("DELETE FROM cnodes WHERE canvas=?", (a.cv,))
+    c.execute("UPDATE canvases SET status='discarded' WHERE cid=?", (a.cv,)); c.commit()
+    print(json.dumps({"discarded": a.cv}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="canvas")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("start"); st.add_argument("--name")
+    ad = sub.add_parser("add"); ad.add_argument("cv"); ad.add_argument("--kind", default="box")
+    ad.add_argument("--region"); ad.add_argument("--elements"); ad.add_argument("--action", default="screenshot")
+    ad.add_argument("--tab")
+    for cmd in ("ingest", "show", "discard"):
+        sub.add_parser(cmd).add_argument("cv")
+    cf = sub.add_parser("confirm"); cf.add_argument("cv")
+    cf.add_argument("--as", dest="as_", required=True, choices=list(CONSOLIDATE)); cf.add_argument("--name")
+    a = ap.parse_args()
+    {"start": cmd_start, "add": cmd_add, "ingest": cmd_ingest, "show": cmd_show,
+     "confirm": cmd_confirm, "discard": cmd_discard}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

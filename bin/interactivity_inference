@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""interactivity_inference — derive interactivity_hooks per entity from behaviors.
+
+Pure-lookup workflow: walks a scene, for each entity reads its labels.behaviors
+(filled by cellbehavior) and emits an `interactivity_hooks` label — a list of
+discrete hook strings that downstream consumers (Godot scene exporter, narrative
+LLM, physics setup) read to decide what code/affordances to attach.
+
+The mapping is deterministic, all from numeric behavior axes:
+
+  agency > 0.5                          → "interactable"        (player can engage)
+  aggression > 0.4 AND agency > 0.3     → "aggressive_npc"      (will attack)
+  mobility > 0.3 AND speed > 0.3        → "dynamic_body"        (moves around)
+  mobility == 0 AND strength > 0.5      → "static_obstacle"     (blocks but solid)
+  restivity > 0.7 AND agency < 0.3      → "passive_decoration"  (background flair)
+  agency > 0 AND aggression < 0.2       → "friendly_npc"        (talks but doesn't attack)
+  godot_node ends with "Body3D"         → "collidable"          (physics body present)
+  lifecycle == "operational"            → "powered"             (machinery, can be on/off)
+
+USAGE:
+  bin/interactivity_inference --scene <cid>           # one scene
+  bin/interactivity_inference --all                   # walk scenes/*.json
+  bin/interactivity_inference --session "<prompt>"    # via cascade session
+  bin/interactivity_inference --json '{"behaviors":{...}}'   # one entity inline
+
+When run on a scene, the result lands as labels.interactivity_hooks on each
+entity, the `interactivity_hooks` want is resolved (if present), and one event
+per fill hits cascade_signals.jsonl.
+"""
+import argparse, datetime, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(prompt): return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def infer_hooks(behaviors):
+    """Pure function: behaviors dict → list of hook strings."""
+    if not isinstance(behaviors, dict): return []
+    out = []
+    speed      = float(behaviors.get("speed") or 0)
+    strength   = float(behaviors.get("strength") or 0)
+    aggression = float(behaviors.get("aggression") or 0)
+    restivity  = float(behaviors.get("restivity") or 0)
+    agency     = float(behaviors.get("agency") or 0)
+    mobility   = float(behaviors.get("mobility") or 0)
+    godot_node = behaviors.get("godot_node") or ""
+    lifecycle  = behaviors.get("lifecycle") or ""
+
+    if agency > 0.5:                            out.append("interactable")
+    if aggression > 0.4 and agency > 0.3:       out.append("aggressive_npc")
+    if mobility > 0.3 and speed > 0.3:          out.append("dynamic_body")
+    if mobility == 0 and strength > 0.5:        out.append("static_obstacle")
+    if restivity > 0.7 and agency < 0.3:        out.append("passive_decoration")
+    if agency > 0 and aggression < 0.2:         out.append("friendly_npc")
+    if godot_node.endswith("Body3D"):           out.append("collidable")
+    if lifecycle == "operational":              out.append("powered")
+    return sorted(set(out))
+
+def _resolve_behaviors(e):
+    # prefer labels.behaviors.value (the canonical path); fall back to top-level
+    lbl = (e.get("labels") or {}).get("behaviors")
+    if isinstance(lbl, dict) and "value" in lbl:
+        return lbl["value"]
+    return e.get("behaviors")
+
+def process_scene_path(path, dry=False):
+    try: scene = json.loads(Path(path).read_text())
+    except Exception as ex: return 0, 0, str(ex)
+    n_filled = n_resolved = 0
+    now = _now()
+    for e in (scene.get("entities") or []):
+        beh = _resolve_behaviors(e)
+        hooks = infer_hooks(beh)
+        e.setdefault("labels", {})
+        e["labels"]["interactivity_hooks"] = {"value": hooks, "by": "interactivity_inference", "at": now}
+        e["interactivity_hooks"] = hooks  # back-compat top-level mirror
+        before = len(e.get("wants") or [])
+        e["wants"] = [w for w in (e.get("wants") or []) if w.get("key") != "interactivity_hooks"]
+        if before > len(e["wants"]): n_resolved += 1
+        n_filled += 1
+    if not dry:
+        tmp = Path(str(path) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(path)
+    _log("interactivity_inference_run", scene_cid=scene.get("cid"),
+         entities=n_filled, wants_resolved=n_resolved, dry=bool(dry))
+    return n_filled, n_resolved, None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", help="scene cid (loads scenes/<cid>.json)")
+    ap.add_argument("--session", help="cascade prompt → stage2 scene")
+    ap.add_argument("--all", action="store_true", help="walk every scenes/*.json")
+    ap.add_argument("--json", help="inline behaviors dict (preview only)")
+    ap.add_argument("--dry", action="store_true", help="don't write, just print")
+    args = ap.parse_args()
+
+    if args.json:
+        beh = json.loads(args.json)
+        print(json.dumps({"interactivity_hooks": infer_hooks(beh)}, indent=2))
+        return
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        cid = (st.get("stage2") or {}).get("cid")
+        if not cid: sys.exit("session has no stage 2 scene yet — run merge first")
+        args.scene = cid
+
+    if args.scene:
+        path = ATLAS / "scenes" / f"{args.scene}.json"
+        if not path.exists(): sys.exit(f"scene not found: {path}")
+        n, r, err = process_scene_path(path, dry=args.dry)
+        if err: sys.exit(err)
+        print(f"  ✓ {args.scene}: filled {n} entities, resolved {r} wants" + (" (dry)" if args.dry else ""))
+        return
+
+    if args.all:
+        dirp = ATLAS / "scenes"
+        total = total_r = scenes = 0
+        for sp in sorted(dirp.glob("*.json")):
+            n, r, err = process_scene_path(sp, dry=args.dry)
+            if err: continue
+            scenes += 1; total += n; total_r += r
+        print(f"  ✓ {scenes} scenes  entities_filled={total}  wants_resolved={total_r}" + (" (dry)" if args.dry else ""))
+        return
+
+    ap.error("provide --scene OR --all OR --session OR --json")
+
+if __name__ == "__main__":
+    main()

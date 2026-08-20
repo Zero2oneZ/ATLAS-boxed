@@ -1,0 +1,159 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""casc — the cascade node / FOCUS envelope. A .casc file is a hash you pass to orient an AI.
+
+A .casc is a content-addressed record that binds intention + history + code + future into one
+thing. Open it by hash and it resolves by LEVEL OF DETAIL:
+
+  depth 0  ORIENTATION (cliff-notes) — "you're in a chat building X; db + N components + a gui
+           that does xyz; TODOs 1,2,3; focus on the api-router and hooks because <why>."
+  depth 1  EXPAND each focus area — RAG the code (ccu recall) + the WHY it was built
+           (genesis decisions) + relevance. The whole is remembered; pieces expand on demand.
+  depth 2  BLAST RADIUS — what connects to the focus (pins), what a change would touch.
+
+The focus array IS the hand-eye coordination: intention (todos/focus) ⟷ history (why) ⟷
+where-we-were/are/going. `casc report` hands the array to a tiny model (via tween) to build a
+report async. Reuses the whole substrate — ccu · genesis · r2 · tween — as one envelope.
+
+USAGE:
+  casc new <project> --overview "..." --todos "a|b|c" \\
+       --focus "api router::important per structure+todos::bin/route_api | hooks::...::hooks/" \\
+       [--were "..." --are "..." --going "..."]
+  casc open <cid> [--depth N]     resolve the focus by level of detail
+  casc report <cid> --on chat_history   tween an async report (the 2nd model)
+  casc list
+File type: r0/cascs/<cid>.casc (JSON). Content-addressed; pass the cid to orient.
+"""
+from __future__ import annotations
+import argparse, hashlib, json, sqlite3, subprocess, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CASCS = ATLAS / "r0" / "cascs"
+CCU_DB = ATLAS / "stores" / "ccu.sqlite"
+
+
+def _cid(*p: str) -> str:
+    return hashlib.blake2b("\x1f".join(p).encode(), digest_size=8).hexdigest()
+
+
+def _parse_focus(s: str) -> list[dict]:
+    out = []
+    for part in (s or "").split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        bits = [b.strip() for b in part.split("::")]
+        out.append({"area": bits[0],
+                    "why": bits[1] if len(bits) > 1 else "",
+                    "paths": [p.strip() for p in bits[2].split(",")] if len(bits) > 2 else [],
+                    "importance": 0.8})
+    return out
+
+
+def cmd_new(a):
+    focus = _parse_focus(a.focus)
+    todos = [t.strip() for t in (a.todos or "").split("|") if t.strip()]
+    cid = _cid(a.project, a.overview, a.todos or "")
+    rec = {"casc_cid": cid, "project": a.project, "overview": a.overview,
+           "todos": todos, "focus": focus,
+           "temporal": {"were": a.were, "are": a.are, "going": a.going},
+           "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    CASCS.mkdir(parents=True, exist_ok=True)
+    (CASCS / f"{cid}.casc").write_text(json.dumps(rec, indent=2))
+    print(json.dumps({"casc": cid, "file": f"r0/cascs/{cid}.casc",
+                      "orient_with": f"casc open {cid}"}))
+
+
+def _recall(area: str) -> list[str]:
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "ccu"), "recall", area, "-k", "3"],
+                             capture_output=True, text=True, timeout=12)
+        d = json.loads(out.stdout)
+        return [f"{r['label']}  ∵ {str(r['sixtuple'].get('reasoning'))[:90]}" for r in d.get("results", [])]
+    except Exception:
+        return []
+
+
+def cmd_open(a):
+    f = CASCS / f"{a.cid}.casc"
+    if not f.exists():
+        raise SystemExit(f"no .casc {a.cid}")
+    r = json.loads(f.read_text())
+    t = r.get("temporal", {})
+    # depth 0 — ORIENTATION (the cliff-note the AI wakes up into)
+    print(f"═══ ORIENTATION · {r['project']} · casc {r['casc_cid']} ═══")
+    print(f"You're in a chat building {r['project']}. {r['overview']}")
+    if any(t.values()):
+        print(f"  where we were: {t.get('were') or '—'}")
+        print(f"  where we are:  {t.get('are') or '—'}")
+        print(f"  where going:   {t.get('going') or '—'}")
+    if r["todos"]:
+        print("TODOs:")
+        for i, td in enumerate(r["todos"], 1):
+            print(f"  {i}. {td}")
+    print("FOCUS (intention ⟷ history):")
+    for fo in r["focus"]:
+        print(f"  ▸ {fo['area']}  —  {fo['why']}")
+        if fo["paths"]:
+            print(f"      paths: {', '.join(fo['paths'])}")
+    if a.depth < 1:
+        print(f"\n(depth 0 · cliff-notes · expand: casc open {a.cid} --depth 1)")
+        return
+    # depth 1 — EXPAND each focus with RAG'd code + the WHY
+    print("\n─── EXPANDED (depth 1: RAG code + why) ───")
+    for fo in r["focus"]:
+        print(f"▸ {fo['area']}:")
+        hits = _recall(fo["area"])
+        for h in (hits or ["(no indexed match — run genesis/ccu to populate)"]):
+            print(f"    {h[:120]}")
+    if a.depth >= 2:
+        print("\n─── BLAST RADIUS (depth 2: what connects) ───")
+        if CCU_DB.exists():
+            c = sqlite3.connect(f"file:{CCU_DB}?mode=ro", uri=True)
+            for fo in r["focus"]:
+                n = c.execute("SELECT COUNT(*) FROM pins WHERE dims_json LIKE ?",
+                              (f"%{fo['area'].split()[0]}%",)).fetchone()[0]
+                print(f"    {fo['area']}: ~{n} pinned connections")
+
+
+def cmd_report(a):
+    """Hand the focus array to a tiny model (via tween) to build a report async."""
+    f = CASCS / f"{a.cid}.casc"
+    if not f.exists():
+        raise SystemExit(f"no .casc {a.cid}")
+    r = json.loads(f.read_text())
+    prompt = f"Build a {a.on} report for {r['project']}: focus {[fo['area'] for fo in r['focus']]}, todos {r['todos']}"
+    try:
+        run = json.loads(subprocess.run([str(ATLAS / "bin" / "tween"), "new", prompt],
+                                        capture_output=True, text=True, timeout=10).stdout)["run"]
+        subprocess.run([str(ATLAS / "bin" / "tween"), "plan", run, "--budget", "5"],
+                       capture_output=True, timeout=15)
+    except Exception:
+        run = None
+    print(json.dumps({"casc": a.cid, "report_on": a.on, "tween_op": run,
+                      "note": "async — a tiny model fills the action-chain → report"}))
+
+
+def cmd_list(a):
+    if not CASCS.exists():
+        print("no cascs"); return
+    for f in sorted(CASCS.glob("*.casc")):
+        r = json.loads(f.read_text())
+        print(f"  {r['casc_cid']}  {r['project']:20} · {len(r['todos'])} todos · {len(r['focus'])} focus")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="casc")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("project"); n.add_argument("--overview", default="")
+    n.add_argument("--todos", default=""); n.add_argument("--focus", default="")
+    n.add_argument("--were", default=""); n.add_argument("--are", default=""); n.add_argument("--going", default="")
+    o = sub.add_parser("open"); o.add_argument("cid"); o.add_argument("--depth", type=int, default=0)
+    rp = sub.add_parser("report"); rp.add_argument("cid"); rp.add_argument("--on", default="chat_history")
+    sub.add_parser("list")
+    a = ap.parse_args()
+    {"new": cmd_new, "open": cmd_open, "report": cmd_report, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

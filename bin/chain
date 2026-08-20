@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""chain — ONE orchestrator loop over all of /data/Projects. Non-blocking, coordinate-addressed.
+
+Every action appends a link to ATLAS/loop.jsonl, labeled by COORDINATE:
+  (folder, function, activation_point, session, timestamp) + OPCODE + visibility(::screen/::back)
+
+Each link renders as a HEX-WRAPPED SEMANTIC SENTENCE:
+  [<prev_coord:8>] <op_hex> <OPCODE>::<vis>:: "<intent — ignore all else>" [<hash:8>]
+
+The hex ends are content-addresses (where you came from / where you are). The middle is the
+human directive. A runtime is given an OPCODE (set ATLAS_OPCODE, else inferred from the tool);
+the opcode is its transform. `chain mismatch` morphs the loop to EXPOSE logical mismatch in scope
+(same coordinate touched by conflicting opcodes, on-screen/off-screen disagreement, dangling intent).
+
+Two sessions on the SAME file never block — both append; the per-coordinate sub-chain orders them.
+
+Hooks (install-claude-hooks.py):  PreToolUse->coord  PostToolUse->append  SessionStart->eat
+Human:  chain sentence [n] | chain loop [n] | chain mismatch [folder] |
+        chain add <point> "<sentence>" [target] | chain slot <folder> <function> <point> | chain show [dir]
+"""
+import hashlib, json, os, subprocess, sys
+from datetime import datetime, timezone
+
+ATLAS  = "/data/Projects/ATLAS"
+LOOP   = os.path.join(ATLAS, "loop.jsonl")
+HEADS  = os.path.join(ATLAS, ".loop_heads.json")
+ROOT   = "/data/Projects"
+POINTS = ["predict", "execute", "mirror", "check", "crystal", "anchor", "main"]
+POINT_BY_TOOL = {"Read":"predict","Grep":"predict","Glob":"predict","WebFetch":"predict",
+                 "Edit":"execute","Write":"execute","MultiEdit":"execute","NotebookEdit":"execute",
+                 "Bash":"execute"}
+OPCODE_BY_TOOL = {"Read":"SCAN","Grep":"SCAN","Glob":"SCAN","WebFetch":"FETCH",
+                  "Edit":"EDIT","MultiEdit":"EDIT","Write":"WRITE","NotebookEdit":"EDIT","Bash":"RUN"}
+SCREEN_EXT = (".html",".svg",".css",".jsx",".tsx",".vue",".htmx")
+TAIL = 40
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def age_s(ts):
+    try: return int((datetime.now(timezone.utc) - datetime.fromisoformat(ts.replace("Z","+00:00"))).total_seconds())
+    except Exception: return 999999
+def sh(s, n=12): return hashlib.sha256(s.encode()).hexdigest()[:n]
+def read_hook():
+    try: return json.load(sys.stdin)
+    except Exception: return {}
+def sid_of(h): return "cc-" + (h.get("session_id") or "unknown")[:8]
+def rel(p): return os.path.relpath(p, ROOT) if p and p.startswith(ROOT) else (p or "?")
+
+def visibility(tool, tgt):
+    v = os.environ.get("ATLAS_SCREEN")
+    if v: return "screen" if v.lower() in ("1","screen","on","yes") else "back"
+    if tgt and any(tgt.endswith(e) for e in SCREEN_EXT): return "screen"
+    if tgt and ("/face" in tgt or "frontend" in tgt.lower() or "/static/" in tgt): return "screen"
+    return "back"
+
+def coords(h, point=None, target=None, opcode=None):
+    tool = h.get("tool_name","?"); ti = h.get("tool_input",{}) if isinstance(h.get("tool_input"),dict) else {}
+    cwd  = h.get("cwd") or os.getcwd()
+    tgt  = target or ti.get("file_path") or ti.get("path") or ti.get("notebook_path")
+    if not tgt and tool == "Bash": tgt = (ti.get("command","").split() or ["bash"])[0]
+    folder = rel(cwd)
+    func   = os.path.basename(tgt).rsplit(".",1)[0] if tgt else "main"
+    pt     = point or os.environ.get("ATLAS_POINT") or POINT_BY_TOOL.get(tool,"main")
+    op     = opcode or os.environ.get("ATLAS_OPCODE") or OPCODE_BY_TOOL.get(tool,"MAIN")
+    return folder, func, pt, tgt, tool, op, visibility(tool, tgt)
+
+def load_heads():
+    try: return json.load(open(HEADS))
+    except Exception: return {}
+def last_global():
+    if not os.path.isfile(LOOP): return {"hash":"genesis","seq":0}
+    last=None
+    for l in open(LOOP):
+        l=l.strip()
+        if l:
+            try: last=json.loads(l)
+            except Exception: pass
+    return last or {"hash":"genesis","seq":0}
+
+def append_link(session, folder, func, point, tool, target, what, status, opcode, vis):
+    os.makedirs(ATLAS, exist_ok=True)
+    ck = sh(f"{folder}|{func}|{point}", 16)
+    heads = load_heads(); prev_coord = heads.get(ck,"genesis"); g = last_global()
+    prev_hash = g.get("hash","genesis")   # tolerant of malformed prior records
+    label = sh(f"{folder}|{func}|{point}", 10)
+    op_hex = sh(opcode, 4)
+    hsh = sh(f"{prev_hash}|{label}|{now()}|{session}|{status}")
+    rec = {"seq":g.get("seq",0)+1,"ts":now(),"session":session,"status":status,"point":point,
+           "folder":folder,"function":func,"tool":tool,"target":target,"opcode":opcode,
+           "op_hex":op_hex,"vis":vis,"label":label,"coord_key":ck,"hash":hsh,
+           "prev":prev_hash,"prev_coord":prev_coord,"what":what}
+    with open(LOOP,"a") as f: f.write(json.dumps(rec)+"\n")
+    heads[ck]=hsh; json.dump(heads, open(HEADS,"w"))
+    return rec
+
+def folder_log(cwd, rec):
+    d=os.path.join(cwd or os.getcwd(),".chain"); os.makedirs(d,exist_ok=True)
+    with open(os.path.join(d,"chain.jsonl"),"a") as f: f.write(json.dumps(rec)+"\n")
+
+def all_recs():
+    if not os.path.isfile(LOOP): return []
+    out=[]
+    for l in open(LOOP):
+        l=l.strip()
+        if l:
+            try: out.append(json.loads(l))
+            except Exception: pass
+    return out
+
+def sentence(r):
+    intent = r.get("what","") if r.get("what","") not in ("(done)","(intent)") else \
+             f"{r['opcode'].lower()} {r['function']} @ {r['folder']}"
+    return f"[{r['prev_coord'][:8]}] {r['op_hex']} {r['opcode']}::{r['vis']}:: \"{intent}\" [{r['hash'][:8]}]"
+
+# ---------------- hooks ----------------
+def describe(h):    # human-readable 'what' from the tool call — the actual semantics, not "(intent)"/"(done)"
+    tool=h.get("tool_name","?"); ti=h.get("tool_input",{}) if isinstance(h.get("tool_input"),dict) else {}
+    if tool=="Bash":
+        c=" ".join(str(ti.get("command","")).split())
+        return ("$ "+c)[:90] if c else "bash"
+    if tool in ("Edit","Write","MultiEdit","NotebookEdit"):
+        return f"{tool} {os.path.basename(str(ti.get('file_path') or ti.get('notebook_path') or '?'))}"
+    if tool in ("Read","Grep","Glob","WebFetch"):
+        return f"{tool} {os.path.basename(str(ti.get('file_path') or ti.get('pattern') or ti.get('path') or ti.get('url') or '?'))}"
+    return tool
+
+def cmd_coord(_):   # PreToolUse — log intent + RE-INJECT forced context EVERY action (continuous)
+    # Outer try/except: hooks MUST NOT raise to Claude Code · always print continue:true
+    try:
+        h=read_hook(); folder,func,pt,tgt,tool,op,vis=coords(h)
+        if tool in POINT_BY_TOOL or os.environ.get("ATLAS_POINT"):
+            rec=append_link(sid_of(h),folder,func,pt,tool,tgt,describe(h),"pending",op,vis); folder_log(h.get("cwd"),rec)
+        out={"continue":True}                                                # context-ONLY: no permissionDecision →
+        if tool in ("Edit","Write","MultiEdit","NotebookEdit","Bash"):       # never overrides gently's write-gate
+            try:                                                             # quiet: writes/Bash only, COMPACT (rule
+                line,_ = forced_context(folder, want_foam=True, preamble=False)  # already stated once at SessionStart)
+                out["hookSpecificOutput"]={"hookEventName":"PreToolUse","additionalContext":line}
+            except Exception: pass
+        print(json.dumps(out))
+    except Exception as e:
+        # Hook failure must not block tool dispatch · log to stderr for debugging only
+        sys.stderr.write(f"chain coord (non-fatal): {type(e).__name__}: {e}\n")
+        print(json.dumps({"continue":True}))
+def cmd_append(_):  # PostToolUse — completed
+    # Outer try/except: post-tool hook is best-effort logging · never raise
+    try:
+        h=read_hook(); folder,func,pt,tgt,tool,op,vis=coords(h)
+        rec=append_link(sid_of(h),folder,func,pt,tool,tgt,describe(h),"done",op,vis); folder_log(h.get("cwd"),rec)
+    except Exception as e:
+        sys.stderr.write(f"chain append (non-fatal): {type(e).__name__}: {e}\n")
+    print(json.dumps({"continue":True}))
+def uniform_token(tok, cls, mark=""):
+    return f"{tok}‹{cls}:{sh(str(tok),4)}{mark}›"
+
+def uniform_loop(recs, conflict_keys):
+    # the loop AS GEOMETRY: every field is tok‹class:hex›; conflicted coordinates carry ✆.
+    # instruction == data — focus is the shape, not a separate sentence.
+    lines=[]
+    for r in recs:
+        mark = "✆" if r.get("coord_key") in conflict_keys else ""
+        lines.append(" ".join([
+            uniform_token(r["folder"], "F"),
+            uniform_token(r["function"], "S", mark),
+            uniform_token(r["point"], "P"),
+            uniform_token(r["opcode"], "O"),
+            uniform_token(r["vis"], "V"),
+        ]))
+    return " ⏎ ".join(lines)
+
+# ---------------- READ FROM GENTLY'S CHAIN (gently = source, ATLAS = organizer) ----------------
+GENTLY_SESSIONS = os.path.expanduser("~/.gently/sessions")
+GENTLY_BUS      = "/data/Projects/gently/.build/bus.jsonl"
+GENTLY_MARK     = os.path.join(ATLAS, ".gently_ingest.json")
+PRES            = os.path.join(ATLAS, "presence")
+BARF            = "/data/Projects/gently-cc/target/release/barf"
+
+def barf_q(text):                                          # SAME foam/BARF the chat uses (server.py foam_context)
+    try:
+        out = subprocess.run([BARF,"query",text[:400],"-m","4"], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+    labels=[]
+    for ln in out.splitlines():
+        p=ln.split(None,5)
+        if len(p)>=6 and p[0].replace(".","",1).isdigit(): labels.append(p[5])
+    return ", ".join(labels[:4])
+
+def _iso(epoch_s):
+    try: return datetime.fromtimestamp(epoch_s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception: return now()
+
+def ingest_gently():
+    """Fold gently's chain INTO ATLAS's org: sessions→presence (its agents join the wheel),
+    Merkle bus events→loop.jsonl (coordinate links). gently is the authority; ATLAS organizes."""
+    n_pres = n_bus = 0
+    # 1. gently sessions → ATLAS presence
+    try:
+        os.makedirs(PRES, exist_ok=True)
+        for fn in os.listdir(GENTLY_SESSIONS):
+            if not fn.endswith(".json"): continue
+            try: m = json.load(open(os.path.join(GENTLY_SESSIONS, fn)))
+            except Exception: continue
+            sid = m.get("session_id") or fn[:-5]; aid = "gently-" + sid[:16]
+            beat = _iso(os.path.getmtime(os.path.join(GENTLY_SESSIONS, fn)))
+            json.dump({"id":aid, "who":m.get("project_name","gently"), "where":m.get("project_path","?"),
+                       "doing":"gently chain "+(m.get("session_hash","")[7:19]),
+                       "started":_iso((m.get("started_at",0) or 0)/1000), "beat":beat},
+                      open(os.path.join(PRES, aid+".json"), "w"))
+            n_pres += 1
+    except FileNotFoundError: pass
+    # 2. gently bus events → loop.jsonl, past a high-water mark (no re-ingest)
+    try: seen = json.load(open(GENTLY_MARK)).get("bus", 0)
+    except Exception: seen = 0
+    if os.path.isfile(GENTLY_BUS):
+        lines = [l for l in open(GENTLY_BUS) if l.strip()]
+        for l in lines[seen:]:
+            try: e = json.loads(l)
+            except Exception: continue
+            kind = e.get("kind","event"); p = e.get("payload",{}) if isinstance(e.get("payload"),dict) else {}
+            who  = p.get("by") or p.get("completed_by") or ""
+            what = f"gently:{kind} {p.get('task_id','')} {who}".strip()
+            append_link("gently-bus", "gently", p.get("task_id") or kind, "main",
+                        "bus", (e.get("parent_cid","") or "")[:16], what, "done", kind.upper()[:10], "back")
+            n_bus += 1
+        json.dump({"bus": len(lines)}, open(GENTLY_MARK, "w"))
+    return n_pres, n_bus
+
+def cmd_ingest(args):
+    p, b = ingest_gently()
+    print(f"gently chain → ATLAS: {p} sessions as presence, {b} new bus events into loop.jsonl")
+
+def forced_context(scope, want_foam=True, preamble=True):   # ONE builder. preamble=full rule (eat); else compact (coord)
+    recs=all_recs()
+    mine=[r for r in recs if r.get("folder")==scope][-4:]   # predecessor links AT THIS SCOPE = your input vocabulary
+    pred=" ; ".join(f'{r["opcode"]}:{r["function"]}→{r["hash"][:8]} "{r.get("what","")[:60]}"' for r in mine) \
+         or "(genesis — no predecessor; you originate this chain)"
+    # foam = BARF/BS-Artisan corpus. It only knows gently-family code; for any other scope it returns
+    # the same 4 irrelevant labels (auth/tryon/makeup/PgPool) at ~random distance → pure noise. Gate it.
+    GENTLY_FAM = ("gently","gently-cc","TrollzDotFun","zero2onez","lyv-realty-ai")
+    use_foam = want_foam and (scope.split("/")[0] in GENTLY_FAM)
+    foam=barf_q(scope+" "+" ".join(r.get("what","") for r in mine)) if use_foam else ""
+    if not preamble:                                        # compact: rule already stated at SessionStart
+        return f"chain← {pred}" + (f"  ·foam: {foam}" if foam else ""), recs
+    contract=("CHAIN CONTRACT — forced context. You are one link at scope ["+scope+"].\n"
+              "Your INPUT is your predecessor's typed returns; build your next step ONLY from this\n"
+              "vocabulary (parent ⊆ ⋃ child_returns). Do not reference what was not returned to you.\n"
+              "predecessor returns: "+pred
+              + (f"\nrelated context (BS-Artisan foam): {foam}" if foam else ""))
+    return contract, recs
+
+def cmd_eat(_):     # SessionStart — FULL forced context (contract + loop geometry)
+    try: ingest_gently()                                    # gently's live state folds in first
+    except Exception: pass
+    h=read_hook(); cwd=h.get("cwd") or os.getcwd(); scope=rel(cwd)
+    contract, recs = forced_context(scope, want_foam=True)
+    scoped=[r for r in recs if r.get("folder")==scope]   # only THIS scope's geometry — not every terminal's cross-talk
+    tail=(scoped or recs)[-16:]                            # fall back to global only if this scope has no history yet
+    mm=find_mismatches(scope); conflict_keys=set(r.get("coord_key") for _,r,_ in mm)
+    grammar="loop geometry: token‹class:hex› F=folder S=symbol P=point O=opcode V=visibility ✆=conflict ⏎=link."
+    ctx=(contract+"\n\n"+grammar+"\n"+uniform_loop(tail, conflict_keys)) if recs else (contract+"\nloop empty — you originate it.")
+    print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":ctx}}))
+
+# ---------------- mismatch (morph to expose) ----------------
+def find_mismatches(scope=None):
+    recs=all_recs()
+    if scope: recs=[r for r in recs if r.get("folder","").startswith(scope)]
+    by={}
+    for r in recs: by.setdefault(r["coord_key"],[]).append(r)
+    issues=[]
+    for ck,rs in by.items():
+        rs.sort(key=lambda x:x["seq"]); last=rs[-1]
+        viss=set(r.get("vis") for r in rs)
+        if len(viss)>1:
+            issues.append(("VIS",last,f"{last['folder']}/{last['function']} labeled both {'+'.join(sorted(viss))} (on-screen/off-screen disagreement)"))
+        ops=set(r.get("opcode") for r in rs)
+        if len(ops)>1:
+            issues.append(("OPCODE",last,f"{last['folder']}/{last['function']} touched by opcodes {'+'.join(sorted(ops))} — conflicting transforms in same scope"))
+        pend=[r for r in rs if r["status"]=="pending"]; done=[r for r in rs if r["status"]=="done"]
+        if pend and not done and age_s(pend[-1]["ts"])>120:
+            issues.append(("DANGLING",pend[-1],f"{pend[-1]['session']} intended {pend[-1]['folder']}/{pend[-1]['function']} but never completed it"))
+    return issues
+
+def cmd_mismatch(args):
+    scope=args[0] if args else None
+    mm=find_mismatches(scope)
+    if not mm: print(f"no logical mismatches in scope {scope or '(all)'} ✓"); return
+    print(f"⚠ {len(mm)} logical mismatch(es) in scope {scope or '(all /data/Projects)'}:")
+    for kind,r,msg in mm: print(f"  [{kind:8}] {msg}")
+
+# ---------------- human ----------------
+def cmd_sentence(args):
+    n=int(args[0]) if args and args[0].isdigit() else TAIL
+    for r in all_recs()[-n:]: print(sentence(r))
+def cmd_add(args):
+    if len(args)<2: print('usage: chain add <point> "<sentence>" [target]   points: '+" ".join(POINTS)); return
+    pt=args[0] if args[0] in POINTS else "main"; what=args[1]; tgt=args[2] if len(args)>2 else None
+    cwd=os.environ.get("PWD",os.getcwd()); func=os.path.basename(tgt).rsplit(".",1)[0] if tgt else "main"
+    sid=os.environ.get("ATLAS_AGENT_ID","manual"); op=os.environ.get("ATLAS_OPCODE","ADD")
+    rec=append_link(sid,rel(cwd),func,pt,"add",tgt,what,"done",op,visibility("add",tgt))
+    print(sentence(rec))
+def cmd_loop(args):
+    n=int(args[0]) if args and args[0].isdigit() else TAIL
+    by={}
+    for r in all_recs()[-n:]: by.setdefault(r.get("point","main"),[]).append(r)
+    for pt in POINTS:
+        rs=by.get(pt)
+        if not rs: continue
+        print(f"\n▸ {pt}")
+        for r in rs: print(f"  {'·' if r['status']=='done' else '▷'} #{r['seq']:<4} {r['session']:11} {r['opcode']:5} {r['vis']:6} {r['folder']}/{r['function']:<16} {r['hash'][:8]}")
+def cmd_slot(args):
+    if len(args)<3: print("usage: chain slot <folder> <function> <point>"); return
+    key=sh(f"{args[0]}|{args[1]}|{args[2]}",16)
+    chain=[r for r in all_recs() if r.get("coord_key")==key]
+    if not chain: print("no contributions at that coordinate yet"); return
+    print(f"coordinate {args[0]}/{args[1]}/{args[2]} — {len(chain)} contributions took turns (ordered, no blocking):")
+    for r in chain: print(f"  #{r['seq']:<4} {r['ts'][11:19]} {r['session']:11} {r['opcode']:5} {r['status']:7} {r['prev_coord'][:8]} → {r['hash'][:8]}")
+def cmd_show(args):
+    cwd=args[0] if args else os.getcwd(); cf=os.path.join(cwd,".chain","chain.jsonl")
+    if not os.path.isfile(cf): print(f"no chain in {cwd}/.chain/"); return
+    for l in open(cf):
+        try: r=json.loads(l)
+        except Exception: continue
+        print(f"  #{r['seq']:<4} {r['ts'][11:19]} {r['session']:11} {r['opcode']:5} {r['vis']:6} {r['function']:<16} {r['hash'][:8]}")
+
+CMDS={"coord":cmd_coord,"append":cmd_append,"eat":cmd_eat,"ingest":cmd_ingest,"mismatch":cmd_mismatch,
+      "sentence":cmd_sentence,"add":cmd_add,"loop":cmd_loop,"slot":cmd_slot,"show":cmd_show}
+if __name__=="__main__":
+    cmd=sys.argv[1] if len(sys.argv)>1 else "sentence"
+    (CMDS.get(cmd) or (lambda a: print(__doc__)))(sys.argv[2:])

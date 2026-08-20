@@ -1,0 +1,181 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/block1_card_map · for Block 1 hash · map every card to its position(s) in the hash
+
+Block 1 hash (the FIRST mined-after-genesis block):
+   00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048
+
+For each of the 78 tarot cards (deck position 0-77):
+  · find every byte position in the 32-byte hash where (byte_value mod 78) == card_pos
+  · if not present · compute nearest-byte distance (how far the closest byte was
+    from "toggling" to this card's value)
+
+Plus: SHA-256 hash for each card name · for Satoshi's wallet · summary table.
+
+Usage:
+  bin/block1_card_map landings        every card · where it lands in Block 1 hash
+  bin/block1_card_map absent          only cards NOT in hash · nearest-distance
+  bin/block1_card_map card-hashes     SHA-256 of every card name (78 hashes)
+  bin/block1_card_map wallet-hash     SHA-256 of Satoshi's address + BLAKE3
+"""
+import argparse, hashlib, json, sys
+from collections import defaultdict
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+BLOCK1_HASH_KNOWN = "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048"
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-block1-card-map/1.0 (research · contact: tomlee3ddesign@gmail.com)"
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22: return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def all_cards():
+    return [(i, card_at(i)) for i in range(78)]
+
+
+def fetch_block1_hash():
+    try:
+        r = requests.get(f"{MEMPOOL}/block-height/1", headers={"User-Agent": UA}, timeout=15)
+        r.raise_for_status()
+        return r.text.strip()
+    except Exception as e:
+        print(f"  (network fetch failed · using known hash · {e})", file=sys.stderr)
+        return BLOCK1_HASH_KNOWN
+
+
+def fetch_block_hash_for_height(h):
+    if h == 1: return fetch_block1_hash()
+    try:
+        if h == "tip":
+            r = requests.get(f"{MEMPOOL}/blocks/tip/hash", headers={"User-Agent": UA}, timeout=15)
+        else:
+            r = requests.get(f"{MEMPOOL}/block-height/{h}", headers={"User-Agent": UA}, timeout=15)
+        r.raise_for_status()
+        return r.text.strip()
+    except Exception as e:
+        sys.exit(f"  fetch failed for height {h}: {e}")
+
+
+def hash_to_bytes(h):
+    return [int(h[i:i+2], 16) for i in range(0, len(h), 2)]
+
+
+def cmd_landings(args):
+    height = getattr(args, "height", 1)
+    h = fetch_block_hash_for_height(height)
+    print(f"\n  BLOCK {height} HASH:  {h}\n")
+    bytes_arr = hash_to_bytes(h)
+    print(f"  32 bytes: {bytes_arr}\n")
+
+    # For each card pos, find which byte positions have (byte % 78) == card_pos
+    landings = defaultdict(list)
+    for i, byte_val in enumerate(bytes_arr):
+        card_pos = byte_val % 78
+        landings[card_pos].append({"byte_pos": i, "byte_value": byte_val, "byte_hex": f"0x{byte_val:02X}"})
+
+    present_count = len([c for c, _ in all_cards() if c in landings])
+    absent_count = 78 - present_count
+    print(f"  CARDS PRESENT: {present_count}/78  ·  ABSENT: {absent_count}/78\n")
+    print(f"  {'POS':>3}  {'CARD':<28s}  {'COUNT':>5}  LANDINGS (byte_pos · byte_value)")
+    print(f"  {'-'*3}  {'-'*28}  {'-'*5}  {'-'*40}")
+    for pos, name in all_cards():
+        lst = landings.get(pos, [])
+        if lst:
+            samples = " · ".join(f"[{l['byte_pos']}]={l['byte_hex']}" for l in lst[:3])
+            extra = f" + {len(lst)-3} more" if len(lst) > 3 else ""
+            print(f"  {pos:>3}  {name:<28s}  {len(lst):>5}  {samples}{extra}")
+        else:
+            print(f"  {pos:>3}  {name:<28s}  {0:>5}  (absent)")
+
+
+def cmd_absent(args):
+    height = getattr(args, "height", 1)
+    h = fetch_block_hash_for_height(height)
+    bytes_arr = hash_to_bytes(h)
+    byte_card_pos = sorted({b % 78 for b in bytes_arr})
+
+    print(f"\n  BLOCK {height} HASH:  {h}\n")
+    print(f"  cards PRESENT (via byte mod 78): {byte_card_pos}\n")
+
+    print(f"  ABSENT CARDS · with nearest-card distance and 'how close to toggling':\n")
+    print(f"  {'POS':>3}  {'CARD':<28s}  {'NEAREST PRESENT':>15s}  {'GAP':>5s}  {'NEAREST CARD':<28s}")
+    print(f"  {'-'*3}  {'-'*28}  {'-'*15}  {'-'*5}  {'-'*28}")
+    for pos, name in all_cards():
+        if pos in byte_card_pos:
+            continue
+        # nearest present card position
+        nearest = min(byte_card_pos, key=lambda p: abs(p - pos))
+        gap = abs(nearest - pos)
+        print(f"  {pos:>3}  {name:<28s}  {nearest:>15d}  {gap:>5d}  {card_at(nearest):<28s}")
+
+    # also calculate "raw byte distance" — for cards where pos < 78 and no byte equals pos exactly
+    print(f"\n  RAW BYTE PROXIMITY · how far each card position was from being the exact byte value 0-77:")
+    raw_present = {b for b in bytes_arr if 0 <= b <= 77}
+    print(f"  cards present as RAW BYTE (byte value in 0-77 directly): {sorted(raw_present)}\n")
+    print(f"  {'POS':>3}  {'CARD':<28s}  {'NEAREST RAW':>11s}  {'RAW GAP':>7s}")
+    for pos, name in all_cards():
+        if pos in raw_present: continue
+        if not raw_present: continue
+        nearest = min(raw_present, key=lambda x: abs(x - pos))
+        gap = abs(nearest - pos)
+        print(f"  {pos:>3}  {name:<28s}  {nearest:>11d}  {gap:>7d}")
+
+
+def cmd_card_hashes(args):
+    print(f"  SHA-256 of each tarot card name (78 hashes · each as 32 bytes):\n")
+    print(f"  {'POS':>3}  {'CARD':<28s}  SHA-256 HEX")
+    print(f"  {'-'*3}  {'-'*28}  {'-'*64}")
+    for pos, name in all_cards():
+        h = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        first_byte = int(h[:2], 16); card_at_first = card_at(first_byte % 78)
+        print(f"  {pos:>3}  {name:<28s}  {h}  ← first_byte mod 78 = {first_byte % 78} ({card_at_first})")
+
+
+def cmd_wallet_hash(args):
+    print(f"\n  HASHES OF SATOSHI'S WALLET ADDRESS:\n    {SATOSHI_ADDR}\n")
+    sha = hashlib.sha256(SATOSHI_ADDR.encode("utf-8")).hexdigest()
+    sha512 = hashlib.sha512(SATOSHI_ADDR.encode("utf-8")).hexdigest()
+    md5 = hashlib.md5(SATOSHI_ADDR.encode("utf-8")).hexdigest()
+    out = {
+        "address": SATOSHI_ADDR,
+        "sha256": sha,
+        "sha512": sha512,
+        "md5": md5,
+        "sha256_first_byte_mod_78": int(sha[:2], 16) % 78,
+        "sha256_first_byte_card": card_at(int(sha[:2], 16) % 78),
+    }
+    try:
+        import blake3
+        out["blake3"] = blake3.blake3(SATOSHI_ADDR.encode("utf-8")).hexdigest()
+        out["blake3_first_byte_mod_78"] = int(out["blake3"][:2], 16) % 78
+        out["blake3_first_byte_card"] = card_at(int(out["blake3"][:2], 16) % 78)
+    except ImportError:
+        pass
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("landings"); p.add_argument("--height", default=1, type=lambda v: "tip" if v == "tip" else int(v))
+    p = sub.add_parser("absent");   p.add_argument("--height", default=1, type=lambda v: "tip" if v == "tip" else int(v))
+    sub.add_parser("card-hashes")
+    sub.add_parser("wallet-hash")
+    args = ap.parse_args()
+    {"landings": cmd_landings, "absent": cmd_absent, "card-hashes": cmd_card_hashes, "wallet-hash": cmd_wallet_hash}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

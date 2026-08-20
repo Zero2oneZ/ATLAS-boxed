@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# mr-write — quick text-file writer · paste from terminal OR ask an LLM.
+#
+# Two modes:
+#   1. PASTE mode (default · no -p) — paste content into stdin · Ctrl-D when done ·
+#      sanitizes bracketed-paste markers + trailing whitespace + triple+ blank lines
+#      while preserving indentation. Multi-line paste handled cleanly.
+#   2. AI mode (with -p PROMPT) — generate content via tiny qwen2.5:0.5b (default)
+#      or a specified model. Switch model with `-ai <name>`.
+#
+# Targets accept ./file or ../file or absolute paths. Creates parent dirs if missing.
+#
+# USAGE:
+#   mr-write <path>                         # paste · stdin until Ctrl-D · sanitize · write
+#   mr-write -p "your prompt" <path>        # AI · default tiny model qwen2.5:0.5b
+#   mr-write -ai claude-haiku -p "..." <p>  # AI · pick a Claude model
+#   mr-write -ai qwen2.5:3b -p "..." <p>    # AI · any pulled ollama model
+#   mr-write -e <path>                      # editor mode · $EDITOR opens · save · write
+#   mr-write -a <path>                      # append to existing instead of overwriting
+#   mr-write --models                       # list known models + active default
+#   mr-write --models-add NAME PROVIDER ENDPOINT  # register a new model
+#   mr-write --help
+
+set -uo pipefail
+
+MR_HOME="${MR_HOME:-$HOME/.mr-write}"
+MODELS_FILE="$MR_HOME/models.tsv"
+DEFAULT_MODEL_FILE="$MR_HOME/default_model"
+mkdir -p "$MR_HOME"
+
+# ── default model registry ───────────────────────────────────────────────────
+if [ ! -f "$MODELS_FILE" ]; then
+    cat > "$MODELS_FILE" <<'EOF'
+# name	provider	endpoint
+qwen2.5:0.5b	ollama	http://localhost:11434
+qwen2.5:3b	ollama	http://localhost:11434
+qwen2.5-coder:7b	ollama	http://localhost:11434
+nomic-embed-text	ollama	http://localhost:11434
+claude-haiku	anthropic	https://api.anthropic.com/v1/messages
+claude-haiku-4-5	anthropic	https://api.anthropic.com/v1/messages
+claude-sonnet	anthropic	https://api.anthropic.com/v1/messages
+claude-sonnet-4-6	anthropic	https://api.anthropic.com/v1/messages
+claude-opus	anthropic	https://api.anthropic.com/v1/messages
+claude-opus-4-7	anthropic	https://api.anthropic.com/v1/messages
+EOF
+fi
+[ ! -f "$DEFAULT_MODEL_FILE" ] && echo "qwen2.5:0.5b" > "$DEFAULT_MODEL_FILE"
+
+# ── colors ───────────────────────────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[34m'; D=$'\e[2m'; Z=$'\e[0m'
+else G=""; Y=""; R=""; B=""; D=""; Z=""; fi
+err()  { printf "${R}✗${Z} %s\n" "$*" >&2; }
+ok()   { printf "${G}✓${Z} %s\n" "$*" >&2; }
+warn() { printf "${Y}⚠${Z} %s\n" "$*" >&2; }
+info() { printf "${B}·${Z} %s\n" "$*" >&2; }
+
+# ── sanitizers ───────────────────────────────────────────────────────────────
+sanitize_paste() {
+    # 1. Strip bracketed-paste markers (ESC [200~ … ESC [201~)
+    # 2. Strip CR (Windows clipboards)
+    # 3. Trim trailing whitespace per line
+    # 4. Collapse 3+ blank lines to 2
+    # 5. Preserve leading indentation
+    awk '
+        BEGIN { blank = 0 }
+        {
+            gsub(/\x1b\[200~/, ""); gsub(/\x1b\[201~/, "")
+            gsub(/\r$/, "")
+            sub(/[[:space:]]+$/, "")
+            if ($0 == "") { blank++; if (blank > 2) next }
+            else          { blank = 0 }
+            print
+        }'
+}
+
+# ── model resolution ─────────────────────────────────────────────────────────
+resolve_model() {
+    local name="$1"
+    while IFS=$'\t' read -r mname provider endpoint; do
+        [[ "$mname" =~ ^# ]] && continue
+        [ -z "${mname:-}" ] && continue
+        if [ "$mname" = "$name" ] || [[ "$mname" == "$name"* ]]; then
+            echo "$mname"$'\t'"$provider"$'\t'"$endpoint"
+            return 0
+        fi
+    done < "$MODELS_FILE"
+    # Fall-through: if name looks like an ollama tag (has a colon · isn't a known anthropic prefix),
+    # route to local ollama endpoint so any pulled model works without explicit registration.
+    if [[ "$name" == *:* ]] && [[ ! "$name" == claude-* ]]; then
+        echo "$name"$'\t'"ollama"$'\t'"http://localhost:11434"
+        return 0
+    fi
+    return 1
+}
+
+list_models() {
+    local def
+    def=$(cat "$DEFAULT_MODEL_FILE")
+    printf "${B}registered models${Z} (default: ${G}%s${Z})\n" "$def"
+    printf "  %-22s %-12s %s\n" name provider endpoint
+    while IFS=$'\t' read -r mname provider endpoint; do
+        [[ "$mname" =~ ^# ]] && continue
+        [ -z "${mname:-}" ] && continue
+        local marker="  "
+        [ "$mname" = "$def" ] && marker="${G}* ${Z}"
+        printf "%s%-22s %-12s %s\n" "$marker" "$mname" "$provider" "$endpoint"
+    done < "$MODELS_FILE"
+    echo
+    printf "  ${D}configure: mr-write --models-add NAME PROVIDER ENDPOINT${Z}\n"
+    printf "  ${D}default:   echo NAME > %s${Z}\n" "$DEFAULT_MODEL_FILE"
+}
+
+models_add() {
+    local name="$1" provider="$2" endpoint="$3"
+    printf "%s\t%s\t%s\n" "$name" "$provider" "$endpoint" >> "$MODELS_FILE"
+    ok "added: $name ($provider · $endpoint)"
+}
+
+# ── LLM callers ──────────────────────────────────────────────────────────────
+call_ollama() {
+    local model="$1" endpoint="$2" prompt="$3"
+    local payload
+    payload=$(printf '%s' "$prompt" | python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"prompt":sys.stdin.read(),"stream":False}))' "$model")
+    curl -sS -m 120 "$endpoint/api/generate" \
+         -H 'Content-Type: application/json' \
+         -d "$payload" \
+         | python3 -c 'import json,sys
+try:
+    r = json.load(sys.stdin)
+    print(r.get("response","") , end="")
+except Exception as e:
+    print("[ollama error]", e, file=sys.stderr)
+    sys.exit(2)'
+}
+
+call_anthropic() {
+    # claude-* providers run via the LOCAL claude CLI (Claude Code) ·
+    # not the raw HTTP API · so auth/session state matches the user's normal Claude Code login.
+    local model="$1" endpoint="$2" prompt="$3"
+    local claude_bin="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo /home/tom/.local/bin/claude)}"
+    if [ ! -x "$claude_bin" ]; then
+        err "claude CLI not executable at $claude_bin · install Claude Code or set \$CLAUDE_BIN"
+        return 2
+    fi
+    # Map our short names to claude --model values
+    local model_arg=""
+    case "$model" in
+        claude-haiku*)  model_arg="haiku" ;;
+        claude-sonnet*) model_arg="sonnet" ;;
+        claude-opus*)   model_arg="opus" ;;
+        *)              model_arg="$model" ;;
+    esac
+    # claude -p is print mode (non-interactive) · stdin is the prompt source
+    printf '%s' "$prompt" | "$claude_bin" -p --model "$model_arg" --output-format text 2>/dev/null
+}
+
+run_ai() {
+    local model="$1" prompt="$2"
+    local rec
+    rec=$(resolve_model "$model") || { err "unknown model: $model · run mr-write --models"; exit 2; }
+    IFS=$'\t' read -r mname provider endpoint <<< "$rec"
+    info "model: $mname ($provider)"
+    case "$provider" in
+        ollama)    call_ollama    "$mname" "$endpoint" "$prompt" ;;
+        anthropic) call_anthropic "$mname" "$endpoint" "$prompt" ;;
+        *)         err "unknown provider: $provider"; return 2 ;;
+    esac
+}
+
+# ── editor mode ──────────────────────────────────────────────────────────────
+run_editor() {
+    local target="$1"
+    local tmp
+    tmp=$(mktemp --suffix=.mrwrite.txt)
+    [ -f "$target" ] && cp "$target" "$tmp"
+    "${EDITOR:-vi}" "$tmp"
+    cat "$tmp"
+    rm -f "$tmp"
+}
+
+# ── argparse ─────────────────────────────────────────────────────────────────
+MODEL="$(cat "$DEFAULT_MODEL_FILE")"
+PROMPT=""
+APPEND=0
+EDITOR_MODE=0
+TARGET=""
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)        usage ;;
+        --models)         list_models; exit 0 ;;
+        --models-add)     shift; [ $# -ge 3 ] || { err "--models-add NAME PROVIDER ENDPOINT"; exit 2; }
+                          models_add "$1" "$2" "$3"; exit 0 ;;
+        -ai|--ai|--model) shift; MODEL="$1"; shift ;;
+        -p|--prompt)      shift; PROMPT="$1"; shift ;;
+        -e|--editor)      EDITOR_MODE=1; shift ;;
+        -a|--append)      APPEND=1; shift ;;
+        --default-model)  shift; echo "$1" > "$DEFAULT_MODEL_FILE"; ok "default model: $1"; exit 0 ;;
+        --)               shift; TARGET="${1:-}"; shift; break ;;
+        -*)               err "unknown flag: $1"; exit 2 ;;
+        *)                TARGET="$1"; shift ;;
+    esac
+done
+
+[ -z "$TARGET" ] && { err "target path required · see --help"; exit 2; }
+
+# Resolve target · expand ./ and ../ relative to cwd
+TARGET=$(realpath -m "$TARGET")
+TARGET_DIR=$(dirname "$TARGET")
+mkdir -p "$TARGET_DIR"
+
+# ── get content ──────────────────────────────────────────────────────────────
+CONTENT=""
+if [ -n "$PROMPT" ]; then
+    info "asking AI · ${#PROMPT} chars prompt"
+    CONTENT=$(run_ai "$MODEL" "$PROMPT") || exit 2
+elif [ "$EDITOR_MODE" = "1" ]; then
+    info "opening ${EDITOR:-vi} · save+quit to write"
+    CONTENT=$(run_editor "$TARGET")
+else
+    info "PASTE mode · paste content · Ctrl-D when done (bracketed-paste auto-stripped)"
+    CONTENT=$(cat | sanitize_paste)
+fi
+
+[ -z "$CONTENT" ] && { warn "empty content · nothing written"; exit 1; }
+
+# ── write ────────────────────────────────────────────────────────────────────
+if [ "$APPEND" = "1" ] && [ -f "$TARGET" ]; then
+    # ensure newline boundary if existing file doesn't end with one
+    if [ -s "$TARGET" ] && [ "$(tail -c1 "$TARGET" | od -An -c | tr -d ' ')" != "\\n" ]; then
+        printf '\n' >> "$TARGET"
+    fi
+    printf '%s\n' "$CONTENT" >> "$TARGET"
+    ok "appended ${#CONTENT} chars to $TARGET"
+else
+    printf '%s\n' "$CONTENT" > "$TARGET"
+    ok "wrote ${#CONTENT} chars → $TARGET"
+fi
+
+# Show first 5 lines as receipt
+echo
+printf "${D}── preview ──${Z}\n"
+head -5 "$TARGET" | sed 's/^/  /'
+[ $(wc -l < "$TARGET") -gt 5 ] && printf "  ${D}...$(( $(wc -l < "$TARGET") - 5 )) more line(s)${Z}\n"

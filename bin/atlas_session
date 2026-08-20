@@ -1,0 +1,266 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_session — deterministic CC session identity for ATLAS.
+
+Every `claude` launched from /data/Projects/ATLAS gets ONE deterministic
+session_cid that joins: events.sqlite events.session · assets.session_cid ·
+plan_runs.session · pipeline_runs.session · chats/<cid>.jsonl ·
+.cc/local.db chats.session_id · atlas presence cc-<short_cid>.
+
+session_cid = sha256(cwd + parent_tty + git_HEAD + minute_bucket)[:16]
+              → same launcher / same minute / same git HEAD → SAME cid (idempotent)
+
+USAGE (auto-called by bin/claude-here · also CLI):
+  atlas_session new                      mint cid · write sessions row · emit env (eval-able)
+  atlas_session env                      print export ATLAS_SESSION_CID=... (sourceable)
+  atlas_session show <cid>               full session row
+  atlas_session list [--status live --limit N --cwd D]
+  atlas_session end <cid> [--status done|aborted]
+  atlas_session backfill                 ingest 256 perterminal + 93 chats into sessions table
+  atlas_session stats                    counts · per_cwd · per_status · live · idle
+
+Schema lives in stores/events.sqlite (same query layer as everything else).
+Companion: bin/atlas (presence) · bin/atlas_log (events) · bin/asset · bin/plan · bin/atlas_where
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+PERTERMINAL = ATLAS / "dataset" / "perterminal"
+CHATS_DIR = ATLAS / "chats"
+LEDGERS_CHATS = ATLAS / "ledgers" / "chats"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _git(cwd: str) -> tuple[str | None, str | None]:
+    try:
+        head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"],
+                                       stderr=subprocess.DEVNULL).decode().strip()[:12]
+        branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+                                         stderr=subprocess.DEVNULL).decode().strip()
+        return head, branch
+    except Exception: return None, None
+
+
+def _parent_tty() -> str:
+    tty = os.environ.get("ATLAS_TTY") or os.ttyname(0) if sys.stdin.isatty() else "no_tty"
+    return tty
+
+
+def derive_session_cid(cwd: str, parent_tty: str, git_head: str | None,
+                       start_ts_iso: str) -> str:
+    """Deterministic per (cwd, parent_tty, git_HEAD, start_minute)."""
+    minute_bucket = start_ts_iso[:16]
+    canon = f"{cwd}|{parent_tty}|{git_head or ''}|{minute_bucket}"
+    return hashlib.sha256(canon.encode()).hexdigest()[:16]
+
+
+def session_new(*, cwd: str | None = None, parent_pid: int | None = None,
+                intake_name: str | None = None, intake_scope: str | None = None) -> dict:
+    cwd = cwd or os.environ.get("PWD") or os.getcwd()
+    parent_pid = parent_pid or int(os.environ.get("PPID") or os.getppid())
+    parent_tty = _parent_tty()
+    started = _iso()
+    head, branch = _git(cwd)
+    project = os.path.basename(cwd.rstrip("/")) or "_root"
+    cid = derive_session_cid(cwd, parent_tty, head, started)
+    terminal_id = f"cc-{cid[:8]}"
+    intake_name = intake_name or os.environ.get("CLAUDE_SESSION_NAME")
+    intake_scope = intake_scope or os.environ.get("CLAUDE_SCOPE")
+    chat_jsonl = str(LEDGERS_CHATS / started[:10] / f"{cid}.jsonl")
+
+    c = _conn()
+    existing = c.execute("SELECT * FROM sessions WHERE session_cid=?", (cid,)).fetchone()
+    if existing:
+        row = dict(existing); c.close()
+        return {**row, "_idempotent_hit": True}
+    c.execute("""INSERT INTO sessions (session_cid, started_at, cwd, terminal_id, parent_pid,
+                 parent_tty, git_head, git_branch, project, intake_name, intake_scope,
+                 status, chat_jsonl, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (cid, started, cwd, terminal_id, parent_pid, parent_tty, head, branch,
+               project, intake_name, intake_scope, "live", chat_jsonl,
+               json.dumps({"launch_env": {k: os.environ.get(k) for k in ("CLAUDE_COLOR", "CLAUDE_COORD") if os.environ.get(k)}})))
+    c.commit(); c.close()
+
+    Path(chat_jsonl).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["/data/Projects/ATLAS/bin/focus", "init", "--session", cid],
+                       capture_output=True, timeout=10)
+    except Exception: pass
+    return {"session_cid": cid, "terminal_id": terminal_id, "cwd": cwd,
+            "started_at": started, "git_head": head, "git_branch": branch,
+            "project": project, "intake_name": intake_name,
+            "intake_scope": intake_scope, "chat_jsonl": chat_jsonl,
+            "focus_plan": f"focus_plans/by_session/FOCUS_PLAN_{cid}.md",
+            "status": "live", "_idempotent_hit": False}
+
+
+def session_end(cid: str, status: str = "done") -> dict | None:
+    c = _conn()
+    ev = c.execute("SELECT COUNT(*) FROM events WHERE session=?", (cid,)).fetchone()[0]
+    try: ast = c.execute("SELECT COUNT(*) FROM assets WHERE session_cid=?", (cid,)).fetchone()[0]
+    except Exception: ast = 0
+    c.execute("UPDATE sessions SET ended_at=?, status=?, events_count=?, assets_count=? WHERE session_cid=?",
+              (_iso(), status, ev, ast, cid))
+    c.commit()
+    row = c.execute("SELECT * FROM sessions WHERE session_cid=?", (cid,)).fetchone()
+    c.close()
+    return dict(row) if row else None
+
+
+def cmd_new(args):
+    out = session_new()
+    print(json.dumps(out, indent=2, default=str))
+
+
+def cmd_env(args):
+    out = session_new()
+    cid = out["session_cid"]
+    print(f"export ATLAS_SESSION_CID={cid}")
+    print(f"export ATLAS_TERMINAL_ID={out['terminal_id']}")
+    print(f"export ATLAS_CHAT_JSONL={out['chat_jsonl']}")
+
+
+def cmd_show(args):
+    c = _conn()
+    r = c.execute("SELECT * FROM sessions WHERE session_cid=?", (args.cid,)).fetchone()
+    if not r:
+        rows = c.execute("SELECT * FROM sessions WHERE session_cid LIKE ? OR terminal_id LIKE ? ORDER BY started_at DESC LIMIT 5",
+                         (f"%{args.cid}%", f"%{args.cid}%")).fetchall()
+        c.close()
+        print(json.dumps({"matches": [dict(x) for x in rows]}, indent=2, default=str)); return
+    d = dict(r)
+    d["events_count"]  = c.execute("SELECT COUNT(*) FROM events WHERE session=?", (args.cid,)).fetchone()[0]
+    try: d["assets_count"] = c.execute("SELECT COUNT(*) FROM assets WHERE session_cid=?", (args.cid,)).fetchone()[0]
+    except Exception: d["assets_count"] = 0
+    d["recent_events"] = [dict(x) for x in c.execute(
+        "SELECT id, ts_iso, bin, kind, path, cid FROM events WHERE session=? ORDER BY id DESC LIMIT 10",
+        (args.cid,)).fetchall()]
+    c.close()
+    print(json.dumps(d, indent=2, default=str))
+
+
+def cmd_list(args):
+    c = _conn()
+    q = "SELECT session_cid, terminal_id, cwd, intake_name, status, started_at, ended_at, events_count FROM sessions WHERE 1=1"
+    vals = []
+    if args.status: q += " AND status=?"; vals.append(args.status)
+    if args.cwd:    q += " AND cwd=?";    vals.append(args.cwd)
+    if args.project: q += " AND project=?"; vals.append(args.project)
+    q += " ORDER BY started_at DESC LIMIT ?"; vals.append(args.limit)
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    print(json.dumps({"count": len(rows), "sessions": rows}, indent=2, default=str))
+
+
+def cmd_end(args):
+    r = session_end(args.cid, status=args.status)
+    print(json.dumps(r or {"error": "not_found"}, indent=2, default=str))
+
+
+def cmd_stats(args):
+    c = _conn()
+    out = {
+        "total":          c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+        "live":           c.execute("SELECT COUNT(*) FROM sessions WHERE status='live'").fetchone()[0],
+        "idle":           c.execute("SELECT COUNT(*) FROM sessions WHERE status='idle'").fetchone()[0],
+        "done":           c.execute("SELECT COUNT(*) FROM sessions WHERE status='done'").fetchone()[0],
+        "aborted":        c.execute("SELECT COUNT(*) FROM sessions WHERE status='aborted'").fetchone()[0],
+        "per_cwd":        dict(c.execute("SELECT cwd, COUNT(*) FROM sessions GROUP BY cwd ORDER BY 2 DESC LIMIT 15").fetchall()),
+        "per_project":    dict(c.execute("SELECT project, COUNT(*) FROM sessions GROUP BY project ORDER BY 2 DESC LIMIT 15").fetchall()),
+        "with_events":    c.execute("SELECT COUNT(*) FROM sessions WHERE events_count > 0").fetchone()[0],
+    }
+    c.close()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_backfill(args):
+    """Read dataset/perterminal/cc-XXX.jsonl + chats/*.jsonl into sessions table."""
+    n_pt = n_chat = n_skip = 0
+    c = _conn()
+    try:
+        for p in PERTERMINAL.glob("cc-*.jsonl"):
+            tid = p.stem
+            try:
+                first_line = next(iter(p.read_text(errors="replace").splitlines()), None)
+                if not first_line: n_skip += 1; continue
+                first = json.loads(first_line)
+                ts = first.get("ts") or _iso()
+                cwd = first.get("cwd") or "/unknown"
+                project = first.get("project") or os.path.basename(cwd.rstrip("/"))
+                lines = p.read_text(errors="replace").splitlines()
+                last_ts = None
+                for ln in reversed(lines[-50:]):
+                    try: last_ts = json.loads(ln).get("ts"); break
+                    except Exception: pass
+                cid = hashlib.sha256(f"perterminal|{tid}|{ts}".encode()).hexdigest()[:16]
+                c.execute("""INSERT OR IGNORE INTO sessions (session_cid, started_at, ended_at, cwd, terminal_id,
+                             project, status, chat_jsonl, events_count, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                          (cid, ts, last_ts, cwd, tid, project,
+                           "done" if last_ts else "unknown",
+                           str(p), len(lines),
+                           json.dumps({"source": "perterminal_backfill",
+                                       "launch_label": first.get("launch_label")})))
+                n_pt += 1
+            except Exception: n_skip += 1
+
+        for p in CHATS_DIR.glob("*.jsonl"):
+            name = p.stem
+            try:
+                first_line = next(iter(p.read_text(errors="replace").splitlines()), None)
+                if not first_line: n_skip += 1; continue
+                first = json.loads(first_line)
+                ts = first.get("ts") or first.get("ts_iso") or _iso()
+                cid = hashlib.sha256(f"chat|{name}|{ts}".encode()).hexdigest()[:16]
+                lines = p.read_text(errors="replace").splitlines()
+                c.execute("""INSERT OR IGNORE INTO sessions (session_cid, started_at, cwd, terminal_id,
+                             project, intake_name, status, chat_jsonl, events_count, meta_json)
+                             VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                          (cid, ts, "/data/Projects/ATLAS", f"chat-{name}", "ATLAS",
+                           name, "done", str(p), len(lines),
+                           json.dumps({"source": "chats_backfill"})))
+                n_chat += 1
+            except Exception: n_skip += 1
+        c.commit()
+    finally: c.close()
+    print(json.dumps({"perterminal_backfilled": n_pt, "chats_backfilled": n_chat,
+                      "skipped": n_skip}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("new").set_defaults(func=cmd_new)
+    sub.add_parser("env").set_defaults(func=cmd_env)
+    p = sub.add_parser("show"); p.add_argument("cid"); p.set_defaults(func=cmd_show)
+    p = sub.add_parser("list"); p.add_argument("--status"); p.add_argument("--cwd")
+    p.add_argument("--project"); p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("end"); p.add_argument("cid"); p.add_argument("--status", default="done")
+    p.set_defaults(func=cmd_end)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    sub.add_parser("backfill").set_defaults(func=cmd_backfill)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

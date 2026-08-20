@@ -1,0 +1,49 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codedag_hook — PostToolUse hook that keeps the ATLAS call-graph live.
+
+Wired in .claude/settings.json PostToolUse for Edit|Write|MultiEdit. On every code
+edit it fires `codedag_lineage sync <file>` DETACHED (fire-and-forget) so the edit is
+never delayed and a hook failure can never block the tool. sync refreshes just that
+file's nodes → rebuilds the calls DAG → appends new code.calls events. Net effect:
+`atlas_where cid/lineage` and `codedag_lineage touched-by` stay current as you code.
+
+Contract: reads the PostToolUse JSON on stdin, always exits 0.
+"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return 0
+    if data.get("tool_name") not in EDIT_TOOLS:
+        return 0
+    ti = data.get("tool_input") or {}
+    fp = ti.get("file_path") or ti.get("notebook_path")
+    if not fp:
+        return 0
+    p = Path(fp)
+    # only python (codedag parses py into call edges); must live inside ATLAS and exist
+    if p.suffix.lower() != ".py":
+        return 0
+    try:
+        p.resolve().relative_to(ATLAS)
+    except ValueError:
+        return 0
+    if not p.is_file():
+        return 0
+    # detached: the edit returns immediately; sync runs in the background, fails soft
+    env = dict(os.environ)
+    log = open(ATLAS / "ledgers" / "codedag_sync.log", "a") if (ATLAS / "ledgers").is_dir() else subprocess.DEVNULL
+    subprocess.Popen(
+        [str(ATLAS / "bin" / "codedag_lineage"), "sync", str(p), "--project", "atlas"],
+        stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env,
+        start_new_session=True, cwd=str(ATLAS))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

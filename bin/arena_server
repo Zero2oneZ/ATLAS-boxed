@@ -1,0 +1,378 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""arena_server — HTTP server for the ATLAS ARENA.
+
+Exposes every arena node, edge, tick, HITL gate, and token budget as JSON.
+Also serves a WebSocket endpoint for real-time push updates.
+
+Usage:
+    python3 bin/arena_server                    # starts on :7802
+    python3 bin/arena_server --port 7803        # override port
+    python3 bin/arena_server --no-ws            # disable WebSocket
+
+Endpoints:
+    GET  /api/arena/snapshot?domain=&scope=&min_opacity=
+    GET  /api/arena/node/{id}
+    POST /api/arena/node                    -- spawn
+    POST /api/arena/node/{id}/morph
+    POST /api/arena/node/{id}/opacity
+    POST /api/arena/node/{id}/ghost
+    POST /api/arena/debate                  -- {agent_ids, topic, scope}
+    POST /api/arena/split                   -- {node_id, sub_count}
+    POST /api/arena/boost                   -- {source_id, target_id, value}
+    POST /api/arena/complete                -- {node_id}
+    GET  /api/arena/hitl                    -- HITL queue
+    POST /api/arena/hitl                    -- request/approve/deny
+    GET  /api/arena/density                 -- token density report
+    GET  /api/arena/svg                     -- SVG export
+    GET  /api/arena/health
+    WS   /ws/arena                          -- WebSocket push
+"""
+from __future__ import annotations
+import os, sys, json, threading, asyncio
+
+ATLAS = "/data/Projects/ATLAS"
+if ATLAS not in sys.path:
+    sys.path.insert(0, ATLAS)
+
+from intelligence.arena_db import ArenaDB
+
+HOST = os.environ.get("ARENA_HOST", "127.0.0.1")
+PORT = int(os.environ.get("ARENA_PORT", "7804"))
+
+# ─── HTTP Server (threading-based, stdlib) ──────────────────────────────────
+
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+_db = ArenaDB()
+_ws_clients = set()
+_lock = threading.Lock()
+
+# Lazy import websockets — not all environments have it
+_websockets = None
+def _get_websockets():
+    global _websockets
+    if _websockets is None:
+        import websockets
+        _websockets = websockets
+    return _websockets
+
+
+def _json_response(handler, status, body):
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_body(handler) -> dict:
+    try:
+        length = int(handler.headers.get("Content-Length", 0))
+        if length:
+            raw = handler.rfile.read(length).decode("utf-8")
+            return json.loads(raw)
+    except Exception:
+        pass
+    return {}
+
+
+def _broadcast(event_type, payload):
+    """Push to all WebSocket clients."""
+    msg = json.dumps({"event": event_type, **payload}, ensure_ascii=False)
+    with _lock:
+        dead = set()
+        for ws in _ws_clients:
+            try:
+                ws.send(msg)
+            except Exception:
+                dead.add(ws)
+        for d in dead:
+            _ws_clients.discard(d)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # suppress default logging
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        qs = self.path.split("?")[1] if "?" in self.path else ""
+        params = {}
+        for kv in qs.split("&"):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                params[k] = v
+
+        if path == "/api/arena/health":
+            _json_response(self, 200, {"status": "ok", "port": PORT, "ws_clients": len(_ws_clients)})
+
+        elif path == "/api/arena/snapshot":
+            snap = _db.snapshot(
+                domain=params.get("domain"),
+                scope=params.get("scope"),
+                min_opacity=float(params.get("min_opacity", "0.05")),
+            )
+            _json_response(self, 200, {"ok": True, **snap})
+
+        elif path.startswith("/api/arena/node/"):
+            nid = path.split("/")[-1]
+            node = _db.get_node(nid)
+            if node:
+                _json_response(self, 200, {"ok": True, "node": node})
+            else:
+                _json_response(self, 404, {"error": "node not found"})
+
+        elif path == "/api/arena/hitl":
+            queue = _db.get_hitl_queue(
+                domain=params.get("domain"),
+                status=params.get("status", "pending"),
+                assignee=params.get("assignee"),
+            )
+            _json_response(self, 200, {"ok": True, "queue": queue})
+
+        elif path == "/api/arena/density":
+            domain = params.get("domain")
+            if domain:
+                nodes = _db.get_active_nodes(domain=domain)
+                densities = [{"id": n["id"], "density": _db.token_density(n["id"]), "description": n.get("description", "")} for n in nodes]
+                _json_response(self, 200, {"ok": True, "domain": domain, "densities": densities})
+            else:
+                # All domains
+                with _db._conn() as c:
+                    rows = c.execute("SELECT DISTINCT domain FROM arena_nodes").fetchall()
+                result = {}
+                for r in rows:
+                    d = r["domain"]
+                    nodes = _db.get_active_nodes(domain=d)
+                    result[d] = [{"id": n["id"], "density": _db.token_density(n["id"])} for n in nodes]
+                _json_response(self, 200, {"ok": True, "densities": result})
+
+        elif path == "/api/arena/svg":
+            svg = _db.svg_export(domain=params.get("domain"), scope=params.get("scope"))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(svg.encode("utf-8"))
+
+        else:
+            _json_response(self, 404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        body = _read_body(self)
+
+        if path == "/api/arena/node":
+            nid = _db.spawn(
+                kind=body.get("kind", "task"),
+                shape=body.get("shape", "rect"),
+                domain=body.get("domain", "atlas"),
+                scope=body.get("scope", "atlas"),
+                fill=body.get("fill"),
+                opacity=body.get("opacity", 1.0),
+                size=body.get("size", 20.0),
+                frequency=body.get("frequency", 0.0),
+                volume=body.get("volume", 1.0),
+                time_dur=body.get("time_dur", "none"),
+                description=body.get("description", ""),
+                tokens_consumed=body.get("tokens_consumed", 0),
+                tokens_remaining=body.get("tokens_remaining", 0),
+                novel_dp_count=body.get("novel_dp_count", 0),
+                engagement_score=body.get("engagement_score", 0.0),
+                status=body.get("status", "active"),
+                parent_id=body.get("parent_id"),
+            )
+            _broadcast("node_spawned", {"id": nid, **body})
+            _json_response(self, 200, {"ok": True, "id": nid})
+
+        elif path.startswith("/api/arena/node/") and path.endswith("/morph"):
+            nid = path.split("/")[-2]
+            result = _db.morph(nid, body.get("shape", "hex"), reason=body.get("reason", ""))
+            _broadcast("node_morphed", {"id": nid, "result": result})
+            _json_response(self, 200, result)
+
+        elif path.startswith("/api/arena/node/") and path.endswith("/opacity"):
+            nid = path.split("/")[-2]
+            result = _db.set_opacity(nid, body.get("opacity", 1.0), reason=body.get("reason", ""))
+            _broadcast("node_opacity_changed", {"id": nid, "result": result})
+            _json_response(self, 200, result)
+
+        elif path.startswith("/api/arena/node/") and path.endswith("/ghost"):
+            nid = path.split("/")[-2]
+            result = _db.ghost(nid, reason=body.get("reason", ""))
+            _broadcast("node_ghosted", {"id": nid, "result": result})
+            _json_response(self, 200, result)
+
+        elif path == "/api/arena/debate":
+            result = _db.debate(
+                agent_ids=body.get("agent_ids", []),
+                topic=body.get("topic", ""),
+                scope=body.get("scope", "atlas"),
+            )
+            _broadcast("debate_started", {"result": result})
+            _json_response(self, 200, result)
+
+        elif path == "/api/arena/split":
+            nid = body.get("node_id")
+            count = body.get("sub_count", 3)
+            # Spawn sub-tasks
+            node = _db.get_node(nid)
+            if not node:
+                _json_response(self, 404, {"error": "node not found"})
+                return
+            sub_ids = []
+            for i in range(count):
+                sid = _db.spawn(
+                    kind="task", shape="rect",
+                    domain=node.get("domain", "atlas"),
+                    scope=node.get("scope", "atlas"),
+                    fill=node.get("fill"),
+                    opacity=node.get("opacity", 0.8),
+                    size=20.0,
+                    description=f"{node.get('description', '')} [sub {i+1}/{count}]",
+                    parent_id=nid,
+                )
+                sub_ids.append(sid)
+            # Shrink parent
+            _db.update_node(nid, size=60.0)
+            result = {"ok": True, "parent_id": nid, "sub_ids": sub_ids, "count": count}
+            _broadcast("node_split", result)
+            _json_response(self, 200, result)
+
+        elif path == "/api/arena/boost":
+            result = _db.boost(
+                body.get("source_id"), body.get("target_id"),
+                value=body.get("value", 1.0),
+                description=body.get("description", ""),
+            )
+            _broadcast("edge_boosted", {"result": result})
+            _json_response(self, 200, result)
+
+        elif path == "/api/arena/complete":
+            nid = body.get("node_id")
+            result = _db.complete(nid, reason=body.get("reason", ""))
+            _broadcast("node_completed", {"id": nid, "result": result})
+            _json_response(self, 200, result)
+
+        elif path == "/api/arena/hitl":
+            action = body.get("action", "request")
+            if action == "request":
+                hid = _db.hitl_request(
+                    node_id=body.get("node_id"),
+                    assignee=body.get("assignee"),
+                    deadline_hours=body.get("deadline_hours", 24),
+                    estimated_value=body.get("estimated_value", 0.0),
+                    risk_level=body.get("risk_level", 0.0),
+                    description=body.get("description", ""),
+                )
+                _broadcast("hitl_requested", {"id": hid, "node_id": body.get("node_id")})
+                _json_response(self, 200, {"ok": True, "hitl_id": hid})
+            elif action in ("approve", "deny", "defer"):
+                hid = body.get("hitl_id")
+                nid = body.get("node_id")
+                if not hid and nid:
+                    # Look up hitl_id from node_id
+                    import sqlite3
+                    row = sqlite3.connect(_db.db_path, timeout=5).execute(
+                        "SELECT id FROM arena_hitl_queue WHERE node_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+                        (nid,)
+                    ).fetchone()
+                    if row:
+                        hid = row[0]
+                if not hid:
+                    _json_response(self, 400, {"error": "hitl_id or node_id required"})
+                    return
+                result = _db.hitl_decide(hid, action, decided_by=body.get("decided_by"))
+                _broadcast("hitl_decided", {"result": result})
+                _json_response(self, 200, result)
+            else:
+                _json_response(self, 400, {"error": "action must be request/approve/deny/defer"})
+
+        else:
+            _json_response(self, 404, {"error": "not found"})
+
+
+# ─── WebSocket server (asyncio, websockets) ─────────────────────────────────
+
+async def _ws_handler(websocket, path):
+    """Simple WebSocket: register client, push all future broadcasts."""
+    import asyncio
+    ws = _get_websockets()
+    with _lock:
+        _ws_clients.add(websocket)
+    try:
+        # Send current snapshot on connect
+        snap = _db.snapshot(min_opacity=0.05)
+        await websocket.send(json.dumps({"event": "snapshot", **snap}, ensure_ascii=False))
+        # Keep connection alive, echo any client messages back as pong
+        async for msg in websocket:
+            try:
+                data = json.loads(msg)
+                if data.get("action") == "ping":
+                    await websocket.send(json.dumps({"event": "pong", "ts": data.get("ts")}))
+                elif data.get("action") == "filter":
+                    domain = data.get("domain")
+                    scope = data.get("scope")
+                    filtered = _db.snapshot(domain=domain, scope=scope, min_opacity=0.05)
+                    await websocket.send(json.dumps({"event": "filtered_snapshot", **filtered}, ensure_ascii=False))
+            except Exception:
+                pass
+    except ws.exceptions.ConnectionClosed:
+        pass
+    finally:
+        with _lock:
+            _ws_clients.discard(websocket)
+
+
+async def _ws_main():
+    import asyncio
+    ws = _get_websockets()
+    ws_port = int(os.environ.get("ARENA_WS_PORT", PORT + 1))  # WebSocket port (env override; +1 default predates swarm owning 7803)
+    async with ws.serve(_ws_handler, HOST, ws_port):
+        print(f"[arena_server] WebSocket listening on ws://{HOST}:{ws_port}/ws/arena")
+        await asyncio.Future()  # run forever
+
+
+class ReuseHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+def _run_http():
+    server = ReuseHTTPServer((HOST, PORT), Handler)
+    print(f"[arena_server] HTTP listening on http://{HOST}:{PORT}")
+    print(f"[arena_server] Endpoints: /api/arena/snapshot, /api/arena/node, /api/arena/hitl, /api/arena/svg")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[arena_server] HTTP shutting down.")
+        server.shutdown()
+
+
+# ─── Main ───────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description="Arena Server")
+    p.add_argument("--port", type=int, default=PORT)
+    p.add_argument("--no-ws", action="store_true", help="disable WebSocket")
+    args = p.parse_args()
+    PORT = args.port
+
+    # Start HTTP in a thread
+    http_thread = threading.Thread(target=_run_http, daemon=True)
+    http_thread.start()
+
+    if not args.no_ws:
+        # Run WebSocket in main asyncio loop
+        try:
+            asyncio.run(_ws_main())
+        except KeyboardInterrupt:
+            print("\n[arena_server] WebSocket shutting down.")
+    else:
+        http_thread.join()

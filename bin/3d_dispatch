@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""3d_dispatch — the unified 3D pipeline dispatcher (per docs/GEN_3D_PLAN.md).
+
+ONE CLI · 21 subcommands · auto-picks backend if --model auto.
+Wraps the 26 existing 3D bins · routes via decision-tree · cascade-cached
+via recipe_cid · auto-registers outputs · hands off to HEPHAESTUS / DAEDALUS.
+
+USAGE:
+  bin/3d_dispatch <task> [--model BACKEND] [--in PATH] [--out PATH]
+                         [--scene CID] [--case NAME] [--intent LABEL]
+                         [--topology-prior hull] [--bundle] [--composite]
+                         [--quant Q5_K_M] [--dry] [--verbose]
+
+SUBCOMMANDS (21 total):
+  Mesh generators (5):
+    mesh-from-image        TRELLIS.2-4B           stylized concept art
+    mesh-from-photo        Pixal3D (REVIVED)      photographic · hero tier
+    stable-fast-3d         sf3d                   fast iteration · sub-30s
+    mesh-from-hull         numpy + skimage        deterministic · silhouette
+    mesh-from-scene        TRELLIS.2-4B           uses scene orbit_front.png
+
+  Topology / Rigging (5):
+    retopo                 Blender headless       quad cleanup post-mesh
+    rig-biped              biped_locate+biped_rig 2-stage Rigify
+    rig-creature           creature_designer+rig  non-biped
+    skin-zsphere           zsphere_skin           fast skinning weights
+    qc                     mesh_qc                topology check BEFORE rig
+
+  Exports (3):
+    export-glb             trimesh/Blender        web default
+    export-fbx             Blender FBX            game-engine import
+    export-obj             trimesh                lowest-common-denominator
+
+  Orchestration (5):
+    hull-all               hull_to_*+textures+sig full deterministic hull pass
+    scene-to-orbit         scene_to_orbit         6-view ortho renders
+    scene-to-spine         scene_to_spine         2D skeletal pose
+    avatar-build           avatar_build init      10-layer scaffold
+    creature-designer      creature_designer      non-biped topology
+
+  Hand-offs (3):
+    place-in-field         place_in_field         field-coord cascade
+    spine-to-blender       spine_to_blender       Spine → Blender armature
+    doctor                 health-check           verify each backend
+
+OUTPUT (per ATLAS canon · docs/GEN_3D_PLAN.md §2.3):
+  assets/by_model/<trellis2|pixal3d|sf3d|hull|godot>/<asset_cid>.glb
+"""
+import argparse, datetime, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+ASSETS = ATLAS / "assets" / "by_model"
+PREVIEWS = ATLAS / "previews"
+SCENES = ATLAS / "scenes"
+LABELS = ATLAS / "labels"
+PROV_LOG = ATLAS / "assets" / "provenance.jsonl"
+INDEX_JSON = ATLAS / "assets" / "INDEX.json"
+
+# Pixal3D (per spec · REVIVED)
+PIXAL3D_PY = "/home/tom/models/Pixal3D/env/bin/python"
+PIXAL3D_WEIGHTS = "/home/tom/models/TencentARC_Pixal3D"
+PIXAL3D_RUNNER = BIN / "_decompose_mesh_trellis_runner.py"
+
+# sf3d
+SF3D_WEIGHTS = "/home/tom/models/stable-fast-3d"
+SF3D_VENV = "/tmp/sf3d-venv"
+
+# TRELLIS.2-4B (driven via ComfyUI GGUF nodes inside scene_to_mesh_gguf)
+COMFY = os.environ.get("COMFY", "http://127.0.0.1:8188").rstrip("/")
+
+# Agent hand-off targets
+HEPHAESTUS = "forge-c35a3e9d"  # game-asset orchestrator
+DAEDALUS = "lurker-240f6417"   # compositor
+
+VALID_BACKENDS = {"trellis2", "pixal3d", "sf3d", "hull", "godot", "auto"}
+VALID_INTENTS = {"hero_asset", "fast_iter", "stylized", "deterministic",
+                 "neural_quality", "rig_only", "export_only"}
+
+
+# --- helpers ------------------------------------------------------------
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha16(s):
+    if isinstance(s, str):
+        s = s.encode()
+    return hashlib.sha256(s).hexdigest()[:16]
+
+
+def _blake_or_sha(data):
+    """Prefer BLAKE3[:32] when available · fall back to sha256[:32]."""
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:32]
+    except ImportError:
+        return hashlib.sha256(data).hexdigest()[:32]
+
+
+def _file_cid(path):
+    p = Path(path)
+    if not p.exists():
+        return None
+    return _blake_or_sha(p.read_bytes())
+
+
+def _recipe_cid(task, model, inputs, params):
+    """BLAKE3[:32] of (task + sorted_inputs + canonical_params) — cascade key."""
+    payload = {
+        "task": task,
+        "model": model,
+        "inputs": sorted(str(x) for x in inputs),
+        "params": {k: params[k] for k in sorted(params)},
+    }
+    return _blake_or_sha(json.dumps(payload, sort_keys=True).encode())
+
+
+def _log_event(bin_name, kind, **kw):
+    cmd = [str(BIN / "atlas_log"), "emit", "--bin", bin_name, "--kind", kind]
+    for k, v in kw.items():
+        if v is None:
+            continue
+        flag = "--" + k.replace("_", "-")
+        cmd.extend([flag, str(v) if not isinstance(v, dict) else json.dumps(v)])
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=10)
+    except Exception as e:
+        print(f"[3d_dispatch] log emit failed (non-fatal): {e}", file=sys.stderr)
+
+
+def _notify(to_session, kind, payload):
+    cmd = [str(BIN / "notify"), "send", to_session, kind,
+           "--payload", json.dumps(payload)]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=10)
+    except Exception as e:
+        print(f"[3d_dispatch] notify failed (non-fatal): {e}", file=sys.stderr)
+
+
+def _provenance_append(rec):
+    PROV_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(PROV_LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def _register_asset(path, model, input_cid, intent, category="mesh"):
+    """Wrap bin/atlas_asset register with proper flags."""
+    if not Path(path).exists():
+        return False
+    model_arg = model if model in {"trellis", "pixal3d", "stable-fast-3d"} else None
+    cmd = [str(BIN / "atlas_asset"), "register", str(path),
+           "--category", category, "--provenance", "generated"]
+    if model_arg == "trellis":
+        cmd.extend(["--model", "trellis"])
+    elif model_arg == "pixal3d":
+        cmd.extend(["--model", "pixal3d"])
+    elif model_arg == "stable-fast-3d":
+        cmd.extend(["--model", "stable-fast-3d"])
+    if intent:
+        cmd.extend(["--label", intent])
+    cmd.extend(["--notes", f"3d_dispatch · model={model} · in={input_cid}"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _move_to_canonical(src, model, asset_cid):
+    """Move output to assets/by_model/<model>/<asset_cid>.glb."""
+    src = Path(src)
+    if not src.exists():
+        return None
+    suffix = src.suffix or ".glb"
+    dest_dir = ASSETS / model
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{asset_cid}{suffix}"
+    try:
+        if src.resolve() != dest.resolve():
+            dest.write_bytes(src.read_bytes())
+    except Exception as e:
+        print(f"[3d_dispatch] move failed: {e}", file=sys.stderr)
+        return None
+    return dest
+
+
+def _run(cmd, dry=False, verbose=False):
+    if verbose or dry:
+        print(f"[3d_dispatch] $ {' '.join(str(c) for c in cmd)}", file=sys.stderr)
+    if dry:
+        return 0, "", ""
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+# --- decision tree ------------------------------------------------------
+
+def _decide_backend(task, in_path, intent):
+    """Auto-pick backend per docs/GEN_3D_PLAN.md §3."""
+    if task in {"mesh-from-photo"}:
+        return "pixal3d"
+    if task in {"stable-fast-3d"}:
+        return "sf3d"
+    if task in {"mesh-from-hull", "hull-all"}:
+        return "hull"
+    if task in {"mesh-from-image", "mesh-from-scene"}:
+        if intent == "hero_asset":
+            return "pixal3d"
+        if intent == "fast_iter":
+            return "sf3d"
+        if intent == "deterministic":
+            return "hull"
+        return "trellis2"
+    return "trellis2"
+
+
+# --- subcommand implementations ----------------------------------------
+
+def cmd_mesh_from_image(args):
+    return _mesh_neural(args, default_backend="trellis2")
+
+
+def cmd_mesh_from_photo(args):
+    args.model = "pixal3d"
+    return _mesh_neural(args, default_backend="pixal3d")
+
+
+def cmd_stable_fast_3d(args):
+    args.model = "sf3d"
+    return _mesh_neural(args, default_backend="sf3d")
+
+
+def cmd_mesh_from_hull(args):
+    if not args.scene:
+        print("[3d_dispatch] mesh-from-hull requires --scene <cid>", file=sys.stderr)
+        return 2
+    return _hull_mesh(args)
+
+
+def cmd_mesh_from_scene(args):
+    if not args.scene:
+        print("[3d_dispatch] mesh-from-scene requires --scene <cid>", file=sys.stderr)
+        return 2
+    args.in_path = str(PREVIEWS / f"{args.scene}_orbit_front.png")
+    return _mesh_neural(args, default_backend="trellis2")
+
+
+def _mesh_neural(args, default_backend):
+    """Dispatch to scene_to_mesh_gguf (TRELLIS.2 / Pixal3D) or sf3d via decompose."""
+    backend = args.model if args.model and args.model != "auto" else default_backend
+    if backend == "auto":
+        backend = _decide_backend(args.task, args.in_path, args.intent)
+
+    in_path = args.in_path
+    if not in_path and args.scene:
+        in_path = str(PREVIEWS / f"{args.scene}_orbit_front.png")
+    if not in_path or not Path(in_path).exists():
+        print(f"[3d_dispatch] missing input · path={in_path}", file=sys.stderr)
+        return 2
+
+    input_cid = _file_cid(in_path)
+    params = {"quant": args.quant, "topology_prior": args.topology_prior or ""}
+    recipe = _recipe_cid(args.task, backend, [in_path], params)
+
+    # Cascade cache lookup
+    cached = _cache_lookup(recipe)
+    if cached and Path(cached).exists():
+        if args.verbose:
+            print(f"[3d_dispatch] cache HIT · recipe={recipe} → {cached}", file=sys.stderr)
+        _emit_outputs(cached, backend, input_cid, recipe, args)
+        return 0
+
+    asset_cid = recipe[:16]
+    out_dir = ASSETS / backend
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = args.out_path or str(out_dir / f"{asset_cid}.glb")
+
+    t0 = time.time()
+    if backend in {"trellis2", "pixal3d"}:
+        cmd = [BIN / "scene_to_mesh_gguf", "--image", in_path,
+               "--out", out_path, "--backend", backend]
+        if args.quant:
+            cmd.extend(["--quant", args.quant])
+    elif backend == "sf3d":
+        cmd = [BIN / "decompose", "--lane", "sf3d", "--image", in_path,
+               "--out", out_path]
+    elif backend == "hull":
+        if not args.scene:
+            print("[3d_dispatch] hull backend needs --scene", file=sys.stderr)
+            return 2
+        cmd = [BIN / "hull_to_mesh", "--scene", args.scene, "--out", out_path]
+    else:
+        print(f"[3d_dispatch] unknown backend: {backend}", file=sys.stderr)
+        return 2
+
+    rc, _out, _err = _run(cmd, args.dry, args.verbose)
+    dt_ms = int((time.time() - t0) * 1000)
+    if rc != 0:
+        _log_event("3d_dispatch", "error", workflow="gen_3d",
+                   meta={"backend": backend, "stderr": _err[:500]})
+        if args.verbose:
+            print(_err[:2000], file=sys.stderr)
+        return rc
+
+    final = _move_to_canonical(out_path, backend, asset_cid)
+    if final:
+        _cache_store(recipe, str(final))
+        _emit_outputs(str(final), backend, input_cid, recipe, args, dt_ms=dt_ms)
+    return 0
+
+
+def _hull_mesh(args):
+    """Wrap hull_to_mesh deterministic lane."""
+    in_cid = _file_cid(PREVIEWS / f"{args.scene}_orbit_front.png") or args.scene
+    recipe = _recipe_cid("hull-mesh", "hull", [args.scene], {})
+    asset_cid = recipe[:16]
+    out_dir = ASSETS / "hull"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = args.out_path or str(out_dir / f"{asset_cid}.glb")
+    cmd = [BIN / "hull_to_mesh", "--scene", args.scene, "--out", out_path]
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    if rc == 0:
+        final = _move_to_canonical(out_path, "hull", asset_cid)
+        _cache_store(recipe, str(final))
+        _emit_outputs(str(final), "hull", in_cid, recipe, args)
+    return rc
+
+
+def cmd_retopo(args):
+    cmd = [BIN / "retopo"]
+    if args.in_path:
+        cmd.extend(["--mesh", args.in_path])
+    if args.out_path:
+        cmd.extend(["--out", args.out_path])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_qc(args):
+    cmd = [BIN / "mesh_qc"]
+    if args.in_path:
+        cmd.extend(["--mesh", args.in_path])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    if args.verbose:
+        print(_o)
+    return rc
+
+
+def cmd_rig_biped(args):
+    """2-stage: biped_locate → biped_rig."""
+    rc1, _o, _e = _run([BIN / "biped_locate", "--mesh", args.in_path or ""],
+                       args.dry, args.verbose)
+    if rc1 != 0 and not args.dry:
+        return rc1
+    cmd = [BIN / "biped_rig"]
+    if args.in_path:
+        cmd.extend(["--mesh", args.in_path])
+    if args.out_path:
+        cmd.extend(["--out", args.out_path])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_rig_creature(args):
+    """creature_designer → rig_template."""
+    rc1, _o, _e = _run([BIN / "creature_designer", "--mesh", args.in_path or ""],
+                       args.dry, args.verbose)
+    if rc1 != 0 and not args.dry:
+        return rc1
+    kind = args.case or "quadruped"
+    cmd = [BIN / "rig_template", kind]
+    if args.in_path:
+        cmd.extend(["--mesh", args.in_path])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_skin_zsphere(args):
+    cmd = [BIN / "zsphere_skin"]
+    if args.in_path:
+        cmd.extend(["--mesh", args.in_path])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_export_glb(args):
+    return _export(args, "glb")
+
+
+def cmd_export_fbx(args):
+    return _export(args, "fbx")
+
+
+def cmd_export_obj(args):
+    return _export(args, "obj")
+
+
+def _export(args, fmt):
+    src = Path(args.in_path)
+    if not src.exists():
+        print(f"[3d_dispatch] export source missing: {src}", file=sys.stderr)
+        return 2
+    out = Path(args.out_path) if args.out_path else src.with_suffix("." + fmt)
+    if fmt == "glb" and src.suffix == ".glb":
+        if src != out:
+            out.write_bytes(src.read_bytes())
+        if args.verbose:
+            print(f"[3d_dispatch] glb passthrough → {out}", file=sys.stderr)
+        return 0
+    # Try trimesh first
+    try:
+        import trimesh  # noqa
+        if args.dry:
+            print(f"[3d_dispatch] DRY · trimesh export {src} → {out}", file=sys.stderr)
+            return 0
+        mesh = trimesh.load(str(src), force="mesh")
+        mesh.export(str(out))
+        if args.verbose:
+            print(f"[3d_dispatch] exported {out}", file=sys.stderr)
+        return 0
+    except ImportError:
+        # Fall back to Blender CLI
+        bl_script = (
+            f"import bpy; bpy.ops.wm.read_factory_settings(use_empty=True);"
+            f"bpy.ops.import_scene.gltf(filepath={str(src)!r});"
+            f"bpy.ops.export_scene.{'fbx' if fmt == 'fbx' else 'obj'}(filepath={str(out)!r})"
+        )
+        rc, _o, _e = _run(["blender", "--background", "--python-expr", bl_script],
+                          args.dry, args.verbose)
+        return rc
+
+
+def cmd_hull_all(args):
+    """Full deterministic hull pass — depth + normal + ao + mesh + textures + sig."""
+    if not args.scene:
+        print("[3d_dispatch] hull-all requires --scene <cid>", file=sys.stderr)
+        return 2
+    front = PREVIEWS / f"{args.scene}_orbit_front.png"
+    if not front.exists():
+        if args.verbose:
+            print(f"[3d_dispatch] no orbit_front · running scene_to_orbit first", file=sys.stderr)
+        _run([BIN / "scene_to_orbit", "--scene", args.scene], args.dry, args.verbose)
+
+    steps = ["hull_to_depth", "hull_to_normal", "hull_to_ao",
+             "hull_to_mesh", "hull_textures", "hull_signature"]
+    fail = 0
+    for step in steps:
+        rc, _o, _e = _run([BIN / step, "--scene", args.scene], args.dry, args.verbose)
+        if rc != 0:
+            fail += 1
+            if args.verbose:
+                print(f"[3d_dispatch] {step} failed (rc={rc})", file=sys.stderr)
+    # Asset register at end
+    glb = SCENES / f"{args.scene}_hull.glb"
+    if glb.exists():
+        recipe = _recipe_cid("hull-all", "hull", [args.scene], {})
+        asset_cid = recipe[:16]
+        final = _move_to_canonical(glb, "hull", asset_cid)
+        if final:
+            _cache_store(recipe, str(final))
+            _emit_outputs(str(final), "hull", args.scene, recipe, args)
+    return fail
+
+
+def cmd_scene_to_orbit(args):
+    if not args.scene:
+        print("[3d_dispatch] scene-to-orbit requires --scene <cid>", file=sys.stderr)
+        return 2
+    rc, _o, _e = _run([BIN / "scene_to_orbit", "--scene", args.scene],
+                      args.dry, args.verbose)
+    return rc
+
+
+def cmd_scene_to_spine(args):
+    if not args.scene:
+        print("[3d_dispatch] scene-to-spine requires --scene <cid>", file=sys.stderr)
+        return 2
+    rc, _o, _e = _run([BIN / "scene_to_spine", "--scene", args.scene],
+                      args.dry, args.verbose)
+    return rc
+
+
+def cmd_avatar_build(args):
+    sub = args.case or "init"
+    rc, _o, _e = _run([BIN / "avatar_build", "init", args.case or "default"],
+                      args.dry, args.verbose)
+    if args.verbose:
+        print(_o)
+    return rc
+
+
+def cmd_creature_designer(args):
+    cmd = [BIN / "creature_designer"]
+    if args.case:
+        cmd.append(args.case)
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_place_in_field(args):
+    cmd = [BIN / "place_in_field"]
+    if args.case:
+        cmd.extend(["--case", args.case])
+    if args.scene:
+        cmd.extend(["--scene", args.scene])
+    rc, _o, _e = _run(cmd, args.dry, args.verbose)
+    return rc
+
+
+def cmd_spine_to_blender(args):
+    if not args.in_path:
+        print("[3d_dispatch] spine-to-blender requires --in <spine.json>", file=sys.stderr)
+        return 2
+    rc, _o, _e = _run([BIN / "spine_to_blender", "--spine", args.in_path],
+                      args.dry, args.verbose)
+    return rc
+
+
+def cmd_doctor(args):
+    """Health-check each backend per docs/GEN_3D_PLAN.md §4."""
+    report = {"ts": _now(), "backends": {}}
+
+    # Pixal3D
+    px = {"weights_dir": PIXAL3D_WEIGHTS, "venv_py": PIXAL3D_PY,
+          "runner": str(PIXAL3D_RUNNER)}
+    px["weights_present"] = Path(PIXAL3D_WEIGHTS, "ckpts").is_dir()
+    if px["weights_present"]:
+        ck = list(Path(PIXAL3D_WEIGHTS, "ckpts").glob("*.safetensors"))
+        px["weights_count"] = len(ck)
+    px["venv_py_present"] = Path(PIXAL3D_PY).exists()
+    px["runner_present"] = PIXAL3D_RUNNER.exists()
+    if px["venv_py_present"]:
+        try:
+            r = subprocess.run([PIXAL3D_PY, "-c", "import torch; print(torch.__version__)"],
+                               capture_output=True, text=True, timeout=15)
+            px["torch_ok"] = (r.returncode == 0)
+            px["torch_stderr"] = r.stderr.strip().split("\n")[-1][:200] if r.returncode else ""
+            px["torch_version"] = r.stdout.strip() if r.returncode == 0 else None
+        except Exception as e:
+            px["torch_ok"] = False
+            px["torch_stderr"] = str(e)[:200]
+    px["status"] = ("HEALTHY" if all([px["weights_present"], px["venv_py_present"],
+                                       px["runner_present"], px.get("torch_ok")])
+                    else "DEGRADED")
+    report["backends"]["pixal3d"] = px
+
+    # sf3d
+    sf = {"weights": SF3D_WEIGHTS, "venv": SF3D_VENV}
+    sf["weights_present"] = Path(SF3D_WEIGHTS).is_dir()
+    sf["venv_present"] = Path(SF3D_VENV).is_dir()
+    sf["status"] = "HEALTHY" if (sf["weights_present"] and sf["venv_present"]) else "DEGRADED"
+    report["backends"]["sf3d"] = sf
+
+    # TRELLIS.2 / ComfyUI
+    tr = {"comfy_url": COMFY}
+    try:
+        import urllib.request
+        urllib.request.urlopen(COMFY + "/system_stats", timeout=3)
+        tr["comfy_reachable"] = True
+    except Exception:
+        tr["comfy_reachable"] = False
+    tr["scene_to_mesh_gguf_present"] = (BIN / "scene_to_mesh_gguf").exists()
+    tr["status"] = ("HEALTHY" if tr["comfy_reachable"] and tr["scene_to_mesh_gguf_present"]
+                    else "DEGRADED")
+    report["backends"]["trellis2"] = tr
+
+    # Hull (deterministic · always available if numpy/skimage installed)
+    hu = {"bin_present": (BIN / "hull_to_mesh").exists()}
+    hu["status"] = "HEALTHY" if hu["bin_present"] else "DEGRADED"
+    report["backends"]["hull"] = hu
+
+    # Output dirs
+    report["output_dirs"] = {str(d): d.exists() for d in
+                             [ASSETS / "trellis2", ASSETS / "pixal3d",
+                              ASSETS / "sf3d", ASSETS / "hull", ASSETS / "godot"]}
+    print(json.dumps(report, indent=2))
+    overall = all(b.get("status") == "HEALTHY" for b in report["backends"].values())
+    return 0 if overall else 1
+
+
+# --- cache + emit -------------------------------------------------------
+
+CACHE_FILE = ATLAS / ".cache_3d_recipes.json"
+
+
+def _cache_lookup(recipe_cid):
+    if not CACHE_FILE.exists():
+        return None
+    try:
+        return json.loads(CACHE_FILE.read_text()).get(recipe_cid)
+    except Exception:
+        return None
+
+
+def _cache_store(recipe_cid, out_path):
+    cache = {}
+    if CACHE_FILE.exists():
+        try:
+            cache = json.loads(CACHE_FILE.read_text())
+        except Exception:
+            cache = {}
+    cache[recipe_cid] = out_path
+    CACHE_FILE.write_text(json.dumps(cache, indent=2))
+
+
+def _emit_outputs(out_path, backend, input_cid, recipe_cid, args, dt_ms=None):
+    """Auto-register · provenance append · optional hand-offs."""
+    asset_cid = _file_cid(out_path) or Path(out_path).stem
+    intent = args.intent or "neural_quality"
+
+    _register_asset(out_path, backend, input_cid, intent)
+
+    _log_event("3d_dispatch", "emit_artifact",
+               path=out_path, cid=asset_cid, parent_cid=input_cid,
+               recipe_cid=recipe_cid, workflow="gen_3d", dt_ms=dt_ms,
+               meta={"backend": backend, "intent": intent})
+
+    _provenance_append({"ts": _now(), "task": args.task, "backend": backend,
+                        "input_cid": input_cid, "output_cid": asset_cid,
+                        "recipe_cid": recipe_cid, "path": str(out_path)})
+
+    if getattr(args, "bundle", False):
+        _notify(HEPHAESTUS, "artifact_ready",
+                {"asset_cid": asset_cid, "model": backend, "intent": intent,
+                 "path": str(out_path)})
+        if args.verbose:
+            print(f"[3d_dispatch] → HEPHAESTUS notified · {asset_cid}", file=sys.stderr)
+
+    if getattr(args, "composite", False):
+        _notify(DAEDALUS, "artifact_ready",
+                {"asset_cid": asset_cid, "model": backend, "kind": "mesh_layer",
+                 "path": str(out_path)})
+        if args.verbose:
+            print(f"[3d_dispatch] → DAEDALUS notified · {asset_cid}", file=sys.stderr)
+
+    print(json.dumps({"status": "ok", "asset_cid": asset_cid, "model": backend,
+                      "path": str(out_path), "recipe_cid": recipe_cid}))
+
+
+# --- argparse + dispatch ------------------------------------------------
+
+SUBCOMMANDS = {
+    "mesh-from-image":     cmd_mesh_from_image,
+    "mesh-from-photo":     cmd_mesh_from_photo,
+    "stable-fast-3d":      cmd_stable_fast_3d,
+    "mesh-from-hull":      cmd_mesh_from_hull,
+    "mesh-from-scene":     cmd_mesh_from_scene,
+    "retopo":              cmd_retopo,
+    "qc":                  cmd_qc,
+    "rig-biped":           cmd_rig_biped,
+    "rig-creature":        cmd_rig_creature,
+    "skin-zsphere":        cmd_skin_zsphere,
+    "export-glb":          cmd_export_glb,
+    "export-fbx":          cmd_export_fbx,
+    "export-obj":          cmd_export_obj,
+    "hull-all":            cmd_hull_all,
+    "scene-to-orbit":      cmd_scene_to_orbit,
+    "scene-to-spine":      cmd_scene_to_spine,
+    "avatar-build":        cmd_avatar_build,
+    "creature-designer":   cmd_creature_designer,
+    "place-in-field":      cmd_place_in_field,
+    "spine-to-blender":    cmd_spine_to_blender,
+    "doctor":              cmd_doctor,
+}
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="3d_dispatch",
+        description="Unified 3D pipeline dispatcher (21 subcommands · 4 backbones).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument("task", choices=list(SUBCOMMANDS.keys()) + ["list", "help"],
+                   help="subcommand to run · 'list' shows all 21")
+    p.add_argument("--model", choices=sorted(VALID_BACKENDS), default="auto")
+    p.add_argument("--in", dest="in_path", default=None, help="input path")
+    p.add_argument("--out", dest="out_path", default=None, help="output path")
+    p.add_argument("--scene", default=None, help="scene cid")
+    p.add_argument("--case", default=None, help="case name (for avatar/creature)")
+    p.add_argument("--intent", choices=sorted(VALID_INTENTS), default=None)
+    p.add_argument("--quant", default=None, help="GGUF quant (Q4_K_M, Q5_K_M, ...)")
+    p.add_argument("--topology-prior", choices=["hull", None], default=None,
+                   dest="topology_prior")
+    p.add_argument("--bundle", action="store_true",
+                   help="hand off to HEPHAESTUS for MTG-style card mint")
+    p.add_argument("--composite", action="store_true",
+                   help="hand off to DAEDALUS for shader_stack layer")
+    p.add_argument("--dry", action="store_true", help="print commands · do not execute")
+    p.add_argument("--verbose", "-v", action="store_true")
+
+    args = p.parse_args()
+
+    if args.task in {"list", "help"}:
+        print("3d_dispatch · 21 subcommands:")
+        for name in SUBCOMMANDS:
+            print(f"  {name}")
+        return 0
+
+    handler = SUBCOMMANDS[args.task]
+    return handler(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

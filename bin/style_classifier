@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""style_classifier — derive style_family label from a rendered PNG.
+
+Pure RGB statistics, no neural model: classifies into
+{pixel, anime, archviz, pixar, photoreal} based on:
+  - unique_quantized_colors (palette diversity)
+  - edge_magnitude_mean (Sobel hardness)
+  - saturation_mean / std (vividness)
+  - bright_pixel_fraction (lighting punch)
+
+Free, fast (~50ms per image), deterministic. Same RGB → same label.
+
+USAGE:
+  bin/style_classifier --png /tmp/preview.png
+  bin/style_classifier --scene <cid>                # auto-find preview/<cid>.png
+  bin/style_classifier --session "<prompt>"
+  bin/style_classifier --all                        # walk previews/*.png
+  bin/style_classifier --png <p> --dry              # print metrics, don't label
+
+When run with --scene / --session / --all, the resulting style_family lands
+as a label on every entity in the scene (style applies scene-wide, so the
+classifier broadcasts the result to all entities, resolving their wants).
+"""
+import os, sys
+# nix bootstrap so PIL+numpy are available — matches scenediff's pattern
+if not os.environ.get("ATLAS_STYLE_BOOTSTRAPPED"):
+    try:
+        import PIL, numpy  # noqa
+    except ImportError:
+        os.environ["ATLAS_STYLE_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.pillow", "python3Packages.numpy",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, hashlib, json
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+ATLAS = Path("/data/Projects/ATLAS")
+PREVIEW_DIRS = [ATLAS / "previews", Path("/tmp")]   # search order for <cid>.png
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── core analysis ───────────────────────────────────────────────────────
+def analyze(png_path):
+    img = Image.open(png_path).convert("RGB")
+    img = img.resize((256, 256), Image.LANCZOS)
+    arr = np.array(img, dtype=np.int32)
+
+    # palette diversity: count unique colors after coarse + medium quantization
+    coarse = (arr // 32) * 32     # 8 bins per channel → max 512 colors
+    medium = (arr // 8)  * 8      # 32 bins per channel → max 32768 colors
+    n_coarse = len(np.unique(coarse.reshape(-1, 3), axis=0))
+    n_medium = len(np.unique(medium.reshape(-1, 3), axis=0))
+
+    # edge magnitude (Sobel-ish via diff)
+    gray = arr.mean(axis=2)
+    sx = np.abs(np.diff(gray, axis=1)).mean()
+    sy = np.abs(np.diff(gray, axis=0)).mean()
+    edge_mean = float((sx + sy) / 2)
+    # high-gradient pixel fraction (HARD-edge density)
+    grad = np.sqrt(np.diff(gray, axis=1)[:-1] ** 2 + np.diff(gray, axis=0)[:, :-1] ** 2)
+    hard_edge_frac = float((grad > 40).mean())
+
+    # saturation (HSV V-S simplified)
+    maxc = arr.max(axis=2)
+    minc = arr.min(axis=2)
+    sat  = np.where(maxc > 0, (maxc - minc) / np.maximum(maxc, 1), 0)
+    sat_mean = float(sat.mean())
+    sat_std  = float(sat.std())
+
+    # lighting punch
+    brightness = arr.mean(axis=2)
+    bright_frac = float((brightness > 200).mean())
+    dark_frac   = float((brightness <  40).mean())
+
+    return {
+        "unique_colors_coarse": int(n_coarse),
+        "unique_colors_medium": int(n_medium),
+        "edge_mean": round(edge_mean, 2),
+        "hard_edge_frac": round(hard_edge_frac, 3),
+        "saturation_mean": round(sat_mean, 3),
+        "saturation_std": round(sat_std, 3),
+        "bright_frac": round(bright_frac, 3),
+        "dark_frac": round(dark_frac, 3),
+    }
+
+def classify(m):
+    """Heuristic rule cascade. Returns (style, confidence, reason).
+
+    Style family vocabulary:
+      blockout  — primitive proxy / pre-vis (limited palette, low sat, soft edges)
+      pixel     — limited palette + HARD edges (real pixel art)
+      anime     — cel-shaded palette + vivid sat + visible edges
+      archviz   — muted detailed render (interior walkthrough style)
+      pixar     — vivid stylized soft-edge gradients
+      photoreal — rich palette + smooth gradients + soft edges
+    """
+    nc, nm = m["unique_colors_coarse"], m["unique_colors_medium"]
+    he     = m["hard_edge_frac"]
+    s_mean = m["saturation_mean"]
+
+    # blockout: STRICT — proxy/pre-vis with limited palette AND low saturation AND soft edges
+    # (typical Blender primitive render with class-tint materials; ~20-100 unique colors)
+    if nc < 200 and nm < 1000 and s_mean < 0.15 and he < 0.10:
+        return "blockout", 0.85, f"few_colors(nc={nc},nm={nm}) + low_sat({s_mean}) + soft_edges({he})"
+    # pixel art: hard edges AND limited palette
+    if nc < 80 and he > 0.15:
+        return "pixel", 0.85, f"few_colors({nc}) + hard_edges({he})"
+    # anime: cel-shaded palette + vivid sat + visible edges
+    if nm < 4000 and s_mean > 0.45 and he > 0.10:
+        return "anime", 0.75, f"limited_palette({nm}) + vivid({s_mean}) + edges({he})"
+    # archviz: rich palette but MUTED saturation + visible geometric edges
+    if nm > 1000 and s_mean < 0.20 and he > 0.06:
+        return "archviz", 0.7, f"rich_muted({nm},{s_mean}) + edges({he})"
+    # photoreal: rich palette + smooth gradients (FLUX-grade dynamic range)
+    if nm > 10000 and he < 0.08 and s_mean < 0.40:
+        return "photoreal", 0.7, f"rich({nm}) + smooth({he}) + balanced_sat({s_mean})"
+    # pixar: any vivid-color render with soft-to-moderate edges and a real palette
+    # (covers moody FLUX renders that aren't fully photoreal but have saturation + diversity)
+    if nm > 1000 and s_mean > 0.20 and he < 0.13:
+        return "pixar", 0.65, f"diverse_vivid({nm},{s_mean}) + soft({he})"
+    # default: pixar (FLUX outputs land here far more often than blockout)
+    return "pixar", 0.4, "fallback — rich render, no rule fit"
+
+# ── scene labeling ──────────────────────────────────────────────────────
+def find_preview(cid):
+    # prefer the richest source: FLUX render > blockout proxy > orbital front > legacy
+    for d in PREVIEW_DIRS:
+        for name in (f"{cid}_flux.png", f"{cid}_preview.png",
+                     f"{cid}_orbit_front.png", f"{cid}.png"):
+            p = d / name
+            if p.exists(): return p
+    return None
+
+def label_scene(cid, png, dry=False):
+    metrics = analyze(png)
+    style, conf, reason = classify(metrics)
+    payload = {
+        "style_family": style,
+        "confidence": conf,
+        "reason": reason,
+        "metrics": metrics,
+    }
+    sp = ATLAS / "scenes" / f"{cid}.json"
+    if not sp.exists(): return payload, 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    now = _now()
+    n_filled = 0
+    for e in (scene.get("entities") or []):
+        e.setdefault("labels", {})
+        e.setdefault("wants", [])
+        e["labels"]["style_family"] = {"value": style, "confidence": conf,
+                                       "by": "style_classifier", "at": now}
+        e["style_family"] = style
+        before = len(e["wants"])
+        e["wants"] = [w for w in e["wants"] if w.get("key") != "style_family"]
+        if before > len(e["wants"]): n_filled += 1
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    _log("style_classifier_run", scene_cid=cid, png=str(png),
+         style=style, confidence=conf, wants_resolved=n_filled, dry=bool(dry))
+    return payload, n_filled, None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--png")
+    ap.add_argument("--scene")
+    ap.add_argument("--session")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        args.scene = (st.get("stage2") or {}).get("cid")
+        if not args.scene: sys.exit("session has no stage 2 scene yet")
+
+    if args.png:
+        m = analyze(args.png)
+        style, conf, reason = classify(m)
+        print(json.dumps({"png": args.png, "style_family": style, "confidence": conf,
+                          "reason": reason, "metrics": m}, indent=2))
+        return
+
+    if args.scene:
+        png = find_preview(args.scene)
+        if not png: sys.exit(f"no preview PNG found for {args.scene} in {PREVIEW_DIRS}")
+        payload, n, err = label_scene(args.scene, png, dry=args.dry)
+        if err: sys.exit(err)
+        print(f"  ✓ {args.scene}: style={payload['style_family']} conf={payload['confidence']} "
+              f"reason={payload['reason']!r} wants_resolved={n}" + (" (dry)" if args.dry else ""))
+        return
+
+    if args.all:
+        n_scenes = n_resolved = 0
+        seen_styles = {}
+        for sp in sorted((ATLAS / "scenes").glob("*.json")):
+            cid = sp.stem
+            png = find_preview(cid)
+            if not png: continue
+            payload, n, err = label_scene(cid, png, dry=args.dry)
+            if err: continue
+            n_scenes += 1; n_resolved += n
+            seen_styles[payload["style_family"]] = seen_styles.get(payload["style_family"], 0) + 1
+        print(f"  ✓ {n_scenes} scenes had previews · wants_resolved={n_resolved}"
+              + (" (dry)" if args.dry else ""))
+        print(f"  style distribution: {dict(sorted(seen_styles.items(), key=lambda x: -x[1]))}")
+        return
+
+    ap.error("provide --png OR --scene OR --session OR --all")
+
+if __name__ == "__main__":
+    main()

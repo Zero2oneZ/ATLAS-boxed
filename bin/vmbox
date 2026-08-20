@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# vmbox — ATLAS VM session manager over the already-installed KVM/QEMU/libvirt stack.
+# No VirtualBox: z21 already ships qemu + libvirtd + virt-install (the stronger stack).
+# Honesty note: iOS CANNOT be virtualized on non-Apple hardware. This tool refuses it.
+set -euo pipefail
+
+VM_DIR="${VMBOX_DIR:-/data/vms}"
+ISO_DIR="$VM_DIR/isos"
+DEF_RAM=4096
+DEF_CPUS=4
+DEF_DISK=40
+
+c() { printf '\033[%sm%s\033[0m' "$1" "$2"; }
+die() { echo "$(c '1;31' "vmbox:") $*" >&2; exit 1; }
+note() { echo "$(c '1;36' "» ") $*"; }
+
+ensure_dirs() { mkdir -p "$VM_DIR" "$ISO_DIR"; }
+
+cmd_status() {
+  echo "$(c '1;37' 'libvirtd:') $(systemctl is-active libvirtd 2>/dev/null || echo inactive)"
+  echo "$(c '1;37' 'kvm dev :') $([ -e /dev/kvm ] && echo present || echo MISSING)"
+  echo "$(c '1;37' 'vm dir  :') $VM_DIR ($(df -h --output=avail "$VM_DIR" 2>/dev/null | tail -1 | tr -d ' ') free)"
+  echo "$(c '1;37' 'networks:')"; virsh net-list --all 2>/dev/null | sed 's/^/  /' || echo "  (libvirt unreachable — run: vmbox up)"
+  echo "$(c '1;37' 'guests  :')"; virsh list --all 2>/dev/null | sed 's/^/  /' || true
+}
+
+cmd_up() {
+  if ! systemctl is-active --quiet libvirtd 2>/dev/null; then
+    note "starting libvirtd (needs sudo)…"
+    sudo systemctl start libvirtd
+  fi
+  # default NAT network for guest internet
+  if ! virsh net-info default >/dev/null 2>&1; then
+    note "defining default NAT network…"
+    virsh net-define /run/current-system/sw/etc/libvirt/qemu/networks/default.xml 2>/dev/null || \
+    virsh net-define <(cat <<'XML'
+<network><name>default</name><forward mode='nat'/>
+<ip address='192.168.122.1' netmask='255.255.255.0'>
+<dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>
+XML
+)
+  fi
+  virsh net-autostart default 2>/dev/null || true
+  virsh net-start default 2>/dev/null || true
+  cmd_status
+}
+
+cmd_isos() {
+  cat <<EOF
+$(c '1;37' 'Where to get install media (drop into '"$ISO_DIR"'):')
+
+  linux    Ubuntu:   https://ubuntu.com/download/desktop
+           Fedora:   https://fedoraproject.org/workstation/download
+           (any .iso works)
+
+  windows  Win 11:   https://www.microsoft.com/software-download/windows11
+           + virtio drivers (REQUIRED for disk/net):
+           https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+           save as: $ISO_DIR/virtio-win.iso
+
+  android  Bliss OS: https://blissos.org/  (x86_64 .iso, boots under KVM)
+           Android-x86: https://www.android-x86.org/
+
+  ios      $(c '1;31' 'NOT POSSIBLE') on this hardware. iOS runs only on Apple
+           silicon/macOS via Xcode Simulator. No legal/technical VM path exists
+           on a Linux/x86 host. Closest option = a macOS host you control.
+EOF
+}
+
+cmd_create() {
+  local name="" os="" iso="" ram=$DEF_RAM cpus=$DEF_CPUS disk=$DEF_DISK
+  name="${1:?usage: vmbox create <name> --os linux|windows|android --iso PATH}"; shift
+  while [ $# -gt 0 ]; do case "$1" in
+    --os) os="$2"; shift 2;;
+    --iso) iso="$2"; shift 2;;
+    --ram) ram="$2"; shift 2;;
+    --cpus) cpus="$2"; shift 2;;
+    --disk) disk="$2"; shift 2;;
+    *) die "unknown flag: $1";;
+  esac; done
+  [ -n "$os" ] || die "--os required (linux|windows|android)"
+  [ "$os" = "ios" ] && die "iOS cannot be virtualized on non-Apple hardware. See: vmbox isos"
+  systemctl is-active --quiet libvirtd || die "libvirtd not running — run: vmbox up"
+  [ -n "$iso" ] || die "--iso required (install media). See: vmbox isos"
+  [ -f "$iso" ] || die "iso not found: $iso"
+  ensure_dirs
+  local disk_img="$VM_DIR/$name.qcow2"
+  [ -f "$disk_img" ] && die "disk already exists: $disk_img (pick another name or: vmbox rm $name)"
+  note "creating ${disk}G disk → $disk_img"
+  qemu-img create -f qcow2 "$disk_img" "${disk}G" >/dev/null
+
+  local args=(--name "$name" --memory "$ram" --vcpus "$cpus"
+    --cpu host-passthrough --disk "path=$disk_img,bus=virtio,format=qcow2"
+    --network network=default,model=virtio --graphics spice --video virtio
+    --noautoconsole)
+
+  case "$os" in
+    linux)
+      args+=(--os-variant generic --cdrom "$iso");;
+    android)
+      # android-x86/Bliss: SATA disk + std video plays nicer than virtio
+      args=(--name "$name" --memory "$ram" --vcpus "$cpus" --cpu host-passthrough
+        --disk "path=$disk_img,bus=sata,format=qcow2" --network network=default,model=e1000
+        --graphics spice --video qxl --os-variant generic --cdrom "$iso" --noautoconsole);;
+    windows)
+      local vwin="$ISO_DIR/virtio-win.iso"
+      [ -f "$vwin" ] || note "$(c '1;33' 'WARN:') no $vwin — Windows won't see the virtio disk. Get it: vmbox isos"
+      args=(--name "$name" --memory "$ram" --vcpus "$cpus" --cpu host-passthrough
+        --disk "path=$disk_img,bus=virtio,format=qcow2" --network network=default,model=virtio
+        --graphics spice --video qxl --os-variant win11 --boot uefi --tpm backend.type=emulator,version=2.0
+        --cdrom "$iso" --noautoconsole)
+      [ -f "$vwin" ] && args+=(--disk "path=$vwin,device=cdrom");;
+    *) die "unknown --os: $os (linux|windows|android)";;
+  esac
+
+  note "virt-install $name ($os, ${ram}MB, ${cpus}cpu, ${disk}G)…"
+  virt-install "${args[@]}"
+  echo "$(c '1;32' '✓') created. Open console: vmbox console $name   (or: virt-manager)"
+}
+
+cmd_list()    { virsh list --all; }
+cmd_start()   { virsh start "${1:?name}"; }
+cmd_stop()    { virsh shutdown "${1:?name}"; }
+cmd_kill()    { virsh destroy "${1:?name}"; }
+cmd_console() { note "opening viewer for ${1:?name} (needs virt-viewer/spice client)…"; virt-viewer "$1" 2>/dev/null || virsh console "$1"; }
+cmd_rm() {
+  local n="${1:?name}"
+  virsh destroy "$n" 2>/dev/null || true
+  virsh undefine "$n" --nvram 2>/dev/null || virsh undefine "$n" 2>/dev/null || true
+  rm -f "$VM_DIR/$n.qcow2"
+  echo "$(c '1;32' '✓') removed $n"
+}
+
+usage() { cat <<EOF
+$(c '1;37' 'vmbox') — VM sessions over z21's KVM/QEMU/libvirt (no VirtualBox needed)
+
+  vmbox status                 host + libvirt + guest overview
+  vmbox up                     start libvirtd + default NAT net (sudo)
+  vmbox isos                   where to download install media per OS
+  vmbox create <name> --os linux|windows|android --iso PATH
+                               [--ram MB] [--cpus N] [--disk GB]
+  vmbox list                   all defined guests
+  vmbox start|stop|kill <name> power control
+  vmbox console <name>         open graphical console
+  vmbox rm <name>              destroy + delete disk
+
+  Supported: Linux ✓  Windows ✓  Android(x86 ISO) ✓   iOS ✗ (Apple-hw only)
+EOF
+}
+
+case "${1:-}" in
+  status) cmd_status;;
+  up) cmd_up;;
+  isos) cmd_isos;;
+  create) shift; cmd_create "$@";;
+  list) cmd_list;;
+  start) cmd_start "${2:-}";;
+  stop) cmd_stop "${2:-}";;
+  kill) cmd_kill "${2:-}";;
+  console) cmd_console "${2:-}";;
+  rm) cmd_rm "${2:-}";;
+  ""|-h|--help|help) usage;;
+  *) die "unknown command: $1 (try: vmbox help)";;
+esac

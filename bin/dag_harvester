@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""dag_harvester — the completion loop for the media DAG.
+
+Dispatch (server.py /api/dag/run) posts workflows to ComfyUI with
+client_id=atlas-<run_id> and marks the run 'dispatched'. Until now nothing
+ever came back: runs sat dispatched forever, outputs never landed in MEDIA/,
+and predict.observe never saw an actual. This is the return leg.
+
+One pass:
+  1. dag_runs WHERE status='dispatched'
+  2. match ComfyUI /history entries by client_id == atlas-<run_id>
+  3. completed → download every output file to MEDIA/generated/<run_id>/
+     (media_router watches MEDIA/generated — harvest → route is automatic)
+  4. predict.observe(run_id, actual_ms, output_cid) — updates the run,
+     upserts the recipe, and feeds the learned-prediction promotion
+
+  bin/dag_harvester           # one pass
+  bin/dag_harvester --watch   # loop every 20s
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+ATLAS = "/data/Projects/ATLAS"
+DB = f"{ATLAS}/stores/bot_memory.sqlite"
+COMFY = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188")
+OUT_ROOT = f"{ATLAS}/MEDIA/generated"
+
+sys.path.insert(0, ATLAS)
+
+
+def _db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _history():
+    try:
+        with urllib.request.urlopen(f"{COMFY}/history", timeout=10) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def _download(fname, subfolder, ftype, dest_dir):
+    qs = urllib.parse.urlencode({"filename": fname, "subfolder": subfolder or "", "type": ftype or "output"})
+    try:
+        with urllib.request.urlopen(f"{COMFY}/view?{qs}", timeout=60) as r:
+            data = r.read()
+        os.makedirs(dest_dir, exist_ok=True)
+        path = os.path.join(dest_dir, fname)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+    except Exception:
+        return None
+
+
+def harvest():
+    c = _db()
+    runs = [dict(r) for r in c.execute(
+        "SELECT run_id, started_at FROM dag_runs WHERE status='dispatched'")]
+    c.close()
+    if not runs:
+        return {"checked": 0, "finished": 0, "still_running": 0, "comfy": "n/a"}
+
+    hist = _history()
+    if hist is None:
+        return {"checked": len(runs), "finished": 0, "still_running": 0,
+                "comfy": "offline", "note": "ComfyUI not answering — runs stay dispatched"}
+
+    # index history by client_id — it lives in extra_data (prompt[3] in
+    # current ComfyUI), but scan every dict slot rather than trust the index.
+    by_client = {}
+    for pid, entry in hist.items():
+        cid = ""
+        for slot in (entry.get("prompt") or []):
+            if isinstance(slot, dict) and slot.get("client_id"):
+                cid = slot["client_id"]
+                break
+        if cid:
+            by_client[cid] = (pid, entry)
+
+    sys.path.insert(0, f"{ATLAS}/bin")
+    import importlib.util
+    import importlib.machinery
+    # bin/predict has no .py suffix — spec_from_file_location can't infer a
+    # loader and returns None (the extensionless trap). SourceFileLoader is
+    # explicit.
+    _loader = importlib.machinery.SourceFileLoader("predict", f"{ATLAS}/bin/predict")
+    _ps = importlib.util.spec_from_loader("predict", _loader)
+    predict = importlib.util.module_from_spec(_ps)
+    _loader.exec_module(predict)
+
+    finished = still = 0
+    details = []
+    for run in runs:
+        rid = run["run_id"]
+        hit = by_client.get(f"atlas-{rid}")
+        if not hit:
+            still += 1
+            continue
+        pid, entry = hit
+        st = entry.get("status") or {}
+        if st.get("completed") is not True:
+            still += 1
+            continue
+        # gather outputs: {node_id: {images|gifs|videos: [{filename, subfolder, type}]}}
+        dest_dir = f"{OUT_ROOT}/{rid}"
+        saved = []
+        for node_out in (entry.get("outputs") or {}).values():
+            for key in ("images", "gifs", "videos", "audio"):
+                for fdesc in node_out.get(key) or []:
+                    p = _download(fdesc.get("filename", ""), fdesc.get("subfolder", ""),
+                                  fdesc.get("type", "output"), dest_dir)
+                    if p:
+                        saved.append(p)
+        # actual wall time from history timestamps when present
+        msgs = st.get("messages") or []
+        ts = [m[1].get("timestamp") for m in msgs if isinstance(m, (list, tuple)) and len(m) > 1 and isinstance(m[1], dict) and m[1].get("timestamp")]
+        actual_ms = int((max(ts) - min(ts))) if len(ts) >= 2 else None
+        output_cid = saved[0] if saved else None
+        res = predict.observe(rid, actual_mana=None, actual_ms=actual_ms,
+                              output_cid=output_cid, success=True)
+        finished += 1
+        details.append({"run_id": rid, "files": len(saved), "dir": dest_dir,
+                        "observed": "error" not in res})
+
+    # let the media router route the harvest into buckets/pool
+    routed = None
+    if finished:
+        try:
+            r = subprocess.run([f"{ATLAS}/.venv/bin/python3", f"{ATLAS}/bin/media_router", "route"],
+                               capture_output=True, text=True, timeout=120)
+            routed = json.loads(r.stdout) if r.stdout.strip() else None
+        except Exception:
+            pass
+    return {"checked": len(runs), "finished": finished, "still_running": still,
+            "comfy": "live", "details": details, "router": routed}
+
+
+if __name__ == "__main__":
+    if "--watch" in sys.argv:
+        while True:
+            out = harvest()
+            if out.get("finished"):
+                print(json.dumps(out, indent=1))
+            time.sleep(20)
+    else:
+        print(json.dumps(harvest(), indent=1))

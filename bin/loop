@@ -1,0 +1,108 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""loop — the prompt orchestration driver. Runs every layer in order, in a MULTI-PASS loop.
+
+A user writes text → sends a prompt. This driver runs the cheap deterministic layers FIRST
+to assemble what the frontier needs, so the frontier reasons ONCE with tight context + a
+capability manifest, then emits its own action-chain that cheap layers execute.
+
+PASS 0 — pre-frontier (cheap, $0, deterministic):
+  1 triage        classify + LOCK a model tier. local/simple → answer from CCU, STOP (frontier asleep)
+  2 r2 reconcile  checkpoint gate — new todos/goals folded in, nothing powers through
+  3 ccu route     gather candidates → boolean mask → burst chain (the relevant slice)
+  4 tween         plan slave tasks → dispatch → assemble the perfect pass-2 prompt
+PASS 1 — frontier (expensive, once):
+  5 FRONTIER BRIEF: assembled context + capability manifest (lego) + activation API (act/cap/
+    vault/tween/casc) + multi_pass flag + open checkpoints. Frontier REASONS → emits action-chain.
+PASS 2+ — execution (cheap, per the plan): cap/vault gate → act writes → ledger/aya record →
+  genesis/ccu self-grow → loop back to triage for the next human-in-loop prompt.
+
+`loop run` executes PASS 0 and prints the FRONTIER BRIEF (it stops at the frontier boundary —
+that call needs a model). USAGE:  loop run "<prompt>" [--project P]
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+
+
+def _j(args, timeout=20):
+    try:
+        p = subprocess.run([str(ATLAS / "bin" / args[0])] + args[1:], capture_output=True, text=True, timeout=timeout)
+        return json.loads(p.stdout) if p.stdout.strip().startswith(("{", "[")) else {"_raw": p.stdout.strip()}
+    except Exception as e:
+        return {"_err": str(e)}
+
+
+ACTIVATION_API = {
+    "act put <path> --content .. --why ..": "write a file (scope-gated A-global/B-local, logged)",
+    "act consolidate apply <cid> --r0": "graduate a local niche to GLOBAL (permission-gated)",
+    "cap check/use <secret> --scope ..": "gated secret access (cold; value never to a model)",
+    "vault get <name>": "offline secret retrieval (only via cap grant)",
+    "tween plan/dispatch <run>": "spawn tiny-model slaves to fill an action-chain",
+    "lego compose <app> --use ..": "assemble app primitives (functionality|orchestration)",
+    "casc open <cid> --depth N": "expand a focus envelope by level of detail",
+    "r2 stem <project> <label>": "record a checkpoint so it can't be dropped",
+}
+
+
+def cmd_run(a):
+    out = {"prompt": a.prompt, "project": a.project, "passes": []}
+
+    # 1 — TRIAGE
+    tri = _j(["triage", "triage", a.prompt])
+    tier = tri.get("route", {}).get("tier", "frontier")
+    out["passes"].append({"1_triage": {"kind": tri.get("kind"), "complexity": tri.get("complexity"),
+                                        "tier": tier, "model": tri.get("route", {}).get("model_locked")}})
+    if tri.get("frontier_signal", {}).get("local_active"):
+        rec = _j(["ccu", "recall", a.prompt, "-k", "3"])
+        out["resolved"] = {"where": "LOCAL — frontier not woken ($0)",
+                           "answer_from": [r.get("label") for r in rec.get("results", [])][:3]}
+        print(json.dumps(out, indent=2)); return
+
+    # 2 — R2 RECONCILE (checkpoint gate)
+    rc = _j(["r2", "reconcile", a.project, a.prompt])
+    out["passes"].append({"2_reconcile": {"action": rc.get("action"),
+                                          "added": [x.get("label") for x in rc.get("added", [])]}})
+
+    # 3 — CCU ROUTE (relevant slice)
+    ro = _j(["ccu", "route", a.prompt, "--budget", "5"])
+    out["passes"].append({"3_route": {"candidates": ro.get("gather", {}).get("candidates"),
+                                      "selected": ro.get("gate", {}).get("selected"),
+                                      "bursts": [b.get("context", "")[:40] for b in ro.get("burst_chain", [])]}})
+
+    # 4 — TWEEN (assemble the perfect pass-2 prompt)
+    run = _j(["tween", "new", a.prompt]).get("run")
+    if run:
+        _j(["tween", "plan", run, "--budget", "5"]); _j(["tween", "dispatch", run])
+    out["passes"].append({"4_tween": {"run": run, "assembled": "perfect pass-2 prompt staged"}})
+
+    # capabilities (lego) + open checkpoints (r2)
+    caps = _j(["lego", "list", "--kind", "orchestration"])
+    stems = _j(["r2", "list", a.project])
+
+    # 5 — THE FRONTIER BRIEF
+    out["FRONTIER_BRIEF"] = {
+        "you_are": f"pass-1 frontier in a MULTI-PASS loop · locked tier '{tier}'",
+        "assembled_context": f"tween run {run} — tight pass-2 prompt (history + why + relevant code)",
+        "what_is_available": "orchestration + functionality primitives (see `lego list`)",
+        "how_to_activate": ACTIVATION_API,
+        "multi_pass": True,
+        "open_checkpoints": stems.get("_raw", "").strip().splitlines()[:5] if "_raw" in stems else [],
+        "your_job_next": "REASON over the context + capabilities → emit an action-chain of the "
+                         "above cold-code calls. Cheap layers execute pass 2+. Results return; "
+                         "you continue. Do NOT raw-write — everything is a logged function.",
+    }
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="loop")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run"); r.add_argument("prompt"); r.add_argument("--project", default="atlas")
+    a = ap.parse_args()
+    cmd_run(a)
+
+
+if __name__ == "__main__":
+    main()

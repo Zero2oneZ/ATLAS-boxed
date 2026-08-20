@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""retopo — low-poly engine-ready companion GLB per source GLB (S048).
+
+For each input GLB, runs Blender CPU with a Decimate modifier and exports a
+slim companion mesh suitable for real-time engines. The original hi-poly is
+kept; the lowpoly is named `<basename>.lowpoly.glb` and tracked separately.
+
+  scenes/<cid>.zsphere.glb       (hi)
+  scenes/<cid>.zsphere.lowpoly.glb  ← new (low)
+
+Stamps scene entities with:
+  labels.lowpoly_path
+
+Usage:
+  bin/retopo --glb scenes/<cid>.glb [--ratio 0.25]
+  bin/retopo --all-glb                # sweep scenes/*.glb (skips *.lowpoly.glb)
+  bin/retopo --glb ... --scene <cid> --stamp
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT     = Path(__file__).resolve().parents[1]
+SCENES_D = ROOT / "scenes"
+LOG_P    = ROOT / "logs" / "retopo.jsonl"
+BLENDER  = Path("/data/Projects/MySpace++/studio/bin/blender")
+STEP_ID  = "S048"
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def cid_from_glb(glb_path):
+    name = Path(glb_path).stem
+    for suf in (".zsphere", ".hull", ".pixal3d", ".trellis2"):
+        if name.endswith(suf):
+            name = name[: -len(suf)]
+    return name
+
+
+BLENDER_SCRIPT = r'''
+"""Runs under Blender. Decimate then export lowpoly GLB."""
+import bpy, json, os, sys
+from pathlib import Path
+
+CFG = json.loads(os.environ["ATLAS_RETOPO_CFG"])
+GLB_IN  = CFG["glb_in"]
+GLB_OUT = CFG["glb_out"]
+RATIO   = float(CFG.get("ratio", 0.25))
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=GLB_IN)
+scene = bpy.context.scene
+
+meshes = [o for o in scene.objects if o.type == "MESH"]
+if not meshes:
+    print("[retopo] no meshes in GLB", flush=True); sys.exit(2)
+
+total_in = sum(len(m.data.polygons) for m in meshes)
+
+for m in meshes:
+    bpy.context.view_layer.objects.active = m
+    # Decimate (collapse) — preserves UVs, robust on noisy meshes
+    mod = m.modifiers.new(name="ATLAS_Decimate", type="DECIMATE")
+    mod.decimate_type = "COLLAPSE"
+    mod.ratio = RATIO
+    mod.use_collapse_triangulate = True
+    # apply
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+
+total_out = sum(len(m.data.polygons) for m in meshes)
+
+# select all meshes for export
+bpy.ops.object.select_all(action="DESELECT")
+for m in meshes:
+    m.select_set(True)
+bpy.context.view_layer.objects.active = meshes[0]
+
+Path(GLB_OUT).parent.mkdir(parents=True, exist_ok=True)
+bpy.ops.export_scene.gltf(
+    filepath=GLB_OUT,
+    export_format="GLB",
+    use_selection=True,
+    export_apply=True,
+)
+
+print(f"[retopo] DONE: {total_in} → {total_out} polys ({100*total_out/max(1,total_in):.1f}%) → {GLB_OUT}", flush=True)
+'''
+
+
+def run_one(glb_in, ratio=0.25, scene_cid=None, stamp=False):
+    glb_in = Path(glb_in).resolve()
+    if not glb_in.exists():
+        return None, f"glb not found: {glb_in}"
+    if glb_in.name.endswith(".lowpoly.glb"):
+        return None, "skip: already lowpoly"
+    glb_out = glb_in.with_name(glb_in.stem + ".lowpoly.glb")
+
+    cfg = {"glb_in": str(glb_in), "glb_out": str(glb_out), "ratio": ratio}
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(BLENDER_SCRIPT)
+        script_path = f.name
+
+    env = os.environ.copy()
+    env["ATLAS_RETOPO_CFG"] = json.dumps(cfg)
+    cmd = [str(BLENDER), "--background", "--python", script_path]
+    t0 = time.time()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    dt = time.time() - t0
+    os.unlink(script_path)
+
+    if r.returncode != 0:
+        return None, f"blender rc={r.returncode}\nSTDERR:\n{r.stderr[-2000:]}"
+    if not glb_out.exists():
+        return None, "no lowpoly produced"
+
+    # extract poly counts from stdout
+    poly_in = poly_out = None
+    for line in r.stdout.splitlines():
+        if "[retopo] DONE:" in line:
+            try:
+                parts = line.split()
+                poly_in  = int(parts[2])
+                poly_out = int(parts[4])
+            except Exception:
+                pass
+
+    if stamp and scene_cid:
+        sp = SCENES_D / f"{scene_cid}.json"
+        if sp.exists():
+            scene = json.loads(sp.read_text())
+            ents = scene.get("entities") or []
+            prov = {"by": "retopo", "step_id": STEP_ID, "substep": "S048a", "at": _now(),
+                    "ratio": ratio, "poly_in": poly_in, "poly_out": poly_out}
+            for e in ents:
+                e.setdefault("labels", {})
+                e["labels"]["lowpoly_path"] = {"value": str(glb_out.relative_to(ROOT)), **prov}
+            tmp = Path(str(sp) + ".tmp")
+            tmp.write_text(json.dumps(scene, indent=2))
+            tmp.replace(sp)
+
+    return glb_out, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--glb", help="source hi-poly GLB")
+    ap.add_argument("--ratio", type=float, default=0.25, help="decimate ratio (default 0.25 = ~75%% reduction)")
+    ap.add_argument("--scene", help="cascade cid to stamp")
+    ap.add_argument("--stamp", action="store_true")
+    ap.add_argument("--all-glb", action="store_true")
+    args = ap.parse_args()
+
+    if not BLENDER.exists():
+        print(f"  ✗ blender wrapper not found at {BLENDER}")
+        sys.exit(2)
+
+    if args.all_glb:
+        glbs = [g for g in sorted(SCENES_D.glob("*.glb")) if not g.name.endswith(".lowpoly.glb")]
+        n_ok = n_fail = 0
+        for g in glbs:
+            out, err = run_one(g, ratio=args.ratio)
+            if err:
+                print(f"  ✗ {g.name}  {err.splitlines()[0]}")
+                n_fail += 1
+            else:
+                print(f"  ✓ {out.name}")
+                n_ok += 1
+        print(f"\nretopo'd {n_ok}/{len(glbs)} → scenes/*.lowpoly.glb  (failed {n_fail})")
+        _log("all_glb", n_ok=n_ok, n_fail=n_fail, ratio=args.ratio)
+        return
+
+    if not args.glb:
+        ap.error("provide --glb or --all-glb")
+
+    t0 = time.time()
+    print(f"  glb:   {args.glb}")
+    print(f"  ratio: {args.ratio}")
+    out, err = run_one(args.glb, ratio=args.ratio,
+                       scene_cid=args.scene, stamp=args.stamp)
+    if err:
+        print(f"  ✗ {err}")
+        sys.exit(1)
+    print(f"  ✓ {out.relative_to(ROOT)}  ({time.time()-t0:.1f}s)")
+
+
+if __name__ == "__main__":
+    main()

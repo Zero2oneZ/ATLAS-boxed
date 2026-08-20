@@ -1,0 +1,456 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""timestamp_geo_agreement — convert a truthy UTC timestamp bucket into a geohash-like
+spatial encoding so two machines can pass it back and forth as if it were a
+location code, while both sides independently recover the same timestamp.
+
+USAGE:
+  timestamp_geo_agreement encode --ts 2026-07-25T05:45:00Z --secret S --mode geohash --bucket-ms 1000
+  timestamp_geo_agreement decode --value dr5r9x8dt --secret S --mode geohash --bucket-ms 1000
+  timestamp_geo_agreement agreement --secret S --ts 2026-07-25T05:45:00Z --bucket-ms 1000 --output passes/timestamp_geo_agreement_v0.json
+
+Modes:
+  geohash       - map timestamp bucket → lat/lon → real geohash string
+  hmac_base32   - HMAC-SHA256(timestamp, secret) → base32 token
+  xor_geo       - geohash coordinates XOR-mixed with secret keystream
+
+The timestamp is the shared truth. The encoding makes it look like a location
+or random token. Both machines keep the secret, so they can regenerate/decode.
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, hmac, json, os, re, subprocess, sys
+from pathlib import Path
+from typing import Tuple
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+OUT_DEFAULT = ATLAS / "passes" / "timestamp_geo_agreement_v0.json"
+
+GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "timestamp_geo_agreement",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _parse_ts(ts_str: str) -> datetime.datetime:
+    """Parse ISO timestamp or unix seconds/milliseconds."""
+    ts_str = ts_str.strip()
+    if ts_str.isdigit():
+        n = int(ts_str)
+        if n > 1_000_000_000_000:
+            return datetime.datetime.fromtimestamp(n / 1000, tz=datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(n, tz=datetime.timezone.utc)
+    # ISO with possible Z
+    s = ts_str.replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(s)
+
+
+def _ts_to_unix_ms(ts: datetime.datetime) -> int:
+    return int(ts.timestamp() * 1000)
+
+
+def _bucket_index(ts_ms: int, bucket_ms: int) -> int:
+    """Map timestamp into a bucket index. Default 1-second buckets."""
+    if bucket_ms <= 0:
+        bucket_ms = 1000
+    return (ts_ms // bucket_ms) & 0xFFFFFFFF
+
+
+def _bucket_to_latlon(bucket_index: int) -> tuple[float, float]:
+    """Map a 32-bit bucket index deterministically to lat/lon.
+
+    Top 16 bits → latitude [-90, 90]
+    Bottom 16 bits → longitude [-180, 180]
+    """
+    top = (bucket_index >> 16) & 0xFFFF
+    bot = bucket_index & 0xFFFF
+    lat = (top / 0xFFFF) * 180.0 - 90.0
+    lon = (bot / 0xFFFF) * 360.0 - 180.0
+    return round(lat, 6), round(lon, 6)
+
+
+def _latlon_to_bucket(lat: float, lon: float) -> int:
+    top = round(((lat + 90.0) / 180.0) * 0xFFFF) & 0xFFFF
+    bot = round(((lon + 180.0) / 360.0) * 0xFFFF) & 0xFFFF
+    return (top << 16) | bot
+
+
+def _encode_geohash(lat: float, lon: float, precision: int = 12) -> str:
+    """Encode lat/lon as a geohash using the standard base32 bisection algorithm."""
+    lat_range = [-90.0, 90.0]
+    lon_range = [-180.0, 180.0]
+    bits = 0
+    ch = 0
+    even = True
+    out = []
+    while len(out) < precision:
+        if even:
+            mid = (lon_range[0] + lon_range[1]) / 2.0
+            if lon >= mid:
+                ch = (ch << 1) | 1
+                lon_range[0] = mid
+            else:
+                ch = ch << 1
+                lon_range[1] = mid
+        else:
+            mid = (lat_range[0] + lat_range[1]) / 2.0
+            if lat >= mid:
+                ch = (ch << 1) | 1
+                lat_range[0] = mid
+            else:
+                ch = ch << 1
+                lat_range[1] = mid
+        even = not even
+        bits += 1
+        if bits == 5:
+            out.append(GEOHASH_ALPHABET[ch])
+            bits = 0
+            ch = 0
+    return "".join(out)
+
+
+def _decode_geohash(geohash: str) -> tuple[float, float]:
+    """Decode a geohash to (lat, lon) center."""
+    lat_range = [-90.0, 90.0]
+    lon_range = [-180.0, 180.0]
+    even = True
+    for c in geohash:
+        idx = GEOHASH_ALPHABET.index(c)
+        for i in range(4, -1, -1):
+            bit = (idx >> i) & 1
+            if even:
+                mid = (lon_range[0] + lon_range[1]) / 2.0
+                if bit:
+                    lon_range[0] = mid
+                else:
+                    lon_range[1] = mid
+            else:
+                mid = (lat_range[0] + lat_range[1]) / 2.0
+                if bit:
+                    lat_range[0] = mid
+                else:
+                    lat_range[1] = mid
+            even = not even
+    lat = (lat_range[0] + lat_range[1]) / 2.0
+    lon = (lon_range[0] + lon_range[1]) / 2.0
+    return round(lat, 6), round(lon, 6)
+
+
+def _bytes_to_base32(data: bytes, length: int = 16) -> str:
+    """Encode bytes to base32 using geohash alphabet, truncated to length."""
+    out = []
+    bits = 0
+    ch = 0
+    for b in data:
+        ch = (ch << 8) | b
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            out.append(GEOHASH_ALPHABET[(ch >> bits) & 0x1F])
+            ch &= (1 << bits) - 1
+    if bits > 0:
+        out.append(GEOHASH_ALPHABET[(ch << (5 - bits)) & 0x1F])
+    return "".join(out)[:length]
+
+
+def _base32_to_bytes(s: str) -> bytes:
+    """Decode base32 (geohash alphabet) to bytes."""
+    bits = 0
+    ch = 0
+    out = bytearray()
+    for c in s:
+        idx = GEOHASH_ALPHABET.index(c)
+        ch = (ch << 5) | idx
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((ch >> bits) & 0xFF)
+            ch &= (1 << bits) - 1
+    return bytes(out)
+
+
+def _keystream(secret: str, length: int) -> bytes:
+    """Deterministic keystream from secret for XOR mixing."""
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(secret.encode("utf-8"), counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _encode_mode(ts_ms: int, secret: str, mode: str, precision: int = 12, bucket_ms: int = 1000) -> dict:
+    if mode == "geohash":
+        bucket = _bucket_index(ts_ms, bucket_ms)
+        lat, lon = _bucket_to_latlon(bucket)
+        geohash = _encode_geohash(lat, lon, precision)
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "bucket_index": bucket,
+            "bucket_start_ms": bucket * bucket_ms,
+            "lat": lat,
+            "lon": lon,
+            "geohash": geohash,
+            "encoded": geohash,
+        }
+
+    if mode == "hmac_base32":
+        digest = hmac.new(secret.encode("utf-8"), str(ts_ms).encode("utf-8"), hashlib.sha256).digest()
+        token = _bytes_to_base32(digest, precision)
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "hmac_input": str(ts_ms),
+            "digest_prefix": digest.hex()[:16],
+            "encoded": token,
+        }
+
+    if mode == "xor_geo":
+        bucket = _bucket_index(ts_ms, bucket_ms)
+        lat, lon = _bucket_to_latlon(bucket)
+        gh = _encode_geohash(lat, lon, precision)
+        ks = _keystream(secret, len(gh))
+        mixed = []
+        for i, c in enumerate(gh):
+            idx = GEOHASH_ALPHABET.index(c)
+            mixed_idx = (idx ^ ks[i]) & 0x1F
+            mixed.append(GEOHASH_ALPHABET[mixed_idx])
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "bucket_index": bucket,
+            "bucket_start_ms": bucket * bucket_ms,
+            "lat": lat,
+            "lon": lon,
+            "geohash": gh,
+            "encoded": "".join(mixed),
+            "keystream_prefix": ks.hex()[:16],
+        }
+
+    raise ValueError(f"unknown mode: {mode}")
+
+
+def _decode_mode(encoded: str, secret: str, mode: str, precision: int = 12, bucket_ms: int = 1000) -> dict:
+    if mode == "geohash":
+        lat, lon = _decode_geohash(encoded)
+        bucket = _latlon_to_bucket(lat, lon)
+        bucket_start_ms = bucket * bucket_ms
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "bucket_index": bucket,
+            "bucket_start_ms": bucket_start_ms,
+            "lat": lat,
+            "lon": lon,
+            "decoded_iso": datetime.datetime.fromtimestamp(bucket_start_ms / 1000, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+
+    if mode == "hmac_base32":
+        raw = _base32_to_bytes(encoded)
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "decoded_raw_hex": raw.hex()[:32],
+            "note": "HMAC mode requires shared timestamp + secret; decode only verifies the raw HMAC block. Both sides recompute from the same ts and S.",
+        }
+
+    if mode == "xor_geo":
+        ks = _keystream(secret, len(encoded))
+        unmixed = []
+        for i, c in enumerate(encoded):
+            idx = GEOHASH_ALPHABET.index(c)
+            gh_idx = (idx ^ ks[i]) & 0x1F
+            unmixed.append(GEOHASH_ALPHABET[gh_idx])
+        gh = "".join(unmixed)
+        lat, lon = _decode_geohash(gh)
+        bucket = _latlon_to_bucket(lat, lon)
+        bucket_start_ms = bucket * bucket_ms
+        return {
+            "mode": mode,
+            "bucket_ms": bucket_ms,
+            "bucket_index": bucket,
+            "bucket_start_ms": bucket_start_ms,
+            "geohash": gh,
+            "lat": lat,
+            "lon": lon,
+            "decoded_iso": datetime.datetime.fromtimestamp(bucket_start_ms / 1000, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+
+    raise ValueError(f"unknown mode: {mode}")
+
+
+def _build_agreement(secret: str, ts_str: str | None, precision: int, bucket_ms: int) -> dict:
+    ts = _parse_ts(ts_str or _iso())
+    ts_ms = _ts_to_unix_ms(ts)
+    ts_iso = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    entries = []
+    for mode in ("geohash", "hmac_base32", "xor_geo"):
+        enc = _encode_mode(ts_ms, secret, mode, precision, bucket_ms)
+        entries.append({
+            "mode": mode,
+            "timestamp_ms": ts_ms,
+            "timestamp_iso": ts_iso,
+            "bucket_ms": bucket_ms,
+            "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+            "encoded": enc["encoded"],
+            "encode_details": enc,
+            "decode_details": _decode_mode(enc["encoded"], secret, mode, precision, bucket_ms),
+        })
+
+    return {
+        "version": "v0",
+        "name": "timestamp_geo_agreement_v0",
+        "description": "Truth-by-timestamp agreements encoded as geohash-like spatial or token values for covert machine-to-machine consensus",
+        "updated_at": _iso(),
+        "timestamp_ms": ts_ms,
+        "timestamp_iso": ts_iso,
+        "bucket_ms": bucket_ms,
+        "precision": precision,
+        "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+        "modes": entries,
+        "protocol": {
+            "summary": "Both machines save the same timestamp bucket and secret. They independently encode the bucket into a geohash-like or base32 token. When machine A sends the encoded value, machine B decodes it back to the same bucket, confirming agreement without transmitting the timestamp in the clear.",
+            "steps": [
+                "1. Both machines agree on a timestamp bucket (e.g. current second).",
+                "2. Both machines hold the same shared secret S.",
+                "3. Machine A encodes bucket → geohash / hmac_base32 / xor_geo value V.",
+                "4. Machine A sends V to machine B as if it were a location or nonce.",
+                "5. Machine B decodes V back to bucket using S (for modes that require it).",
+                "6. If recovered bucket matches B's saved bucket, both machines agree and the handshake is authentic within the bucket window.",
+            ],
+            "security_notes": [
+                "geohash mode is fully reversible by anyone who knows the encoding scheme; it only hides that the value is a timestamp bucket.",
+                "hmac_base32 and xor_geo require the secret S; without S the value looks like a random spatial/token string.",
+                "Bucket size controls replay window: 1s is strict, 60s is lenient.",
+                "Both sides must use the same bucket_ms and precision or agreement fails.",
+            ],
+        },
+    }
+
+
+def cmd_encode(args):
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    enc = _encode_mode(ts_ms, args.secret, args.mode, args.precision, args.bucket_ms)
+    print(json.dumps({
+        "ok": True,
+        "timestamp_ms": ts_ms,
+        "timestamp_iso": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "bucket_ms": args.bucket_ms,
+        "mode": args.mode,
+        "encoded": enc["encoded"],
+        "details": enc,
+    }, indent=2))
+
+
+def cmd_decode(args):
+    dec = _decode_mode(args.value, args.secret, args.mode, args.precision, args.bucket_ms)
+    print(json.dumps({
+        "ok": True,
+        "bucket_ms": args.bucket_ms,
+        "mode": args.mode,
+        "encoded": args.value,
+        "decoded": dec,
+    }, indent=2))
+
+
+def cmd_verify(args):
+    """Recompute the expected encoded value from local timestamp/secret and compare with received value."""
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    expected = _encode_mode(ts_ms, args.secret, args.mode, args.precision, args.bucket_ms)["encoded"]
+    received = args.value
+    match = expected == received
+    # For hmac_base32, also allow decoding raw block comparison? No, exact match needed.
+    print(json.dumps({
+        "ok": True,
+        "match": match,
+        "mode": args.mode,
+        "bucket_ms": args.bucket_ms,
+        "timestamp_iso": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expected": expected,
+        "received": received,
+        "verified": match,
+    }, indent=2))
+
+
+def cmd_agreement(args):
+    result = _build_agreement(args.secret, args.ts, args.precision, args.bucket_ms)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("timestamp_geo_agreement.agreement", {
+        "timestamp_iso": result["timestamp_iso"],
+        "bucket_ms": result["bucket_ms"],
+        "modes": [m["mode"] for m in result["modes"]],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "timestamp_iso": result["timestamp_iso"],
+        "bucket_ms": result["bucket_ms"],
+        "modes": [m["mode"] for m in result["modes"]],
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="timestamp_geo_agreement — timestamp → geohash-like covert agreement")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("encode", help="encode a timestamp")
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--mode", choices=["geohash", "hmac_base32", "xor_geo"], default="geohash")
+    p.add_argument("--precision", type=int, default=7)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.set_defaults(func=cmd_encode)
+
+    p = sub.add_parser("decode", help="decode an encoded value")
+    p.add_argument("--value", required=True)
+    p.add_argument("--secret", default="")
+    p.add_argument("--mode", choices=["geohash", "hmac_base32", "xor_geo"], default="geohash")
+    p.add_argument("--precision", type=int, default=7)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.set_defaults(func=cmd_decode)
+
+    p = sub.add_parser("verify", help="recompute expected value from local timestamp and compare")
+    p.add_argument("--value", required=True)
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--mode", choices=["geohash", "hmac_base32", "xor_geo"], default="geohash")
+    p.add_argument("--precision", type=int, default=7)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("agreement", help="emit full agreement pass with all modes")
+    p.add_argument("--secret", required=True)
+    p.add_argument("--ts")
+    p.add_argument("--precision", type=int, default=7)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_agreement)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

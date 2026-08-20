@@ -1,0 +1,458 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""furniture_pipeline — cleaning pipeline for furniture.com priced products.
+
+Agent chain: MEGA-PLAN §4 Checkpoint 1.
+Companion: BACKEND/logic/furniture/furniture_store.py
+DB:        stores/furniture.sqlite
+
+USAGE:
+  furniture_pipeline ingest                     # read priced_products.json -> SQLite
+  furniture_pipeline status                     # row counts + per-bucket stats
+  furniture_pipeline export --fmt csv|xlsx      # write cleaned/<bucket>.csv + xlsx
+  furniture_pipeline top [--bucket B] [--limit N]
+  furniture_pipeline dcc-publish                # emit DCC claims per bucket
+  furniture_pipeline all                        # ingest + status + export + dcc-publish
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+SCRAPE = ATLAS / "MEDIA/CLOTHING_MODELS/furniture_scrape"
+PAGES = SCRAPE / "pages"
+PRICED_JSON = SCRAPE / "priced_products.json"
+BUCKETS_TSV = SCRAPE / "bucketed.tsv"
+CLEANED = SCRAPE / "cleaned"
+sys.path.insert(0, str(ATLAS / "BACKEND/logic"))
+import furniture.furniture_store as fs  # noqa: E402
+
+# Tracking params we strip from furniture.com URLs
+TRACKING_PARAMS = re.compile(
+    r"^(?:_x_ns_|_x_ads_|_x_sessn|_x_vst_scene|_x_enter_scene_type|"
+    r"refer_page_|refer_page_id|refer_page_name|refer_page_sn|refer_page_el_sn|"
+    r"adg_ctx|gad_source|gad_campaignid|gclid|icid|search_key|leaf_type|"
+    r"show_search_type|opt_level|_p_rfs|_p_jump_id)$"
+)
+SEMANTIC_PARAMS = re.compile(r"^(?:title|scene|product_id)$")
+
+
+def _bucket_for(category_slug: str) -> str:
+    """Look up room_bucket from bucketed.tsv; default 'misc'."""
+    if not BUCKETS_TSV.exists():
+        return "misc"
+    for line in BUCKETS_TSV.read_text().splitlines():
+        if not line.strip():
+            continue
+        bucket, slug = line.split("\t", 1)
+        if slug == category_slug:
+            return bucket
+    return "misc"
+
+
+def _seller_from_pages(category_slug: str, href: str) -> str | None:
+    """Extract seller from the page HTML via aria-label or product-seller tag."""
+    p = PAGES / f"{category_slug}.html"
+    if not p.exists():
+        return None
+    html = p.read_text(errors="ignore")
+    # find the card whose href matches
+    idx = html.find(href)
+    if idx < 0:
+        return None
+    # walk backward to find this card's start
+    card_start = html.rfind('data-testid="product-tile-server"', 0, idx)
+    end = html.find('data-testid="product-tile-server"', idx + 1)
+    card_end = end if end != -1 else idx + 4000
+    card = html[card_start:card_end]
+    # aria-label pattern: "Title - Seller - $price"
+    aria = re.search(r'aria-label="([^"]*)"', card)
+    if aria:
+        # split on " - " and look for a real seller (not "Unknown brand")
+        parts = [p.strip() for p in aria.group(1).split(" - ")]
+        for part in parts:
+            if part and part != "Unknown brand" and not part.startswith("$"):
+                return part
+    # fallback: product-seller tag
+    sm = re.search(r'data-testid="product-seller"[^>]*>([^<]+)</', card)
+    if sm:
+        return sm.group(1).strip() or None
+    return None
+
+
+def _normalize_href(href: str) -> str:
+    """Strip tracking query params, preserve path + semantic params."""
+    if "?" not in href:
+        return href
+    base, qs = href.split("?", 1)
+    kept = []
+    for piece in qs.split("&"):
+        if "=" not in piece:
+            continue
+        k = piece.split("=", 1)[0]
+        if TRACKING_PARAMS.match(k) or k.startswith("refer_") or k.startswith("_x_ns_"):
+            continue
+        if not SEMANTIC_PARAMS.match(k):
+            continue
+        kept.append(piece)
+    if not kept:
+        return base
+    return f"{base}?{'&'.join(kept)}"
+
+
+def _hash_page(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+
+def cmd_ingest(_args: argparse.Namespace) -> int:
+    """Read priced_products.json + pages/*.html → furniture.sqlite."""
+    fs.init_schema()
+    if not PRICED_JSON.exists():
+        print(f"missing {PRICED_JSON}", file=sys.stderr)
+        return 1
+    data = json.loads(PRICED_JSON.read_text())
+    total = 0
+    skipped = 0
+    page_hashes: dict[str, str] = {}
+    for cat, rows in data.items():
+        # hash the page once per category
+        page_path = PAGES / f"{cat}.html"
+        if page_path.exists():
+            page_hashes[cat] = _hash_page(page_path)
+        bucket = _bucket_for(cat)
+        for r in rows:
+            href = r.get("href") or ""
+            if not href:
+                skipped += 1
+                continue
+            href_norm = _normalize_href(href)
+            seller = _seller_from_pages(cat, href) or r.get("seller")
+            fs.upsert_product({
+                "category_slug": cat,
+                "room_bucket": bucket,
+                "price_usd": r["price_usd"],
+                "price_raw": r["price_raw"],
+                "href": href,
+                "href_normalized": href_norm,
+                "seller": seller,
+                "src_page_hash": page_hashes.get(cat),
+                "fetched_at": r.get("fetched_at"),
+            })
+            total += 1
+    fs.refresh_bucket_stats()
+    print(f"ingested {total} priced products ({skipped} skipped)", file=sys.stderr)
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    s = fs.stats()
+    print(f"total priced: {s['total']}", file=sys.stderr)
+    print("per-bucket:", file=sys.stderr)
+    for b in s["buckets"]:
+        print(f"  {b['bucket']:10s} n={b['count']:4d} "
+              f"${b['min_price']:.2f}..${b['max_price']:.2f} "
+              f"median=${b['median']:.2f}", file=sys.stderr)
+    # surface empty categories from priced_products.json
+    if PRICED_JSON.exists():
+        data = json.loads(PRICED_JSON.read_text())
+        empty = [k for k, v in data.items() if not v]
+        if empty:
+            print(f"empty categories: {empty}", file=sys.stderr)
+    return 0
+
+
+def _export_csv() -> list[Path]:
+    CLEANED.mkdir(parents=True, exist_ok=True)
+    paths = []
+    rows = fs.list_all()
+    if not rows:
+        return paths
+    # master "All"
+    p = CLEANED / "all.csv"
+    with p.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["category", "bucket", "price_usd", "price_raw",
+                    "seller", "href", "href_normalized"])
+        for r in rows:
+            w.writerow([r["category_slug"], r["room_bucket"], r["price_usd"],
+                        r["price_raw"], r["seller"] or "", r["href"],
+                        r["href_normalized"]])
+    paths.append(p)
+    # per-bucket
+    buckets = sorted({r["room_bucket"] for r in rows})
+    for b in buckets:
+        bp = CLEANED / f"{b}.csv"
+        with bp.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["category", "price_usd", "price_raw",
+                        "seller", "href", "href_normalized"])
+            for r in fs.list_by_bucket(b):
+                w.writerow([r["category_slug"], r["price_usd"], r["price_raw"],
+                            r["seller"] or "", r["href"], r["href_normalized"]])
+        paths.append(bp)
+    return paths
+
+
+def _export_xlsx() -> Path:
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    CLEANED.mkdir(parents=True, exist_ok=True)
+    out = CLEANED / "furniture_priced.xlsx"
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    rows = fs.list_all()
+    buckets = sorted({r["room_bucket"] for r in rows})
+    bucket_titles = {
+        "All": "All products (master)",
+        "kids": "Kids",
+        "outdoor": "Outdoor / Patio",
+        "bedroom": "Bedroom",
+        "living": "Living Room",
+        "dining": "Dining",
+        "office": "Office",
+        "nursery": "Nursery",
+        "misc": "Miscellaneous",
+        "Stats": "Price statistics",
+    }
+    headers = ["Category", "Bucket", "Price (USD)", "Price raw",
+               "Seller", "Href", "Href normalized"]
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="1F3A5F")
+    money_fmt = '"$"#,##0.00'
+    for sheet_name in ["All", *buckets, "Stats"]:
+        ws = wb.create_sheet(sheet_name)
+        if sheet_name == "Stats":
+            _write_stats_sheet(ws)
+            continue
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="left")
+        data = rows if sheet_name == "All" else fs.list_by_bucket(sheet_name)
+        for r in data:
+            ws.append([
+                r["category_slug"], r["room_bucket"], r["price_usd"],
+                r["price_raw"], r["seller"] or "", r["href"],
+                r["href_normalized"],
+            ])
+        # money column formatting
+        money_col = "C"
+        for cell in ws[money_col][1:]:
+            cell.number_format = money_fmt
+        # column widths
+        widths = [22, 12, 14, 14, 28, 70, 70]
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        ws.freeze_panes = "A2"
+    wb.save(out)
+    return out
+
+
+def _write_stats_sheet(ws) -> None:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="1F3A5F")
+    ws.append(["Bucket", "Count", "Min", "Max", "Median", "Mean", "Stddev"])
+    for cell in ws[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+
+    s = fs.stats()
+    rows = fs.list_all()
+    prices_all = [r["price_usd"] for r in rows]
+    if prices_all:
+        ws.append([
+            "ALL", len(prices_all),
+            min(prices_all), max(prices_all),
+            statistics.median(prices_all),
+            round(statistics.mean(prices_all), 2),
+            round(statistics.stdev(prices_all), 2) if len(prices_all) > 1 else 0,
+        ])
+    for b in sorted(s["buckets"], key=lambda x: x["bucket"]):
+        bucket_prices = [r["price_usd"] for r in rows if r["room_bucket"] == b["bucket"]]
+        if not bucket_prices:
+            continue
+        ws.append([
+            b["bucket"], b["count"],
+            round(b["min_price"], 2), round(b["max_price"], 2),
+            round(b["median"] or statistics.median(bucket_prices), 2),
+            round(statistics.mean(bucket_prices), 2),
+            round(statistics.stdev(bucket_prices), 2) if len(bucket_prices) > 1 else 0,
+        ])
+    for col, width in [("A", 12), ("B", 8), ("C", 12), ("D", 14), ("E", 12), ("F", 12), ("G", 12)]:
+        ws.column_dimensions[col].width = width
+    money_fmt = '"$"#,##0.00'
+    for row in ws.iter_rows(min_row=2, min_col=3, max_col=7):
+        for cell in row:
+            cell.number_format = money_fmt
+    ws.freeze_panes = "A2"
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    if args.fmt == "csv":
+        paths = _export_csv()
+        for p in paths:
+            print(p, file=sys.stderr)
+    elif args.fmt == "xlsx":
+        p = _export_xlsx()
+        print(p, file=sys.stderr)
+    else:
+        print(f"unknown --fmt {args.fmt}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    rows = fs.top_in_bucket(args.bucket, args.limit)
+    for r in rows:
+        print(f"{r['price_usd']:10.2f}  {r['category_slug']:30s}  {r['href']}", file=sys.stderr)
+    return 0
+
+
+def cmd_dcc_publish(_args: argparse.Namespace) -> int:
+    """Shell out to bin/dcc claim intake per bucket."""
+    rows = fs.list_all()
+    if not rows:
+        print("nothing to publish — run ingest first", file=sys.stderr)
+        return 1
+    dcc = ATLAS / "bin" / "dcc"
+    if not dcc.exists():
+        print(f"missing {dcc}", file=sys.stderr)
+        return 1
+
+    def _stats_for(bucket: str | None) -> dict:
+        subset = rows if bucket is None else [r for r in rows if r["room_bucket"] == bucket]
+        if not subset:
+            return {}
+        prices = [r["price_usd"] for r in subset]
+        top3 = sorted(subset, key=lambda r: -r["price_usd"])[:3]
+        return {
+            "count": len(subset),
+            "min": round(min(prices), 2),
+            "max": round(max(prices), 2),
+            "median": round(statistics.median(prices), 2),
+            "top_3_links": [
+                {"price_usd": r["price_usd"], "href": r["href_normalized"]}
+                for r in top3
+            ],
+        }
+
+    claims_made = 0
+    # register this agent (idempotent UPSERT)
+    try:
+        subprocess.run(
+            [str(dcc), "register", "furniture_pipeline", "system",
+             "bin/furniture_pipeline — furniture.com cleaning pipeline CLI"],
+            capture_output=True, text=True, env={**os.environ, "DCC_AGENT": "furniture_pipeline"},
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        print("DCC register timed out — continuing", file=sys.stderr)
+    # one per bucket
+    for bucket in sorted({r["room_bucket"] for r in rows}):
+        stats = _stats_for(bucket)
+        body = {
+            "source": "furniture.com",
+            "bucket": bucket,
+            **stats,
+            "who": "bin/furniture_pipeline",
+            "what": f"furniture pipeline stats ({bucket} bucket)",
+            "why": "MEGA-PLAN §4 Checkpoint 1.5 — dcc-publish",
+            "where_loc": f"furniture.com/category/* (room_bucket={bucket})",
+            "when_iso": fs._now(),
+        }
+        scope = f"furniture.com/{bucket}"
+        body_json = json.dumps(body)
+        env = os.environ.copy()
+        env.setdefault("DCC_AGENT", "furniture_pipeline")
+        try:
+            r = subprocess.run(
+                [str(dcc), "claim", "intake", scope, body_json],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            if r.returncode == 0:
+                claims_made += 1
+            else:
+                print(f"DCC claim failed for {bucket}: {r.stderr.strip()}", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print(f"DCC claim timed out for {bucket}", file=sys.stderr)
+    # master claim
+    # one master claim
+    master = {
+        "source": "furniture.com",
+        "bucket": "all",
+        **_stats_for(None),
+        "who": "bin/furniture_pipeline",
+        "what": "furniture pipeline master stats",
+        "why": "MEGA-PLAN §4 Checkpoint 1.5 — dcc-publish master",
+        "where_loc": "furniture.com/category/*",
+        "when_iso": fs._now(),
+    }
+    r = subprocess.run(
+        [str(dcc), "claim", "intake", "furniture.com/all",
+         json.dumps(master)],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    if r.returncode == 0:
+        claims_made += 1
+    print(f"dcc-publish: {claims_made} claims made", file=sys.stderr)
+    return 0
+
+
+def cmd_all(_args: argparse.Namespace) -> int:
+    for fn in (cmd_ingest, cmd_status, lambda a: cmd_export(argparse.Namespace(fmt="xlsx")),
+               cmd_dcc_publish):
+        rc = fn(_args)
+        if rc:
+            return rc
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="furniture.com cleaning pipeline")
+    sub = ap.add_subparsers(dest="cmd", required=False)
+
+    p_ingest = sub.add_parser("ingest", help="JSON + pages → SQLite")
+    p_ingest.set_defaults(func=cmd_ingest)
+
+    p_status = sub.add_parser("status", help="row counts + per-bucket stats")
+    p_status.set_defaults(func=cmd_status)
+
+    p_export = sub.add_parser("export", help="write CSV or XLSX")
+    p_export.add_argument("--fmt", choices=["csv", "xlsx"], required=True)
+    p_export.set_defaults(func=cmd_export)
+
+    p_top = sub.add_parser("top", help="top-N products in a bucket")
+    p_top.add_argument("--bucket", required=True)
+    p_top.add_argument("--limit", type=int, default=10)
+    p_top.set_defaults(func=cmd_top)
+
+    p_pub = sub.add_parser("dcc-publish", help="emit DCC intake claims per bucket")
+    p_pub.set_defaults(func=cmd_dcc_publish)
+
+    p_all = sub.add_parser("all", help="ingest + status + export + dcc-publish")
+    p_all.set_defaults(func=cmd_all)
+
+    args = ap.parse_args()
+    fn = args.func if hasattr(args, "func") else cmd_status
+    return fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

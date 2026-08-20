@@ -1,0 +1,392 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""ccu — cross-consciousness-understanding: the pin substrate.
+
+A PIN is a "string" tying two addresses (cids from ANY store — codedag symbols,
+events, chat turns, decisions, projects) with a relevance weight + decaying score.
+Pins are how the DAG grows itself: every code edit auto-pins (code → session), and
+higher layers (the tiny relevance model, rl1/rlp injection) add + traverse pins.
+
+Design decisions baked in here:
+  * LAZY EMBEDDING — nothing is embedded on write. Addresses land in embed_queue
+    (status='pending'); a drain (watchdog / JIT-at-recall) embeds them when Ollama
+    is up. Ollama being down never blocks an edit.
+  * FTS-FIRST RECALL — every pinned address's text is indexed into ccu_fts (BM25)
+    at pin time, so `recall` works TODAY with zero embeddings; vectors later only
+    sharpen ranking. This is the two-speed "cliff-noted living index".
+  * SCOPED — pins carry scope ∈ {rl0, rl1, rlp-<nick>} so injection can filter.
+  * APPEND-ONLY — pins/queue are never deleted; re-pin is idempotent by pin_cid.
+
+Store: stores/ccu.sqlite (isolated from the 33K-row events.sqlite; cids share the
+sha256/blake3[:16] namespace so cross-store joins are by-cid).
+
+USAGE:
+  ccu pin <from_cid> <to_cid> --rel <kind> [--scope rl1] [--weight 1.0] [--from-kind K --to-kind K]
+  ccu note <cid> --kind <k> --text "<label/body>" [--scope rl1]   register a cid's text for recall
+  ccu ingest-edit --cid C --file F --session S [--task T --project P]  hook one-shot (note+pin+enqueue)
+  ccu enqueue <cid> --kind <k> [--task T]                          add to lazy embed queue
+  ccu pins <cid>                                                   pins touching a cid (CCU neighborhood)
+  ccu recall "<phrase>" [--scope rl1] [-k 6]                       6-tuple pull (FTS now, vector later)
+  ccu drain [--limit 64]                                           embed pending IFF Ollama up (else no-op)
+  ccu stat
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "ccu.sqlite"
+REL_KINDS = {"generated_by", "reasons_from", "relates_to", "part_of_idea", "case_use", "pin"}
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _cid(*parts: str) -> str:
+    return hashlib.blake2b("\x1f".join(parts).encode(), digest_size=8).hexdigest()
+
+
+def db() -> sqlite3.Connection:
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.executescript("""
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS pins(
+        pin_cid TEXT PRIMARY KEY,
+        from_cid TEXT NOT NULL, to_cid TEXT NOT NULL,
+        from_kind TEXT, to_kind TEXT,
+        rel_kind TEXT NOT NULL,
+        weight REAL DEFAULT 1.0, decay REAL DEFAULT 1.0,
+        scope TEXT DEFAULT 'rl1',
+        dims_json TEXT,                 -- the 6-tuple slots when known
+        session_cid TEXT, task_cid TEXT, ts_iso TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS ix_pins_from ON pins(from_cid);
+    CREATE INDEX IF NOT EXISTS ix_pins_to   ON pins(to_cid);
+    CREATE INDEX IF NOT EXISTS ix_pins_scope ON pins(scope);
+    CREATE TABLE IF NOT EXISTS embed_queue(
+        address_cid TEXT NOT NULL, kind TEXT, task_cid TEXT,
+        status TEXT DEFAULT 'pending', ts_iso TEXT NOT NULL,
+        PRIMARY KEY(address_cid, kind));
+    CREATE INDEX IF NOT EXISTS ix_eq_status ON embed_queue(status);
+    CREATE TABLE IF NOT EXISTS vectors(         -- nomic embeddings (768d packed float32), JIT-filled
+        cid TEXT PRIMARY KEY, dim INTEGER, vec BLOB, ts TEXT);
+    CREATE TABLE IF NOT EXISTS decisions(     -- the "why" (genesis, from CC transcripts)
+        decision_cid TEXT PRIMARY KEY,
+        session_cid TEXT, task_cid TEXT, ts_iso TEXT,
+        question TEXT,                        -- nearest preceding user ask
+        decision TEXT,                        -- what was done ("edit bin/x")
+        reason TEXT,                          -- the assistant reasoning before the edit
+        steps_json TEXT, arc_relation TEXT,
+        code_cid TEXT, file TEXT, confidence REAL);
+    CREATE INDEX IF NOT EXISTS ix_dec_session ON decisions(session_cid);
+    CREATE INDEX IF NOT EXISTS ix_dec_code ON decisions(code_cid);
+    -- text index so recall works with zero embeddings (BM25)
+    CREATE VIRTUAL TABLE IF NOT EXISTS ccu_fts USING fts5(
+        cid UNINDEXED, kind UNINDEXED, scope UNINDEXED, label, body);
+    """)
+    return c
+
+
+def note(c, cid, kind, text, scope="rl1", label=None):
+    # de-dup: one fts row per (cid) — delete prior, reinsert (cheap, keeps recall fresh)
+    c.execute("DELETE FROM ccu_fts WHERE cid=?", (cid,))
+    c.execute("INSERT INTO ccu_fts(cid,kind,scope,label,body) VALUES(?,?,?,?,?)",
+              (cid, kind, scope, label or (text or "")[:80], text or ""))
+
+
+def pin(c, frm, to, rel, from_kind=None, to_kind=None, weight=1.0, scope="rl1",
+        dims=None, session=None, task=None):
+    if rel not in REL_KINDS:
+        rel = "relates_to"
+    pc = _cid(frm, to, rel)
+    c.execute("""INSERT INTO pins(pin_cid,from_cid,to_cid,from_kind,to_kind,rel_kind,
+                    weight,decay,scope,dims_json,session_cid,task_cid,ts_iso)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(pin_cid) DO UPDATE SET weight=pins.weight+0.25, ts_iso=excluded.ts_iso""",
+              (pc, frm, to, from_kind, to_kind, rel, weight, 1.0, scope,
+               json.dumps(dims) if dims else None, session, task, _now()))
+    return pc
+
+
+def enqueue(c, cid, kind, task=None):
+    c.execute("""INSERT INTO embed_queue(address_cid,kind,task_cid,status,ts_iso)
+                 VALUES(?,?,?,'pending',?) ON CONFLICT(address_cid,kind) DO NOTHING""",
+              (cid, kind, task, _now()))
+
+
+# ── commands ────────────────────────────────────────────────────────────────
+def cmd_pin(a):
+    c = db(); pc = pin(c, a.from_cid, a.to_cid, a.rel, a.from_kind, a.to_kind,
+                       a.weight, a.scope, session=a.session, task=a.task); c.commit()
+    print(json.dumps({"pin_cid": pc, "from": a.from_cid, "to": a.to_cid, "rel": a.rel, "scope": a.scope}))
+
+
+def cmd_note(a):
+    c = db(); note(c, a.cid, a.kind, a.text, a.scope); c.commit()
+    print(json.dumps({"noted": a.cid, "kind": a.kind, "chars": len(a.text or "")}))
+
+
+def cmd_enqueue(a):
+    c = db(); enqueue(c, a.cid, a.kind, a.task); c.commit()
+    print(json.dumps({"queued": a.cid, "kind": a.kind}))
+
+
+def cmd_ingest_edit(a):
+    """One-shot the PostToolUse hook calls: note the file, pin code→session, queue it."""
+    c = db()
+    note(c, a.cid, "code_file", f"{a.file}", scope=(f"rlp-{a.project}" if a.project else "rl1"),
+         label=a.file)
+    pin(c, a.cid, a.session, "generated_by", from_kind="code_file", to_kind="session",
+        scope=(f"rlp-{a.project}" if a.project else "rl1"), session=a.session, task=a.task,
+        dims={"code": a.file, "application": a.project, "case_use": "code_edit"})
+    enqueue(c, a.cid, "code_file", a.task)
+    c.commit()
+    print(json.dumps({"ingest_edit": a.file, "cid": a.cid, "pinned_to_session": a.session}))
+
+
+def cmd_pins(a):
+    c = db()
+    rows = c.execute("""SELECT from_cid,to_cid,rel_kind,weight,scope,ts_iso FROM pins
+                        WHERE from_cid=? OR to_cid=? ORDER BY weight DESC, ts_iso DESC LIMIT 40""",
+                     (a.cid, a.cid)).fetchall()
+    print(json.dumps({"cid": a.cid, "pins": [dict(r) for r in rows]}, indent=2))
+
+
+_RAG = None
+
+
+def _rag():
+    """Lazily import the live nomic embedder (rag_bridge). None if Ollama/deps unavailable."""
+    global _RAG
+    if _RAG is None:
+        try:
+            sys.path.insert(0, str(ATLAS))
+            import rag_bridge as _rb
+            _rb.embed("ping")                            # probe — raises if Ollama down
+            _RAG = _rb
+        except Exception:
+            _RAG = False
+    return _RAG or None
+
+
+def _vec_for(c, rb, cid, body):
+    """Get a cid's vector; JIT-embed + cache it on miss (so vectors fill for what's retrieved)."""
+    row = c.execute("SELECT vec FROM vectors WHERE cid=?", (cid,)).fetchone()
+    if row:
+        return rb._unpack(row["vec"])
+    try:
+        emb = rb.embed((body or cid)[:2000])
+        c.execute("INSERT OR REPLACE INTO vectors(cid,dim,vec,ts) VALUES(?,?,?,?)",
+                  (cid, len(emb), rb._pack(emb), _now()))
+        return emb
+    except Exception:
+        return None
+
+
+def cmd_recall(a):
+    """The 6-tuple pull. HYBRID: FTS/BM25 gathers a candidate pool, then — if the embedder is
+    live — cosine re-ranks the pool by nomic vectors (JIT-embedded + cached). FTS-only otherwise."""
+    c = db()
+    toks = [t for t in "".join(ch if ch.isalnum() else " " for ch in a.phrase).split() if t]
+    match = " OR ".join(toks) if toks else a.phrase
+    scope_filter = "AND scope=?" if a.scope else ""
+    pool = max(a.k * 6, 24)                              # wider FTS pool to re-rank
+    args = [match] + ([a.scope] if a.scope else []) + [pool]
+    try:
+        cand = c.execute(f"""SELECT cid, kind, scope, label, body, bm25(ccu_fts) rank
+                             FROM ccu_fts WHERE ccu_fts MATCH ? {scope_filter}
+                             ORDER BY rank LIMIT ?""", args).fetchall()
+    except sqlite3.OperationalError:
+        cand = []
+    rb = None if getattr(a, "fts", False) else _rag()
+    qvec = rb.embed(a.phrase) if rb else None
+    rank_mode = "vector(cosine)+fts" if qvec else "fts(bm25)"
+    scored = []
+    for h in cand:
+        if qvec:
+            v = _vec_for(c, rb, h["cid"], h["body"])
+            rel = round(rb._cos(qvec, v), 4) if v else round(-h["rank"] / 100, 4)
+        else:
+            rel = round(-h["rank"], 3)
+        scored.append((rel, h))
+    if qvec:
+        c.commit()                                        # persist JIT-embedded vectors
+    scored.sort(key=lambda x: -x[0])
+    hits = [dict(h, relevance=rel) for rel, h in scored[: a.k]]
+    out = []
+    for h in hits:
+        pins = c.execute("""SELECT from_cid,to_cid,rel_kind,dims_json,weight FROM pins
+                            WHERE from_cid=? OR to_cid=? ORDER BY weight DESC LIMIT 6""",
+                         (h["cid"], h["cid"])).fetchall()
+        dims = {}
+        for p in pins:
+            if p["dims_json"]:
+                dims.update(json.loads(p["dims_json"]))
+        out.append({
+            "cid": h["cid"], "scope": h["scope"], "label": h["label"],
+            "sixtuple": {
+                "context": h["label"],
+                "code": dims.get("code"),
+                "relevance": h["relevance"],
+                "application": dims.get("application"),
+                "case_use": dims.get("case_use"),
+                "reasoning": dims.get("reasoning"),
+            },
+            "pins": [{"→": p["to_cid"], "rel": p["rel_kind"], "w": p["weight"]} for p in pins],
+        })
+    print(json.dumps({"phrase": a.phrase, "scope": a.scope or "any",
+                      "rank_mode": rank_mode, "results": out}, indent=2))
+
+
+def cmd_drain(a):
+    """Embed pending addresses IFF Ollama is up (rag_bridge path). Else no-op — lazy."""
+    c = db()
+    pend = c.execute("SELECT address_cid,kind FROM embed_queue WHERE status='pending' LIMIT ?",
+                     (a.limit,)).fetchall()
+    if not pend:
+        print(json.dumps({"drained": 0, "reason": "queue empty"})); return
+    try:
+        sys.path.insert(0, str(ATLAS))
+        import rag_bridge  # the LIVE Ollama nomic path tool_rag/media_embed already use
+        # probe: a 1-token embed; if Ollama is down this raises → we stay lazy
+        _ = rag_bridge.embed("ping")
+    except Exception as e:
+        print(json.dumps({"drained": 0, "reason": f"embedder unavailable ({type(e).__name__}) — staying lazy",
+                          "pending": len(pend)})); return
+    n = 0
+    for r in pend:
+        row = c.execute("SELECT body FROM ccu_fts WHERE cid=? LIMIT 1", (r["address_cid"],)).fetchone()
+        text = (row["body"] if row else "") or r["address_cid"]
+        try:
+            emb = rag_bridge.embed(text[:2000])
+            c.execute("INSERT OR REPLACE INTO vectors(cid,dim,vec,ts) VALUES(?,?,?,?)",
+                      (r["address_cid"], len(emb), rag_bridge._pack(emb), _now()))
+            c.execute("UPDATE embed_queue SET status='embedded' WHERE address_cid=? AND kind=?",
+                      (r["address_cid"], r["kind"])); n += 1
+        except Exception:
+            continue
+    c.commit()
+    total = c.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+    print(json.dumps({"drained": n, "stored_vectors_total": total}))
+
+
+def cmd_route(a):
+    """Two-stage front-end for the frontier model. Stage 1 GATHER: FTS-recall the
+    candidate set (the 'ad of relevance') across scopes. Stage 2 GATE: produce a
+    relevance MASK (the array of booleans) — v0 is deterministic (rank + per-scope
+    diversity cap so no single scope over-contextualizes); when Ollama is up the aia
+    model can override the mask. Stage 3 ASSEMBLE: each True candidate → one burst
+    (its 6-tuple + expanded pin-neighborhood) = the burst chain the frontier consumes."""
+    c = db()
+    toks = [t for t in "".join(ch if ch.isalnum() else " " for ch in a.phrase).split() if t]
+    match = " OR ".join(toks) if toks else a.phrase
+    try:
+        cand = c.execute("""SELECT cid, kind, scope, label, bm25(ccu_fts) rank
+                            FROM ccu_fts WHERE ccu_fts MATCH ? ORDER BY rank LIMIT ?""",
+                         (match, a.pool)).fetchall()
+    except sqlite3.OperationalError:
+        cand = []
+    # GATE (deterministic v0): take best, but cap per-scope for diversity → the mask
+    mask, per_scope, selected, seen_labels = [], {}, [], set()
+    for r in cand:
+        sc = r["scope"] or "rl1"
+        dup = (r["label"] or "") in seen_labels
+        keep = (not dup) and (len(selected) < a.budget) and (per_scope.get(sc, 0) < a.per_scope)
+        mask.append(keep)
+        seen_labels.add(r["label"] or "")
+        if keep:
+            per_scope[sc] = per_scope.get(sc, 0) + 1
+            selected.append(r)
+    # ASSEMBLE: expand each selected node (pull its pin neighborhood) → a burst
+    bursts = []
+    for r in selected:
+        nb = c.execute("""SELECT rel_kind, to_cid, dims_json FROM pins
+                          WHERE from_cid=? OR to_cid=? ORDER BY weight DESC LIMIT 4""",
+                       (r["cid"], r["cid"])).fetchall()
+        dims = {}
+        for p in nb:
+            if p["dims_json"]:
+                dims.update(json.loads(p["dims_json"]))
+        bursts.append({"cid": r["cid"], "scope": r["scope"], "context": r["label"],
+                       "code": dims.get("code"), "reasoning": dims.get("reasoning"),
+                       "expand": [p["rel_kind"] for p in nb]})
+    print(json.dumps({
+        "prompt": a.phrase,
+        "gather": {"candidates": len(cand), "scopes": sorted({r["scope"] for r in cand if r["scope"]})},
+        "gate": {"mask": mask, "selected": len(selected), "per_scope": per_scope,
+                 "note": "deterministic v0 — aia model overrides when Ollama up"},
+        "burst_chain": bursts,
+        "frontier_ready": bool(bursts),
+    }, indent=2))
+
+
+def cmd_digest(a):
+    """The two-speed CliffsNotes: a TINY ambient block for rl1/rlp context injection.
+    Recent focus (what you've been working on) + idea-clusters (projects that relate) —
+    relate WITHOUT over-contextualizing: bounded to a few lines, pull-deeper via recall."""
+    c = db()
+    focus = c.execute("""SELECT file, COUNT(*) n, MAX(ts_iso) last FROM decisions
+                         WHERE file NOT LIKE 'path:%' AND file<>''
+                         GROUP BY file ORDER BY last DESC, n DESC LIMIT ?""", (a.top,)).fetchall()
+    ideas = c.execute("""SELECT json_extract(dims_json,'$.application') pair,
+                                json_extract(dims_json,'$.reasoning') why, weight
+                         FROM pins WHERE rel_kind='part_of_idea' ORDER BY weight DESC LIMIT 5""").fetchall()
+    lines = [f"## Living index (CCU · {a.scope or 'rl1'})",
+             f"_{c.execute('SELECT COUNT(*) FROM decisions').fetchone()[0]} decisions · "
+             f"{c.execute('SELECT COUNT(DISTINCT session_cid) FROM decisions').fetchone()[0]} sessions indexed_",
+             "", "**Recently worked on:**"]
+    for r in focus:
+        lines.append(f"- `{r['file']}` ×{r['n']}  _(last {r['last'][:10]})_")
+    if ideas:
+        lines.append("\n**Idea clusters** (projects that relate — pull with `ccu recall`):")
+        for r in ideas:
+            if r["pair"]:
+                lines.append(f"- {r['pair']}  ·  {str(r['why'])[:70]}")
+    lines.append("\n> Ask \"remember the X?\" → `ccu recall \"X\"` returns context:code:relevance:application:case:reasoning")
+    print("\n".join(lines))
+
+
+def cmd_stat(a):
+    c = db()
+    s = {
+        "pins": c.execute("SELECT COUNT(*) FROM pins").fetchone()[0],
+        "by_rel": dict(c.execute("SELECT rel_kind,COUNT(*) FROM pins GROUP BY rel_kind").fetchall()),
+        "by_scope": dict(c.execute("SELECT scope,COUNT(*) FROM pins GROUP BY scope").fetchall()),
+        "queue_pending": c.execute("SELECT COUNT(*) FROM embed_queue WHERE status='pending'").fetchone()[0],
+        "queue_embedded": c.execute("SELECT COUNT(*) FROM embed_queue WHERE status='embedded'").fetchone()[0],
+        "fts_rows": c.execute("SELECT COUNT(*) FROM ccu_fts").fetchone()[0],
+    }
+    print(json.dumps(s, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ccu")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pin"); p.add_argument("from_cid"); p.add_argument("to_cid")
+    p.add_argument("--rel", default="relates_to"); p.add_argument("--from-kind", dest="from_kind")
+    p.add_argument("--to-kind", dest="to_kind"); p.add_argument("--weight", type=float, default=1.0)
+    p.add_argument("--scope", default="rl1"); p.add_argument("--session"); p.add_argument("--task")
+    n = sub.add_parser("note"); n.add_argument("cid"); n.add_argument("--kind", default="note")
+    n.add_argument("--text", default=""); n.add_argument("--scope", default="rl1")
+    e = sub.add_parser("enqueue"); e.add_argument("cid"); e.add_argument("--kind", default="note"); e.add_argument("--task")
+    g = sub.add_parser("ingest-edit"); g.add_argument("--cid", required=True); g.add_argument("--file", required=True)
+    g.add_argument("--session", default=""); g.add_argument("--task"); g.add_argument("--project")
+    pp = sub.add_parser("pins"); pp.add_argument("cid")
+    r = sub.add_parser("recall"); r.add_argument("phrase"); r.add_argument("--scope"); r.add_argument("-k", type=int, default=6)
+    r.add_argument("--fts", action="store_true", help="force FTS-only (skip vector re-rank)")
+    d = sub.add_parser("drain"); d.add_argument("--limit", type=int, default=64)
+    dg = sub.add_parser("digest"); dg.add_argument("--scope"); dg.add_argument("--top", type=int, default=6)
+    dg.add_argument("--project")
+    rt = sub.add_parser("route"); rt.add_argument("phrase")
+    rt.add_argument("--pool", type=int, default=20); rt.add_argument("--budget", type=int, default=6)
+    rt.add_argument("--per-scope", dest="per_scope", type=int, default=3)
+    sub.add_parser("stat")
+    a = ap.parse_args()
+    {"pin": cmd_pin, "note": cmd_note, "enqueue": cmd_enqueue, "ingest-edit": cmd_ingest_edit,
+     "pins": cmd_pins, "recall": cmd_recall, "drain": cmd_drain, "digest": cmd_digest,
+     "route": cmd_route, "stat": cmd_stat}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

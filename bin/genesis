@@ -1,0 +1,183 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""genesis — mine the "why" from Claude Code transcripts into the CCU decision graph.
+
+Fork A of the reasoning-capture design: instead of asking the agent to log decisions
+prospectively, we READ the CC transcript (~/.claude/projects/<proj>/*.jsonl) — which
+already carries, per turn: a timestamp, the assistant's reasoning text, and the
+Edit/Write tool_use blocks with file_path. For every code edit we pair it with the
+assistant text that immediately preceded it (the reason) and the nearest user turn
+(the question) → one decision node, chained + pinned `reasons_from` onto the code cid.
+
+Net effect: the empty `reasoning` slot of the CCU 6-tuple fills RETROACTIVELY across
+the whole transcript back-catalog, $0, no model. Ollama-independent.
+
+USAGE:
+  genesis index [--session <uuid|prefix> | --latest | --all] [--limit N]   mine decisions
+  genesis walk <code_cid>          replay the why-chain for a piece of code
+  genesis stat
+Store: stores/ccu.sqlite (decisions + pins + ccu_fts).  Corpus: codedag/corpus/atlas.sqlite
+"""
+from __future__ import annotations
+import argparse, hashlib, importlib.util, json, os, sqlite3, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TRANSCRIPTS = Path.home() / ".claude" / "projects" / "-data-Projects-ATLAS"
+ATLAS_CORPUS = ATLAS / "codedag" / "corpus" / "atlas.sqlite"
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _b8(*p: str) -> str:
+    return hashlib.blake2b("\x1f".join(p).encode(), digest_size=8).hexdigest()
+
+
+def _text_of(content) -> str:
+    """Flatten a message.content (str | list of blocks) to its text blocks."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        out = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text":
+                out.append(b.get("text", ""))
+        return "\n".join(out).strip()
+    return ""
+
+
+def _code_cid(path: str, corpus) -> tuple[str, str]:
+    """Resolve a file path to its codedag file-node cid if ingested; else a stable
+    path-hash cid (so the decision is still linkable before the file is in the graph)."""
+    try:
+        rel = str(Path(path).resolve().relative_to(ATLAS))
+    except ValueError:
+        rel = path
+    if corpus:
+        r = corpus.execute("SELECT node_cid FROM nodes WHERE path=? AND kind='file'", (rel,)).fetchone()
+        if r:
+            return r[0], rel
+    return "path:" + _b8(rel), rel
+
+
+def _transcript_files(a) -> list[Path]:
+    if not TRANSCRIPTS.is_dir():
+        return []
+    files = sorted(TRANSCRIPTS.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if a.all:
+        return files
+    if a.session:
+        return [p for p in files if p.stem.startswith(a.session)] or files[:1]
+    return files[:1]                          # --latest (default)
+
+
+def index_one(tf: Path, c, corpus) -> int:
+    """Walk one transcript; emit a decision per code edit paired with its reasoning."""
+    last_user = ""; pending_reason = ""; n = 0
+    session = tf.stem[:16]                     # transcript uuid prefix as the session key
+    for line in tf.open("r", encoding="utf-8", errors="replace"):
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        typ = o.get("type"); msg = o.get("message") or {}
+        ts = o.get("timestamp") or ""
+        content = msg.get("content")
+        if typ == "user":
+            t = _text_of(content)
+            # skip tool-result-only / system-reminder noise as the "question"
+            if t and "tool_result" not in t[:40] and not t.startswith("<system-reminder>"):
+                last_user = t[:400]
+        elif typ == "assistant":
+            txt = _text_of(content)
+            if txt:
+                pending_reason = txt
+            blocks = content if isinstance(content, list) else []
+            tools = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+            for b in tools:
+                if b.get("name") not in EDIT_TOOLS:
+                    continue
+                fp = (b.get("input") or {}).get("file_path") or (b.get("input") or {}).get("notebook_path")
+                if not fp:
+                    continue
+                code_cid, rel = _code_cid(fp, corpus)
+                dc = _b8(session, ts, rel)
+                reason = pending_reason[:1200]
+                steps = [t.get("name") for t in tools]
+                c.execute("""INSERT INTO decisions(decision_cid,session_cid,ts_iso,question,
+                                decision,reason,steps_json,code_cid,file)
+                             VALUES(?,?,?,?,?,?,?,?,?)
+                             ON CONFLICT(decision_cid) DO UPDATE SET reason=excluded.reason""",
+                          (dc, session, ts, last_user, f"{b.get('name')} {rel}", reason,
+                           json.dumps(steps), code_cid, rel))
+                # pin the code → its reasoning; note reason text for recall's `reasoning` dim
+                ccu.pin(c, code_cid, dc, "reasons_from", from_kind="code_file",
+                        to_kind="decision", scope="rl1", session=session,
+                        dims={"reasoning": (last_user[:60] + " → " + reason[:120]) if reason else last_user[:80],
+                              "case_use": "code_edit", "code": rel})
+                ccu.note(c, dc, "decision", f"{rel}\n{last_user}\n{reason}", scope="rl1",
+                         label=f"why {rel}")
+                n += 1
+    return n
+
+
+def cmd_index(a):
+    files = _transcript_files(a)
+    if not files:
+        sys.exit(f"no transcripts under {TRANSCRIPTS}")
+    corpus = None
+    if ATLAS_CORPUS.exists():
+        corpus = sqlite3.connect(f"file:{ATLAS_CORPUS}?mode=ro", uri=True)
+    c = ccu.db()
+    total = 0; per = []
+    for tf in files[: a.limit]:
+        k = index_one(tf, c, corpus)
+        total += k; per.append({"transcript": tf.stem[:12], "decisions": k})
+    c.commit()
+    print(json.dumps({"transcripts": len(per[: a.limit]), "decisions_indexed": total,
+                      "per": per[:8]}, indent=2))
+
+
+def cmd_walk(a):
+    c = ccu.db()
+    rows = c.execute("""SELECT ts_iso,question,decision,reason,file FROM decisions
+                        WHERE code_cid=? ORDER BY ts_iso""", (a.code_cid,)).fetchall()
+    if not rows:
+        print(json.dumps({"code_cid": a.code_cid, "why": []})); return
+    print(f"why-chain for {a.code_cid}:")
+    for r in rows:
+        print(f"  {r['ts_iso']}  {r['decision']}")
+        if r["question"]:
+            print(f"     Q: {r['question'][:100]}")
+        if r["reason"]:
+            print(f"     ∵ {r['reason'][:160].replace(chr(10),' ')}")
+
+
+def cmd_stat(a):
+    c = ccu.db()
+    print(json.dumps({
+        "decisions": c.execute("SELECT COUNT(*) FROM decisions").fetchone()[0],
+        "sessions": c.execute("SELECT COUNT(DISTINCT session_cid) FROM decisions").fetchone()[0],
+        "distinct_files": c.execute("SELECT COUNT(DISTINCT file) FROM decisions").fetchone()[0],
+        "reasons_from_pins": c.execute("SELECT COUNT(*) FROM pins WHERE rel_kind='reasons_from'").fetchone()[0],
+    }, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="genesis")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pi = sub.add_parser("index")
+    pi.add_argument("--session"); pi.add_argument("--all", action="store_true")
+    pi.add_argument("--latest", action="store_true"); pi.add_argument("--limit", type=int, default=1)
+    pw = sub.add_parser("walk"); pw.add_argument("code_cid")
+    sub.add_parser("stat")
+    a = ap.parse_args()
+    if a.cmd == "index" and a.all:
+        a.limit = max(a.limit, 9999)
+    {"index": cmd_index, "walk": cmd_walk, "stat": cmd_stat}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

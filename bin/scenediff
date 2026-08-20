@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""scenediff — SVO-parser warm diff CLI (S019b).
+
+ARCHITECTURE
+============
+LLM-free fast path: spacy parses the user prompt into NOUN/ADJ/VERB/PROPN/ADP
+tokens with a dependency tree. Each lemma is looked up in fixed JSON tables:
+
+    /data/Projects/ATLAS/passes/noun_taxonomy.json     (noun -> blockout primitive)
+    /data/Projects/ATLAS/passes/adjective_style.json   (adj  -> style deltas)
+
+The tiny LLM tier (qwen2.5:0.5b via gpud /route) is hit ONLY when an unknown
+noun or adjective is encountered, and even then it does a *classification*,
+not generation: "classify NOUN into one of: humanoid, creature_small, ...".
+The new entry is appended back into the JSON so the next prompt is free.
+The lookup tables grow with usage; the system gets cheaper and smarter at the
+same time.
+
+Output: scene_diff_v0 JSON to stdout — slot fills + extrudes + overrides +
+_provenance.llm_calls counter (the proof of architecture).
+
+USAGE
+=====
+    scenediff "<user prompt>" [--template <cid|category>] [--quiet]
+
+EXAMPLES
+========
+    scenediff "a person sitting on an armchair in a moody library"
+    scenediff "neon dragon over a cyberpunk city" --template exterior-landscape
+
+If spacy / en_core_web_sm aren't installed in the current python env, this
+script auto-re-execs itself under nix-shell -p python3Packages.spacy
+python3Packages.spacy-models.en_core_web_sm to acquire them.
+
+scene_diff_v0 SCHEMA
+====================
+{
+  "_schema": "scene_diff_v0",
+  "matched_template": "<cid>",
+  "fill_slots":     { "subject_main": { "noun":..., "adjectives":[...], "rig":..., "pose":..., "class":... } },
+  "extrudes_added": [ { "noun":..., "class":..., "spatial": {...}, "size_m":[...] } ],
+  "extrudes_removed": [],
+  "camera_overrides":  {},
+  "style_overrides":   { "<adj>": { "key.intensity": -0.3, ... } },
+  "lighting_overrides":{ "<noun>": "<role> from <where>" },
+  "_provenance": { "unknown_nouns":[], "unknown_adjectives":[], "llm_calls": 0 }
+}
+"""
+import argparse, json, os, re, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS  = Path("/data/Projects/ATLAS")
+PASSES = ATLAS / "passes"
+NOUNS_P = PASSES / "noun_taxonomy.json"
+ADJS_P  = PASSES / "adjective_style.json"
+COLD    = ATLAS / "cold_scenes"
+INDEX   = COLD / "index.jsonl"
+GPUD    = "http://localhost:11430/route"
+TINY    = "qwen2.5:0.5b"
+
+VERB_POSE = {
+    "sit": "sitting", "sitting": "sitting", "seated": "sitting",
+    "stand": "standing", "standing": "standing",
+    "lie": "lying", "lay": "lying", "lying": "lying", "sleep": "lying", "sleeping": "lying",
+    "run": "run_cycle", "running": "run_cycle", "sprint": "run_cycle",
+    "walk": "walk_cycle", "walking": "walk_cycle", "stroll": "walk_cycle",
+    "jump": "jumping", "leap": "jumping",
+    "fly": "flying", "flying": "flying", "soar": "flying", "hover": "flying", "float": "flying",
+    "swim": "swimming", "swimming": "swimming",
+    "fight": "combat", "battle": "combat", "attack": "combat", "strike": "combat",
+    "read": "seated_reading", "reading": "seated_reading", "study": "seated_reading",
+    "write": "seated_writing", "writing": "seated_writing", "type": "seated_writing",
+    "cook": "cooking", "cooking": "cooking",
+    "eat": "eating", "eating": "eating", "drink": "drinking", "drinking": "drinking",
+    "talk": "conversing", "speak": "conversing", "converse": "conversing",
+    "dance": "dancing", "dancing": "dancing", "perform": "performing",
+    "look": "looking", "watch": "watching", "stare": "watching", "gaze": "watching",
+    "hold": "holding", "carry": "holding", "grip": "holding",
+    "ride": "riding", "drive": "riding",
+    "rest": "resting", "relax": "resting", "lounge": "resting",
+    "kneel": "kneeling", "crouch": "crouching",
+    "pose": "posing",
+}
+
+PREP_REL = {
+    "on": "on_top_of", "above": "above", "over": "above",
+    "under": "under", "below": "below", "beneath": "under",
+    "beside": "beside", "next": "beside", "near": "near", "by": "beside",
+    "behind": "behind", "in_front_of": "in_front_of", "front": "in_front_of",
+    "through": "through", "across": "across",
+    "in": "inside", "inside": "inside", "within": "inside",
+    "around": "around", "between": "between",
+    "atop": "on_top_of", "upon": "on_top_of",
+    "against": "against",
+}
+
+# ─── lookup table I/O ────────────────────────────────────────────────────
+def load_table(p):
+    with open(p) as f: return json.load(f)
+
+def save_table(p, t):
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(t, indent=2))
+    tmp.replace(p)
+
+def resolve_alias(table, key):
+    """Follow alias chains: { 'bunny': {'alias':'rabbit'}, 'rabbit': {...real...} }."""
+    seen = set()
+    cur = key
+    while cur in table and isinstance(table[cur], dict) and "alias" in table[cur]:
+        if cur in seen: return None
+        seen.add(cur)
+        cur = table[cur]["alias"]
+    if cur in table and isinstance(table[cur], dict) and not table[cur].get("alias"):
+        return cur, table[cur]
+    return None
+
+# ─── tiny LLM escalation (classification only) ───────────────────────────
+def gpud_classify(prompt, max_tokens=80, timeout=30):
+    """Returns response text, ms. Used ONLY for unknown noun/adj classification."""
+    body = json.dumps({
+        "caller": "scenediff", "intent": "classify", "model": TINY,
+        "io_sig": "text->json", "local": True,
+        "max_tokens": max_tokens, "prompt": prompt,
+    }).encode()
+    req = urllib.request.Request(GPUD, data=body, headers={"Content-Type":"application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+        return data.get("response",""), int((time.time()-t0)*1000)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        return f"__ERROR__:{e}", int((time.time()-t0)*1000)
+
+JSON_RE = re.compile(r"\{[^{}]*\}", re.S)
+def _extract_class(blob, valid):
+    if not blob or blob.startswith("__ERROR__"): return None
+    m = JSON_RE.search(blob)
+    if m:
+        try:
+            j = json.loads(m.group(0))
+            c = j.get("class") or j.get("category")
+            if c in valid: return c
+        except json.JSONDecodeError: pass
+    for v in valid:
+        if v in blob.lower(): return v
+    return None
+
+NOUN_CLASSES = [
+    "humanoid","creature_small","creature_large","vehicle_ground","vehicle_air",
+    "vehicle_water","furniture_seating","furniture_surface","furniture_storage",
+    "fixture_aperture","fixture_light","structural_wall","structural_floor",
+    "structural_ceiling","natural_tree","natural_terrain","natural_water",
+    "natural_sky","food_solid","food_liquid","object_handheld","object_decoration",
+    "object_tech","abstract_shape","clothing_armor",
+]
+ADJ_CLASSES = ["lighting","material","color","mood","texture","atmosphere","geometry"]
+
+def classify_unknown_noun(noun):
+    prompt = (f"Classify this English noun into ONE class from this list, "
+              f"reply ONLY as JSON: {{\"class\":\"<one>\"}}\n"
+              f"List: {', '.join(NOUN_CLASSES)}\nNoun: {noun}\nJSON:")
+    resp, _ = gpud_classify(prompt)
+    return _extract_class(resp, NOUN_CLASSES) or "object_decoration"
+
+def classify_unknown_adj(adj):
+    prompt = (f"Classify this English adjective into ONE class from this list, "
+              f"reply ONLY as JSON: {{\"class\":\"<one>\"}}\n"
+              f"List: {', '.join(ADJ_CLASSES)}\nAdjective: {adj}\nJSON:")
+    resp, _ = gpud_classify(prompt)
+    return _extract_class(resp, ADJ_CLASSES) or "mood"
+
+# ─── TF-IDF (re-uses cold_scenes index) ──────────────────────────────────
+import math
+TOKEN_RE = re.compile(r"[a-z0-9]+")
+def _toks(s): return TOKEN_RE.findall(s.lower())
+
+def _tfidf_best(query):
+    if not INDEX.exists(): return None
+    rows = []
+    for ln in INDEX.read_text().splitlines():
+        ln = ln.strip()
+        if not ln: continue
+        try: rows.append(json.loads(ln))
+        except json.JSONDecodeError: pass
+    if not rows: return None
+    docs = [_toks(" ".join([r.get("category",""), " ".join(r.get("tags",[])), r.get("summary","")])) for r in rows]
+    df = {}
+    for d in docs:
+        for w in set(d): df[w] = df.get(w,0)+1
+    N = len(docs)
+    def vec(toks):
+        if not toks: return {}
+        tf = {}
+        for w in toks: tf[w] = tf.get(w,0)+1
+        return {w: (tf[w]/len(toks)) * math.log((N+1)/(df.get(w,0)+1) + 1) for w in tf}
+    qv = vec(_toks(query))
+    def cos(a,b):
+        common = set(a) & set(b)
+        num = sum(a[w]*b[w] for w in common)
+        da = math.sqrt(sum(v*v for v in a.values()))
+        db = math.sqrt(sum(v*v for v in b.values()))
+        return num/(da*db) if da and db else 0.0
+    scored = sorted(((cos(qv, vec(d)), r) for d,r in zip(docs, rows)), key=lambda x: -x[0])
+    return scored[0][1] if scored else None
+
+def pick_template(arg, query):
+    if arg:
+        # explicit cid or category
+        if INDEX.exists():
+            for ln in INDEX.read_text().splitlines():
+                if not ln.strip(): continue
+                try: r = json.loads(ln)
+                except json.JSONDecodeError: continue
+                if r.get("cid") == arg: return r
+        # fall through to category-filtered TF-IDF
+        return _tfidf_best(f"{arg} {query}")
+    return _tfidf_best(query)
+
+# ─── spacy bootstrap (auto re-exec under nix-shell if needed) ────────────
+def _have_spacy():
+    try:
+        import spacy  # noqa: F401
+        spacy.load("en_core_web_sm")
+        return True
+    except Exception:
+        return False
+
+def _ensure_spacy():
+    if _have_spacy(): return
+    if os.environ.get("SCENEDIFF_NIX_BOOTED"):
+        sys.stderr.write("scenediff: spacy still unavailable under nix-shell — aborting\n")
+        sys.exit(2)
+    nix_pkgs = "python3Packages.spacy python3Packages.spacy-models.en_core_web_sm"
+    cmd = (f"SCENEDIFF_NIX_BOOTED=1 python3 {sys.argv[0]} "
+           + " ".join(repr(a) for a in sys.argv[1:]))
+    os.execvp("nix-shell", ["nix-shell", "-p"] + nix_pkgs.split() + ["--run", cmd])
+
+# ─── the parse + diff ────────────────────────────────────────────────────
+def parse_and_diff(prompt, template_arg=None, quiet=False):
+    _ensure_spacy()
+    import spacy
+    nlp = spacy.load("en_core_web_sm")
+
+    nouns = load_table(NOUNS_P)
+    adjs  = load_table(ADJS_P)
+    nouns_dirty = adjs_dirty = False
+
+    doc = nlp(prompt)
+
+    # tokens by POS
+    noun_toks = [t for t in doc if t.pos_ in ("NOUN","PROPN")]
+    adj_toks  = [t for t in doc if t.pos_ == "ADJ"]
+    verb_toks = [t for t in doc if t.pos_ == "VERB"]
+
+    # attach adjectives to their head noun (via dep tree); fall back to nearest noun left.
+    adj_by_noun = {}
+    for a in adj_toks:
+        head = a.head
+        # climb to a noun if needed (compound adjs sometimes head an ADJ)
+        steps = 0
+        while head is not None and head.pos_ not in ("NOUN","PROPN") and steps < 4:
+            head = head.head
+            steps += 1
+        if head is not None and head.pos_ in ("NOUN","PROPN"):
+            adj_by_noun.setdefault(head.i, []).append(a)
+        else:
+            # nearest noun left
+            cands = [t for t in noun_toks if t.i < a.i]
+            if cands:
+                adj_by_noun.setdefault(cands[-1].i, []).append(a)
+
+    # attach prepositions: ADP token + its pobj noun, head = the related noun
+    spatial = {}  # noun_index -> {"rel":..., "target":<noun lemma>}
+    for tok in doc:
+        if tok.pos_ != "ADP": continue
+        rel = PREP_REL.get(tok.text.lower(), None)
+        if rel is None: continue
+        # find the pobj noun under this ADP
+        pobj = None
+        for c in tok.children:
+            if c.dep_ in ("pobj","pcomp") and c.pos_ in ("NOUN","PROPN"):
+                pobj = c; break
+        if pobj is None: continue
+        # find the head noun (what this PP attaches to)
+        head = tok.head
+        steps = 0
+        while head is not None and head.pos_ not in ("NOUN","PROPN","VERB") and steps < 4:
+            head = head.head; steps += 1
+        if head is not None and head.pos_ in ("NOUN","PROPN"):
+            spatial[head.i] = {"rel": rel, "target_lemma": pobj.lemma_.lower(), "target_text": pobj.text.lower()}
+        else:
+            # fallback: bind to nearest noun left of pobj
+            cands = [t for t in noun_toks if t.i < pobj.i and t.i != pobj.i]
+            if cands:
+                spatial[cands[-1].i] = {"rel": rel, "target_lemma": pobj.lemma_.lower(), "target_text": pobj.text.lower()}
+
+    # verb -> pose, attached to subject noun
+    pose_by_noun = {}
+    for v in verb_toks:
+        pose = VERB_POSE.get(v.lemma_.lower()) or VERB_POSE.get(v.text.lower())
+        if pose is None: continue
+        # find nominal subject
+        subj = None
+        for c in v.children:
+            if c.dep_ in ("nsubj","nsubjpass") and c.pos_ in ("NOUN","PROPN"):
+                subj = c; break
+        if subj is None and noun_toks:
+            # heuristic: subject = first noun
+            subj = noun_toks[0]
+        if subj is not None:
+            pose_by_noun[subj.i] = pose
+
+    # ─── build diff ────────────────────────────────────────────────────
+    provenance = {"unknown_nouns": [], "unknown_adjectives": [], "llm_calls": 0}
+    fill_slots = {}
+    extrudes_added = []
+    style_overrides = {}
+    lighting_overrides = {}
+
+    # de-dupe noun appearances by lemma; first noun => subject_main
+    seen_lemmas = set()
+    ordered_nouns = []
+    for t in noun_toks:
+        lem = t.lemma_.lower()
+        if lem in seen_lemmas: continue
+        seen_lemmas.add(lem)
+        ordered_nouns.append(t)
+
+    subject_idx = ordered_nouns[0].i if ordered_nouns else None
+
+    lighting_terms = nouns.get("_lighting_terms") or {}
+    weather_terms  = nouns.get("_weather_terms")  or {}
+
+    for tok in ordered_nouns:
+        lem = tok.lemma_.lower()
+        txt = tok.text.lower()
+        hint = (lighting_terms.get(lem) or weather_terms.get(lem)
+                or lighting_terms.get(txt) or weather_terms.get(txt))
+        if hint:
+            lighting_overrides[lem] = hint
+            continue
+        info = resolve_alias(nouns, lem) or resolve_alias(nouns, txt)
+        if info is None:
+            # ESCALATE — unknown noun classification
+            cls = classify_unknown_noun(lem)
+            provenance["llm_calls"] += 1
+            provenance["unknown_nouns"].append(lem)
+            entry = {"class": cls, "rig": None,
+                     "default_size_m": [0.5, 0.5, 0.5], "default_pose": None,
+                     "_auto": True}
+            nouns[lem] = entry
+            nouns_dirty = True
+            info = (lem, entry)
+        canonical, entry = info
+
+        # adjectives attached to this noun
+        my_adjs = [a.lemma_.lower() for a in adj_by_noun.get(tok.i, [])]
+        my_adjs += [a.text.lower() for a in adj_by_noun.get(tok.i, []) if a.text.lower() != a.lemma_.lower()]
+        my_adjs = list(dict.fromkeys(my_adjs))  # ordered dedupe
+
+        # resolve each adj — escalate unknown
+        adj_records = []
+        for a in my_adjs:
+            ainfo = resolve_alias(adjs, a)
+            if ainfo is None:
+                # try splitting hyphenated compound: "cyber-rabbit" / "fur-and-chrome"
+                parts = re.split(r"[-_/]+|\band\b", a)
+                parts = [p.strip() for p in parts if p.strip() and len(p.strip())>1]
+                if len(parts) > 1:
+                    # recursively map known parts; only escalate truly-unknown ones
+                    for p in parts:
+                        pi = resolve_alias(adjs, p)
+                        if pi is not None:
+                            adj_records.append((p, pi[1]))
+                        elif p not in nouns:  # avoid double-counting noun-like compounds
+                            cls = classify_unknown_adj(p)
+                            provenance["llm_calls"] += 1
+                            provenance["unknown_adjectives"].append(p)
+                            new = {"_class": cls, "_auto": True}
+                            adjs[p] = new
+                            adjs_dirty = True
+                            adj_records.append((p, new))
+                    continue
+                # single unknown adjective
+                cls = classify_unknown_adj(a)
+                provenance["llm_calls"] += 1
+                provenance["unknown_adjectives"].append(a)
+                new = {"_class": cls, "_auto": True}
+                adjs[a] = new
+                adjs_dirty = True
+                ainfo = (a, new)
+            adj_records.append((ainfo[0], ainfo[1]))
+
+        # accumulate style_overrides (numerical deltas only — strip "_class"/"_auto"/aliases)
+        for adj_name, adj_entry in adj_records:
+            if not isinstance(adj_entry, dict): continue
+            deltas = {k:v for k,v in adj_entry.items()
+                      if not k.startswith("_") and k != "alias"}
+            if deltas:
+                style_overrides[adj_name] = deltas
+
+        # decide subject vs extrude
+        pose = pose_by_noun.get(tok.i) or entry.get("default_pose")
+        size = list(entry.get("default_size_m", [0.5,0.5,0.5]))
+
+        if tok.i == subject_idx:
+            fill_slots["subject_main"] = {
+                "noun": canonical,
+                "adjectives": [ar[0] for ar in adj_records],
+                "rig": entry.get("rig"),
+                "pose": pose,
+                "class": entry.get("class"),
+                "size_m": size,
+            }
+        else:
+            sp = spatial.get(tok.i)
+            spatial_rec = None
+            if sp is not None:
+                # if the target is the subject noun, map to "subject_main"
+                target_name = sp["target_lemma"]
+                target_resolved = resolve_alias(nouns, target_name)
+                target_canon = target_resolved[0] if target_resolved else target_name
+                target_key = "subject_main" if (fill_slots.get("subject_main", {}).get("noun") == target_canon) else target_canon
+                spatial_rec = {"rel": sp["rel"], "target": target_key}
+            extrudes_added.append({
+                "noun": canonical,
+                "class": entry.get("class"),
+                "adjectives": [ar[0] for ar in adj_records],
+                "pose": pose,
+                "rig": entry.get("rig"),
+                "spatial": spatial_rec,
+                "size_m": size,
+            })
+
+        # lighting overrides: nouns whose taxonomy declares a light_source
+        if entry.get("light_source"):
+            sp = spatial.get(tok.i)
+            where = ""
+            if sp:
+                tgt = sp.get("target_text", sp.get("target_lemma",""))
+                where = f" {sp['rel']} {tgt}"
+            lighting_overrides[canonical] = f"{entry['light_source']}{where}".strip()
+
+    # match a template
+    query_terms = list(fill_slots.get("subject_main", {}).get("class", "").split())
+    for e in extrudes_added:
+        if e.get("class"): query_terms.append(e["class"])
+    query_terms += [k for k in style_overrides.keys()]
+    query_terms += [n.lemma_.lower() for n in ordered_nouns]
+    tpl = pick_template(template_arg, " ".join(query_terms) or prompt)
+    matched_cid = tpl.get("cid") if tpl else None
+
+    # camera_overrides: heuristic — if "tall" or "low" appears for a structural noun, nudge
+    camera_overrides = {}
+    if "tall" in (a.lemma_.lower() for a in adj_toks):
+        camera_overrides["fov_deg_delta"] = -5  # slightly tighter for tall subjects
+
+    # persist any new entries (so the next prompt is cheaper)
+    if nouns_dirty: save_table(NOUNS_P, nouns)
+    if adjs_dirty:  save_table(ADJS_P, adjs)
+
+    return {
+        "_schema": "scene_diff_v0",
+        "matched_template": matched_cid,
+        "matched_category": tpl.get("category") if tpl else None,
+        "fill_slots": fill_slots,
+        "extrudes_added": extrudes_added,
+        "extrudes_removed": [],
+        "camera_overrides": camera_overrides,
+        "style_overrides": style_overrides,
+        "lighting_overrides": lighting_overrides,
+        "_provenance": provenance,
+    }
+
+# ─── CLI ─────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser(description="SVO-parser warm diff CLI")
+    ap.add_argument("prompt", help="user prompt")
+    ap.add_argument("--template", default=None, help="explicit template cid or category")
+    ap.add_argument("--quiet", action="store_true", help="suppress stderr breadcrumbs")
+    a = ap.parse_args()
+    diff = parse_and_diff(a.prompt, template_arg=a.template, quiet=a.quiet)
+    print(json.dumps(diff, indent=2))
+    if not a.quiet:
+        p = diff["_provenance"]
+        sys.stderr.write(f"# scenediff: llm_calls={p['llm_calls']} unknown_nouns={p['unknown_nouns']} unknown_adjectives={p['unknown_adjectives']}\n")
+
+if __name__ == "__main__":
+    main()

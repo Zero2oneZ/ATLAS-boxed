@@ -1,0 +1,313 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""yt_clip — cut N segments out of a YouTube (or any yt-dlp) URL.
+
+Companion to bin/yt_agent. Where yt_agent transcribes the WHOLE thing into
+sortable text, yt_clip is the surgical tool: "give me 00:23:14 → 00:25:40
+from this video as a real MP4 file." Used by the chat-side YouTube card's
+segment-picker UI.
+
+Usage:
+  bin/yt_clip <URL> --segment 00:23:14-00:25:40 [--segment 01:11:30-01:13:00 ...]
+              [--transcribe] [--audio-only] [--out-dir DIR]
+              [--label NAME]   # prefix for output filenames (default vid_id)
+
+Output (per --segment):
+  media_pool/clips/<channel>/<vid_id>__<i>__<start>-<end>.mp4
+  + .meta.json sidecar (segment cid, source vid_id, start_s, end_s, ...)
+  + .txt transcript if --transcribe (whisper medium on the SEGMENT only)
+
+Time estimate (--estimate prints JSON, no work):
+  bin/yt_clip <URL> --estimate --segment 00:23:14-00:25:40 [...]
+
+Re-uses cached assets where possible:
+  - audio mp3 from media_pool/audio/<channel>/<vid_id>.mp3 (yt_agent's cache)
+  - if neither full mp4 nor mp3 exists, downloads the smallest-good-enough
+    format once and re-uses for all segments in one run.
+
+RECREATE NOTES:
+  - ffmpeg stream-copy when format allows (instant) → -c copy
+  - re-encode only if --transcribe (need PCM audio path)
+  - segment cid = sha256(vid_id|start_s|end_s)[:12]
+  - HH:MM:SS or MM:SS or SS accepted; also raw float seconds
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+AUDIO_DIR = POOL / "audio"
+VIDEO_DIR = POOL / "video"
+CLIPS_DIR = POOL / "clips"
+LOG_P = ATLAS / "logs" / "yt_clip.jsonl"
+YTDLP = ATLAS / ".venv" / "bin" / "yt-dlp"
+WHISPER = ATLAS / ".venv" / "bin" / "whisper"
+
+
+def _ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    open(LOG_P, "a").write(json.dumps({"ts": _ts(), "event": event, **kw}, default=str) + "\n")
+
+def _comfy_env():
+    env = os.environ.copy()
+    try:
+        r = subprocess.run(["systemctl","--user","show","atlas-comfy","-p","Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=",1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1); env[k.strip('"')] = v.strip('"')
+    except Exception: pass
+    env.setdefault("CUDA_VISIBLE_DEVICES", "1")
+    return env
+
+def _slug(s, n=60):
+    s = re.sub(r"[^\w\s-]", "", (s or "")).strip().lower()
+    return (re.sub(r"[\s_-]+", "_", s)[:n] or "untitled")
+
+
+def parse_t(t):
+    """'1:23', '01:23:45', '83', '83.5' → float seconds."""
+    if isinstance(t, (int, float)): return float(t)
+    s = str(t).strip()
+    if re.fullmatch(r"-?\d+(\.\d+)?", s): return float(s)
+    parts = s.split(":")
+    parts = [float(p) for p in parts]
+    if   len(parts) == 2: return parts[0]*60 + parts[1]
+    elif len(parts) == 3: return parts[0]*3600 + parts[1]*60 + parts[2]
+    raise ValueError(f"unparseable time: {t}")
+
+
+def fmt_hms(sec):
+    sec = float(sec); h = int(sec // 3600); m = int((sec % 3600) // 60); s = sec - h*3600 - m*60
+    return f"{h:02d}-{m:02d}-{int(s):02d}"
+
+
+def parse_segment(arg):
+    """'01:23:14-01:25:40'  →  (83.0, 84.0)"""
+    if "-" not in arg: raise ValueError(f"segment must be START-END: {arg}")
+    a, b = arg.rsplit("-", 1)
+    return parse_t(a), parse_t(b)
+
+
+def fetch_meta(url):
+    r = subprocess.run([str(YTDLP), "--skip-download", "-J", url],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0: raise RuntimeError(f"yt-dlp meta failed: {r.stderr[:300]}")
+    return json.loads(r.stdout)
+
+
+def cached_source(meta):
+    """Return (kind, path) where kind ∈ {mp4, mp3, None}. mp4 preferred (a/v stream copy)."""
+    vid_id = meta["id"]
+    channel = _slug(meta.get("uploader") or meta.get("channel") or "unknown")
+    mp4 = VIDEO_DIR / channel / f"{vid_id}.mp4"
+    mp3 = AUDIO_DIR / channel / f"{vid_id}.mp3"
+    if mp4.is_file(): return ("mp4", mp4)
+    if mp3.is_file(): return ("mp3", mp3)
+    return (None, None)
+
+
+def estimate(meta, segments, want_video, want_transcribe, cached_kind):
+    """Heuristic time estimate in seconds.
+       download:  60 MB → ~5 s on a fast pipe; 600 MB → ~50 s. Roughly 0.08 s/MB.
+       cut:       stream-copy is ~0.2 s + 0.01·seg_dur ; re-encode ~0.1·seg_dur (CPU x264).
+       transcribe: 1/11 · seg_dur on GPU1 with whisper medium.
+    """
+    out = {"per_segment": [], "total_s": 0}
+    # download cost: if we have cached video → 0 ; cached audio + want_video → re-dl ; else dl
+    dl_s = 0
+    if want_video:
+        if cached_kind == "mp4": dl_s = 0
+        else: dl_s = 25
+    else:
+        if cached_kind in ("mp3","mp4"): dl_s = 0
+        else: dl_s = 8
+    total = dl_s
+    for (s, e) in segments:
+        dur = max(0.0, e - s)
+        cut_s = 0.3 + 0.01 * dur   # stream-copy if possible
+        trans_s = (dur / 11.0) if want_transcribe else 0
+        seg_total = cut_s + trans_s
+        out["per_segment"].append({
+            "start_s": s, "end_s": e, "duration_s": round(dur,1),
+            "cut_s": round(cut_s,1), "transcribe_s": round(trans_s,1),
+            "total_s": round(seg_total,1),
+        })
+        total += seg_total
+    out["download_s"] = dl_s
+    out["total_s"] = round(total, 1)
+    return out
+
+
+def ensure_source(url, meta, want_video):
+    """Return path to mp4 (preferred) or mp3, downloading if missing."""
+    kind, p = cached_source(meta)
+    if kind == "mp4": return p
+    if kind == "mp3" and not want_video: return p
+
+    vid_id = meta["id"]
+    channel = _slug(meta.get("uploader") or meta.get("channel") or "unknown")
+    if want_video:
+        dst_dir = VIDEO_DIR / channel; dst_dir.mkdir(parents=True, exist_ok=True)
+        out_tmpl = str(dst_dir / f"{vid_id}.%(ext)s")
+        # Use a single-file mp4 format selector. Fallback to bestvideo+bestaudio merge.
+        r = subprocess.run(
+            [str(YTDLP), "-f", "bv*[ext=mp4]+ba/b[ext=mp4]/b",
+             "--merge-output-format", "mp4", "-o", out_tmpl, url],
+            capture_output=True, text=True, timeout=1200,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"video download failed: {r.stderr[-400:]}")
+        out = dst_dir / f"{vid_id}.mp4"
+        if not out.is_file():
+            # yt-dlp sometimes leaves with .mkv if the merge picked one; pick what it dropped
+            cands = list(dst_dir.glob(f"{vid_id}.*"))
+            if cands: out = cands[0]
+        return out
+    else:
+        dst_dir = AUDIO_DIR / channel; dst_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [str(YTDLP), "-x", "--audio-format", "mp3",
+             "-o", str(dst_dir / f"{vid_id}.%(ext)s"), url],
+            capture_output=True, text=True, timeout=900,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"audio download failed: {r.stderr[-400:]}")
+        return dst_dir / f"{vid_id}.mp3"
+
+
+def cut_segment(src, start_s, end_s, dst_path, *, want_video):
+    """ffmpeg cut. Stream-copy when possible (instant); re-encode only if necessary."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(0.0, end_s - start_s)
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", f"{start_s:.3f}",
+        "-i", str(src),
+        "-t",  f"{dur:.3f}",
+        "-c", "copy",
+        "-avoid_negative_ts", "make_zero",
+        str(dst_path),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        # Fallback to re-encode (some containers don't keyframe-align)
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{start_s:.3f}",
+            "-i", str(src),
+            "-t",  f"{dur:.3f}",
+        ]
+        if want_video:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                    "-c:a", "aac", "-b:a", "160k"]
+        else:
+            cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "192k"]
+        cmd += [str(dst_path)]
+        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if r2.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed: {r2.stderr[-400:]}")
+
+
+def transcribe_clip(clip_path, *, model="medium", lang="en"):
+    out_dir = clip_path.parent
+    env = _comfy_env()
+    r = subprocess.run(
+        [str(WHISPER), str(clip_path), "--model", model, "--language", lang,
+         "--output_dir", str(out_dir), "--output_format", "txt"],
+        env=env, capture_output=True, text=True, timeout=3600,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"whisper failed: {r.stderr[-300:]}")
+    return out_dir / f"{clip_path.stem}.txt"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("url")
+    ap.add_argument("--segment", action="append", required=False,
+                    help="START-END times (HH:MM:SS or seconds). Repeatable.")
+    ap.add_argument("--transcribe", action="store_true")
+    ap.add_argument("--audio-only", action="store_true",
+                    help="output mp3 segments instead of mp4 (faster, smaller)")
+    ap.add_argument("--label", help="prefix for output basenames")
+    ap.add_argument("--out-dir", help="override output dir")
+    ap.add_argument("--estimate", action="store_true",
+                    help="print JSON time estimate; do nothing")
+    ap.add_argument("--verbose", "-v", action="store_true")
+    args = ap.parse_args()
+
+    if not args.segment: ap.error("at least one --segment is required")
+    segments = [parse_segment(s) for s in args.segment]
+    want_video = not args.audio_only
+
+    meta = fetch_meta(args.url)
+    cached_kind, _ = cached_source(meta)
+
+    if args.estimate:
+        out = estimate(meta, segments, want_video, args.transcribe, cached_kind)
+        out.update({"vid_id": meta["id"], "title": meta.get("title"),
+                    "channel": meta.get("uploader") or meta.get("channel"),
+                    "duration_s": meta.get("duration"),
+                    "cached_kind": cached_kind})
+        print(json.dumps(out, indent=2)); return
+
+    vid_id = meta["id"]
+    channel = _slug(meta.get("uploader") or meta.get("channel") or "unknown")
+    out_dir = Path(args.out_dir) if args.out_dir else (CLIPS_DIR / channel)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    label = _slug(args.label) if args.label else vid_id
+
+    if args.verbose: print(f"  · source: {meta.get('title')}")
+    src = ensure_source(args.url, meta, want_video)
+    if args.verbose: print(f"  · cached at: {src}")
+
+    results = []
+    for i, (s, e) in enumerate(segments, 1):
+        seg_cid = hashlib.sha256(f"{vid_id}|{s:.3f}|{e:.3f}".encode()).hexdigest()[:12]
+        ext = "mp4" if want_video else "mp3"
+        basename = f"{label}__{i:02d}__{fmt_hms(s)}-{fmt_hms(e)}__{seg_cid}.{ext}"
+        dst = out_dir / basename
+        t0 = time.time()
+        if args.verbose: print(f"  · cut {i}: {s:.1f}s → {e:.1f}s  ({(e-s):.1f}s)")
+        cut_segment(src, s, e, dst, want_video=want_video)
+        cut_dt = round(time.time() - t0, 2)
+
+        rec = {
+            "schema": "yt_clip_v0",
+            "cid":    seg_cid,
+            "vid_id": vid_id,
+            "url":    meta.get("webpage_url") or args.url,
+            "title":  meta.get("title"),
+            "channel": meta.get("uploader") or meta.get("channel"),
+            "channel_slug": channel,
+            "start_s": s, "end_s": e, "duration_s": round(e - s, 3),
+            "clip_path": str(dst),
+            "kind": "video" if want_video else "audio",
+            "cut_elapsed_s": cut_dt,
+            "created_at": _ts(),
+        }
+        if args.transcribe:
+            if args.verbose: print(f"    + transcribe (whisper medium)")
+            tt0 = time.time()
+            txt = transcribe_clip(dst)
+            rec["transcript_txt"] = str(txt)
+            rec["transcribe_elapsed_s"] = round(time.time() - tt0, 1)
+
+        meta_p = dst.with_suffix(dst.suffix + ".meta.json")
+        meta_p.write_text(json.dumps(rec, indent=2))
+        rec["meta_path"] = str(meta_p)
+        results.append(rec)
+        _log("yt_clip_segment", **{k: rec.get(k) for k in
+             ("cid","vid_id","start_s","end_s","duration_s",
+              "clip_path","kind","cut_elapsed_s","transcribe_elapsed_s")})
+        if args.verbose:
+            print(f"    ✓ {dst.name}  ({cut_dt}s cut" +
+                  (f" + {rec.get('transcribe_elapsed_s')}s transcribe)" if args.transcribe else ")"))
+
+    print(json.dumps({"vid_id": vid_id, "clips": results}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

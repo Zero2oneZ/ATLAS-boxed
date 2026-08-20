@@ -1,0 +1,290 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_label_extrapolate — backfill sidecar labels for unlabeled assets.
+
+Stratified sample from a category bucket, write sidecar
+labels/<cid>.json with file metadata + filename-inferred subject.
+
+Designed for batched / repeated runs by future agents (or a daemon)
+to incrementally climb from 0.006% → 10%+ label coverage on the
+2.8M migrated assets.
+
+Usage:
+  bin/atlas_label_extrapolate --category reference --batch 1000
+  bin/atlas_label_extrapolate --category reference --batch 1000 --strata size,ext
+  bin/atlas_label_extrapolate --category reference --report-only
+  bin/atlas_label_extrapolate --coverage          # per-category coverage report
+
+Strategy:
+  - List candidates in assets/by_category/<cat>/ (skip already-labeled)
+  - Stratify by (file_size_bucket, extension)
+  - Sample batch items proportionally across strata
+  - For each: read mtime/size/mime/dims, infer subject from filename
+  - Write assets/labels/<cid>.json
+  - Stays under 10-min wall via --batch cap (default 1000)
+"""
+import argparse
+import json
+import mimetypes
+import os
+import random
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+ASSETS_ROOT = Path("/data/Projects/ATLAS/assets")
+LABELS_DIR = ASSETS_ROOT / "labels"
+BY_CAT = ASSETS_ROOT / "by_category"
+
+# Filename-prefix → inferred subject heuristics (fast, deterministic, no LLM).
+SUBJECT_PREFIX = [
+    ("frame_", "training-frame"),
+    ("flux_", "flux-gen"),
+    ("schnell_", "flux-schnell-gen"),
+    ("sdxl_", "sdxl-gen"),
+    ("hunyuan_", "hunyuan-gen"),
+    ("ltx_", "ltx-video-frame"),
+    ("trellis_", "trellis-decompose"),
+    ("comfy_", "comfy-output"),
+    ("scene_", "scene-render"),
+    ("pose_", "pose-reference"),
+    ("depth_", "depth-map"),
+    ("normal_", "normal-map"),
+    ("mask_", "mask"),
+    ("ref_", "reference"),
+    ("char_", "character"),
+    ("avatar_", "avatar"),
+    ("texture_", "texture"),
+    ("ui_", "ui-element"),
+    ("ss_", "screenshot"),
+    ("screenshot_", "screenshot"),
+    ("img_", "image"),
+    ("IMG_", "image-camera"),
+    ("DSC_", "image-camera"),
+    ("photo_", "photo"),
+    ("thumb_", "thumbnail"),
+]
+
+
+def size_bucket(n):
+    if n < 10_000:
+        return "xs"
+    if n < 100_000:
+        return "s"
+    if n < 1_000_000:
+        return "m"
+    if n < 10_000_000:
+        return "l"
+    return "xl"
+
+
+def infer_subject(name):
+    low = name.lower()
+    for prefix, subj in SUBJECT_PREFIX:
+        if name.startswith(prefix) or low.startswith(prefix.lower()):
+            return subj
+    # CID-only filenames (16-hex .ext) → "cas-blob"
+    stem = name.rsplit(".", 1)[0]
+    if len(stem) == 16 and all(c in "0123456789abcdef" for c in stem):
+        return "cas-blob"
+    return None
+
+
+def image_dims(path):
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return [im.width, im.height]
+    except Exception:
+        return None
+
+
+def is_labeled(cid):
+    return (LABELS_DIR / f"{cid}.json").exists()
+
+
+def list_candidates(category, hard_cap=20000):
+    """Return up to hard_cap unlabeled entries from the category bucket.
+    Uses os.scandir for speed; bails when we have enough candidates."""
+    bucket = BY_CAT / category
+    if not bucket.exists():
+        sys.exit(f"category bucket missing: {bucket}")
+    out = []
+    with os.scandir(bucket) as it:
+        for de in it:
+            if not de.is_file():
+                continue
+            name = de.name
+            cid = name.rsplit(".", 1)[0]
+            if is_labeled(cid):
+                continue
+            try:
+                st = de.stat()
+            except OSError:
+                continue
+            out.append((cid, name, st.st_size, st.st_mtime, de.path))
+            if len(out) >= hard_cap:
+                break
+    return out
+
+
+def stratify(cands, strata):
+    """Group by strata key tuple."""
+    groups = defaultdict(list)
+    for entry in cands:
+        cid, name, size, mtime, path = entry
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else "none"
+        key = []
+        if "size" in strata:
+            key.append(size_bucket(size))
+        if "ext" in strata:
+            key.append(ext)
+        groups[tuple(key)].append(entry)
+    return groups
+
+
+def sample_proportional(groups, batch, seed=42):
+    rng = random.Random(seed)
+    total = sum(len(g) for g in groups.values())
+    if total == 0:
+        return []
+    picks = []
+    for key, g in groups.items():
+        share = max(1, round(batch * len(g) / total))
+        rng.shuffle(g)
+        picks.extend(g[:share])
+    rng.shuffle(picks)
+    return picks[:batch]
+
+
+def write_label(entry):
+    cid, name, size, mtime, path = entry
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    mime, _ = mimetypes.guess_type(name)
+    dims = None
+    if mime and mime.startswith("image/"):
+        dims = image_dims(path)
+    subj = infer_subject(name)
+    doc = {
+        "cid": cid,
+        "path": str(path),
+        "size_bytes": size,
+        "mtime": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+        "ext": ext,
+        "mime": mime,
+        "dimensions": dims,
+        "inferred_subject": subj,
+        "labeled_by": "atlas_label_extrapolate",
+        "labeled_at": datetime.now(tz=timezone.utc).isoformat(),
+    }
+    out = LABELS_DIR / f"{cid}.json"
+    out.write_text(json.dumps(doc, indent=2))
+    return doc
+
+
+def coverage_report():
+    LABELS_DIR.mkdir(exist_ok=True)
+    labeled_cids = set()
+    for p in LABELS_DIR.iterdir():
+        if p.suffix == ".json" and ".glimpse" not in p.name:
+            labeled_cids.add(p.stem)
+    rows = []
+    total_assets = 0
+    total_labeled = 0
+    for cat_dir in sorted(BY_CAT.iterdir()):
+        if not cat_dir.is_dir():
+            continue
+        n = 0
+        labeled = 0
+        with os.scandir(cat_dir) as it:
+            for de in it:
+                if not de.is_file():
+                    continue
+                n += 1
+                cid = de.name.rsplit(".", 1)[0]
+                if cid in labeled_cids:
+                    labeled += 1
+        rows.append((cat_dir.name, n, labeled))
+        total_assets += n
+        total_labeled += labeled
+    print(f"{'category':<16} {'assets':>10} {'labeled':>10} {'coverage':>10}")
+    print("-" * 50)
+    for name, n, l in rows:
+        pct = (l / n * 100) if n else 0
+        print(f"{name:<16} {n:>10} {l:>10} {pct:>9.3f}%")
+    print("-" * 50)
+    tot_pct = (total_labeled / total_assets * 100) if total_assets else 0
+    print(f"{'TOTAL':<16} {total_assets:>10} {total_labeled:>10} {tot_pct:>9.3f}%")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--category", default="reference")
+    ap.add_argument("--batch", type=int, default=1000)
+    ap.add_argument("--strata", default="size,ext",
+                    help="comma-separated: size,ext")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--hard-cap", type=int, default=20000,
+                    help="max candidates to scan before sampling")
+    ap.add_argument("--max-seconds", type=int, default=540,
+                    help="abort after this many seconds writing")
+    ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--coverage", action="store_true")
+    args = ap.parse_args()
+
+    LABELS_DIR.mkdir(exist_ok=True)
+
+    if args.coverage:
+        coverage_report()
+        return
+
+    t0 = time.time()
+    strata = [s.strip() for s in args.strata.split(",") if s.strip()]
+    print(f"[extrapolate] scanning {args.category} (cap {args.hard_cap})...",
+          flush=True)
+    cands = list_candidates(args.category, hard_cap=args.hard_cap)
+    print(f"[extrapolate] {len(cands)} unlabeled candidates "
+          f"in {time.time() - t0:.1f}s", flush=True)
+    groups = stratify(cands, strata)
+    print(f"[extrapolate] {len(groups)} strata over [{','.join(strata)}]",
+          flush=True)
+    picks = sample_proportional(groups, args.batch, seed=args.seed)
+    print(f"[extrapolate] picked {len(picks)} for batch", flush=True)
+
+    if args.report_only:
+        ext_counts = defaultdict(int)
+        size_counts = defaultdict(int)
+        for cid, name, sz, mt, pth in picks:
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else "none"
+            ext_counts[ext] += 1
+            size_counts[size_bucket(sz)] += 1
+        print("strata (ext):", dict(ext_counts))
+        print("strata (size):", dict(size_counts))
+        return
+
+    written = 0
+    subj_counts = defaultdict(int)
+    ext_counts = defaultdict(int)
+    for entry in picks:
+        if time.time() - t0 > args.max_seconds:
+            print(f"[extrapolate] time cap hit, stopping at {written}",
+                  flush=True)
+            break
+        try:
+            doc = write_label(entry)
+            written += 1
+            subj_counts[doc["inferred_subject"] or "unlabeled"] += 1
+            ext_counts[doc["ext"]] += 1
+        except Exception as e:
+            print(f"  err {entry[0]}: {e}", flush=True)
+
+    elapsed = time.time() - t0
+    print(f"[extrapolate] wrote {written} labels in {elapsed:.1f}s",
+          flush=True)
+    print(f"[extrapolate] ext breakdown: {dict(ext_counts)}", flush=True)
+    print(f"[extrapolate] subject inference: {dict(subj_counts)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

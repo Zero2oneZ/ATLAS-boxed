@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>nixstring · 3D geometry map</title>
+<style>
+  :root{--bg:#0b0e14;--ink:#cdd6f4;--line:#89b4fa;--dim:#45475a;--map:#a6e3a1;--null:#f38ba8}
+  *{box-sizing:border-box;font-family:ui-monospace,Menlo,monospace}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden}
+  #bar{position:fixed;top:8px;left:50%;transform:translateX(-50%);display:flex;gap:6px;z-index:10;flex-wrap:wrap;
+       background:#11151f;border:1px solid var(--dim);border-radius:10px;padding:6px;max-width:96vw}
+  #bar button{background:#1a1f2b;color:var(--ink);border:1px solid var(--dim);border-radius:7px;padding:6px 9px;cursor:pointer;font-size:12px}
+  #bar button.on{border-color:var(--line);color:var(--line);box-shadow:0 0 0 1px var(--line) inset}
+  #legend{position:fixed;bottom:8px;left:8px;font-size:11px;z-index:10;line-height:1.6}
+  #legend b{font-weight:600}
+  .lab{position:fixed;transform:translate(-50%,-120%);font-size:11px;color:var(--ink);pointer-events:none;
+       background:#11151fcc;border:1px solid var(--dim);border-radius:5px;padding:1px 5px;white-space:nowrap}
+  #hint{position:fixed;bottom:8px;right:8px;font-size:11px;color:var(--dim);z-index:10}
+  #error{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#1a1f2b;color:#f38ba8;
+         border:1px solid #f38ba8;border-radius:10px;padding:20px 30px;z-index:100;display:none;max-width:80vw;text-align:center}
+</style></head>
+<body>
+<div id="bar">
+  <button data-m="sphere">● sphere</button>
+  <button data-m="cube-here">▣ cube: here</button>
+  <button data-m="cube-there">▣ cube: there</button>
+  <button data-m="triangle">▲ perfect triangle</button>
+  <button data-m="connect">— connect</button>
+  <button id="popbtn">⟲ polarity pop</button>
+  <button data-t="snap" class="on">⌗ snap: on</button>
+  <button data-t="nullspace" class="on">▢ null-space: on</button>
+  <button data-m="clear">⌫ clear</button>
+</div>
+<div id="legend"></div>
+<div id="hint">drag = orbit · scroll = zoom · click grid = place (snapped) · connect = click two nodes</div>
+<div id="error"></div>
+
+<!-- Use local three.min.js instead of CDN esm.sh — fixes offline/proxy crashes -->
+<script src="/three.min.js"></script>
+<script>
+// ── Inline OrbitControls (avoids esm.sh CDN dependency that crashes) ──
+// Minimal orbit: left-drag=rotate, scroll=zoom, right-drag=pan
+class OrbitCam {
+  constructor(cam, el) {
+    this.cam = cam; this.el = el;
+    this.target = new THREE.Vector3(0,0,0);
+    this._sph = new THREE.Spherical().setFromVector3(cam.position.clone().sub(this.target));
+    this._panning = false; this._rotating = false;
+    this._last = {x:0,y:0};
+    this._damping = 0.92;
+    this._vel = {theta:0, phi:0, radius:0};
+    el.addEventListener('pointerdown', e => {
+      if (e.button===0) this._rotating=true;
+      if (e.button===2) this._panning=true;
+      this._last = {x:e.clientX, y:e.clientY};
+    });
+    el.addEventListener('pointermove', e => {
+      const dx=e.clientX-this._last.x, dy=e.clientY-this._last.y;
+      if (this._rotating) { this._vel.theta -= dx*0.005; this._vel.phi -= dy*0.005; }
+      if (this._panning) {
+        const dist=this.cam.position.distanceTo(this.target);
+        const right=new THREE.Vector3(); right.setFromMatrixColumn(this.cam.matrixWorld,0);
+        const up=new THREE.Vector3(); up.setFromMatrixColumn(this.cam.matrixWorld,1);
+        this.target.addScaledVector(right, -dx*0.01*dist*0.05);
+        this.target.addScaledVector(up, dy*0.01*dist*0.05);
+      }
+      this._last = {x:e.clientX, y:e.clientY};
+    });
+    const upFn = () => { this._rotating=false; this._panning=false; };
+    el.addEventListener('pointerup', upFn);
+    el.addEventListener('pointerleave', upFn);
+    el.addEventListener('wheel', e => {
+      e.preventDefault();
+      this._sph.radius *= (e.deltaY>0?1.08:0.93);
+      this._sph.radius = Math.max(2, Math.min(100, this._sph.radius));
+    }, {passive:false});
+    el.addEventListener('contextmenu', e => e.preventDefault());
+  }
+  update() {
+    this._sph.theta += this._vel.theta;
+    this._sph.phi += this._vel.phi;
+    this._sph.phi = Math.max(0.1, Math.min(Math.PI-0.1, this._sph.phi));
+    this._vel.theta *= this._damping;
+    this._vel.phi *= this._damping;
+    this.cam.position.setFromSpherical(this._sph).add(this.target);
+    this.cam.lookAt(this.target);
+  }
+}
+
+// ── Error handler ──
+function showError(msg) {
+  const el = document.getElementById('error');
+  el.textContent = msg; el.style.display = 'block';
+}
+
+// ── Guard: THREE must be loaded ──
+if (typeof THREE === 'undefined') {
+  showError('Three.js failed to load. Check that /three.min.js is accessible on the server.');
+}
+
+const G=20, HALF=G/2;
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x0b0e14);
+const cam=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,0.1,500); cam.position.set(14,16,20);
+const rnd=new THREE.WebGLRenderer({antialias:true}); rnd.setSize(innerWidth,innerHeight); rnd.setPixelRatio(devicePixelRatio);
+document.body.appendChild(rnd.domElement);
+const ctl=new OrbitCam(cam,rnd.domElement);
+scene.add(new THREE.AmbientLight(0xffffff,.6));
+const dl=new THREE.DirectionalLight(0xffffff,.8); dl.position.set(10,20,10); scene.add(dl);
+
+// ── Track all created objects for proper disposal ──
+const managed={geoms:[],mats:[],meshes:[],labels:[]};
+function mkMesh(geom,mat) {
+  const m=new THREE.Mesh(geom,mat);
+  managed.geoms.push(geom); managed.mats.push(mat); managed.meshes.push(m);
+  return m;
+}
+function label(obj,text) {
+  const d=document.createElement('div'); d.className='lab'; d.textContent=text;
+  document.body.appendChild(d); managed.labels.push({obj,d});
+  return d;
+}
+
+const nodes=[]; window.nodes=nodes;
+
+// ── Grid floor ──
+scene.add(new THREE.GridHelper(G,G,0x45475a,0x2a2c3a));
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(G,G),new THREE.MeshBasicMaterial({visible:false}));
+floor.rotation.x=-Math.PI/2; scene.add(floor);
+const nullSheet=new THREE.Mesh(new THREE.PlaneGeometry(G,G),new THREE.MeshBasicMaterial({color:0xf38ba8,transparent:true,opacity:.05,side:2}));
+nullSheet.rotation.x=-Math.PI/2; nullSheet.position.y=0.01; scene.add(nullSheet);
+
+// ── Corner anchors ──
+const corners=[];
+[[-HALF,-HALF,'⌜'],[HALF,-HALF,'⌝'],[-HALF,HALF,'⌞'],[HALF,HALF,'⌟']].forEach(([x,z,lbl])=>{
+  const s=mkMesh(new THREE.SphereGeometry(.7,32,24),new THREE.MeshStandardMaterial({color:0xf9e2af,emissive:0x6b5300,roughness:.3}));
+  s.position.set(x,.7,z); s.userData={node:true,lbl,corner:true}; scene.add(s); corners.push(s); nodes.push(s); label(s,lbl);
+});
+
+// ── Occupancy tracking ──
+const occ=new Map(), tiles=new Map();
+function key(gx,gz){return gx+','+gz;}
+function setMapped(gx,gz){
+  const k=key(gx,gz); if(tiles.has(k))return;
+  const t=mkMesh(new THREE.PlaneGeometry(.96,.96),new THREE.MeshBasicMaterial({color:0xa6e3a1,transparent:true,opacity:.25,side:2}));
+  t.rotation.x=-Math.PI/2; t.position.set(gx,.02,gz);
+  scene.add(t); tiles.set(k,t); occ.set(k,true);
+}
+let snapOn=true, nullOn=true;
+function snapPt(p){ return snapOn ? new THREE.Vector3(Math.round(p.x),0,Math.round(p.z)) : p.clone().setY(0); }
+
+// ── Placeable objects ──
+function place(kind,p){
+  const gx=Math.round(p.x), gz=Math.round(p.z);
+  let lbl=null;
+  if(kind==='sphere'){
+    const m=mkMesh(new THREE.SphereGeometry(.6,32,24),new THREE.MeshStandardMaterial({color:0x89b4fa,roughness:.35}));
+    m.position.set(gx,.5,gz); m.userData={node:true,lbl:kind}; scene.add(m); nodes.push(m);
+  } else if(kind==='triangle'){
+    const m=mkMesh(new THREE.ConeGeometry(.7,1.3,3),new THREE.MeshStandardMaterial({color:0xa6e3a1,roughness:.4,flatShading:true}));
+    m.position.set(gx,.65,gz); m.userData={node:true,lbl:kind}; scene.add(m); nodes.push(m);
+  } else if(kind==='cube-here'||kind==='cube-there'){
+    lbl=kind.split('-')[1];
+    const m=mkMesh(new THREE.BoxGeometry(1,1,1),new THREE.MeshStandardMaterial({color:lbl==='here'?0xcba6f7:0xf5c2e7,roughness:.4}));
+    m.position.set(gx,.5,gz); m.userData={node:true,lbl}; scene.add(m); nodes.push(m);
+    label(m,lbl);
+  }
+  setMapped(gx,gz); refreshLegend();
+}
+
+// ── Connectors ──
+let pendA=null;
+const tubes=[];
+function connect(a,b){
+  const ay=a.position.y, by=b.position.y;
+  const pts=[a.position.clone(),new THREE.Vector3((a.position.x+b.position.x)/2,Math.max(ay,by)+2,(a.position.z+b.position.z)/2),b.position.clone()];
+  const curve=new THREE.CatmullRomCurve3(pts);
+  const g=new THREE.TubeGeometry(curve,24,.06,8,false);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:0x89b4fa,emissive:0x1e3a5f}));
+  scene.add(m); managed.geoms.push(g); managed.mats.push(m.material); managed.meshes.push(m);
+  tubes.push(m);
+}
+
+// ── Clear (proper disposal instead of location.reload) ──
+function clearAll(){
+  // Remove all non-corner nodes
+  [...nodes].forEach(n => {
+    if(n.userData.corner) return;
+    scene.remove(n);
+    const idx=nodes.indexOf(n); if(idx>=0) nodes.splice(idx,1);
+  });
+  // Remove all tubes
+  tubes.forEach(t => { scene.remove(t); });
+  tubes.length=0;
+  // Remove all tiles
+  tiles.forEach(t => { scene.remove(t); });
+  tiles.clear(); occ.clear();
+  // Remove all managed non-corner meshes + dispose
+  managed.meshes.forEach(m => {
+    if(m.userData && m.userData.corner) return;
+    scene.remove(m);
+  });
+  managed.geoms.forEach(g => g.dispose());
+  managed.mats.forEach(m => m.dispose());
+  managed.meshes.length=0; managed.geoms.length=0; managed.mats.length=0;
+  // Remove non-corner labels
+  managed.labels.forEach(({d,obj}) => {
+    if(obj.userData && obj.userData.corner) return;
+    d.remove();
+  });
+  managed.labels = managed.labels.filter(({obj}) => obj.userData && obj.userData.corner);
+  // Reset polarity demo
+  if(DEMO.grp) { scene.remove(DEMO.grp); if(DEMO.tube) { /* tube already in grp */ } }
+  DEMO={active:false};
+  pendA=null;
+  refreshLegend();
+}
+
+// ── Interaction ──
+let mode='sphere';
+const ray=new THREE.Raycaster(), mouse=new THREE.Vector2();
+function pickNode(e){
+  mouse.set(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight*2-1));
+  ray.setFromCamera(mouse,cam);
+  const hit=ray.intersectObjects(nodes,false)[0];
+  return hit?hit.object:null;
+}
+rnd.domElement.addEventListener('pointerdown',e=>{
+  if(e.button!==0) return;
+  if(mode==='connect'){
+    const n=pickNode(e); if(!n) return;
+    if(!pendA){pendA=n; n.material.emissive=new THREE.Color(0xf38ba8);}
+    else{connect(pendA,n); pendA.material.emissive.setHex(0x000000); pendA=null;}
+    return;
+  }
+  mouse.set(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight*2-1));
+  ray.setFromCamera(mouse,cam);
+  const hit=ray.intersectObject(floor)[0]; if(!hit) return;
+  if(Math.abs(hit.point.x)>HALF||Math.abs(hit.point.z)>HALF) return;
+  place(mode,snapPt(hit.point));
+});
+document.querySelectorAll('#bar button[data-m]').forEach(b=>b.onclick=()=>{
+  const m=b.dataset.m;
+  if(m==='clear'){clearAll(); return;}
+  mode=m; document.querySelectorAll('#bar button[data-m]').forEach(x=>{if(x.dataset.m!=='clear')x.classList.toggle('on',x.dataset.m===m);});
+});
+document.querySelectorAll('#bar button[data-t]').forEach(b=>b.onclick=()=>{
+  if(b.dataset.t==='snap'){snapOn=!snapOn;b.classList.toggle('on',snapOn);b.textContent='⌗ snap: '+(snapOn?'on':'off');}
+  if(b.dataset.t==='nullspace'){nullOn=!nullOn;b.classList.toggle('on',nullOn);b.textContent='▢ null-space: '+(nullOn?'on':'off');
+    nullSheet.visible=nullOn; refreshLegend();}
+});
+function refreshLegend(){
+  const total=G*G, mapped=occ.size, nul=total-mapped;
+  document.getElementById('legend').innerHTML=
+    `<b style="color:var(--map)">● MAPPED</b> (not-null) ${mapped} cells &nbsp; <b style="color:var(--null)">○ NULL SPACE</b> ${nul} cells<br>`+
+    `map ${G}×${G} = ${total} cells · corners = embedding anchors · snap ${snapOn?'on':'off'}`;
+}
+document.querySelector('[data-m="sphere"]').classList.add('on'); refreshLegend();
+
+// ── Polarity pop animation ──
+let DEMO={active:false};
+function startPop(){
+  // Dispose previous demo group
+  if(DEMO.grp){
+    DEMO.grp.traverse(child => {
+      if(child.geometry) child.geometry.dispose();
+      if(child.material){if(Array.isArray(child.material))child.material.forEach(m=>m.dispose());else child.material.dispose();}
+    });
+    scene.remove(DEMO.grp);
+  }
+  const grp=new THREE.Group(); scene.add(grp);
+  const A=new THREE.Vector3(-HALF,1,-HALF), B=new THREE.Vector3(HALF,1,HALF);
+  const sphere=new THREE.Mesh(new THREE.SphereGeometry(.8,32,24),new THREE.MeshStandardMaterial({color:0x89b4fa,emissive:0x1e3a5f,roughness:.3}));
+  sphere.position.copy(A); grp.add(sphere);
+  const twin=new THREE.Mesh(new THREE.SphereGeometry(.8,32,24),new THREE.MeshStandardMaterial({color:0xf38ba8,emissive:0x5f1e2a,roughness:.3}));
+  twin.position.copy(B); twin.scale.setScalar(.001); grp.add(twin);
+  DEMO={active:true,t0:performance.now(),grp,sphere,twin,A,B,tube:null,shape:-1};
+}
+function stepDemo(now){
+  if(!DEMO.active) return;
+  const t=(now-DEMO.t0)/1000, {sphere,twin,A,B,grp}=DEMO;
+  if(t<1.5){ sphere.scale.setScalar(Math.max(.001,1-t/1.5)); }
+  else if(t<3){ sphere.scale.setScalar(.001); const f=(t-1.5)/1.5;
+    if(DEMO.tube){ grp.remove(DEMO.tube); DEMO.tube.geometry.dispose(); DEMO.tube.material.dispose(); }
+    const end=A.clone().lerp(B,f), mid=A.clone().lerp(B,.5).add(new THREE.Vector3(0,2.5,0));
+    const curve=new THREE.CatmullRomCurve3([A,mid,end]);
+    DEMO.tube=new THREE.Mesh(new THREE.TubeGeometry(curve,24,.12,8,false),
+                             new THREE.MeshStandardMaterial({color:0x89b4fa,emissive:0x1e3a5f}));
+    grp.add(DEMO.tube); }
+  else if(t<4.5){ twin.scale.setScalar(Math.max(.001,(t-3)/1.5)); }
+  else if(t<8.5){ const ph=Math.floor(t-4.5)%3;
+    if(DEMO.shape!==ph){ DEMO.shape=ph;
+      twin.geometry.dispose();
+      twin.geometry = ph===0?new THREE.SphereGeometry(.8,32,24)
+                    : ph===1?new THREE.BoxGeometry(1.3,1.3,1.3)
+                    :        new THREE.ConeGeometry(.95,1.7,3); }
+    twin.scale.setScalar(1+.15*Math.sin(((t-4.5)%1)*Math.PI)); twin.rotation.y+=.03; }
+  else { DEMO.active=false; }
+}
+document.getElementById('popbtn').onclick=startPop;
+
+// ── Render loop ──
+const v=new THREE.Vector3();
+function tick(){
+  ctl.update(); stepDemo(performance.now());
+  for(const {obj,d} of managed.labels){ v.copy(obj.position); v.project(cam);
+    const on=v.z<1; d.style.display=on?'block':'none';
+    d.style.left=(v.x*.5+.5)*innerWidth+'px'; d.style.top=(-v.y*.5+.5)*innerHeight+'px'; }
+  rnd.render(scene,cam); requestAnimationFrame(tick);
+}
+addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();rnd.setSize(innerWidth,innerHeight);});
+tick();
+</script>
+</body></html>

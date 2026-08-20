@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""scenegaps — rank-weighted gap scheduler for scene_hash_v0.
+
+Walks every `_` position in a hash, computes
+    weight = parent_prop.rank * position_importance
+and classifies each gap as one of:
+    {skip, template_default, tiny_llm_escalation, ask_human}
+
+CLI:
+  scenegaps <hash_or_path>
+  scenegaps --budget N <hash_or_path>   (top-N escalations only)
+
+NO LLM CALLS. NO EMBEDDINGS. Pure formula.
+"""
+from __future__ import annotations
+import json, sys
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ROOT / "bin"))
+
+# Reuse scenerank's logic (the file has no .py extension, so use SourceFileLoader)
+from importlib.machinery import SourceFileLoader
+scenerank = SourceFileLoader("scenerank", str(ROOT / "bin" / "scenerank")).load_module()
+
+SEP = scenerank.SEP
+SUB = scenerank.SUB
+GAP = scenerank.GAP
+
+# question text per position key
+QUESTIONS = {
+    "scene_class":         "What kind of scene is this?",
+    "canvas_aspect":       "What aspect ratio fits this scene?",
+    "camera_pos_xyz":      "Where is the camera in world space?",
+    "camera_lookat_xyz":   "Where is the camera looking?",
+    "camera_fov_deg":      "What field-of-view?",
+    "bg_band_z_range":     "What z-range covers the background?",
+    "bg_far_plane_class":  "What is at the far plane?",
+    "mid_band_z_range":    "What z-range covers the midground?",
+    "mid_floor_class":     "What kind of floor surface?",
+    "fg_band_z_range":     "What z-range covers the foreground?",
+    "fg_subject_main":     "Who/what is the subject?",
+    # Per-prop sub-positions
+    "rank_placeholder":      "What is this prop's rank score?",
+    "physics_material":      "What physics material for this prop?",
+    "collision_shape_hint":  "What collision shape primitive?",
+    "interactivity_hooks":   "What interactivity hooks?",
+    "adj_vec":               "What adjectives describe this prop?",
+    # Tail groups
+    "light_rig":           "How is the scene lit?",
+    "style_overrides":     "Any style/mood/grade overrides?",
+    "atmospheric_fog":     "How much atmospheric fog?",
+}
+
+# position_importance buckets
+POS_IMPORTANCE = {
+    "fg_subject_main":      1.0,   # subject_main
+    "camera_pos_xyz":       0.9,
+    "camera_lookat_xyz":    0.9,
+    "camera_fov_deg":       0.9,
+    "light_rig":            0.9,
+    "scene_class":          0.9,
+    "physics_material":     0.7,
+    "prop_pose":            0.7,
+    "rank_placeholder":     0.7,
+    "style_overrides":      0.5,
+    "atmospheric_fog":      0.5,
+    "bg_prop_detail":       0.4,
+    "mid_prop_detail":      0.4,
+    "collision_shape_hint": 0.4,
+    "interactivity_hooks":  0.4,
+    "adj_vec":              0.4,
+    "canvas_aspect":        0.4,
+    "bg_band_z_range":      0.4,
+    "mid_band_z_range":     0.4,
+    "fg_band_z_range":      0.4,
+    "bg_far_plane_class":   0.4,
+    "mid_floor_class":      0.4,
+}
+
+# Default rank if the gap is at a scene-level (non-prop) position
+SCENE_DEFAULT_RANK = 0.7
+
+
+def _filler(weight: float) -> str:
+    if weight < 0.2:
+        return "skip"
+    if weight < 0.5:
+        return "template_default"
+    if weight < 0.8:
+        return "tiny_llm_escalation"
+    return "ask_human"
+
+
+def _strip_tag(slot):
+    return scenerank._strip_tag(slot)
+
+
+def gaps(h: str):
+    """Return list of gap dicts sorted by weight desc."""
+    rows = scenerank.rank(h)
+    rank_by_key = {r["key"]: r["rank"] for r in rows}
+    rank_by_name = {r["name"]: r["rank"] for r in rows}
+
+    HEAD_KEYS = [
+        "scene_class", "canvas_aspect",
+        "camera_pos_xyz", "camera_lookat_xyz", "camera_fov_deg",
+        "bg_band_z_range", "bg_far_plane_class",
+        "mid_band_z_range", "mid_floor_class",
+        "fg_band_z_range", "fg_subject_main",
+    ]
+    SUB_KEYS = ["noun", "cubed_size_m3", "adj_vec",
+                "rank_placeholder", "physics_material",
+                "collision_shape_hint", "interactivity_hooks"]
+
+    slots = h.split(SEP)
+    HEAD = len(HEAD_KEYS)
+    head = slots[:HEAD]
+    tail = slots[HEAD:]
+    middle = tail[:-2] if len(tail) >= 2 else tail
+    light_slot = tail[-2] if len(tail) >= 2 else None
+    style_slot = tail[-1] if len(tail) >= 1 else None
+
+    out = []
+
+    # Head gaps
+    for i, key in enumerate(HEAD_KEYS):
+        v = _strip_tag(head[i])
+        if v in (GAP, ""):
+            imp = POS_IMPORTANCE.get(key, 0.4)
+            weight = SCENE_DEFAULT_RANK * imp
+            out.append({
+                "position": i,
+                "sub_position": None,
+                "key": key,
+                "parent": "scene",
+                "question": QUESTIONS.get(key, key),
+                "position_importance": imp,
+                "parent_rank": SCENE_DEFAULT_RANK,
+                "weight": round(weight, 6),
+                "suggested_filler": _filler(weight),
+            })
+
+    # Tail prop sub-position gaps
+    tail_prop_idx = 0
+    for slot_offset, s in enumerate(middle):
+        v = _strip_tag(s)
+        if not v or v == GAP:
+            # whole slot missing — treat as scene-level prop gap
+            imp = POS_IMPORTANCE.get("bg_prop_detail", 0.4)
+            weight = SCENE_DEFAULT_RANK * imp
+            out.append({
+                "position": HEAD + slot_offset,
+                "sub_position": None,
+                "key": "prop_whole",
+                "parent": "scene",
+                "question": "What prop fills this slot?",
+                "position_importance": imp,
+                "parent_rank": SCENE_DEFAULT_RANK,
+                "weight": round(weight, 6),
+                "suggested_filler": _filler(weight),
+            })
+            continue
+        if ">" in v and ":" in v:
+            # relationship slot — no per-sub gaps in v0
+            continue
+        parts = v.split(SUB)
+        if len(parts) < 2:
+            continue
+        prop_name = parts[0]
+        prop_rank = rank_by_name.get(prop_name, SCENE_DEFAULT_RANK)
+        for sub_i in range(len(parts)):
+            if parts[sub_i] != GAP:
+                continue
+            sub_key = SUB_KEYS[sub_i] if sub_i < len(SUB_KEYS) else f"sub_{sub_i}"
+            imp = POS_IMPORTANCE.get(sub_key, 0.4)
+            weight = prop_rank * imp
+            out.append({
+                "position": HEAD + slot_offset,
+                "sub_position": sub_i,
+                "key": sub_key,
+                "parent": prop_name,
+                "question": QUESTIONS.get(sub_key, sub_key),
+                "position_importance": imp,
+                "parent_rank": round(prop_rank, 6),
+                "weight": round(weight, 6),
+                "suggested_filler": _filler(weight),
+            })
+        tail_prop_idx += 1
+
+    # Light rig gap (whole slot)
+    if light_slot is not None:
+        v = _strip_tag(light_slot)
+        if v in (GAP, ""):
+            imp = POS_IMPORTANCE["light_rig"]
+            weight = SCENE_DEFAULT_RANK * imp
+            out.append({
+                "position": HEAD + len(middle),
+                "sub_position": None,
+                "key": "light_rig",
+                "parent": "scene",
+                "question": QUESTIONS["light_rig"],
+                "position_importance": imp,
+                "parent_rank": SCENE_DEFAULT_RANK,
+                "weight": round(weight, 6),
+                "suggested_filler": _filler(weight),
+            })
+    # Style overrides gap
+    if style_slot is not None:
+        v = _strip_tag(style_slot)
+        if v in (GAP, ""):
+            imp = POS_IMPORTANCE["style_overrides"]
+            weight = SCENE_DEFAULT_RANK * imp
+            out.append({
+                "position": HEAD + len(middle) + 1,
+                "sub_position": None,
+                "key": "style_overrides",
+                "parent": "scene",
+                "question": QUESTIONS["style_overrides"],
+                "position_importance": imp,
+                "parent_rank": SCENE_DEFAULT_RANK,
+                "weight": round(weight, 6),
+                "suggested_filler": _filler(weight),
+            })
+
+    out.sort(key=lambda g: g["weight"], reverse=True)
+    return out
+
+
+def _load_hash_arg(arg: str) -> str:
+    if not arg:
+        return ""
+    if SEP in arg:
+        return arg.strip()
+    p = Path(arg)
+    if p.exists():
+        return p.read_text().strip()
+    return arg.strip()
+
+
+def main(argv):
+    args = argv[1:]
+    budget = None
+    if not args:
+        print("usage: scenegaps [--budget N] <hash_or_path>", file=sys.stderr)
+        return 2
+    if args[0] == "--budget":
+        if len(args) < 3:
+            print("usage: scenegaps --budget N <hash_or_path>", file=sys.stderr)
+            return 2
+        try:
+            budget = int(args[1])
+        except ValueError:
+            print("budget must be an integer", file=sys.stderr)
+            return 2
+        args = args[2:]
+    if not args:
+        print("usage: scenegaps [--budget N] <hash_or_path>", file=sys.stderr)
+        return 2
+    h = _load_hash_arg(args[0])
+    out = gaps(h)
+    if budget is not None:
+        esc = [g for g in out if g["suggested_filler"] == "tiny_llm_escalation"]
+        out = esc[:budget]
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

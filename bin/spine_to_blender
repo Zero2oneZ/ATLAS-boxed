@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""spine_to_blender — convert scene_spine_v0 → a self-contained Blender python script.
+
+Bypasses the need for pre-authored GLBs by emitting bpy.ops.mesh.primitive_cube_add
+(or sphere/cylinder per noun class). Applies per-entity scale from spine.nodes[].scale.
+Frame-converts MetaXR (y-up, -z forward) to Blender (z-up, -y forward) canonically:
+    bx, by, bz = px, -pz, py
+
+Also emits camera + a default 3-point light rig so renders are visible.
+
+USAGE:
+  bin/spine_to_blender <spine.json>  [--out /tmp/scene.blend.py]  [--render /tmp/preview.png]
+  cat spine.json | bin/spine_to_blender - --out /tmp/scene.blend.py
+
+The output is a Blender python script. Run via Blender CLI:
+  /data/Projects/MySpace++/studio/bin/blender -b -P /tmp/scene.blend.py
+"""
+import argparse, json, sys
+from pathlib import Path
+
+# Map noun class → Blender primitive add operator + default rotation
+CLASS_PRIMITIVE = {
+    "humanoid":          ("primitive_cube_add",   None),
+    "creature_small":    ("primitive_uv_sphere_add", None),
+    "creature_large":    ("primitive_cube_add",   None),
+    "vehicle_ground":    ("primitive_cube_add",   None),
+    "furniture_seating": ("primitive_cube_add",   None),
+    "furniture_surface": ("primitive_cube_add",   None),
+    "fixture_light":     ("primitive_uv_sphere_add", None),
+    "fixture_aperture":  ("primitive_plane_add",  None),
+    "structural_wall":   ("primitive_plane_add",  ("rot_y", 90)),
+    "structural_floor":  ("primitive_plane_add",  None),
+    "natural_tree":      ("primitive_cone_add",   None),
+    "natural_terrain":   ("primitive_cube_add",   None),
+    "natural_water":     ("primitive_plane_add",  None),
+    "natural_sky":       ("primitive_plane_add",  None),
+}
+DEFAULT_PRIM = "primitive_cube_add"
+
+# Map noun class → an RGB tint so primitives are visually distinguishable in preview
+CLASS_COLOR = {
+    "humanoid":          (0.92, 0.78, 0.65),
+    "creature_small":    (0.85, 0.55, 0.45),
+    "creature_large":    (0.65, 0.40, 0.30),
+    "furniture_seating": (0.55, 0.42, 0.30),
+    "furniture_surface": (0.45, 0.32, 0.22),
+    "natural_tree":      (0.20, 0.55, 0.25),
+    "natural_terrain":   (0.45, 0.38, 0.28),
+    "structural_wall":   (0.75, 0.72, 0.65),
+    "structural_floor":  (0.40, 0.40, 0.40),
+    "fixture_aperture":  (0.85, 0.85, 0.95),
+    "fixture_light":     (1.00, 0.92, 0.65),
+}
+FALLBACK_COLOR = (0.6, 0.6, 0.6)
+
+# Architectural threshold: entities scaled larger than this in any axis are
+# treated as backdrops/skybox and SKIPPED in the primitive preview render — they
+# exist only for FLUX-prompt context, not as solid geometry.
+HUGE_AXIS_THRESHOLD = 10.0
+
+# Synthetic-extrude names scenemerge emits with class=null. We classify them by
+# pattern so they render as thin planes instead of giant cubes that envelop the camera.
+SYNTHETIC_PLANE_PATTERNS = {
+    # name_substring → (primitive, rotation, scale_override_axis)
+    # scale_override_axis tells which axis to thin to ~0.02 so the plane is flat
+    "floor":   ("primitive_plane_add",  None,             "y"),  # MetaXR y is up → thin in y
+    "ground":  ("primitive_plane_add",  None,             "y"),
+    "ceiling": ("primitive_plane_add",  None,             "y"),
+    "wall":    ("primitive_plane_add",  ("rot_x", 90),    "z"),  # vertical wall → thin in z
+}
+
+def metaxr_to_blender(p):
+    """MetaXR (y-up, -z forward) → Blender (z-up, -y forward)."""
+    return [p[0], -p[2], p[1]]
+
+def classify_node(n):
+    """Return (primitive_op, rotation_spec, scale, skip_reason).
+    Encodes the three bug-fixes from the dragon render:
+      1) floor_plane / wall_plane → thin planes via name match (not 5×3×5 cubes)
+      2) entities scaled >10 in any axis → skip (architectural backdrops)
+      3) per-class primitive map (with name-pattern fallback before class)
+    """
+    name = (n.get("id") or "").lower()
+    cls = n.get("class") or ""
+    scale = list(n.get("scale") or [1, 1, 1])
+
+    # bug fix 2 — skip architectural-scale entities (forest cones engulfing camera, etc.)
+    if max(abs(s) for s in scale) > HUGE_AXIS_THRESHOLD:
+        return None, None, scale, f"huge (max_scale={max(scale):.1f}m, threshold={HUGE_AXIS_THRESHOLD}m)"
+
+    # bug fix 1 — name pattern matches BEFORE class lookup, so floor_plane / wall_plane
+    # get plane primitives even when class is null
+    for pat, (prim, rot, thin_axis) in SYNTHETIC_PLANE_PATTERNS.items():
+        if pat in name:
+            # thin one axis so it's actually a plane, not a cube-shaped plane
+            ax = {"x": 0, "y": 1, "z": 2}[thin_axis]
+            scale[ax] = 0.02
+            return prim, rot, scale, None
+
+    # class-based fall-through (the original path)
+    prim, rot = CLASS_PRIMITIVE.get(cls, (DEFAULT_PRIM, None))
+    return prim, rot, scale, None
+
+def sanitize_camera(cam):
+    """Clamp MetaXR camera params so the preview renders sanely even when the
+    cold-scene template shipped absurd values (y below ground, FOV too narrow).
+    """
+    out = dict(cam or {})
+    pos = list(out.get("position") or [0, 1.5, 3])
+    # clamp camera y (MetaXR up) so it's at least 0.3m above floor and at most 4m
+    pos[1] = max(0.3, min(4.0, pos[1]))
+    out["position"] = pos
+    fov = out.get("fov_deg", 50)
+    out["fov_deg"] = max(15, min(100, fov))
+    return out
+
+def emit_script(spine):
+    L = [
+        "import bpy, mathutils",
+        f"# generated by spine_to_blender · source_cid={spine.get('source_cid')} spine_cid={spine.get('cid')}",
+        "# clear the default scene",
+        "bpy.ops.object.select_all(action='SELECT')",
+        "bpy.ops.object.delete()",
+        "built = []",
+    ]
+    # entity primitives
+    skipped = []
+    for n in spine.get("nodes", []):
+        prim, rot_spec, scale_out, skip = classify_node(n)
+        if skip:
+            skipped.append((n.get("id","?"), skip))
+            continue
+        cls = n.get("class") or ""
+        bx, by, bz = metaxr_to_blender(n["pos"])
+        sx, sy, sz = scale_out
+        r, g, b = CLASS_COLOR.get(cls, FALLBACK_COLOR)
+        # primitive_cube_add defaults to size=2 (a 2m cube), uv_sphere to radius=1
+        # (a 2m-bounding sphere), cone to radius1=1+depth=2 (2m bounding) — all
+        # double our intent. Pass size=1.0 / radius=0.5 / depth=1.0 so obj.scale
+        # ends up as actual meters, not double-meters.
+        prim_args = {
+            "primitive_cube_add":      "size=1.0",
+            "primitive_plane_add":     "size=1.0",
+            "primitive_uv_sphere_add": "radius=0.5",
+            "primitive_cone_add":      "radius1=0.5, depth=1.0",
+            "primitive_cylinder_add":  "radius=0.5, depth=1.0",
+        }.get(prim, "size=1.0")
+        L += [
+            f"bpy.ops.mesh.{prim}({prim_args}, location=({bx}, {by}, {bz}))",
+            f"obj = bpy.context.active_object",
+            f"obj.name = {json.dumps(n.get('id','x'))}",
+            f"obj.scale = ({sx}, {sy}, {sz})",
+        ]
+        if rot_spec and rot_spec[0] == "rot_y":
+            L += [f"obj.rotation_euler.y = {rot_spec[1]} * 3.14159265 / 180"]
+        elif rot_spec and rot_spec[0] == "rot_x":
+            L += [f"obj.rotation_euler.x = {rot_spec[1]} * 3.14159265 / 180"]
+        # tint material
+        L += [
+            f"mat = bpy.data.materials.new(name=obj.name + '_mat')",
+            f"mat.use_nodes = True",
+            f"bsdf = mat.node_tree.nodes.get('Principled BSDF')",
+            f"if bsdf: bsdf.inputs['Base Color'].default_value = ({r}, {g}, {b}, 1.0)",
+            f"obj.data.materials.append(mat)",
+            f"built.append((obj.name, ({bx}, {by}, {bz}), ({sx}, {sy}, {sz})))",
+        ]
+    for nm, reason in skipped:
+        L += [f"print({json.dumps(f'SKIPPED entity={nm} reason={reason}')})"]
+    # camera (if spine.camera present) — sanitized to clamp out absurd template values
+    cam = sanitize_camera(spine.get("camera") or {})
+    if cam:
+        cx, cy, cz = metaxr_to_blender(cam.get("position") or [0, 1.5, 3])
+        lx, ly, lz = metaxr_to_blender(cam.get("look_at") or [0, 1.5, 0])
+        fov = cam.get("fov_deg", 50)
+        L += [
+            f"bpy.ops.object.camera_add(location=({cx}, {cy}, {cz}))",
+            f"cam = bpy.context.active_object",
+            f"cam.name = 'SceneCamera'",
+            # point at look_at: use track_to constraint via empty target
+            f"bpy.ops.object.empty_add(location=({lx}, {ly}, {lz}))",
+            f"target = bpy.context.active_object",
+            f"target.name = 'CamTarget'",
+            f"c = cam.constraints.new('TRACK_TO'); c.target = target",
+            f"c.track_axis = 'TRACK_NEGATIVE_Z'; c.up_axis = 'UP_Y'",
+            f"cam.data.lens_unit = 'FOV'",
+            f"cam.data.angle = {fov} * 3.14159265 / 180",
+            f"bpy.context.scene.camera = cam",
+        ]
+    # 3-point light rig (key + fill + rim)
+    L += [
+        "bpy.ops.object.light_add(type='SUN', location=(3, -3, 5))",
+        "key = bpy.context.active_object; key.name = 'Key'; key.data.energy = 4.0",
+        "bpy.ops.object.light_add(type='AREA', location=(-3, -3, 3))",
+        "fill = bpy.context.active_object; fill.name = 'Fill'; fill.data.energy = 80.0",
+        "bpy.ops.object.light_add(type='AREA', location=(0, 3, 4))",
+        "rim = bpy.context.active_object; rim.name = 'Rim'; rim.data.energy = 120.0",
+    ]
+    L += [
+        "print('SPINE_BUILT objects=', len(built))",
+        "for nm, loc, scl in built: print('  obj=', nm, '@', loc, 'scale=', scl)",
+    ]
+    return "\n".join(L) + "\n"
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("spine", help="path to scene_spine_v0 JSON (or - for stdin)")
+    ap.add_argument("--out", default="-", help="path to write Blender script (- for stdout)")
+    ap.add_argument("--render", help="if set, append render call writing PNG to this path")
+    args = ap.parse_args()
+
+    raw = sys.stdin.read() if args.spine == "-" else Path(args.spine).read_text()
+    spine = json.loads(raw)
+    script = emit_script(spine)
+
+    if args.render:
+        script += (
+            "bpy.context.scene.render.image_settings.file_format = 'PNG'\n"
+            f"bpy.context.scene.render.filepath = {json.dumps(args.render)}\n"
+            "bpy.ops.render.render(write_still=True)\n"
+        )
+
+    if args.out == "-":
+        sys.stdout.write(script)
+    else:
+        Path(args.out).write_text(script)
+        print(f"  blender script → {args.out}  ({len(script.splitlines())} lines, "
+              f"{len(spine.get('nodes', []))} entities)", file=sys.stderr)
+
+if __name__ == "__main__":
+    main()

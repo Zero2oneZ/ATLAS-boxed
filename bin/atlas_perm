@@ -1,0 +1,131 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_perm — the CLOUD-ORDER install-permission hierarchy (NOT a boolean freeze).
+
+Every installable capability sits at an ORDER, not an on/off flag. The order is a hierarchy
+(the Perspective-D KV lattice): lower = more frozen, higher = freer. `freeze` sinks a capability
+toward LAW so it can never install; `thaw` floats it back up. A capability at LAW is immutable —
+frozen forever, no override. `atlas_install` consults `check` before every install.
+
+  ORDER  NAME     meaning
+  0      LAW      frozen FOREVER · immutable · can NEVER install · no thaw
+  1      FROZEN   off now · master may thaw
+  2      GATED    install only with per-request master approval (default for unknown caps)
+  3      OPEN     installs freely (still fresh+unique per download)
+
+  atlas_perm check   <cap>              -> {order, allow_install, requires_approval, frozen}
+  atlas_perm freeze  <cap> [--law] [--reason R]     sink to FROZEN (or LAW = immutable)
+  atlas_perm thaw    <cap> [--order N]              float back up (default OPEN) · refuses LAW
+  atlas_perm set     <cap> <0..3> [--reason R]      set order explicitly
+  atlas_perm list                                   the whole hierarchy
+  atlas_perm approve <cap>              one-shot approval token for a GATED cap (consumed by install)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "perms.sqlite"
+DEFAULT_ORDER = 2                      # unknown capability → GATED (safe default: needs approval)
+NAMES = {0: "LAW", 1: "FROZEN", 2: "GATED", 3: "OPEN"}
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS perms(cap TEXT PRIMARY KEY, order_level INT, reason TEXT,
+        set_by TEXT, updated TEXT);
+      CREATE TABLE IF NOT EXISTS approvals(cap TEXT, token TEXT, issued TEXT, used INT DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS perm_log(cap TEXT, from_order INT, to_order INT, reason TEXT, ts TEXT);
+    """); c.commit()
+    if first:
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def _get(c, cap):
+    r = c.execute("SELECT order_level FROM perms WHERE cap=?", (cap,)).fetchone()
+    return r[0] if r else None
+
+def _pin(cap, order, reason):
+    try:
+        import atlaslib
+        atlaslib.register_root(f"perm:{cap}", "permission",
+            f"perm {cap} · order {order} ({NAMES.get(order,'?')}) · {reason}",
+            scope="rlp-cloud", label=f"perm · {cap} = {NAMES.get(order,'?')}",
+            dims={"cap": cap, "order": order})
+    except Exception: pass
+
+def _set(cap, order, reason, by="master"):
+    order = max(0, min(3, int(order)))
+    c = db(); cur = _get(c, cap)
+    if cur == 0:                                    # LAW is immutable — frozen forever
+        c.close(); return {"error": f"'{cap}' is at LAW (order 0) · immutable · cannot change", "cap": cap, "order": 0}
+    c.execute("INSERT OR REPLACE INTO perms VALUES (?,?,?,?,?)", (cap, order, reason, by, _now()))
+    c.execute("INSERT INTO perm_log VALUES (?,?,?,?,?)", (cap, cur if cur is not None else -1, order, reason, _now()))
+    c.commit(); c.close(); _pin(cap, order, reason)
+    return {"cap": cap, "order": order, "name": NAMES[order], "reason": reason, "immutable": order == 0}
+
+def check(cap):
+    c = db(); order = _get(c, cap); c.close()
+    if order is None: order = DEFAULT_ORDER
+    return {"cap": cap, "order": order, "name": NAMES[order],
+            "allow_install": order >= 3, "requires_approval": order == 2,
+            "frozen": order <= 1, "immutable": order == 0}
+
+def approve(cap):
+    """Mint a one-shot approval token for a GATED (order 2) cap — consumed by the next install."""
+    st = check(cap)
+    if st["order"] != 2:
+        return {"error": f"'{cap}' is {st['name']} (order {st['order']}) · approval only applies to GATED (2)", **st}
+    tok = hashlib.sha256(f"{cap}|{_now()}|{os.urandom(6).hex()}".encode()).hexdigest()[:16]
+    c = db(); c.execute("INSERT INTO approvals VALUES (?,?,?,0)", (cap, tok, _now())); c.commit(); c.close()
+    return {"cap": cap, "approval_token": tok, "note": "one-shot · pass to: atlas_install ... --approval <token>"}
+
+def consume_approval(cap, token):
+    """Called by atlas_install: is there a live one-shot approval for this GATED cap?"""
+    if not token: return False
+    c = db()
+    r = c.execute("SELECT rowid FROM approvals WHERE cap=? AND token=? AND used=0", (cap, token)).fetchone()
+    if r: c.execute("UPDATE approvals SET used=1 WHERE rowid=?", (r[0],)); c.commit()
+    c.close(); return bool(r)
+
+def gate(cap, approval=None):
+    """The single entrypoint atlas_install calls: may this capability install right now?"""
+    st = check(cap)
+    if st["allow_install"]:  return {"allow": True,  **st, "why": "OPEN"}
+    if st["frozen"]:         return {"allow": False, **st, "why": f"frozen at {st['name']}" + (" · immutable" if st["immutable"] else " · master can thaw")}
+    if st["requires_approval"]:
+        ok = consume_approval(cap, approval)
+        return {"allow": ok, **st, "why": "approval consumed" if ok else "GATED · needs a valid --approval token (atlas_perm approve <cap>)"}
+    return {"allow": False, **st, "why": "denied"}
+
+def list_all():
+    c = db(); rows = c.execute("SELECT cap, order_level, reason, updated FROM perms ORDER BY order_level, cap").fetchall(); c.close()
+    return {"default_order": DEFAULT_ORDER, "default_name": NAMES[DEFAULT_ORDER],
+            "orders": NAMES,
+            "perms": [{"cap": r[0], "order": r[1], "name": NAMES.get(r[1], "?"), "reason": r[2], "updated": r[3]} for r in rows]}
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_perm")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ck = sub.add_parser("check"); ck.add_argument("cap")
+    fr = sub.add_parser("freeze"); fr.add_argument("cap"); fr.add_argument("--law", action="store_true"); fr.add_argument("--reason", default="master freeze")
+    th = sub.add_parser("thaw"); th.add_argument("cap"); th.add_argument("--order", type=int, default=3); th.add_argument("--reason", default="master thaw")
+    se = sub.add_parser("set"); se.add_argument("cap"); se.add_argument("order", type=int); se.add_argument("--reason", default="master set")
+    sub.add_parser("list")
+    ap2 = sub.add_parser("approve"); ap2.add_argument("cap")
+    ga = sub.add_parser("gate"); ga.add_argument("cap"); ga.add_argument("--approval")
+    a = ap.parse_args()
+    if a.cmd == "check":    print(json.dumps(check(a.cap), indent=2))
+    elif a.cmd == "freeze": print(json.dumps(_set(a.cap, 0 if a.law else 1, a.reason), indent=2))
+    elif a.cmd == "thaw":   print(json.dumps(_set(a.cap, a.order, a.reason), indent=2))
+    elif a.cmd == "set":    print(json.dumps(_set(a.cap, a.order, a.reason), indent=2))
+    elif a.cmd == "list":   print(json.dumps(list_all(), indent=2))
+    elif a.cmd == "approve":print(json.dumps(approve(a.cap), indent=2))
+    elif a.cmd == "gate":   print(json.dumps(gate(a.cap, a.approval), indent=2))
+
+if __name__ == "__main__":
+    main()

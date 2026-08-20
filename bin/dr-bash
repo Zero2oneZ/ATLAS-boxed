@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# dr-bash — diagnose + recover wedged user systemd services.
+#
+# A service that's "active (running)" can still be functionally dead:
+#   · main loop wedged but parent process alive
+#   · listening socket stale (port held but loop not respawning)
+#   · zero journal entries for hours/days
+#   · /tmp/<log> wiped on tmpfs reboot but service didn't restart
+#
+# Recovery is almost always `systemctl --user restart <svc>`. This script
+# automates the diagnose-detect-restart-verify loop and tells you what was
+# wrong so you can patch the unit (add Restart=always · WatchdogSec=N · etc).
+#
+# USAGE:
+#   dr-bash                        # scan ALL user services · flag wedged ones
+#   dr-bash <service>              # diagnose ONE service (no restart yet)
+#   dr-bash fix <service>          # diagnose + restart + verify
+#   dr-bash heal-all               # restart every wedged service detected by scan
+#   dr-bash watch                  # interactive · scan every 30s · alert on regression
+#   dr-bash --help
+
+set -uo pipefail
+
+# ── colors (skip when not a tty) ─────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[34m'; C=$'\e[36m'; D=$'\e[2m'; Z=$'\e[0m'
+else
+    G=""; Y=""; R=""; B=""; C=""; D=""; Z=""
+fi
+
+WEDGE_AGE_DAYS=${WEDGE_AGE_DAYS:-3}      # service running >3 days
+SILENT_HOURS=${SILENT_HOURS:-12}          # no journal entries in last 12h
+HEAL_WAIT_S=${HEAL_WAIT_S:-3}
+
+# Services that are LEGITIMATELY silent (event-driven daemons · no traffic = no log).
+# These get a pass even if uptime is high + journal is sparse.
+SKIP_PATTERN='^(at-spi-|dbus-broker|dconf|evolution-|gcr-|glib-|gvfs-|localsearch-|obex|org\.freedesktop\.|org\.gnome\.SettingsDaemon\.|gnome-session-|pipewire|pulseaudio|tracker|xdg-)'
+
+# Services we DO care about (used by --atlas-only).
+ATLAS_PATTERN='^(atlas-|cc-|codie-|claude-|companion-|nano-|forge-|pipe-|watchdog-|telos-|gently-)'
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+have() { command -v "$1" >/dev/null 2>&1; }
+err()  { printf "${R}✗${Z} %s\n" "$*" >&2; }
+ok()   { printf "${G}✓${Z} %s\n" "$*"; }
+warn() { printf "${Y}⚠${Z} %s\n" "$*"; }
+hdr()  { printf "\n${B}═══ %s ═══${Z}\n" "$*"; }
+
+uptime_days() {
+    local svc="$1"
+    local since
+    since=$(systemctl --user show -p ActiveEnterTimestamp --value "$svc" 2>/dev/null)
+    [ -z "$since" ] && { echo 0; return; }
+    local sec
+    sec=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || echo $(date +%s)) ))
+    echo $(( sec / 86400 ))
+}
+
+recent_journal_count() {
+    local svc="$1" hours="$2"
+    journalctl --user -u "$svc" --since "${hours} hours ago" --no-pager 2>/dev/null | grep -cE '.' || echo 0
+}
+
+listening_ports() {
+    local pid="$1"
+    [ -z "$pid" ] || [ "$pid" = "0" ] && return
+    ss -tlnp 2>/dev/null | awk -v p="pid=${pid}," '$0 ~ p {print $4}' | head -3
+}
+
+is_wedged() {
+    # Returns 0 if wedged, 1 if healthy
+    local svc="$1"
+    local active state days journal_n
+    active=$(systemctl --user is-active "$svc" 2>/dev/null)
+    [ "$active" != "active" ] && return 1
+    days=$(uptime_days "$svc")
+    [ "$days" -lt "$WEDGE_AGE_DAYS" ] && return 1
+    journal_n=$(recent_journal_count "$svc" "$SILENT_HOURS")
+    [ "$journal_n" -gt 1 ] && return 1
+    return 0
+}
+
+# ── per-service diagnose ─────────────────────────────────────────────────────
+diagnose() {
+    local svc="$1"
+    hdr "diagnose · $svc"
+    local active days mpid mem cmd jcount ports
+    active=$(systemctl --user is-active "$svc" 2>/dev/null || echo "missing")
+    if [ "$active" = "missing" ]; then
+        err "no such user service: $svc"
+        return 2
+    fi
+    days=$(uptime_days "$svc")
+    mpid=$(systemctl --user show -p MainPID --value "$svc" 2>/dev/null)
+    mem=$(systemctl --user show -p MemoryCurrent --value "$svc" 2>/dev/null)
+    cmd=$(systemctl --user show -p FragmentPath --value "$svc" 2>/dev/null)
+    jcount=$(recent_journal_count "$svc" "$SILENT_HOURS")
+    ports=$(listening_ports "$mpid")
+
+    printf "  active   : ${C}%s${Z}\n" "$active"
+    printf "  uptime   : %s days\n"   "$days"
+    printf "  main_pid : %s\n"         "$mpid"
+    printf "  mem      : %s bytes\n"   "$mem"
+    printf "  unit     : %s\n"         "$cmd"
+    printf "  journal  : ${C}%s${Z} lines in last %sh\n" "$jcount" "$SILENT_HOURS"
+    [ -n "$ports" ] && printf "  ports    : %s\n" "$ports"
+    echo
+
+    local wedge_reason=""
+    if [ "$active" = "active" ]; then
+        if [ "$days" -ge "$WEDGE_AGE_DAYS" ] && [ "$jcount" -le 1 ]; then
+            wedge_reason="active but silent · ${days}d uptime + ${jcount} journal lines in last ${SILENT_HOURS}h"
+        fi
+    elif [ "$active" = "failed" ]; then
+        wedge_reason="FAILED — needs investigation before restart"
+    fi
+
+    if [ -n "$wedge_reason" ]; then
+        warn "WEDGE: $wedge_reason"
+        return 0
+    else
+        ok "looks healthy"
+        return 1
+    fi
+}
+
+# ── per-service restart + verify ─────────────────────────────────────────────
+fix() {
+    local svc="$1"
+    hdr "fix · $svc"
+    local before_pid before_active
+    before_pid=$(systemctl --user show -p MainPID --value "$svc" 2>/dev/null)
+    before_active=$(systemctl --user is-active "$svc" 2>/dev/null)
+    printf "  before   : PID=%s · state=%s\n" "$before_pid" "$before_active"
+
+    systemctl --user restart "$svc" 2>&1 | head -3
+    sleep "$HEAL_WAIT_S"
+
+    local after_pid after_active days_after journal_after
+    after_pid=$(systemctl --user show -p MainPID --value "$svc" 2>/dev/null)
+    after_active=$(systemctl --user is-active "$svc" 2>/dev/null)
+    days_after=$(uptime_days "$svc")
+    journal_after=$(recent_journal_count "$svc" 1)
+
+    printf "  after    : PID=%s · state=%s · uptime=%sd · journal_1h=%s\n" \
+        "$after_pid" "$after_active" "$days_after" "$journal_after"
+
+    if [ "$after_active" = "active" ] && [ "$after_pid" != "$before_pid" ] && [ "$after_pid" != "0" ]; then
+        ok "restart succeeded · fresh PID $after_pid"
+        return 0
+    else
+        err "restart did NOT produce a fresh PID (still $after_pid)"
+        journalctl --user -u "$svc" -n 8 --no-pager 2>&1 | head -10 | sed 's/^/    /'
+        return 1
+    fi
+}
+
+# ── scan: list all user services + flag wedges ──────────────────────────────
+scan() {
+    hdr "scan · all user services"
+    local wedges=()
+    while IFS= read -r line; do
+        local svc state
+        svc=$(echo "$line" | awk '{print $1}')
+        state=$(echo "$line" | awk '{print $4}')
+        [ -z "$svc" ] && continue
+        [ "$state" != "running" ] && continue
+        # Skip services that don't have a unique unit (template instances etc.)
+        case "$svc" in
+            *@.service|*@*|dbus.service|systemd-*.service|gnome-*.service) continue;;
+        esac
+        if [[ "$svc" =~ $SKIP_PATTERN ]]; then continue; fi
+        if [ "${ATLAS_ONLY:-0}" = "1" ] && [[ ! "$svc" =~ $ATLAS_PATTERN ]]; then continue; fi
+        if is_wedged "$svc"; then
+            local days journal_n
+            days=$(uptime_days "$svc")
+            journal_n=$(recent_journal_count "$svc" "$SILENT_HOURS")
+            printf "  ${Y}⚠${Z}  %-40s  ${R}WEDGE${Z}  %sd uptime · %s journal in ${SILENT_HOURS}h\n" "$svc" "$days" "$journal_n"
+            wedges+=("$svc")
+        else
+            local days
+            days=$(uptime_days "$svc")
+            printf "  ${G}✓${Z}  %-40s  ok       %sd\n" "$svc" "$days"
+        fi
+    done < <(systemctl --user list-units --type=service --state=running --no-pager --no-legend 2>/dev/null)
+
+    if [ ${#wedges[@]} -eq 0 ]; then
+        echo
+        ok "no wedged services detected"
+    else
+        echo
+        warn "${#wedges[@]} wedged service(s) found"
+        printf "    heal them: ${C}dr-bash heal-all${Z}\n"
+        printf "    or one:    ${C}dr-bash fix <name>${Z}\n"
+    fi
+}
+
+heal_all() {
+    hdr "heal-all · restart every wedged service"
+    local fixed=0 failed=0
+    while IFS= read -r line; do
+        local svc state
+        svc=$(echo "$line" | awk '{print $1}')
+        state=$(echo "$line" | awk '{print $4}')
+        [ -z "$svc" ] && continue
+        [ "$state" != "running" ] && continue
+        case "$svc" in
+            *@.service|*@*|dbus.service|systemd-*.service|gnome-*.service) continue;;
+        esac
+        if [[ "$svc" =~ $SKIP_PATTERN ]]; then continue; fi
+        if [ "${ATLAS_ONLY:-0}" = "1" ] && [[ ! "$svc" =~ $ATLAS_PATTERN ]]; then continue; fi
+        if is_wedged "$svc"; then
+            if fix "$svc"; then
+                fixed=$((fixed + 1))
+            else
+                failed=$((failed + 1))
+            fi
+        fi
+    done < <(systemctl --user list-units --type=service --state=running --no-pager --no-legend 2>/dev/null)
+    echo
+    ok "healed: $fixed · failed: $failed"
+}
+
+watch_loop() {
+    hdr "watch · refreshing every 30s · Ctrl-C to exit"
+    while true; do
+        clear
+        printf "%s · refresh every 30s\n\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        scan
+        sleep 30
+    done
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+# Pluck --atlas-only out of the args
+ATLAS_ONLY=0
+NEWARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --atlas-only) ATLAS_ONLY=1 ;;
+        *) NEWARGS+=("$arg") ;;
+    esac
+done
+export ATLAS_ONLY
+set -- "${NEWARGS[@]:-}"
+
+case "${1:-scan}" in
+    -h|--help)
+        sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+        echo ""
+        echo "  --atlas-only         filter scan/heal-all to atlas-/cc-/codie-/claude-/companion-/nano-/forge-/pipe-/watchdog-/telos-/gently- services"
+        echo "  Env: WEDGE_AGE_DAYS=$WEDGE_AGE_DAYS · SILENT_HOURS=$SILENT_HOURS · HEAL_WAIT_S=$HEAL_WAIT_S"
+        exit 0 ;;
+    scan|"")              scan ;;
+    fix)                  shift; [ -z "${1:-}" ] && { err "fix needs a service name"; exit 2; }
+                          diagnose "$1" >/dev/null
+                          fix "$1" ;;
+    heal-all)             heal_all ;;
+    watch)                watch_loop ;;
+    *)                    diagnose "$1" ;;
+esac

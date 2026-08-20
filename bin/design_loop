@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# design_loop — public gate to the ATLAS self-iterating local-model design engine
+# Usage: design_loop <command> [args]
+set -euo pipefail
+
+ATLAS="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="$ATLAS/BACKEND/logic:${PYTHONPATH:-}"
+export OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+export DESIGN_LOOP_MODEL="${DESIGN_LOOP_MODEL:-qwen3.5:0.8b}"
+
+MODULE="BACKEND.logic.design_loop"
+QUEUE="$ATLAS/WORKFLOWS/design_loop/queue.jsonl"
+OUT="$ATLAS/FRONTEND/design_loop"
+
+help() {
+    cat <<'EOF'
+Usage: design_loop <command> [args]
+
+Commands:
+  init                        Create output dirs and an empty queue
+  push <target> <prompt>      Push a new design request to the array
+  update <target> <prompt>    Push a request that improves the prior design for target
+  run                         Run one pending request now
+  loop                        Run continuously (local model daemon)
+  status                      Show queue counts and latest artifacts
+  list                        List all queue items
+  serve [port]                Serve the gallery on :7998 (default) via python http.server
+  serve-api [port]            Start HTTP API on :7998: POST /api/design_loop/push, GET /list, POST /run
+  ingest                      Print compact ATLAS data snapshot
+  model                       Show the configured local model
+
+Agent API examples:
+  curl -X POST http://127.0.0.1:7998/api/design_loop/push \\
+       -H 'Content-Type: application/json' \\
+       -d '{"target":"lennox intake","prompt":"clean dark insurance intake form"}'
+  curl -s http://127.0.0.1:7998/api/design_loop/list
+  curl -X POST http://127.0.0.1:7998/api/design_loop/run
+
+Examples:
+  design_loop push "lennox intake" "Make a clean insurance intake form with dark theme"
+  design_loop update "lennox intake" "Add a progress bar and make mobile-first"
+  design_loop run
+  design_loop loop &
+  design_loop serve
+EOF
+}
+
+init() {
+    mkdir -p "$OUT"/{html,css,xml,preview}
+    touch "$QUEUE"
+    echo "design_loop ready: queue=$QUEUE output=$OUT"
+}
+
+push_or_update() {
+    local kind="$1"
+    local target="$2"
+    shift 2
+    local prompt="$*"
+    python3 - "$kind" "$target" "$prompt" "$QUEUE" <<'PY'
+import sys, json
+from design_loop.store import QueueStore
+kind, target, prompt_text, queue_path = sys.argv[1:5]
+store = QueueStore(queue_path)
+item = store.push({
+    "kind": kind,
+    "target": target,
+    "prompt": prompt_text,
+    "inputs": {}
+})
+print(json.dumps(item, indent=2))
+PY
+}
+
+run_once() {
+    python3 - <<'PY'
+from design_loop.loop import tick
+import json
+result = tick()
+print(json.dumps(result, indent=2) if result else "no pending requests")
+PY
+}
+
+run_loop() {
+    echo "Starting design_loop daemon (model=$DESIGN_LOOP_MODEL)..."
+    python3 - <<'PY'
+from design_loop.loop import run_loop
+run_loop(interval=2.0)
+PY
+}
+
+status() {
+    python3 - "$QUEUE" "$OUT" <<'PY'
+import sys, json, glob
+from pathlib import Path
+from design_loop.store import QueueStore
+store = QueueStore(sys.argv[1])
+base = Path(sys.argv[2])
+items = store.list()
+status_counts = {}
+for it in items:
+    status_counts[it.get("status", "?")] = status_counts.get(it.get("status", "?"), 0) + 1
+print("queue:", sys.argv[1])
+print("counts:", json.dumps(status_counts))
+htmls = sorted((base / "html").glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
+print("latest html:")
+for h in htmls:
+    print("  -", h.name)
+PY
+}
+
+list_items() {
+    python3 - "$QUEUE" <<'PY'
+import sys, json
+from design_loop.store import QueueStore
+store = QueueStore(sys.argv[1])
+for it in store.list():
+    print(json.dumps({"id": it.get("id"), "status": it.get("status"), "target": it.get("target"), "kind": it.get("kind"), "prompt": it.get("prompt", "")[:60]}))
+PY
+}
+
+serve_gallery() {
+    local port="${1:-7998}"
+    echo "Serving design_loop gallery at http://127.0.0.1:$port/"
+    cd "$OUT" && python3 -m http.server "$port"
+}
+
+print_ingest() {
+    python3 - <<'PY'
+from design_loop.ingest import compact_summary, ingest
+import json
+data = ingest()
+print(compact_summary(data, max_chars=6000))
+print("\n--- raw keys ---")
+print(json.dumps(list(data.keys()), indent=2))
+PY
+}
+
+print_model() {
+    echo "OLLAMA_URL=$OLLAMA_URL"
+    echo "DESIGN_LOOP_MODEL=$DESIGN_LOOP_MODEL"
+}
+
+case "${1:-}" in
+    init) init ;;
+    push) shift; push_or_update "design" "$1" "${@:2}" ;;
+    update) shift; push_or_update "update" "$1" "${@:2}" ;;
+    run) run_once ;;
+    loop) run_loop ;;
+    status) status ;;
+    list) list_items ;;
+    serve) shift; serve_gallery "${1:-7998}" ;;
+    serve-api) shift; cd "$ATLAS" && python3 BACKEND/api/design_loop_server "${1:-7998}" ;;
+    ingest) print_ingest ;;
+    model) print_model ;;
+    help|--help|-h) help ;;
+    *) help; exit 1 ;;
+esac

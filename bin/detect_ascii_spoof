@@ -1,0 +1,151 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""detect_ascii_spoof — instant Unicode homoglyph / ASCII-spoof detector.
+
+The cheapest possible win: feed it any string and immediately see whether it
+contains code points that visually impersonate ASCII letters or digits.
+
+USAGE:
+  detect_ascii_spoof "hello world"          # pure ASCII
+  detect_ascii_spoof "κгԁᴢſтЬ"              # glyph geohash token flagged
+  echo "ρутноп" | detect_ascii_spoof         # stdin
+  detect_ascii_spoof --file note.txt
+"""
+from __future__ import annotations
+import argparse, json, os, sys, unicodedata
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+PASS_PATH = ATLAS / "passes" / "ascii_spoof_encoding_v0.json"
+
+
+def _load_reverse_map(pass_path: Path) -> dict[str, list[dict]]:
+    """Build char -> [{ascii, mode}] from the canonical spoof mapping table."""
+    reverse: dict[str, list[dict]] = {}
+    try:
+        data = json.loads(pass_path.read_text(encoding="utf-8"))
+    except Exception:
+        return reverse
+    for ascii_char, modes in data.get("mapping_table", {}).items():
+        for mode, codepoint in modes.items():
+            try:
+                ch = chr(int(codepoint.replace("U+", ""), 16))
+            except Exception:
+                continue
+            reverse.setdefault(ch, []).append({"ascii": ascii_char, "mode": mode})
+    return reverse
+
+
+def _load_glyph_map() -> dict[str, list[dict]]:
+    """Also merge the glyph_geohash_token look-alike map so our own tokens are caught."""
+    reverse: dict[str, list[dict]] = {}
+    try:
+        sys.path.insert(0, str(ATLAS / "bin"))
+        import glyph_geohash_token as _ggt
+        for ch, ascii_char in getattr(_ggt, "_REVERSE_GLYPH_MAP", {}).items():
+            reverse.setdefault(ch, []).append({"ascii": ascii_char, "mode": "glyph_geohash"})
+        sys.path.pop(0)
+    except Exception:
+        pass
+    return reverse
+
+
+# Supplemental confusables used by glyph_geohash_token but absent from the standard pass.
+# We keep this tiny list rather than duplicating the whole glyph table.
+_SUPPLEMENTAL_SPOOFS: dict[str, list[dict]] = {
+    "ſ": [{"ascii": "f", "mode": "glyph_geohash"}],   # LATIN SMALL LETTER LONG S
+    "ᴢ": [{"ascii": "z", "mode": "glyph_geohash"}],   # LATIN LETTER SMALL CAPITAL Z
+}
+
+
+def _build_combined_map() -> dict[str, list[dict]]:
+    combined: dict[str, list[dict]] = _load_reverse_map(PASS_PATH)
+    for ch, mappings in _SUPPLEMENTAL_SPOOFS.items():
+        combined.setdefault(ch, []).extend(mappings)
+    return combined
+
+
+_REVERSE_MAP = _build_combined_map()
+
+
+def _detect(text: str) -> dict:
+    total = len(text)
+    ascii_count = 0
+    suspicious: list[dict] = []
+    exotic: list[dict] = []
+    normalized: list[str] = []
+    modes: set[str] = set()
+
+    for i, ch in enumerate(text):
+        if ord(ch) <= 0x7F:
+            ascii_count += 1
+            normalized.append(ch)
+            continue
+        if ch in _REVERSE_MAP:
+            mappings = _REVERSE_MAP[ch]
+            suspicious.append({
+                "pos": i,
+                "char": ch,
+                "codepoint": f"U+{ord(ch):04X}",
+                "name": unicodedata.name(ch, "UNKNOWN"),
+                "likely_ascii_spoof": [m["ascii"] for m in mappings],
+                "modes": [m["mode"] for m in mappings],
+            })
+            normalized.append(mappings[0]["ascii"])
+            modes.update(m["mode"] for m in mappings)
+        else:
+            exotic.append({
+                "pos": i,
+                "char": ch,
+                "codepoint": f"U+{ord(ch):04X}",
+                "name": unicodedata.name(ch, "UNKNOWN"),
+            })
+            normalized.append(ch)
+
+    normalized_str = "".join(normalized)
+    nfkc = unicodedata.normalize("NFKC", text)
+    return {
+        "input": text,
+        "total_chars": total,
+        "ascii_chars": ascii_count,
+        "suspicious_chars": len(suspicious),
+        "exotic_chars": len(exotic),
+        "is_pure_ascii": len(suspicious) == 0 and len(exotic) == 0,
+        "contains_spoof": len(suspicious) > 0,
+        "spoof_score": round(len(suspicious) / max(total, 1), 4),
+        "modes_detected": sorted(modes),
+        "suspicious": suspicious,
+        "exotic": exotic,
+        "normalized_ascii": normalized_str,
+        "nfkc_normalized": nfkc,
+        "nfkc_is_pure_ascii": all(ord(c) <= 0x7F for c in nfkc),
+    }
+
+
+def _read_input(args) -> str:
+    if args.file:
+        return Path(args.file).read_text(encoding="utf-8")
+    if args.value:
+        return args.value
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Instant Unicode/ASCII spoof detector")
+    parser.add_argument("value", nargs="?", help="string to inspect")
+    parser.add_argument("--file", help="read string from file")
+    parser.add_argument("--quiet", action="store_true", help="print only exit code (0=pure ascii, 1=spoof)")
+    args = parser.parse_args()
+
+    text = _read_input(args)
+    result = _detect(text)
+
+    if args.quiet:
+        sys.exit(0 if result["is_pure_ascii"] else 1)
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

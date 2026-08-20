@@ -1,0 +1,190 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/rubix_color_calendar · 365-day color rotation through the calendar substrate
+
+For each day from --start-date to --start-date + --days, perform one rotation
+of the seed color in OKLAB 3D space. Axis + angle derived from the calendar
+substrate:
+
+  axis_zodiac      = 12 unit vectors evenly spaced around the chromatic (a,b) plane
+                     (Aries=0° · Taurus=30° · ... · Pisces=330°)
+  axis_planet_day  = each weekday adds a small perturbation along L
+                     (Sun/Mon/Tue/Wed/Thu/Fri/Sat → +z components per classical planet)
+  axis_lunar       = lunar phase fraction (0..1) sets sign + magnitude in z
+  angle_per_day    = base_angle + day-of-year fractional bonus
+                     (default: 1° per day · 365 days ≈ 1 full revolution + small slip)
+
+Year-walk pattern: a seed color rotates ~365° over 365 days, closing nearly
+back to a phase-shifted version of itself. Cumulative angle:
+  365 days × 1° = 365° (5° beyond a full revolution · "calendar slip")
+
+Magnitude preserved (Rodrigues is energy-preserving).
+
+Usage:
+  bin/rubix_color_calendar --seed-color '#FFD700' --start-date 2026-01-01 --days 365
+  bin/rubix_color_calendar --seed-color '#3366CC' --days 30   (one lunar month)
+  bin/rubix_color_calendar --quiet  (just final hex + summary)
+"""
+import argparse, json, math, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+
+ZODIAC = [("Aries", 1, 21, 4, 19), ("Taurus", 4, 20, 5, 20), ("Gemini", 5, 21, 6, 20),
+          ("Cancer", 6, 21, 7, 22), ("Leo", 7, 23, 8, 22), ("Virgo", 8, 23, 9, 22),
+          ("Libra", 9, 23, 10, 22), ("Scorpio", 10, 23, 11, 21), ("Sagittarius", 11, 22, 12, 21),
+          ("Capricorn", 12, 22, 1, 19), ("Aquarius", 1, 20, 2, 18), ("Pisces", 2, 19, 3, 20)]
+
+# Classical planetary day rulerships (per Hermetic tradition)
+PLANET_DAY = {0: "Moon", 1: "Mars", 2: "Mercury", 3: "Jupiter", 4: "Venus", 5: "Saturn", 6: "Sun"}
+PLANET_Z = {"Moon": -0.3, "Mars": 0.6, "Mercury": 0.2, "Jupiter": 0.8, "Venus": 0.4, "Saturn": -0.5, "Sun": 0.7}
+
+
+def hex_to_oklab(hex_color):
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    def linear(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = linear(r), linear(g), linear(b)
+    l_ = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_ = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_ = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = l_ ** (1 / 3), m_ ** (1 / 3), s_ ** (1 / 3)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def oklab_to_hex(L, a, b):
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b_lin = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    def srgb(c): return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    r, g, b_lin = srgb(r), srgb(g), srgb(b_lin)
+    r, g, b_lin = max(0, min(1, r)), max(0, min(1, g)), max(0, min(1, b_lin))
+    return "#{:02X}{:02X}{:02X}".format(int(round(r * 255)), int(round(g * 255)), int(round(b_lin * 255)))
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis
+    n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0: return v
+    ax, ay, az = ax / n, ay / n, az / n
+    vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+            vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+            vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t))
+
+
+def zodiac_sign(month, day):
+    for i, (name, sm, sd, em, ed) in enumerate(ZODIAC):
+        if (month == sm and day >= sd) or (month == em and day <= ed):
+            return name, i
+    return "Capricorn", 9
+
+
+def lunar_phase_fraction(date):
+    """0=new · 0.5=full · approximation using mean lunar month from a known new moon"""
+    known_new = datetime(2000, 1, 6, tzinfo=timezone.utc)
+    diff_days = (date.replace(tzinfo=timezone.utc) - known_new).total_seconds() / 86400.0
+    cycle = 29.530588853
+    return (diff_days % cycle) / cycle
+
+
+def daily_rotation_axis(date):
+    """Build the axis from zodiac + planet day + lunar phase"""
+    sign_name, sign_idx = zodiac_sign(date.month, date.day)
+    sign_angle = math.radians(sign_idx * 30)  # 12 signs · 30° each
+    ax = math.cos(sign_angle)
+    ay = math.sin(sign_angle)
+    weekday = date.weekday()
+    planet = PLANET_DAY[weekday]
+    az = PLANET_Z[planet]
+    # lunar phase perturbs z
+    lp = lunar_phase_fraction(date)
+    az += (lp - 0.5) * 0.4
+    return (ax, ay, az), sign_name, planet, lp
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed-color", default="#FFD700")
+    ap.add_argument("--start-date", default=datetime.now().date().isoformat())
+    ap.add_argument("--days", type=int, default=365)
+    ap.add_argument("--angle-per-day", type=float, default=1.0, help="base angle in degrees per day")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    start = datetime.fromisoformat(args.start_date)
+    L0, a0, b0 = hex_to_oklab(args.seed_color)
+    cx = 0.5
+    v = (L0 - cx, a0, b0)
+    v_initial = v
+    trajectory = []
+    milestones = []
+    total_angle = 0.0
+
+    for i in range(args.days):
+        date = start + timedelta(days=i)
+        axis, sign, planet, lp = daily_rotation_axis(date)
+        # angle: base + a fractional bonus from lunar phase (0..0.5°)
+        angle = args.angle_per_day + 0.5 * lp
+        total_angle += angle
+        v = rodrigues_rotate(v, axis, angle)
+        L_, a_, b_ = v[0] + cx, v[1], v[2]
+        hex_step = oklab_to_hex(L_, a_, b_)
+        record = {
+            "day": i + 1, "date": date.date().isoformat(),
+            "weekday": date.strftime("%A"), "zodiac": sign, "planet_day": planet,
+            "lunar_phase": round(lp, 3), "angle_deg": round(angle, 3),
+            "hex": hex_step,
+        }
+        trajectory.append(record)
+        # milestones: every solstice/equinox · every full moon · every new moon · every 30 days
+        is_solstice_or_equinox = (date.month, date.day) in [(3, 20), (6, 21), (9, 22), (12, 21)]
+        is_full_moon = 0.48 < lp < 0.52
+        is_new_moon = lp > 0.99 or lp < 0.01
+        if is_solstice_or_equinox or is_full_moon or is_new_moon or i in (0, args.days // 4, args.days // 2, 3 * args.days // 4, args.days - 1):
+            tags = []
+            if is_solstice_or_equinox: tags.append("☀ solstice/equinox")
+            if is_full_moon: tags.append("● full moon")
+            if is_new_moon: tags.append("○ new moon")
+            milestones.append({**record, "tags": tags})
+
+    v_final = v
+    dx = v_final[0] - v_initial[0]; dy = v_final[1] - v_initial[1]; dz = v_final[2] - v_initial[2]
+    distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    mag_i = math.sqrt(sum(x * x for x in v_initial))
+    mag_f = math.sqrt(sum(x * x for x in v_final))
+    summary = {
+        "seed_color": args.seed_color,
+        "start_date": args.start_date,
+        "days": args.days,
+        "final_color": trajectory[-1]["hex"],
+        "total_angle_deg": round(total_angle, 3),
+        "total_angle_mod_360": round(total_angle % 360, 3),
+        "approx_full_revolutions": round(total_angle / 360, 3),
+        "distance_in_oklab": round(distance, 6),
+        "magnitude_preserved": abs(mag_i - mag_f) < 0.01,
+        "closed_cycle": distance < 0.05,
+    }
+
+    if args.quiet:
+        print(json.dumps({"summary": summary, "final_color": trajectory[-1]["hex"]}, indent=2))
+        return
+
+    print(json.dumps({"summary": summary}, indent=2))
+    print(f"\n  MILESTONES ({len(milestones)} key dates · solstices · moon phases · quarters):")
+    for m in milestones:
+        tag_str = " ".join(m["tags"]) if m["tags"] else ""
+        print(f"    day {m['day']:>3}  {m['date']}  {m['weekday'][:3]} · {m['zodiac']:<11s} · ☾ {m['lunar_phase']:.2f}  →  {m['hex']}  {tag_str}")
+
+
+if __name__ == "__main__":
+    main()

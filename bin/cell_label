@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""cell_label — the universal labeler for atomic cells (entities).
+
+The open-graph workflow pattern: every entity has `labels` (filled k/v pairs)
+and `wants` (gaps it needs but doesn't yet have). Any workflow either fills a
+want (adds to labels, removes from wants, logs the signal) or declares a new
+want (appends to wants, other workflows can pick it up later).
+
+MODES:
+  cell_label add   --scene <cid> --entity <name> --key K --value V [--by WORKFLOW]
+      → adds labels[K] = {value:V, by:WORKFLOW, at:UTC}
+      → if K is in wants[], removes it (this fill resolves the want)
+
+  cell_label want  --scene <cid> --entity <name> --key K --reason "..." [--for "wf1,wf2"]
+      → appends wants[] entry; no-op if already present
+
+  cell_label scan  --scene <cid>
+      → for each entity, list its labels + wants, then suggest workflows that
+        could fill each open want (from workflow_registry_v0.json)
+
+  cell_label retro --workflow WORKFLOW [--scene <cid> | --all]
+      → simulate or apply a workflow's fills: walks entities, finds wants it
+        can fill (per registry produces), suggests command for each. With
+        --apply actually runs the workflow CLI.
+
+  cell_label registry
+      → prints the workflow registry tree (which workflows produce which labels)
+
+Entities can live in scene_merged_v0 JSON files (default) or cascade_session
+JSONs (via --session "<prompt>" instead of --scene <cid>).
+"""
+import argparse, hashlib, json, datetime, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+REGISTRY_P = ATLAS / "passes/workflow_registry_v0.json"
+LOG_P      = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(prompt): return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def load_registry():
+    return json.loads(REGISTRY_P.read_text()) if REGISTRY_P.exists() else {"workflows": {}}
+
+def load_scene(cid=None, session=None):
+    if session:
+        p = ATLAS / "cascade_sessions" / f"{_sid(session)}.json"
+        if not p.exists(): return None, None
+        st = json.loads(p.read_text())
+        cid = (st.get("stage2") or {}).get("cid")
+    if not cid: return None, None
+    p = ATLAS / "scenes" / f"{cid}.json"
+    if not p.exists(): return None, None
+    return json.loads(p.read_text()), p
+
+def save_scene(scene, path):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(path)
+
+def find_entity(scene, name):
+    for e in (scene.get("entities") or []):
+        if e.get("name") == name: return e
+    return None
+
+def ensure_labels_wants(e):
+    e.setdefault("labels", {})
+    e.setdefault("wants", [])
+    return e
+
+def parse_value(v):
+    """Try JSON, else keep as string."""
+    try: return json.loads(v)
+    except Exception: return v
+
+# ── add ─────────────────────────────────────────────────────────────────
+def cmd_add(args):
+    scene, path = load_scene(args.scene, args.session)
+    if not scene: sys.exit("scene not found")
+    e = find_entity(scene, args.entity)
+    if not e: sys.exit(f"entity {args.entity!r} not in scene")
+    ensure_labels_wants(e)
+    e["labels"][args.key] = {"value": parse_value(args.value), "by": args.by, "at": _now()}
+    before = len(e["wants"])
+    e["wants"] = [w for w in e["wants"] if w.get("key") != args.key]
+    resolved_want = before > len(e["wants"])
+    save_scene(scene, path)
+    _log("cell_label_add", scene_cid=scene.get("cid"), entity=args.entity,
+         key=args.key, by=args.by, resolved_want=resolved_want)
+    print(f"  ✓ labels[{args.key}] set on {args.entity} by {args.by}"
+          + ("  (resolved want)" if resolved_want else ""))
+
+# ── want ────────────────────────────────────────────────────────────────
+def cmd_want(args):
+    scene, path = load_scene(args.scene, args.session)
+    if not scene: sys.exit("scene not found")
+    e = find_entity(scene, args.entity)
+    if not e: sys.exit(f"entity {args.entity!r} not in scene")
+    ensure_labels_wants(e)
+    if any(w.get("key") == args.key for w in e["wants"]):
+        print(f"  · want[{args.key}] already present on {args.entity}")
+        return
+    e["wants"].append({"key": args.key, "reason": args.reason,
+                       "for": (args.for_workflows or "").split(",") if args.for_workflows else [],
+                       "declared_at": _now()})
+    save_scene(scene, path)
+    _log("cell_label_want", scene_cid=scene.get("cid"), entity=args.entity,
+         key=args.key, reason=args.reason, for_=args.for_workflows)
+    print(f"  ✓ wants[{args.key}] declared on {args.entity}: {args.reason!r}")
+
+# ── scan ────────────────────────────────────────────────────────────────
+def cmd_scan(args):
+    scene, _ = load_scene(args.scene, args.session)
+    if not scene: sys.exit("scene not found")
+    reg = load_registry().get("workflows") or {}
+    print(f"  scene cid: {scene.get('cid')}  entities: {len(scene.get('entities') or [])}")
+    for e in (scene.get("entities") or []):
+        ensure_labels_wants(e)
+        print(f"\n  · {e.get('name')}  (class={e.get('class')})")
+        labels = e.get("labels") or {}
+        if labels:
+            for k, v in labels.items():
+                by = (v or {}).get("by", "?") if isinstance(v, dict) else "legacy"
+                print(f"      [filled] {k}  by {by}")
+        wants = e.get("wants") or []
+        for w in wants:
+            key = w.get("key")
+            fillers = [name for name, wf in reg.items()
+                       if key in (wf.get("produces") or [])
+                       and wf.get("STATUS") in ("built", "wired")]
+            planned = [name for name, wf in reg.items()
+                       if key in (wf.get("produces") or [])
+                       and wf.get("STATUS") == "planned"]
+            print(f"      [?]      {key}  ({w.get('reason','no reason given')})")
+            if fillers: print(f"          → fill via: {', '.join(fillers)}")
+            if planned: print(f"          → planned:  {', '.join(planned)}")
+            if not (fillers or planned):
+                print(f"          → no workflow knows how to produce this yet")
+
+# ── retro ───────────────────────────────────────────────────────────────
+def cmd_retro(args):
+    reg = load_registry().get("workflows") or {}
+    wf = reg.get(args.workflow)
+    if not wf: sys.exit(f"unknown workflow {args.workflow!r}; see cell_label registry")
+    produces = set(wf.get("produces") or [])
+    scenes_dir = ATLAS / "scenes"
+    targets = [scenes_dir / f"{args.scene}.json"] if args.scene else sorted(scenes_dir.glob("*.json"))
+    n_scenes = n_entities = n_wants = 0
+    suggestions = []
+    for sp in targets:
+        if not sp.exists(): continue
+        n_scenes += 1
+        try: scene = json.loads(sp.read_text())
+        except Exception: continue
+        cid = scene.get("cid")
+        for e in (scene.get("entities") or []):
+            n_entities += 1
+            ensure_labels_wants(e)
+            for w in (e.get("wants") or []):
+                k = w.get("key")
+                if k in produces:
+                    n_wants += 1
+                    suggestions.append({"scene_cid": cid, "entity": e.get("name"),
+                                         "key": k, "invoke": (wf.get("invoke") or "").replace("<cid>", str(cid))})
+    print(f"  retro scan: workflow={args.workflow}  scenes={n_scenes}  entities={n_entities}  fillable_wants={n_wants}")
+    for s in suggestions[:50]:
+        print(f"    [{s['scene_cid']}] {s['entity']}.{s['key']}  →  {s['invoke']}")
+
+# ── backfill_schema ─────────────────────────────────────────────────────
+def _cellbehavior_module():
+    """Lazy-load cellbehavior so we can call its compute() function in-process."""
+    from importlib.machinery import SourceFileLoader
+    p = str(ATLAS / "bin" / "cellbehavior")
+    return SourceFileLoader("cellbehavior", p).load_module()
+
+def _backfill_one(scene, reg):
+    """Upgrade one scene's entities to carry labels/wants + behaviors.
+    Returns (n_entities_touched, n_behaviors_filled, n_wants_added).
+    """
+    cb = _cellbehavior_module()
+    btable = cb._load(cb.BEHAVIORS)
+    mtable = cb._load(cb.MODIFIERS)
+    seed_wants = list(((reg.get("workflows") or {}).get("scenemerge") or {}).get("wants_for") or [])
+    now = _now()
+    touched = filled = added = 0
+    for e in (scene.get("entities") or []):
+        ensure_labels_wants(e)
+        touched += 1
+        # behaviors: fill if absent
+        if "behaviors" not in e["labels"]:
+            beh = cb.compute(
+                cls=e.get("class") or "_default",
+                adjectives=e.get("adjectives") or [],
+                pose=e.get("pose"),
+                depth_band=e.get("depth_band"),
+                behaviors=btable, modifiers=mtable,
+            )
+            beh.pop("_provenance", None)
+            e["behaviors"] = beh  # back-compat
+            e["labels"]["behaviors"] = {"value": beh, "by": "cellbehavior", "at": now}
+            filled += 1
+        # seed wants from registry (drop ones already labeled)
+        existing_wants = {w.get("key") for w in e["wants"]}
+        for k in seed_wants:
+            if k in e["labels"]: continue
+            if k in existing_wants: continue
+            e["wants"].append({"key": k, "reason": "backfilled by cell_label",
+                               "for": [], "declared_at": now})
+            added += 1
+    return touched, filled, added
+
+def cmd_backfill(args):
+    reg = load_registry()
+    scenes_dir = ATLAS / "scenes"
+    if args.scene:
+        targets = [scenes_dir / f"{args.scene}.json"]
+    elif args.all:
+        targets = sorted(scenes_dir.glob("*.json"))
+    else:
+        sys.exit("provide --scene <cid> OR --all")
+    total_e = total_b = total_w = n_scenes = 0
+    for sp in targets:
+        if not sp.exists(): continue
+        try: scene = json.loads(sp.read_text())
+        except Exception: continue
+        e, b, w = _backfill_one(scene, reg)
+        save_scene(scene, sp)
+        n_scenes += 1; total_e += e; total_b += b; total_w += w
+        if args.verbose:
+            print(f"  · {sp.name}  touched={e} behaviors_filled={b} wants_added={w}")
+    print(f"  ✓ backfilled {n_scenes} scenes  entities_touched={total_e}  behaviors_filled={total_b}  wants_added={total_w}")
+    _log("cell_label_backfill", n_scenes=n_scenes, entities=total_e,
+         behaviors_filled=total_b, wants_added=total_w)
+
+# ── suggest ─────────────────────────────────────────────────────────────
+def cmd_suggest(args):
+    """For a scene (or session), rank which available workflows would resolve
+    the most wants. Workflows with STATUS=built or wired score; planned ones
+    are listed separately as 'next to build'.
+    """
+    scene, _ = load_scene(args.scene, args.session)
+    if not scene: sys.exit("scene not found")
+    reg = (load_registry().get("workflows") or {})
+    # tally wants per key across the scene
+    want_counts = {}
+    for e in (scene.get("entities") or []):
+        for w in (e.get("wants") or []):
+            want_counts[w.get("key")] = want_counts.get(w.get("key"), 0) + 1
+    if not want_counts:
+        print(f"  scene {scene.get('cid')} has no open wants")
+        return
+    print(f"  scene cid: {scene.get('cid')}  total open wants across entities: {sum(want_counts.values())}")
+    print(f"  per key:")
+    for k, n in sorted(want_counts.items(), key=lambda x: -x[1]):
+        print(f"      {k:30s}  ×{n}")
+
+    # score each runnable workflow by how many wants it covers
+    runnable = []
+    planned = []
+    for name, wf in reg.items():
+        prod = set(wf.get("produces") or [])
+        covered = sum(want_counts.get(k, 0) for k in prod)
+        if covered == 0: continue
+        entry = {"workflow": name, "covers": covered,
+                 "fills_keys": sorted(prod & set(want_counts.keys())),
+                 "invoke": (wf.get("invoke") or "").replace("<cid>", str(scene.get("cid")))}
+        if wf.get("STATUS") in ("built", "wired"): runnable.append(entry)
+        elif wf.get("STATUS") == "planned":          planned.append(entry)
+
+    runnable.sort(key=lambda x: -x["covers"])
+    planned.sort(key=lambda x: -x["covers"])
+
+    print(f"\n  ▶ runnable now (sorted by want-coverage):")
+    for r in runnable[:5]:
+        print(f"      {r['workflow']:24s}  fills {r['covers']:3d}  → {','.join(r['fills_keys'])}")
+        print(f"          {r['invoke']}")
+    if planned:
+        print(f"\n  ⏳ planned but high-value to build:")
+        for p in planned[:5]:
+            print(f"      {p['workflow']:24s}  would fill {p['covers']:3d}  → {','.join(p['fills_keys'])}")
+
+# ── registry print ──────────────────────────────────────────────────────
+def cmd_registry(args):
+    reg = load_registry().get("workflows") or {}
+    for name in sorted(reg.keys()):
+        wf = reg[name]
+        st = wf.get("STATUS", "?")
+        prod = ", ".join(wf.get("produces") or [])
+        cons = ", ".join(wf.get("consumes") or [])
+        wants = ", ".join(wf.get("wants_for") or [])
+        print(f"  · {name}  [{st}]")
+        if prod:  print(f"      produces:  {prod}")
+        if cons:  print(f"      consumes:  {cons}")
+        if wants: print(f"      wants_for: {wants}")
+
+# ── main ────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_add = sub.add_parser("add"); p_add.set_defaults(fn=cmd_add)
+    for p in (p_add,):
+        p.add_argument("--scene"); p.add_argument("--session")
+        p.add_argument("--entity", required=True)
+        p.add_argument("--key", required=True)
+        p.add_argument("--value", required=True)
+        p.add_argument("--by", default="manual")
+
+    p_want = sub.add_parser("want"); p_want.set_defaults(fn=cmd_want)
+    p_want.add_argument("--scene"); p_want.add_argument("--session")
+    p_want.add_argument("--entity", required=True)
+    p_want.add_argument("--key", required=True)
+    p_want.add_argument("--reason", default="needs filling")
+    p_want.add_argument("--for", dest="for_workflows")
+
+    p_scan = sub.add_parser("scan"); p_scan.set_defaults(fn=cmd_scan)
+    p_scan.add_argument("--scene"); p_scan.add_argument("--session")
+
+    p_retro = sub.add_parser("retro"); p_retro.set_defaults(fn=cmd_retro)
+    p_retro.add_argument("--workflow", required=True)
+    p_retro.add_argument("--scene")
+
+    p_bf = sub.add_parser("backfill_schema"); p_bf.set_defaults(fn=cmd_backfill)
+    p_bf.add_argument("--scene"); p_bf.add_argument("--all", action="store_true")
+    p_bf.add_argument("--verbose", action="store_true")
+
+    p_sg = sub.add_parser("suggest"); p_sg.set_defaults(fn=cmd_suggest)
+    p_sg.add_argument("--scene"); p_sg.add_argument("--session")
+
+    sub.add_parser("registry").set_defaults(fn=cmd_registry)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,369 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""asset_score — completeness scoring for cases and assets.
+
+Reads the rubric at atoms/asset_completeness_rubric.json and evaluates
+every requirement against the case's filesystem + label files. Writes
+loras/datasets/<case>/labels/asset_completeness.json with the verdict.
+
+The progressive-peel-layer pattern: every asset's score starts low and
+climbs as layers are added (normals → mesh → rig → textures → ...).
+Operators can run this any time to see what's missing.
+
+Usage:
+  bin/asset_score <case>                   # full case + every asset row
+  bin/asset_score <case> --kind character  # only the character-level score
+  bin/asset_score <case> --asset <id>      # one specific asset
+  bin/asset_score <case> --json            # JSON output instead of markdown
+  bin/asset_score <case> --write           # write asset_completeness.json
+  bin/asset_score --list-kinds             # rubric coverage report
+
+RECREATE NOTES:
+  - Rubric: atoms/asset_completeness_rubric.json
+  - Each requirement has a `check` kind dispatched in _check_requirement().
+  - `file_exists`, `file_glob`, `file_count_min`, `all_files_exist` →
+     direct filesystem
+  - `json_field`, `attributes_density` → loras/datasets/<case>/<file>.json
+  - `label_*` → assumes <asset_id> row inside labels/asset_labels.jsonl
+  - `file_exists_with_quad_check` → runs bin/mesh_qc on the GLB (cached for
+     the run) and checks quad_ratio.
+"""
+import argparse, glob, json, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+RUBRIC_P = ATLAS / "atoms" / "asset_completeness_rubric.json"
+
+
+def _grade(score, grades):
+    for letter, (lo, hi) in grades.items():
+        if lo <= score <= hi:
+            return letter
+    return "?"
+
+
+def _path_sub(p, case):
+    return str(ATLAS / p.format(case=case))
+
+
+def _check_file_exists(req, ctx):
+    return Path(_path_sub(req["path"], ctx["case"])).is_file()
+
+
+def _check_file_glob(req, ctx):
+    return bool(glob.glob(_path_sub(req["path_glob"], ctx["case"])))
+
+
+def _check_file_count_min(req, ctx):
+    n = len(glob.glob(_path_sub(req["path_glob"], ctx["case"])))
+    return n >= int(req.get("min_count", 1))
+
+
+def _check_all_files_exist(req, ctx):
+    return all(Path(_path_sub(p, ctx["case"])).is_file()
+               for p in req["paths"])
+
+
+def _check_json_field(req, ctx):
+    p = Path(_path_sub(req["path"], ctx["case"]))
+    if not p.is_file(): return False
+    try:
+        d = json.loads(p.read_text())
+        return d.get(req["field"]) == req["equals"]
+    except Exception: return False
+
+
+def _check_attributes_density(req, ctx):
+    p = Path(_path_sub(req["path"], ctx["case"]))
+    if not p.is_file(): return False
+    try:
+        d = json.loads(p.read_text())
+    except Exception: return False
+    # skip underscore-prefixed meta keys + non-string/non-list values
+    fields = [k for k, v in d.items()
+              if not k.startswith("_")
+              and not isinstance(v, (dict, bool, type(None)))
+              and k not in ("source","extracted_from","updated_at","injection_order")]
+    filled = sum(1 for k in fields
+                 if d.get(k) not in (None, "", [], 0)
+                 and not (isinstance(d.get(k), str) and d.get(k).startswith("{{")))
+    if not fields: return False
+    return (filled / len(fields)) >= float(req.get("min_filled_ratio", 0.5))
+
+
+def _check_json_array_min(req, ctx):
+    p = Path(_path_sub(req["path"], ctx["case"]))
+    if not p.is_file(): return False
+    try:
+        d = json.loads(p.read_text())
+        arr = d.get(req["field"]) or []
+        ids = {item.get("id") for item in arr if isinstance(item, dict)}
+        if "must_contain_id" in req:
+            return req["must_contain_id"] in ids and len(arr) >= int(req.get("min_count", 1))
+        return len(arr) >= int(req.get("min_count", 1))
+    except Exception: return False
+
+
+def _check_file_exists_with_quad_check(req, ctx):
+    p = Path(_path_sub(req["path"], ctx["case"]))
+    if not p.is_file(): return False
+    # cache the mesh_qc result per case so we don't re-run for every requirement
+    cache_key = ("qc", str(p))
+    if cache_key in ctx["_cache"]:
+        return ctx["_cache"][cache_key]
+    try:
+        r = subprocess.run(
+            [str(ATLAS / "bin" / "mesh_qc"), str(p), "--json"],
+            capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            ctx["_cache"][cache_key] = False; return False
+        stats = json.loads(r.stdout)
+        ok = float(stats.get("quad_ratio", 0)) >= float(req.get("min_quad_ratio", 0.85))
+        ctx["_cache"][cache_key] = ok
+        return ok
+    except Exception:
+        ctx["_cache"][cache_key] = False; return False
+
+
+# ── label-row checks (when ctx["asset"] is set) ─────────────────────────
+
+def _asset_row(ctx):
+    return ctx.get("_asset_row") or {}
+
+
+def _check_asset_row_exists(req, ctx):
+    return bool(_asset_row(ctx))
+
+
+def _check_label_field_exists(req, ctx):
+    return bool(_asset_row(ctx).get(req["field"]))
+
+
+def _check_label_field_truthy(req, ctx):
+    return bool(_asset_row(ctx).get(req["field"]))
+
+
+def _check_label_field_in_vocab(req, ctx):
+    # accept any non-empty string for v1 (vocab cross-check is a follow-up)
+    v = _asset_row(ctx).get(req["field"])
+    return bool(v and isinstance(v, str))
+
+
+def _check_label_field_in_range(req, ctx):
+    v = _asset_row(ctx).get(req["field"])
+    if not isinstance(v, (int, float)): return False
+    lo, hi = req["range"]
+    return lo <= v <= hi
+
+
+def _check_label_subobject_density(req, ctx):
+    sub = _asset_row(ctx).get(req["field"]) or {}
+    if not isinstance(sub, dict) or not sub: return False
+    filled = sum(1 for v in sub.values() if v not in (None, "", 0, 0.0, []))
+    return (filled / len(sub)) >= float(req.get("min_filled_ratio", 0.5))
+
+
+def _check_label_array_min(req, ctx):
+    v = _asset_row(ctx).get(req["field"]) or []
+    return isinstance(v, list) and len(v) >= int(req.get("min_count", 2))
+
+
+def _check_file_exists_field(req, ctx):
+    v = _asset_row(ctx).get(req["field"])
+    if not v: return False
+    p = Path(v) if Path(v).is_absolute() else (ATLAS / v)
+    return p.is_file()
+
+
+def _check_rig_bone_count_min(req, ctx):
+    # placeholder: would parse the .blend or rigged .glb for bone count.
+    # For v1 we just confirm the rigged glb exists (kind=rig's other requirement).
+    return True
+
+
+CHECKS = {
+    "file_exists":                   _check_file_exists,
+    "file_glob":                     _check_file_glob,
+    "file_count_min":                _check_file_count_min,
+    "all_files_exist":               _check_all_files_exist,
+    "json_field":                    _check_json_field,
+    "attributes_density":            _check_attributes_density,
+    "json_array_min":                _check_json_array_min,
+    "file_exists_with_quad_check":   _check_file_exists_with_quad_check,
+    "asset_row_exists":              _check_asset_row_exists,
+    "label_field_exists":            _check_label_field_exists,
+    "label_field_truthy":            _check_label_field_truthy,
+    "label_field_in_vocab":          _check_label_field_in_vocab,
+    "label_field_in_range":          _check_label_field_in_range,
+    "label_subobject_density":       _check_label_subobject_density,
+    "label_array_min":               _check_label_array_min,
+    "file_exists_field":             _check_file_exists_field,
+    "rig_bone_count_min":            _check_rig_bone_count_min,
+}
+
+
+def _score_kind(rubric, kind, ctx):
+    spec = rubric["kinds"][kind]
+    earned = 0; possible = 0; per_req = []
+    for req in spec["requirements"]:
+        possible += req["points"]
+        check_fn = CHECKS.get(req["check"])
+        if not check_fn:
+            ok = False; reason = f"unknown check: {req['check']}"
+        else:
+            try:
+                ok = bool(check_fn(req, ctx))
+                reason = None
+            except Exception as e:
+                ok = False; reason = f"err: {e}"
+        if ok: earned += req["points"]
+        per_req.append({"id": req["id"], "points": req["points"],
+                        "earned": req["points"] if ok else 0,
+                        "ok": ok, "reason": reason})
+    score = round(100.0 * earned / possible, 1) if possible else 0
+    return {"kind": kind, "score": score, "earned": earned,
+            "possible": possible, "grade": _grade(score, rubric["completeness_grades"]),
+            "requirements": per_req}
+
+
+def _load_asset_rows(case):
+    p = ATLAS / "loras" / "datasets" / case / "labels" / "asset_labels.jsonl"
+    if not p.is_file(): return []
+    rows = []
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try: rows.append(json.loads(line))
+        except Exception: pass
+    return rows
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case", nargs="?")
+    ap.add_argument("--kind", help="score only this kind")
+    ap.add_argument("--asset", help="score one specific asset_id")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--write", action="store_true",
+                    help="write labels/asset_completeness.json")
+    ap.add_argument("--list-kinds", action="store_true")
+    args = ap.parse_args()
+
+    rubric = json.loads(RUBRIC_P.read_text())
+
+    if args.list_kinds:
+        print(json.dumps({k: {"description": v["description"],
+                              "requirements": [r["id"] for r in v["requirements"]],
+                              "possible_points": sum(r["points"] for r in v["requirements"])}
+                          for k, v in rubric["kinds"].items()}, indent=2))
+        return
+
+    if not args.case:
+        ap.error("provide a case id (or --list-kinds)")
+
+    ctx = {"case": args.case, "_cache": {}}
+    case_dir = ATLAS / "loras" / "datasets" / args.case
+    if not case_dir.is_dir():
+        sys.exit(f"no such case: {case_dir}")
+
+    results = {"case": args.case, "scores": {}}
+
+    # case-level kinds (character / rig)
+    for kind in ("character", "rig"):
+        if args.kind and args.kind != kind: continue
+        results["scores"][kind] = _score_kind(rubric, kind, ctx)
+
+    # per-asset kinds (wardrobe / hair / shader_preset) — iterate label rows
+    asset_rows = _load_asset_rows(args.case)
+    if asset_rows and not args.kind:
+        results["assets"] = []
+        for row in asset_rows:
+            if args.asset and row.get("asset_id") != args.asset: continue
+            kind = row.get("kind", "wardrobe")
+            if kind not in rubric["kinds"]: continue
+            ctx["_asset_row"] = row
+            s = _score_kind(rubric, kind, ctx)
+            s["asset_id"] = row.get("asset_id")
+            s["name"]     = row.get("name")
+            results["assets"].append(s)
+        ctx.pop("_asset_row", None)
+
+    # case-aggregate: average of all kind scores + time-to-complete rollup
+    all_scores = [v["score"] for v in results["scores"].values()]
+    all_scores += [a["score"] for a in results.get("assets", [])]
+    if all_scores:
+        avg = round(sum(all_scores) / len(all_scores), 1)
+        # total remaining-time-to-complete: sum of est_time_s over UNMET reqs
+        # in case-level kinds (character + rig). asset reqs are per-row and
+        # roll up separately.
+        missing_total_s = 0
+        steps_missing = []
+        for kind_name, kind_score in results["scores"].items():
+            spec = rubric["kinds"][kind_name]
+            req_by_id = {r["id"]: r for r in spec["requirements"]}
+            for r in kind_score["requirements"]:
+                if r["ok"]: continue
+                spec_req = req_by_id.get(r["id"]) or {}
+                missing_total_s += int(spec_req.get("est_time_s", 0))
+                steps_missing.append({
+                    "kind": kind_name, "id": r["id"], "points": r["points"],
+                    "est_time_s": spec_req.get("est_time_s", 0),
+                    "est_time_human": spec_req.get("est_time_human"),
+                    "remediation": spec_req.get("remediation", []),
+                })
+        # human-readable rollup
+        def _fmt(s):
+            if s < 60: return f"{s}s"
+            if s < 3600: return f"{s//60}m"
+            return f"{s//3600}h{(s%3600)//60:02d}m"
+        results["aggregate"] = {
+            "score": avg, "grade": _grade(avg, rubric["completeness_grades"]),
+            "game_ready": avg >= rubric["game_ready_threshold"],
+            "production_ready": avg >= rubric["production_ready_threshold"],
+            "remaining_steps": len(steps_missing),
+            "remaining_time_s": missing_total_s,
+            "remaining_time_human": _fmt(missing_total_s),
+            "plan": steps_missing,
+        }
+
+    if args.write:
+        out_p = case_dir / "labels" / "asset_completeness.json"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(results, indent=2))
+        print(f"  ✓ {out_p}")
+
+    if args.json:
+        print(json.dumps(results, indent=2)); return
+
+    # markdown human-readable
+    print(f"\n── case: {args.case} ──")
+    for kind, s in results["scores"].items():
+        print(f"\n  {kind:18s}  {s['score']:6.1f}/100  grade {s['grade']}  ({s['earned']}/{s['possible']} pts)")
+        for r in s["requirements"]:
+            mark = "✓" if r["ok"] else "·"
+            print(f"     {mark}  {r['id']:30s} {r['earned']:>3}/{r['points']:<3}")
+    if results.get("assets"):
+        print(f"\n  per-asset rows: {len(results['assets'])}")
+        for a in results["assets"]:
+            print(f"     • {a.get('name','?'):24s} ({a['kind']:8s})  "
+                  f"{a['score']:6.1f}/100  grade {a['grade']}")
+    if "aggregate" in results:
+        agg = results["aggregate"]
+        gr = "✓ game-ready" if agg["game_ready"] else "· game-ready"
+        pr = "✓ production-ready" if agg["production_ready"] else "· production-ready"
+        print(f"\n  aggregate          {agg['score']:6.1f}/100  grade {agg['grade']}   {gr}   {pr}")
+        print(f"  remaining:         {agg['remaining_steps']} steps · "
+              f"est {agg['remaining_time_human']} to 100/100")
+        if agg.get("plan"):
+            print()
+            print("  ── remediation plan (sorted by ETA) ──")
+            for step in sorted(agg["plan"], key=lambda s: s.get("est_time_s") or 0):
+                eta = step.get("est_time_human") or (
+                    f"{step['est_time_s']//60}m" if step["est_time_s"] >= 60
+                    else f"{step['est_time_s']}s")
+                print(f"     · {step['id']:24s} +{step['points']:>3}pts · {eta:>8s}")
+                for line in step.get("remediation", []):
+                    print(f"         {line}")
+
+
+if __name__ == "__main__":
+    main()

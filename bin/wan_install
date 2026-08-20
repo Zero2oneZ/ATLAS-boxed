@@ -1,0 +1,203 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""wan_install — install the Wan2.1 inference repo for Layer 8 animation.
+
+The MediaLab Wan2.1-T2V-14B weights are already on disk (~65 GB) but
+Diffusers + ComfyUI integration are TBD in the official Wan repo, so the
+canonical inference path is the upstream Wan-Video/Wan2.1 generate.py.
+This installer:
+
+  1. Clones Wan-Video/Wan2.1 → /data/Projects/ATLAS/.tools/Wan2.1
+  2. Creates a Python 3.11 venv (atlas-comfy's 3.11 binary, same trick as
+     ai-toolkit) — Wan needs torch>=2.4, py3.11 has the wheels
+  3. pip-installs the Wan repo's requirements.txt
+  4. Sets up the weight-dir pointer: --ckpt_dir flag points at the
+     MediaLab Wan2.1-T2V-14B directory directly
+
+Usage:
+  bin/wan_install            # do it
+  bin/wan_install --check    # report state, no work
+  bin/wan_install --dry      # plan only
+
+After install, bin/wan_video uses the Wan repo's generate.py via:
+  python generate.py --task t2v-14B --size <res> --ckpt_dir <MediaLab path>
+                     --prompt "..." --base_seed N
+
+RECREATE NOTES:
+  - Repo: https://github.com/Wan-Video/Wan2.1
+  - Weights stay at /data/Projects/MediaLab/video/wan21-t2v-14b/
+    (no copying — wan repo accepts --ckpt_dir to point anywhere)
+  - GPU0 = diffusion (atlas-comfy); pin Wan to GPU1 if ollama isn't
+    loaded there. Conservative: stop ollama for the Wan render window.
+  - 14B model needs ~16-18 GB VRAM with offload + fp16. Fits on one
+    3090 Ti.
+  - First inference is slow (load + compile). Warm subsequent runs are
+    ~2-4 min per 5-second 480p clip.
+"""
+import argparse, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TOOLS = ATLAS / ".tools"
+WAN_DIR = TOOLS / "Wan2.1"
+WAN_VENV = WAN_DIR / "venv"
+WAN_PY = WAN_VENV / "bin" / "python"
+WEIGHTS = Path("/data/Projects/MediaLab/video/wan21-t2v-14b")
+LOG_P = ATLAS / "logs" / "wan_install.log"
+PY311 = Path("/home/tom/models/LTX2.3-Studio/.venv/bin/python")  # known py3.11
+
+WAN_REPO = "https://github.com/Wan-Video/Wan2.1"
+
+
+def _ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(msg, *, also_stderr=False):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    line = f"[{_ts()}] {msg}"
+    print(line, flush=True)
+    open(LOG_P, "a").write(line + "\n")
+    if also_stderr: print(line, file=sys.stderr, flush=True)
+
+
+def _state():
+    torch_ok = False
+    deps_ok = False
+    if WAN_PY.exists():
+        try:
+            r = subprocess.run([str(WAN_PY), "-c", "import torch; print(torch.__version__)"],
+                               capture_output=True, text=True, timeout=10)
+            torch_ok = r.returncode == 0
+        except Exception:
+            pass
+        try:
+            r = subprocess.run([str(WAN_PY), "-c",
+                                "import diffusers, transformers, accelerate, easydict"],
+                               capture_output=True, text=True, timeout=10)
+            deps_ok = r.returncode == 0
+        except Exception:
+            pass
+    return {
+        "repo_cloned":     WAN_DIR.exists() and (WAN_DIR / "generate.py").exists(),
+        "venv_ready":      WAN_PY.exists(),
+        "torch_installed": torch_ok,
+        "deps_installed":  deps_ok,
+        "weights_present": (WEIGHTS / "diffusion_pytorch_model.safetensors.index.json").exists(),
+    }
+
+
+def install_repo():
+    if WAN_DIR.exists():
+        _log(f"  · {WAN_DIR} already exists")
+        return True
+    TOOLS.mkdir(parents=True, exist_ok=True)
+    _log(f"git clone --depth 1 {WAN_REPO} → {WAN_DIR}")
+    rc = subprocess.call(["git", "clone", "--depth", "1", WAN_REPO, str(WAN_DIR)])
+    return rc == 0
+
+
+def install_venv():
+    if WAN_PY.exists():
+        _log(f"  · venv already at {WAN_VENV}")
+        return True
+    base = str(PY311) if PY311.exists() else sys.executable
+    _log(f"venv create with {base}")
+    rc = subprocess.call([base, "-m", "venv", str(WAN_VENV)])
+    if rc != 0: return False
+    subprocess.call([str(WAN_PY), "-m", "pip", "install", "-q",
+                     "--upgrade", "pip", "wheel", "setuptools"])
+    return True
+
+
+def install_deps():
+    req = WAN_DIR / "requirements.txt"
+    if not req.exists():
+        _log(f"  ✗ no requirements.txt at {req}", also_stderr=True)
+        return False
+
+    # Use atlas-comfy's LD_LIBRARY_PATH for the C-extensions
+    env = os.environ.copy()
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", "atlas-comfy",
+                            "-p", "Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=", 1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+    except Exception:
+        pass
+
+    # Step 1: install torch FIRST — flash_attn's setup.py imports torch at
+    # build time, so the meta-install order matters.
+    _log("step 1/3: install torch + ninja (flash_attn build prereq) — ~3-5 min")
+    rc = subprocess.call([str(WAN_PY), "-m", "pip", "install",
+                          "torch>=2.4.0", "torchvision>=0.19.0", "ninja",
+                          "packaging", "wheel"], env=env)
+    if rc != 0:
+        _log(f"  ✗ torch install rc={rc}", also_stderr=True); return False
+
+    # Step 2: install non-flash deps from requirements (skip flash_attn for now)
+    _log("step 2/3: install Wan non-flash deps")
+    filtered = WAN_DIR / "requirements.no_flash.txt"
+    filtered.write_text("\n".join(
+        line for line in req.read_text().splitlines()
+        if line.strip() and not line.strip().startswith("flash_attn")
+    ))
+    rc = subprocess.call([str(WAN_PY), "-m", "pip", "install",
+                          "-r", str(filtered)], env=env)
+    if rc != 0:
+        _log(f"  ✗ non-flash deps rc={rc} — continuing without flash_attn",
+             also_stderr=True)
+
+    # Step 3: flash_attn separately (may still fail — non-blocking, Wan can
+    # run without flash_attn via the default attention impl)
+    _log("step 3/3: try flash_attn (optional)")
+    rc = subprocess.call([str(WAN_PY), "-m", "pip", "install", "--no-build-isolation",
+                          "flash_attn"], env=env)
+    if rc != 0:
+        _log("  ⚠ flash_attn install failed — Wan can run without it")
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    st = _state()
+    print("── wan2.1 install state ──")
+    for k, v in st.items():
+        print(f"  {'✓' if v else '·'}  {k}")
+    if args.check: return
+
+    plan = []
+    if not st["repo_cloned"]:     plan.append("repo")
+    if not st["venv_ready"]:      plan.append("venv")
+    if not st["torch_installed"] or not st["deps_installed"]:
+        plan.append("deps")
+    if not st["weights_present"]:
+        _log(f"  ✗ weights missing at {WEIGHTS}", also_stderr=True)
+        return
+
+    if not plan:
+        print("\nall installed.")
+        return
+
+    print(f"\nplan: {plan}  log: {LOG_P}")
+    if args.dry: return
+
+    _log(f"begin install plan={plan}")
+    ok = True
+    if "repo" in plan: ok = install_repo() and ok
+    if "venv" in plan: ok = install_venv() and ok
+    if "deps" in plan: ok = install_deps() and ok
+
+    _log("── final state ──")
+    for k, v in _state().items():
+        _log(f"  {'✓' if v else '·'}  {k}")
+    if not ok: sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

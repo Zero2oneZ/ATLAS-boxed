@@ -1,0 +1,209 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/genesis_fool_walk · The Fool walks Bitcoin's genesis block hash
+
+Block 0 hash:  000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+               (256 bits · 64 hex characters · 32 bytes)
+
+The Fool starts at position 0 (himself) · each hex char of the genesis hash
+is interpreted in TWO complementary ways:
+
+  CHAR-WISE      each of 64 hex chars (0-15) → major arcana 0-15 (Fool-Devil)
+                 → 64 sequential cards the Fool encounters
+
+  PAIR-WISE      each of 32 byte pairs (0x00-0xFF) → 0-255 → mod 78 deck position
+                 → 32 cards across the full 78-deck
+
+  ROTATION       each hex char (0-15) is also an angle multiplier · the seed
+                 color (gold default) rotates per (hex_char * 22.5°) using the
+                 selected major's axis from passes/tarot_pathways_v0.json
+
+Subcommands:
+  walk [--seed-color HEX]      full 64-step Fool walk · char-wise + pair-wise + color
+  hash-only                    just print the genesis block hash + metadata
+  major-distribution           which majors appear most often in the hash
+"""
+import argparse, json, math, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+
+
+def major(n):
+    return TAROT["MAJOR_ARCANA"][str(n % 22)]
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14; rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def hex_to_oklab(hex_color):
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    def linear(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = linear(r), linear(g), linear(b)
+    l_ = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_ = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_ = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = l_ ** (1 / 3), m_ ** (1 / 3), s_ ** (1 / 3)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def oklab_to_hex(L, a, b):
+    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b_lin = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    def srgb(c): return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    r, g, b_lin = srgb(r), srgb(g), srgb(b_lin)
+    r, g, b_lin = max(0, min(1, r)), max(0, min(1, g)), max(0, min(1, b_lin))
+    return "#{:02X}{:02X}{:02X}".format(int(round(r * 255)), int(round(g * 255)), int(round(b_lin * 255)))
+
+
+def rodrigues_rotate(v, axis, angle_deg):
+    theta = math.radians(angle_deg); cos_t, sin_t = math.cos(theta), math.sin(theta)
+    ax, ay, az = axis; n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n == 0: return v
+    ax, ay, az = ax / n, ay / n, az / n; vx, vy, vz = v
+    cross = (ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx)
+    dot = ax * vx + ay * vy + az * vz
+    return (vx * cos_t + cross[0] * sin_t + ax * dot * (1 - cos_t),
+            vy * cos_t + cross[1] * sin_t + ay * dot * (1 - cos_t),
+            vz * cos_t + cross[2] * sin_t + az * dot * (1 - cos_t))
+
+
+def fetch_genesis():
+    """Verify/fetch the genesis block · returns dict with full block data"""
+    try:
+        r = requests.get("https://mempool.space/api/block-height/0",
+                         headers={"User-Agent": "ATLAS-genesis-fool/1.0"}, timeout=15)
+        r.raise_for_status()
+        h = r.text.strip()
+        time.sleep(2)
+        r2 = requests.get(f"https://mempool.space/api/block/{h}",
+                          headers={"User-Agent": "ATLAS-genesis-fool/1.0"}, timeout=15)
+        r2.raise_for_status()
+        return r2.json()
+    except Exception as e:
+        print(f"  (network fetch failed · using known genesis hash · {e})", file=sys.stderr)
+        return {"id": GENESIS_HASH, "height": 0, "timestamp": 1231006505,
+                "nonce": 2083236893, "difficulty": 1, "tx_count": 1,
+                "merkle_root": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"}
+
+
+def cmd_hash_only(args):
+    block = fetch_genesis()
+    h = block["id"]
+    print(json.dumps({
+        "hash": h, "hash_length_chars": len(h), "hash_length_bits": len(h) * 4,
+        "leading_zero_chars": len(h) - len(h.lstrip("0")),
+        "timestamp": block.get("timestamp"),
+        "date": datetime.fromtimestamp(block.get("timestamp", 0), tz=timezone.utc).isoformat(),
+        "nonce": block.get("nonce"),
+        "merkle_root": block.get("merkle_root"),
+        "tx_count": block.get("tx_count"),
+        "first_hex_char": h[0], "last_hex_char": h[-1],
+    }, indent=2))
+
+
+def cmd_walk(args):
+    block = fetch_genesis()
+    h = block["id"]
+    print(f"\n  GENESIS HASH (256 bits · 64 hex chars):  {h}\n", file=sys.stderr)
+
+    # CHAR-WISE walk · 64 steps · each hex char → major arcana 0-15
+    L0, a0, b0 = hex_to_oklab(args.seed_color); cx = 0.5
+    v = (L0 - cx, a0, b0); v_initial = v
+    trajectory_chars = []; total_angle = 0.0
+    major_counts = {}
+    for i, ch in enumerate(h):
+        v_hex = int(ch, 16)
+        m = major(v_hex)
+        major_counts[m["name"]] = major_counts.get(m["name"], 0) + 1
+        # axis from the major's hebrew gematria as a 3D unit vector seed
+        seed = m["path"] * 31 + v_hex
+        ax = math.sin(seed * 0.7)
+        ay = math.cos(seed * 0.9)
+        az = math.sin(seed * 1.3)
+        angle = v_hex * 22.5  # each hex value contributes 0-15 × 22.5° = 0 to 337.5°
+        total_angle += angle
+        v = rodrigues_rotate(v, (ax, ay, az), angle)
+        L_, a_, b_ = v[0] + cx, v[1], v[2]
+        trajectory_chars.append({
+            "step": i + 1, "hex_char": ch, "value": v_hex,
+            "major": m["name"], "path": m["path"], "letter": m["letter"],
+            "astro": m["astro"], "angle": angle, "color": oklab_to_hex(L_, a_, b_),
+        })
+    final_char_color = trajectory_chars[-1]["color"]
+
+    # PAIR-WISE walk · 32 byte pairs (00-FF · 0-255) · mod 78 = deck position
+    trajectory_pairs = []
+    for i in range(0, len(h), 2):
+        byte_val = int(h[i:i+2], 16)
+        pos = byte_val % 78
+        trajectory_pairs.append({
+            "step": i // 2 + 1, "byte_hex": h[i:i+2], "byte_value": byte_val,
+            "deck_position": pos, "card": card_at(pos),
+        })
+
+    summary = {
+        "seed_color": args.seed_color,
+        "genesis_hash": h,
+        "final_color_after_64_rotations": final_char_color,
+        "total_rotation_angle_deg": round(total_angle, 2),
+        "approx_revolutions": round(total_angle / 360, 3),
+        "most_common_major_in_hash": max(major_counts.items(), key=lambda kv: kv[1]),
+        "unique_majors_visited": len(major_counts),
+    }
+    print(json.dumps({"summary": summary}, indent=2))
+
+    print(f"\n  CHAR-WISE walk · 64 hex chars · each → Major Arcana 0-15:")
+    for t in trajectory_chars:
+        print(f"    [{t['step']:>2}] {t['hex_char']} (v={t['value']:>2})  {t['major']:<25s} {t['letter']} path={t['path']:<2} {t['astro'][:20]:<20s} ∠{t['angle']:>6.1f}° → {t['color']}")
+
+    print(f"\n  PAIR-WISE walk · 32 bytes · each → deck position 0-77 (mod 78):")
+    for t in trajectory_pairs:
+        print(f"    [{t['step']:>2}] 0x{t['byte_hex']} (v={t['byte_value']:>3})  pos {t['deck_position']:>2}  →  {t['card']}")
+
+    print(f"\n  MAJOR DISTRIBUTION (which arcana appear most often in the hash):")
+    for name, n in sorted(major_counts.items(), key=lambda kv: -kv[1]):
+        print(f"    {name:<25s} {n:>3} times  ({100*n/64:>5.1f}%)")
+
+
+def cmd_major_distribution(args):
+    h = GENESIS_HASH
+    counts = {}
+    for ch in h:
+        v = int(ch, 16)
+        name = major(v)["name"]
+        counts[name] = counts.get(name, 0) + 1
+    print(json.dumps(dict(sorted(counts.items(), key=lambda kv: -kv[1])), indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("walk"); p.add_argument("--seed-color", default="#FFD700")
+    sub.add_parser("hash-only")
+    sub.add_parser("major-distribution")
+    args = ap.parse_args()
+    {"walk": cmd_walk, "hash-only": cmd_hash_only, "major-distribution": cmd_major_distribution}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

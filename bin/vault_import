@@ -1,0 +1,53 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""vault_import — move a plaintext .env file's KEY=VALUE secrets INTO the AES vault
+(accounts_v2.json, AES-256-GCM via secrets_store), then SHRED the plaintext file.
+
+Plaintext credentials should never linger at the repo root — the encrypted vault is the
+canonical store (media_pinterest / porkbun / etc. read it via secret_get). This moves them
+there and destroys the plaintext copy. Only KEY NAMES are printed, never values.
+
+  bin/vault_import [path]     # default: /data/Projects/ATLAS/.env.assetsearch
+"""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/data/Projects/ATLAS")
+from secrets_store import secret_set  # type: ignore
+
+
+def main():
+    p = Path(sys.argv[1] if len(sys.argv) > 1 else "/data/Projects/ATLAS/.env.assetsearch")
+    if not p.exists():
+        print(f"no file: {p}")
+        return
+    names = []
+    for ln in p.read_text().splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip("\"'")
+        if not v:
+            continue
+        try:
+            secret_set(k, v)                       # → accounts_v2.json (AES-256-GCM)
+            names.append(k)
+        except Exception as e:                     # noqa: BLE001
+            print(f"  ! {k}: {e}")
+    # shred: overwrite the bytes, then unlink — the plaintext must not survive
+    try:
+        sz = max(64, p.stat().st_size)
+        p.write_bytes(os.urandom(sz))
+        p.unlink()
+        shredded = True
+    except Exception:
+        shredded = False
+    print(f"✓ imported {len(names)} secret(s) into the vault: {', '.join(names) or '(none)'}"
+          + (f"  ·  plaintext {p.name} shredded" if shredded else f"  ·  ⚠ could not shred {p}"))
+    print("verify: bin/media_pinterest creds   (or the relevant tool's creds check)")
+
+
+if __name__ == "__main__":
+    main()

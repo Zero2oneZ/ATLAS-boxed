@@ -1,0 +1,162 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/tarot · lookup CLI over passes/tarot_v0.json (78 cards · majors + minors)
+
+Subcommands:
+  card <id-or-name>        show one card · full correspondences
+  major [N]                show all 22 major arcana · or one by index 0-21
+  suit <wands|cups|swords|disks>
+                           show all 14 cards of a suit
+  decan <zodiac> [d=0|10|20]
+                           which minor card maps to a 10° decan of a zodiac sign
+  by-planet <name>         which Major Arcana governs a planet
+  by-zodiac <name>         which Major Arcana governs a zodiac sign
+  search <substring>       substring match across all card names/titles
+  value-of <card-list>     sum the values of a comma-separated card list
+  full-deck                dump the whole substrate · summary line per card
+"""
+import argparse, json, re, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DATA = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+
+
+def _all_cards():
+    """Flatten into a single list of (id, card_dict)"""
+    out = []
+    for k, v in DATA["MAJOR_ARCANA"].items():
+        out.append((f"major-{k}", v))
+    for suit, suit_data in DATA["MINOR_ARCANA"].items():
+        if suit.startswith("_"): continue
+        for card_id, card in suit_data.items():
+            if isinstance(card, dict) and "name" in card:
+                out.append((f"{suit}-{card_id}", card))
+    return out
+
+
+def _find_card(query):
+    q = query.lower().strip()
+    for cid, card in _all_cards():
+        if q == cid.lower() or q == card.get("name", "").lower() or q == card.get("thoth_title", "").lower():
+            return cid, card
+    # substring fallback
+    for cid, card in _all_cards():
+        name = card.get("name", "").lower()
+        thoth = card.get("thoth_title", "").lower()
+        if q in name or q in thoth or q in cid.lower():
+            return cid, card
+    return None, None
+
+
+def cmd_card(args):
+    cid, card = _find_card(args.id)
+    if not card: sys.exit(f"  no card matched: {args.id!r}")
+    print(json.dumps({"id": cid, "card": card}, indent=2, ensure_ascii=False))
+
+
+def cmd_major(args):
+    if args.n is not None:
+        c = DATA["MAJOR_ARCANA"].get(str(args.n))
+        if not c: sys.exit(f"  no major arcana with index {args.n}")
+        print(json.dumps({f"major-{args.n}": c}, indent=2, ensure_ascii=False)); return
+    print(f"  {'#':3s} {'NAME':22s} {'HEBREW':10s} {'LET':3s} {'PATH':>4s}  {'ASTRO':30s}  {'TREE PATH':30s}  TITLE")
+    print(f"  {'-'*3} {'-'*22} {'-'*10} {'-'*3} {'-'*4}  {'-'*30}  {'-'*30}  {'-'*20}")
+    for k in sorted(DATA["MAJOR_ARCANA"], key=int):
+        c = DATA["MAJOR_ARCANA"][k]
+        print(f"  {k:>3s} {c['name']:22s} {c['hebrew']:10s} {c['letter']:3s} {c['path']:>4d}  {c['astro']:30s}  {c['tree_path']:30s}  {c['thoth_title']}")
+
+
+def cmd_suit(args):
+    s = args.suit.lower()
+    if s in ("pentacles", "coins"): s = "disks"
+    if s not in DATA["MINOR_ARCANA"]: sys.exit(f"  no suit: {args.suit}")
+    suit = DATA["MINOR_ARCANA"][s]
+    print(f"  suit: {s}  · element: {suit['element']}  · letter: {suit['hebrew_letter']}  · world: {suit['world']}\n")
+    order = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    print(f"  {'RANK':10s} {'NAME':28s} {'VAL':>3s}  {'SEPHIRA/COURT':25s}  {'ASTRO':35s}  TITLE")
+    print(f"  {'-'*10} {'-'*28} {'-'*3}  {'-'*25}  {'-'*35}  {'-'*30}")
+    for k in order:
+        c = suit.get(k)
+        if not c or not isinstance(c, dict) or "name" not in c: continue
+        seph = c.get("sephira", c.get("court_element", "—"))
+        print(f"  {k:10s} {c['name']:28s} {c['value']:>3d}  {seph:25s}  {c['astro']:35s}  {c['thoth_title']}")
+
+
+def cmd_decan(args):
+    z = args.zodiac.capitalize()
+    if z not in DATA["DECAN_INDEX"]: sys.exit(f"  no zodiac: {args.zodiac}")
+    decans = DATA["DECAN_INDEX"][z]
+    if args.degree is not None:
+        d = args.degree
+        key = next((k for k in ["0-10", "10-20", "20-30"] if int(k.split("-")[0]) <= d < int(k.split("-")[1])), None)
+        if key: print(json.dumps({z: {key: decans[key]}}, indent=2)); return
+    print(json.dumps({z: decans}, indent=2, ensure_ascii=False))
+
+
+def cmd_by_planet(args):
+    name = args.name.capitalize()
+    r = DATA["MAJOR_BY_ASTRO"]["by_planet"].get(name)
+    print(json.dumps({"planet": name, "major": r}, indent=2))
+
+
+def cmd_by_zodiac(args):
+    name = args.name.capitalize()
+    r = DATA["MAJOR_BY_ASTRO"]["by_zodiac"].get(name)
+    print(json.dumps({"zodiac": name, "major": r}, indent=2))
+
+
+def cmd_search(args):
+    q = args.substring.lower()
+    matches = []
+    for cid, card in _all_cards():
+        haystack = f"{cid} {card.get('name', '')} {card.get('thoth_title', '')} {card.get('astro', '')} {card.get('hebrew', '')}".lower()
+        if q in haystack:
+            matches.append((cid, card.get("name"), card.get("thoth_title"), card.get("astro"), card.get("value")))
+    for cid, name, thoth, astro, val in matches:
+        print(f"  {cid:25s} val={val}  {name:30s} {thoth or '':30s} {astro or ''}")
+    print(f"\n  matches: {len(matches)}")
+
+
+def cmd_value_of(args):
+    """Sum values of comma-separated card list"""
+    cards = [c.strip() for c in args.cards.split(",")]
+    total = 0; details = []
+    for q in cards:
+        cid, card = _find_card(q)
+        if card:
+            total += card.get("value", 0)
+            details.append({"id": cid, "name": card.get("name"), "value": card.get("value")})
+    print(json.dumps({"cards": details, "value_sum": total}, indent=2, ensure_ascii=False))
+
+
+def cmd_full_deck(args):
+    cards = _all_cards()
+    print(f"  total cards: {len(cards)} (expected 78)")
+    total = sum(c.get("value", 0) for _, c in cards)
+    print(f"  value sum:   {total} (canonical 651)")
+    print()
+    for cid, c in cards:
+        astro = c.get("astro", "")[:40]
+        print(f"  {cid:25s} val={c.get('value', 0):>2}  {c.get('name', ''):30s}  {astro}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("card"); p.add_argument("id")
+    p = sub.add_parser("major"); p.add_argument("n", nargs="?", type=int, default=None)
+    p = sub.add_parser("suit"); p.add_argument("suit")
+    p = sub.add_parser("decan"); p.add_argument("zodiac"); p.add_argument("--degree", type=int, default=None)
+    p = sub.add_parser("by-planet"); p.add_argument("name")
+    p = sub.add_parser("by-zodiac"); p.add_argument("name")
+    p = sub.add_parser("search"); p.add_argument("substring")
+    p = sub.add_parser("value-of"); p.add_argument("cards", help="comma-separated card names/ids")
+    sub.add_parser("full-deck")
+    args = ap.parse_args()
+    {"card": cmd_card, "major": cmd_major, "suit": cmd_suit, "decan": cmd_decan,
+     "by-planet": cmd_by_planet, "by-zodiac": cmd_by_zodiac, "search": cmd_search,
+     "value-of": cmd_value_of, "full-deck": cmd_full_deck}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""
+atlas_tree_classify — classify and reorganize the ATLAS file tree.
+
+Reads stores/atlas_scan.json (produced by atlas_deep_scan) and produces:
+  stores/atlas_tree_plan.json   — reorganization directives
+  stores/atlas_tree_plan.md     — human-readable plan
+  stores/atlas_tree_map.svg     — visual tree map
+
+Usage:
+  python3 bin/atlas_tree_classify
+  python3 bin/atlas_tree_classify --apply   # Execute moves (dry-run by default)
+"""
+from __future__ import annotations
+import os, sys, json, shutil, argparse
+from pathlib import Path
+from collections import Counter, defaultdict
+
+ATLAS = os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS")
+STORES = os.path.join(ATLAS, "stores")
+
+# ─── Canonical ATLAS taxonomy (role → description + preferred location) ─────
+
+TAXONOMY = {
+    "tool":        {"desc": "Executable scripts and CLI tools",          "path": "bin/",           "keep": True},
+    "frontend":    {"desc": "HTML/CSS/JS web-facing pages",              "path": "web/",           "keep": True},
+    "app":         {"desc": "Standalone application bundles",            "path": "apps/",          "keep": True},
+    "brain":       {"desc": "Intelligence layer (MASTERMIND, ARENA)",  "path": "intelligence/",  "keep": True},
+    "browser":     {"desc": "Nixi / webbrowser shell",                   "path": "EXPERIMENTAL_WEBBROSWSER/", "keep": True},
+    "asset":       {"desc": "Images, videos, audio, 3D models",         "path": "assets/",        "keep": True},
+    "data":        {"desc": "Databases, JSON, configs",                 "path": "stores/",        "keep": True},
+    "doc":         {"desc": "Documentation and markdown",                "path": "docs/",          "keep": True},
+    "runtime":     {"desc": "Session state, ledgers, caches",           "path": "stores/runtime/","keep": True},
+    "engine":      {"desc": "Game engines, Rust crates, GPU code",      "path": "engines/",       "keep": True},
+    "benchmark":   {"desc": "Benchmarks and test suites",                "path": "bench/",         "keep": True},
+    "launch":      {"desc": "Product launches and campaigns",            "path": "launches/",      "keep": True},
+    "product/nixstring": {"desc": "nixstring.com product code",         "path": "products/nixstring/", "keep": True},
+    "product/trollz":    {"desc": "TrollzDotFun product code",          "path": "products/trollz/",    "keep": True},
+    "platform/gently":   {"desc": "GentlyOS platform code",             "path": "platform/gently/",  "keep": True},
+    "infra/proxy":       {"desc": "Proxy and routing infrastructure",   "path": "infra/",            "keep": True},
+    "brain/orchestrator":{"desc": "Orchestrator loop and DAG tools",    "path": "intelligence/orchestrator/", "keep": True},
+    "brain/mastermind":  {"desc": "MASTERMIND swarm protocol",          "path": "intelligence/master_mind/", "keep": True},
+    "brain/arena":       {"desc": "ARENA debate visualization",        "path": "intelligence/arena/", "keep": True},
+    "meta":        {"desc": "Git, chain, claude metadata",             "path": ".meta/",         "keep": True},
+    "env":         {"desc": "Virtual environments",                    "path": ".envs/",         "keep": True},
+    "temp":        {"desc": "Temporary and cache files",               "path": ".tmp/",          "keep": True},
+    "archive":     {"desc": "Backups and legacy code",                 "path": "archive/",       "keep": True},
+    "build":       {"desc": "Build artifacts and outputs",             "path": "build/",         "keep": True},
+    "bundle":      {"desc": "Content bundles and packages",            "path": "bundles/",       "keep": True},
+    "model":       {"desc": "ML models, LoRAs, checkpoints",           "path": "models/",        "keep": True},
+    "deploy":      {"desc": "Deployment configs and droplet files",    "path": "deploy/",        "keep": True},
+    "capture":     {"desc": "Screenshots and screen captures",         "path": "captures/",      "keep": True},
+    "test":        {"desc": "Test files and fixtures",                 "path": "tests/",         "keep": True},
+    "exp":         {"desc": "Experiments and prototypes",              "path": "experiments/",     "keep": True},
+    "other":       {"desc": "Unclassified / needs triage",             "path": "triage/",        "keep": False},
+}
+
+# Directories that should NEVER be moved
+IMMUTABLE = {
+    ".git", ".claude", ".chain", ".cc", ".security", ".secrets",
+    ".activation", ".audit", ".backups", ".capture", ".dev_history",
+    ".hf_cache", ".nerfstudio.venv", ".nix", ".prompt_retention",
+    ".regtest", ".runs", ".scribe", ".shared", ".spc", ".tool_rag",
+    ".tools", ".user_rag", ".venv", ".walks", ".worktrees",
+    "node_modules", "__pycache__", ".gitignore", ".gitattributes",
+}
+
+
+class TreeClassifier:
+    def __init__(self, scan_path: str = None):
+        self.scan_path = scan_path or os.path.join(STORES, "atlas_scan.json")
+        self.scan = {}
+        self.dirs = []
+        self.classified = {}
+        self.moves = []
+        self.conflicts = []
+
+    def load(self):
+        with open(self.scan_path, "r", encoding="utf-8") as f:
+            self.scan = json.load(f)
+        # Rebuild DirEntry-like objects from scan
+        for d in self.scan.get("tree", []):
+            for entry in d:
+                self.dirs.append(entry)
+        # Also use hotspots for detailed dirs
+        for h in self.scan.get("hotspots", []):
+            if h.get("path") and not any(h["path"].endswith(forbid) for forbid in (".git", "__pycache__", "node_modules", ".venv")):
+                if h["path"] not in [d.get("path") for d in self.dirs]:
+                    self.dirs.append(h)
+
+    def classify(self):
+        """Assign each directory to a canonical role and decide if it should move."""
+        for d in self.dirs:
+            path = d.get("path", "")
+            role = d.get("role", "other")
+            full = os.path.join(ATLAS, path)
+            name = os.path.basename(path) or path
+
+            # Skip immutable
+            if any(im in path.split("/") for im in IMMUTABLE):
+                self.classified[path] = {"role": role, "action": "keep", "reason": "immutable"}
+                continue
+
+            # Already in canonical location?
+            tax = TAXONOMY.get(role, TAXONOMY["other"])
+            preferred = tax["path"].rstrip("/")
+            if path.startswith(preferred + "/") or path == preferred:
+                self.classified[path] = {"role": role, "action": "keep", "reason": "already canonical"}
+                continue
+
+            # Determine target
+            target = os.path.join(preferred, name)
+            if os.path.exists(os.path.join(ATLAS, target)):
+                target = os.path.join(preferred, f"{name}_moved")
+                self.conflicts.append({"src": path, "target": target, "reason": "name collision"})
+
+            # Size threshold: huge dirs stay put
+            size = d.get("size", 0)
+            files = d.get("files", 0)
+            if size > 1_000_000_000 or files > 100_000:
+                self.classified[path] = {"role": role, "action": "keep", "reason": f"too large ({files} files, {size} bytes)"}
+                continue
+
+            self.classified[path] = {
+                "role": role,
+                "action": "move",
+                "from": path,
+                "to": target,
+                "reason": f"belongs in {preferred}",
+                "size": size,
+                "files": files,
+            }
+            self.moves.append({
+                "from": path,
+                "to": target,
+                "role": role,
+                "files": files,
+                "size": size,
+            })
+
+    def report(self) -> dict:
+        actions = Counter(c["action"] for c in self.classified.values())
+        roles = Counter(c["role"] for c in self.classified.values())
+        return {
+            "meta": {
+                "atlas_root": ATLAS,
+                "total_dirs": len(self.dirs),
+                "classified": len(self.classified),
+                "moves": len(self.moves),
+                "conflicts": len(self.conflicts),
+            },
+            "actions": dict(actions),
+            "roles": dict(roles),
+            "moves": sorted(self.moves, key=lambda x: x["size"], reverse=True),
+            "conflicts": self.conflicts,
+            "immutable_rules": list(IMMUTABLE),
+            "taxonomy": {k: v["desc"] for k, v in TAXONOMY.items()},
+        }
+
+    def to_md(self) -> str:
+        r = self.report()
+        lines = [
+            "# ATLAS Tree Classification Plan",
+            f"**Root**: `{ATLAS}`  ",
+            f"**Directories**: {r['meta']['total_dirs']:,} | **Moves**: {r['meta']['moves']} | **Conflicts**: {r['meta']['conflicts']}",
+            "",
+            "## Action Summary",
+            "",
+            "| Action | Count |",
+            "|--------|-------|",
+        ]
+        for a, c in r["actions"].items():
+            lines.append(f"| {a} | {c} |")
+
+        lines += [
+            "",
+            "## Role Distribution",
+            "",
+            "| Role | Count | Description |",
+            "|------|-------|-------------|",
+        ]
+        for role, count in r["roles"].most_common() if hasattr(r["roles"], "most_common") else sorted(r["roles"].items(), key=lambda x: -x[1]):
+            desc = r["taxonomy"].get(role, "")
+            lines.append(f"| {role} | {count} | {desc} |")
+
+        lines += [
+            "",
+            "## Proposed Moves (Top 20 by size)",
+            "",
+            "| From | To | Role | Files | Size |",
+            "|------|----|------|-------|------|",
+        ]
+        for m in r["moves"][:20]:
+            size = _humansize(m["size"])
+            lines.append(f"| `{m['from']}` | `{m['to']}` | {m['role']} | {m['files']:,} | {size} |")
+
+        if r["conflicts"]:
+            lines += [
+                "",
+                "## Conflicts (Manual Resolution Required)",
+                "",
+            ]
+            for c in r["conflicts"]:
+                lines.append(f"- `{c['src']}` → `{c['target']}` ({c['reason']})")
+
+        lines += [
+            "",
+            "## Immutable Rules (Never Move)",
+            "",
+        ]
+        for rule in r["immutable_rules"]:
+            lines.append(f"- `{rule}`")
+
+        lines += [
+            "",
+            "---",
+            "*Run with `--apply` to execute moves. Otherwise this is a plan only.*",
+        ]
+        return "\n".join(lines)
+
+    def apply(self, dry_run: bool = True):
+        """Execute the moves."""
+        if dry_run:
+            print("[DRY RUN] Would perform the following moves:")
+        for m in self.moves[:50]:  # Cap at 50 per run
+            src = os.path.join(ATLAS, m["from"])
+            dst = os.path.join(ATLAS, m["to"])
+            if not os.path.exists(src):
+                print(f"  SKIP (not found): {m['from']}")
+                continue
+            if os.path.exists(dst):
+                print(f"  SKIP (target exists): {m['to']}")
+                continue
+            if dry_run:
+                print(f"  MOVE {m['from']} → {m['to']}")
+            else:
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(src, dst)
+                    print(f"  MOVED {m['from']} → {m['to']}")
+                except Exception as e:
+                    print(f"  ERR {m['from']}: {e}")
+
+
+def _humansize(n: int) -> str:
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(n) < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS Tree Classifier")
+    p.add_argument("--apply", action="store_true", help="Execute moves (default: dry-run)")
+    p.add_argument("--json-out", default=os.path.join(STORES, "atlas_tree_plan.json"))
+    p.add_argument("--md-out", default=os.path.join(STORES, "atlas_tree_plan.md"))
+    args = p.parse_args()
+
+    classifier = TreeClassifier()
+    classifier.load()
+    classifier.classify()
+
+    # JSON
+    with open(args.json_out, "w", encoding="utf-8") as f:
+        json.dump(classifier.report(), f, indent=2, ensure_ascii=False)
+    print(f"[out] {args.json_out}")
+
+    # Markdown
+    with open(args.md_out, "w", encoding="utf-8") as f:
+        f.write(classifier.to_md())
+    print(f"[out] {args.md_out}")
+
+    # Apply
+    classifier.apply(dry_run=not args.apply)
+
+
+if __name__ == "__main__":
+    main()

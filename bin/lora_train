@@ -1,0 +1,226 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_train — Stage 2: train a FLUX-dev character LoRA via ai-toolkit.
+
+Inputs:
+  - dataset at loras/datasets/<client>/cropped/  (img_NNNN.png + img_NNNN.txt)
+  - manifest.json (trigger token)
+  - consent.json (REQUIRED)
+  - a recipe YAML (or auto-generate from defaults)
+
+Output:
+  loras/<client>/<client>_v<N>.safetensors
+  loras/<client>/samples/step_NNNN.png   (in-flight QA)
+  loras/<client>/<client>_v<N>.recipe.yaml
+
+Usage:
+  bin/lora_train --client <id>                          # auto recipe
+  bin/lora_train --client <id> --recipe <path.yaml>
+  bin/lora_train --client <id> --rank 16 --steps 2000
+
+Requires the ai-toolkit install at .tools/ai-toolkit (see `bin/lora install`).
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Stage 2 of the pipeline (master doc at loras/CLAUDE.md).
+  - ai-toolkit invocation: python run.py <recipe.yaml> from inside its dir,
+    using its OWN venv at .tools/ai-toolkit/venv. The venv MUST be Python 3.11
+    because ai-toolkit pins scipy==1.12.0 which has no wheels for 3.13+.
+  - We seed the venv from /home/tom/models/LTX2.3-Studio/.venv/bin/python
+    (atlas-comfy's 3.11 venv) — same Python ABI as comfy so torch+cuda libs
+    are share-able.
+  - The subprocess env inherits atlas-comfy.service's LD_LIBRARY_PATH dynamically
+    via systemctl show. Do NOT hardcode nix store paths — they rebuild.
+  - _make_recipe returns the canonical FLUX-dev character LoRA config:
+    rank 16, 2000 steps, lr 1e-4, AdamW8bit, EMA 0.99, bf16, gradient
+    checkpoint on, text encoder frozen, bucketed res [512,768,1024],
+    sample every 500 steps. Tune via --rank / --steps / --lr or --recipe.
+  - FLUX-dev safetensors path is the symlink at
+    comfy/models/unet/flux-dev/flux1-dev.safetensors → /data/Projects/FLUX.1-dev/
+  - Preflight enforces consent.json + ≥10 images + ai-toolkit present + FLUX-dev
+    present. Removing any of these gates is a regression.
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TOOLKIT = ATLAS / ".tools" / "ai-toolkit"
+LOG_P = ATLAS / "logs" / "lora_train.jsonl"
+COMFY_UNET = Path("/home/tom/models/LTX2.3-Studio/comfyui/models/unet")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _preflight(client):
+    ds = ATLAS / "loras" / "datasets" / client
+    issues = []
+    consent_p = ds / "consent.json"
+    if not consent_p.exists():
+        issues.append(f"missing consent.json at {consent_p}")
+    else:
+        try:
+            cdata = json.loads(consent_p.read_text())
+            if cdata.get("acknowledges_ai_likeness") is not True:
+                issues.append(f"consent.json: acknowledges_ai_likeness != true")
+            if not cdata.get("signed_at"):
+                issues.append(f"consent.json: signed_at is empty")
+        except Exception as e:
+            issues.append(f"consent.json: not valid JSON ({e})")
+    if not (ds / "manifest.json").exists():
+        issues.append(f"missing manifest.json (run bin/lora_intake first)")
+    cropped = ds / "cropped"
+    n_imgs = len(list(cropped.glob("*.png"))) if cropped.is_dir() else 0
+    if n_imgs < 10:
+        issues.append(f"only {n_imgs} images in cropped/ — LoRA training wants 15-25 minimum")
+    if not TOOLKIT.exists():
+        issues.append(f"ai-toolkit not installed at {TOOLKIT} (run: bin/lora install)")
+    flux_dev = COMFY_UNET / "flux-dev" / "flux1-dev.safetensors"
+    if not flux_dev.exists():
+        issues.append(f"FLUX.1-dev UNET missing at {flux_dev} (run: bin/lora install)")
+    return ds, issues
+
+
+def _make_recipe(client, ds, trigger, rank, steps, lr):
+    """Generate an ai-toolkit FLUX-dev character LoRA config."""
+    flux_dev = COMFY_UNET / "flux-dev" / "flux1-dev.safetensors"
+    out_dir = ATLAS / "loras" / client
+    cropped = ds / "cropped"
+    cfg = {
+        "job": "extension",
+        "config": {
+            "name": client,
+            "process": [{
+                "type": "sd_trainer",
+                "training_folder": str(out_dir),
+                "device": "cuda:0",
+                "trigger_word": trigger,
+                "network": {"type": "lora", "linear": rank, "linear_alpha": rank},
+                "save": {"dtype": "float16", "save_every": 500,
+                         "max_step_saves_to_keep": 4, "push_to_hub": False},
+                "datasets": [{
+                    "folder_path": str(cropped),
+                    "caption_ext": "txt",
+                    "caption_dropout_rate": 0.05,
+                    "shuffle_tokens": False,
+                    "cache_latents_to_disk": True,
+                    "resolution": [512, 768, 1024],
+                }],
+                "train": {
+                    "batch_size": 1,
+                    "steps": steps,
+                    "gradient_accumulation_steps": 1,
+                    "train_unet": True, "train_text_encoder": False,
+                    "gradient_checkpointing": True,
+                    "noise_scheduler": "flowmatch",
+                    "optimizer": "adamw8bit",
+                    "lr": lr,
+                    "ema_config": {"use_ema": True, "ema_decay": 0.99},
+                    "dtype": "bf16",
+                },
+                "model": {"name_or_path": str(flux_dev), "is_flux": True, "quantize": True},
+                "sample": {
+                    "sampler": "flowmatch",
+                    "sample_every": 500,
+                    "width": 1024, "height": 1024,
+                    "prompts": [
+                        f"{trigger}, studio portrait, soft lighting",
+                        f"{trigger}, candid outdoor portrait, golden hour",
+                        f"{trigger}, full body editorial fashion shot",
+                    ],
+                    "neg": "",
+                    "seed": 42, "walk_seed": True, "guidance_scale": 4.0, "sample_steps": 20,
+                },
+            }]
+        }
+    }
+    return cfg
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--client", required=True)
+    ap.add_argument("--recipe", help="explicit ai-toolkit YAML; otherwise auto-generated")
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--version", default="v1")
+    ap.add_argument("--dry", action="store_true",
+                    help="emit the recipe + log the plan but do not start training")
+    args = ap.parse_args()
+
+    ds, issues = _preflight(args.client)
+    if issues:
+        print("  preflight issues:", file=sys.stderr)
+        for x in issues:
+            print(f"    ✗ {x}", file=sys.stderr)
+        sys.exit(2)
+
+    manifest = json.loads((ds / "manifest.json").read_text())
+    trigger = manifest.get("trigger", f"{args.client}_woman")
+    out_dir = ATLAS / "loras" / args.client
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.recipe:
+        recipe_p = Path(args.recipe)
+    else:
+        cfg = _make_recipe(args.client, ds, trigger, args.rank, args.steps, args.lr)
+        recipe_p = out_dir / f"{args.client}_{args.version}.recipe.yaml"
+        try:
+            import yaml
+            recipe_p.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        except ImportError:
+            recipe_p = recipe_p.with_suffix(".json")
+            recipe_p.write_text(json.dumps(cfg, indent=2))
+        print(f"  → recipe written: {recipe_p}")
+
+    if args.dry:
+        print(f"  [dry] would train: client={args.client} trigger={trigger} "
+              f"rank={args.rank} steps={args.steps} lr={args.lr}")
+        _log("train_planned", client=args.client, recipe=str(recipe_p),
+             rank=args.rank, steps=args.steps, lr=args.lr)
+        return
+
+    # invoke ai-toolkit
+    runner = TOOLKIT / "run.py"
+    if not runner.exists():
+        sys.exit(f"ai-toolkit runner missing at {runner}")
+    venv_py = TOOLKIT / "venv" / "bin" / "python"
+    py = str(venv_py) if venv_py.exists() else sys.executable
+    # NixOS: torch/bitsandbytes need libstdc++ + cuda libs from gcc + the GL
+    # driver. atlas-comfy.service already has the right LD_LIBRARY_PATH; reuse
+    # it instead of pinning store paths here (so nixos rebuilds don't break us).
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", "atlas-comfy", "-p", "Environment"],
+                           capture_output=True, text=True, timeout=5)
+        for tok in r.stdout.split("Environment=", 1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+    except Exception:
+        pass
+    t0 = time.time()
+    _log("train_start", client=args.client, recipe=str(recipe_p))
+    print(f"  ▶ ai-toolkit  {py} {runner} {recipe_p}")
+    rc = subprocess.call([py, str(runner), str(recipe_p)], env=env, cwd=str(TOOLKIT))
+    dt = time.time() - t0
+    _log("train_done", client=args.client, rc=rc, elapsed_s=round(dt, 2))
+    if rc != 0:
+        sys.exit(rc)
+    # surface the produced safetensors
+    produced = sorted(out_dir.glob(f"{args.client}*.safetensors"))
+    print(f"\n  ✓ trained in {dt/60:.1f} min")
+    for p in produced[-3:]:
+        print(f"    → {p}")
+
+
+if __name__ == "__main__":
+    main()

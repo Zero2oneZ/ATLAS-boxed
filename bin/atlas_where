@@ -1,0 +1,285 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_where — query side of ATLAS observability.
+
+Answers "where did X come from / what produced this path / who wrote a CID."
+Backed by stores/events.sqlite (populated by bin/atlas_log).
+
+USAGE:
+    atlas_where path <abs_path>            events that wrote this path
+    atlas_where cid <cid>                  all paths + events for a CID
+    atlas_where bin <bin> [--limit 20]     last N events from a bin
+    atlas_where kind <kind> [--limit 20]   events of this kind
+    atlas_where session <session>          all events in a session
+    atlas_where lineage <cid>              recursive parent_cid chain (lineage walk)
+    atlas_where recent [--limit 30]        last N events globally
+    atlas_where stats                      totals · per-bin · per-kind · per-day
+    atlas_where serve [--port 9093]        HTTP query API
+
+Schema: passes/event_log_schema_v0.json
+Write side: bin/atlas_log
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, sys, time
+from pathlib import Path
+
+DB_PATH = Path("/data/Projects/ATLAS/stores/events.sqlite")
+
+# Phase F1: defensive schema loader (reader-only bin · idempotent)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    if not DB_PATH.exists():
+        sys.stderr.write(f"events.sqlite missing — run: bin/atlas_log init\n")
+        sys.exit(2)
+    c = sqlite3.connect(str(DB_PATH), timeout=10)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _row(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    for k in ("inputs_json", "meta_json"):
+        if d.get(k):
+            try: d[k.replace("_json", "")] = json.loads(d[k])
+            except Exception: pass
+            del d[k]
+    return d
+
+
+def q_path(path: str, limit: int = 20) -> list[dict]:
+    c = _conn()
+    rows = c.execute("SELECT * FROM events WHERE path=? ORDER BY id DESC LIMIT ?",
+                     (path, limit)).fetchall()
+    return [_row(r) for r in rows]
+
+
+def q_cid(cid: str, limit: int = 50) -> dict:
+    c = _conn()
+    events = [_row(r) for r in c.execute(
+        "SELECT * FROM events WHERE cid=? OR parent_cid=? ORDER BY id DESC LIMIT ?",
+        (cid, cid, limit)).fetchall()]
+    paths = sorted({e["path"] for e in events if e.get("path")})
+    return {"cid": cid, "paths": paths, "event_count": len(events), "events": events}
+
+
+def q_bin(bin_name: str, limit: int = 20) -> list[dict]:
+    c = _conn()
+    return [_row(r) for r in c.execute(
+        "SELECT * FROM events WHERE bin=? ORDER BY id DESC LIMIT ?",
+        (bin_name, limit)).fetchall()]
+
+
+def q_kind(kind: str, limit: int = 20) -> list[dict]:
+    c = _conn()
+    return [_row(r) for r in c.execute(
+        "SELECT * FROM events WHERE kind=? ORDER BY id DESC LIMIT ?",
+        (kind, limit)).fetchall()]
+
+
+def q_session(session: str, limit: int = 200) -> list[dict]:
+    c = _conn()
+    return [_row(r) for r in c.execute(
+        "SELECT * FROM events WHERE session=? ORDER BY id ASC LIMIT ?",
+        (session, limit)).fetchall()]
+
+
+def q_plan(plan_id: str, limit: int = 200) -> dict:
+    """All events tied to a plan_id (and to its children if it's a parent)."""
+    plan_file = Path("/data/Projects/ATLAS/plans") / f"{plan_id}.json"
+    plan = json.loads(plan_file.read_text()) if plan_file.exists() else None
+    children = []
+    if plan:
+        for p in Path("/data/Projects/ATLAS/plans").glob("*.json"):
+            try:
+                r = json.loads(p.read_text())
+                if r.get("parent_plan_id") == plan_id:
+                    children.append(r)
+            except Exception: pass
+    plan_ids = [plan_id] + [c.get("plan_id") for c in children if c.get("plan_id")]
+    placeholders = ",".join("?" * len(plan_ids))
+    c = _conn()
+    rows = c.execute(
+        f"SELECT * FROM events WHERE plan_id IN ({placeholders}) ORDER BY id ASC LIMIT ?",
+        (*plan_ids, limit)).fetchall()
+    events = [_row(r) for r in rows]
+    paths = sorted({e["path"] for e in events if e.get("path")})
+    cids = sorted({e["cid"] for e in events if e.get("cid")})
+    return {"plan": plan, "children": children, "child_count": len(children),
+            "paths": paths, "cids": cids,
+            "event_count": len(events), "events": events}
+
+
+def q_asset(cid_or_path: str) -> dict:
+    c = _conn()
+    row = c.execute("SELECT * FROM assets WHERE cid=? OR path=? LIMIT 1",
+                    (cid_or_path, cid_or_path)).fetchone()
+    if not row:
+        rows = c.execute("SELECT * FROM assets WHERE path LIKE ? ORDER BY created_at DESC LIMIT 5",
+                         (f"%{cid_or_path}%",)).fetchall()
+        return {"matches": [_row(r) for r in rows]}
+    cid = row["cid"]
+    alts = [dict(r) for r in c.execute("SELECT * FROM asset_alts WHERE cid=?", (cid,)).fetchall()]
+    events = [_row(r) for r in c.execute("SELECT * FROM events WHERE cid=? ORDER BY id DESC LIMIT 20",
+                                          (cid,)).fetchall()]
+    return {"asset": _row(row), "alts": alts, "alt_count": len(alts),
+            "events": events, "event_count": len(events)}
+
+
+def q_workflow(workflow_kind: str, limit: int = 50) -> dict:
+    c = _conn()
+    rows = c.execute("SELECT * FROM assets WHERE workflow_kind=? ORDER BY created_at DESC LIMIT ?",
+                     (workflow_kind, limit)).fetchall()
+    return {"workflow_kind": workflow_kind, "count": len(rows),
+            "assets": [_row(r) for r in rows]}
+
+
+def q_recipe(recipe_cid: str) -> dict:
+    c = _conn()
+    r = c.execute("SELECT * FROM recipes WHERE recipe_cid=?", (recipe_cid,)).fetchone()
+    out = c.execute("SELECT * FROM assets WHERE recipe_cid=?", (recipe_cid,)).fetchall()
+    return {"recipe": dict(r) if r else None, "outputs": [_row(o) for o in out]}
+
+
+def q_chain(chain_id: str, limit: int = 200) -> dict:
+    chain_file = Path("/data/Projects/ATLAS/chains") / f"{chain_id}.jsonl"
+    steps = []
+    if chain_file.exists():
+        for ln in chain_file.read_text().splitlines():
+            if not ln.strip(): continue
+            try: steps.append(json.loads(ln))
+            except Exception: pass
+    c = _conn()
+    events = [_row(r) for r in c.execute(
+        "SELECT * FROM events WHERE chain_id=? ORDER BY id ASC LIMIT ?",
+        (chain_id, limit)).fetchall()]
+    return {"chain_id": chain_id, "step_count": len(steps), "steps": steps,
+            "event_count": len(events), "events": events}
+
+
+def q_lineage(cid: str, max_depth: int = 20) -> dict:
+    c = _conn()
+    chain, seen, current = [], set(), cid
+    for _ in range(max_depth):
+        if not current or current in seen: break
+        seen.add(current)
+        rows = c.execute("SELECT * FROM events WHERE cid=? ORDER BY id ASC LIMIT 1",
+                         (current,)).fetchall()
+        if not rows: break
+        r = _row(rows[0])
+        chain.append(r)
+        current = r.get("parent_cid")
+    return {"cid": cid, "depth": len(chain), "chain": chain}
+
+
+def q_recent(limit: int = 30) -> list[dict]:
+    c = _conn()
+    return [_row(r) for r in c.execute(
+        "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+def q_stats() -> dict:
+    c = _conn()
+    return {
+        "total":           c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+        "distinct_paths":  c.execute("SELECT COUNT(DISTINCT path) FROM events WHERE path IS NOT NULL").fetchone()[0],
+        "distinct_cids":   c.execute("SELECT COUNT(DISTINCT cid) FROM events WHERE cid IS NOT NULL").fetchone()[0],
+        "per_bin":  dict(c.execute("SELECT bin, COUNT(*) FROM events GROUP BY bin ORDER BY 2 DESC LIMIT 30").fetchall()),
+        "per_kind": dict(c.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY 2 DESC").fetchall()),
+        "per_day":  dict(c.execute("SELECT substr(ts_iso,1,10), COUNT(*) FROM events GROUP BY 1 ORDER BY 1 DESC LIMIT 14").fetchall()),
+        "db_path":  str(DB_PATH),
+    }
+
+
+def cmd_path(args):    print(json.dumps(q_path(args.value, args.limit), indent=2))
+def cmd_cid(args):     print(json.dumps(q_cid(args.value, args.limit), indent=2))
+def cmd_bin(args):     print(json.dumps(q_bin(args.value, args.limit), indent=2))
+def cmd_kind(args):    print(json.dumps(q_kind(args.value, args.limit), indent=2))
+def cmd_session(args): print(json.dumps(q_session(args.value, args.limit), indent=2))
+def cmd_lineage(args): print(json.dumps(q_lineage(args.value, args.limit), indent=2))
+def cmd_plan(args):    print(json.dumps(q_plan(args.value, args.limit), indent=2, default=str))
+def cmd_chain(args):   print(json.dumps(q_chain(args.value, args.limit), indent=2, default=str))
+def cmd_asset(args):   print(json.dumps(q_asset(args.value), indent=2, default=str))
+def cmd_workflow(args):print(json.dumps(q_workflow(args.value, args.limit), indent=2, default=str))
+def cmd_recipe(args):  print(json.dumps(q_recipe(args.value), indent=2, default=str))
+def cmd_recent(args):  print(json.dumps(q_recent(args.limit), indent=2))
+def cmd_stats(_):      print(json.dumps(q_stats(), indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs, unquote
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload, indent=2, default=str).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+            limit = int(qs.get("limit", 20))
+            try:
+                if not parts:
+                    return self._json(200, {"service": "atlas_where",
+                        "endpoints": ["/api/where/path/<urlencoded>", "/api/where/cid/<cid>",
+                                      "/api/where/bin/<bin>", "/api/where/kind/<kind>",
+                                      "/api/where/session/<id>", "/api/where/lineage/<cid>",
+                                      "/api/where/recent", "/api/where/stats"]})
+                if parts[:2] == ["api", "where"] and len(parts) >= 3:
+                    sub = parts[2]
+                    if sub == "stats":  return self._json(200, q_stats())
+                    if sub == "recent": return self._json(200, q_recent(limit))
+                    if len(parts) >= 4:
+                        v = unquote(parts[3])
+                        if sub == "path":     return self._json(200, q_path(v, limit))
+                        if sub == "cid":      return self._json(200, q_cid(v, limit))
+                        if sub == "bin":      return self._json(200, q_bin(v, limit))
+                        if sub == "kind":     return self._json(200, q_kind(v, limit))
+                        if sub == "session":  return self._json(200, q_session(v, limit))
+                        if sub == "lineage":  return self._json(200, q_lineage(v, limit))
+                        if sub == "plan":     return self._json(200, q_plan(v, limit))
+                        if sub == "chain":    return self._json(200, q_chain(v, limit))
+                        if sub == "asset":    return self._json(200, q_asset(v))
+                        if sub == "workflow": return self._json(200, q_workflow(v, limit))
+                        if sub == "recipe":   return self._json(200, q_recipe(v))
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    print(f"🔍 atlas_where · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), H) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, fn in [("path", cmd_path), ("cid", cmd_cid), ("bin", cmd_bin),
+                     ("kind", cmd_kind), ("session", cmd_session), ("lineage", cmd_lineage),
+                     ("plan", cmd_plan), ("chain", cmd_chain),
+                     ("asset", cmd_asset), ("workflow", cmd_workflow), ("recipe", cmd_recipe)]:
+        p = sub.add_parser(name); p.add_argument("value")
+        p.add_argument("--limit", type=int, default=20); p.set_defaults(func=fn)
+    p = sub.add_parser("recent"); p.add_argument("--limit", type=int, default=30); p.set_defaults(func=cmd_recent)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9093); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

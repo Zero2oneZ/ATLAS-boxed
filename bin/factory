@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""factory — prompt → labeled cid'd assets → reusable templates → render-ready bundles.
+
+Wires together what's already built:
+  · MediaLab/studio/workflows/flux-schnell-txt2img.json   (the proven 4-step cheap workflow)
+  · ComfyUI on :8188                                       (the actual gen runtime)
+  · bin/assets                                              (CAS + by-pass + by-layer tagging)
+  · ATLAS templates/                                        (reusable recipe library)
+  · ATLAS character_bundle_v0                               (render-ready handoff format)
+
+Five soft / cheap-win recipes (per the substrate scan):
+
+  quick       FLUX-schnell txt→img                                           ~3s
+  matted      FLUX → finegrain alpha (FUTURE — needs Comfy matting node)     ~4.5s
+  depth       FLUX → DepthPro + Marigold normals (FUTURE)                    ~6.5s
+  3d          FLUX → stable-fast-3d mesh (FUTURE)                            ~7s
+  character   FLUX → Sapiens pose → 3d mesh + voice + anims (FUTURE)         ~9s + bake
+
+Today: `quick` ships and proves the wire end-to-end. The FUTURE branches are stubbed
+behind clear "wire <X> custom node, then flip me on" gates — they all reuse the same
+submit + poll + cid + bundle scaffold.
+
+CLI:
+  factory <prompt>                            run quick (default)
+  factory <prompt> --mode <quick|matted|depth|3d|character>
+  factory <prompt> --save-template <name>     persist this recipe as templates/<name>.json
+  factory <prompt> --use-template <name>      load templates/<name>.json, merge with prompt
+  factory <prompt> --bundle <name>            emit character_bundle_v0 at bundles/<name>/
+  factory <prompt> --width 768 --height 768 --seed 42 --negative "..." --guidance 3.5
+  factory list-templates
+  factory list-recipes
+"""
+import argparse, hashlib, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS     = Path("/data/Projects/ATLAS")
+TEMPLATES = ATLAS / "templates"; TEMPLATES.mkdir(parents=True, exist_ok=True)
+BUNDLES   = ATLAS / "bundles";   BUNDLES.mkdir(parents=True, exist_ok=True)
+OUTPUT    = ATLAS / "forge" / "factory_out"; OUTPUT.mkdir(parents=True, exist_ok=True)
+ASSETS_BIN = ATLAS / "bin" / "assets"
+COMFY      = "http://localhost:8188"
+WORKFLOW_TXT2IMG = Path("/data/Projects/MediaLab/studio/workflows/flux-schnell-txt2img.json")
+WORKFLOW_IMG2IMG = Path("/data/Projects/MediaLab/studio/workflows/flux-schnell-img2img.json")
+COMFY_OUTPUT = Path("/data/Projects/MediaLab/ComfyUI/output")            # default; may be elsewhere
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def comfy_alive(timeout=2):
+    try:
+        with urllib.request.urlopen(f"{COMFY}/system_stats", timeout=timeout) as r: return r.status == 200
+    except Exception: return False
+
+def comfy_submit(workflow):
+    body = json.dumps({"prompt": workflow, "client_id": "factory"}).encode()
+    req = urllib.request.Request(f"{COMFY}/prompt", data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r: return json.load(r).get("prompt_id")
+
+def comfy_history(pid):
+    try:
+        with urllib.request.urlopen(f"{COMFY}/history/{pid}", timeout=5) as r: return json.load(r)
+    except Exception: return {}
+
+def comfy_view(filename, subfolder=""):
+    url = f"{COMFY}/view?filename={urllib.parse.quote(filename)}&subfolder={urllib.parse.quote(subfolder)}&type=output"
+    with urllib.request.urlopen(url, timeout=20) as r: return r.read()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RECIPES — each is a dict that customizes the FLUX-schnell base workflow.
+# Soft / cheap by design. Each recipe declares: what it patches in the base
+# workflow, what additional post-steps it runs, and what bundle keys it fills.
+# ─────────────────────────────────────────────────────────────────────────────
+RECIPES = {
+    "quick": {
+        "what": "FLUX-schnell 4-step txt→img (~3s on 3090 Ti)",
+        "base_workflow": str(WORKFLOW_TXT2IMG),
+        "post_steps": [],
+        "fills_bundle": ["mesh:no", "textures.albedo:yes"],
+        "status": "live",
+    },
+    "matted": {
+        "what": "FLUX → finegrain_box_segmenter alpha (~4.5s)",
+        "base_workflow": str(WORKFLOW_TXT2IMG),
+        "post_steps": ["matte_finegrain"],                            # py-side step (no Comfy node yet)
+        "fills_bundle": ["textures.albedo:yes", "textures.identity_mask:yes"],
+        "status": "stub",                                             # finegrain post-step not wired yet
+        "next_step": "wrap /home/tom/models/finegrain_box_segmenter as a python step that consumes the FLUX png",
+    },
+    "depth": {
+        "what": "FLUX → DepthPro depth + Marigold normals (~6.5s)",
+        "base_workflow": str(WORKFLOW_TXT2IMG),
+        "post_steps": ["depth_pro", "marigold_normals"],
+        "fills_bundle": ["textures.albedo:yes", "textures.depth_map:yes", "textures.normal:yes"],
+        "status": "stub",
+        "next_step": "wrap apple_DepthPro + Marigold as py post-steps; both have HF transformers loaders",
+    },
+    "3d": {
+        "what": "FLUX → stable-fast-3d mesh (~7s) — render-ready",
+        "base_workflow": str(WORKFLOW_TXT2IMG),
+        "post_steps": ["matte_finegrain", "stable_fast_3d"],
+        "fills_bundle": ["mesh.format:gltf", "mesh.path:yes", "textures.albedo:yes"],
+        "status": "stub",
+        "next_step": "wrap stable-fast-3d gradio/cli; reads RGBA, writes GLB",
+    },
+    "character": {
+        "what": "FLUX → Sapiens pose → 3d + rig + voice + anim baked (~9s + bake time)",
+        "base_workflow": str(WORKFLOW_TXT2IMG),
+        "post_steps": ["matte_finegrain", "sapiens_pose", "stable_fast_3d",
+                       "skeleton_to_spine", "q3_tts_clone", "longcat_anim_bake"],
+        "fills_bundle": ["mesh", "textures", "animation_library", "voice_clone", "paperdoll_layers", "staging"],
+        "status": "stub",
+        "next_step": "this is the photo_to_avatar_rigged.v0 workflow — wire by invoking it via comfyui_mcp agent",
+    },
+}
+
+def base_workflow(path):
+    return json.loads(Path(path).read_text())
+
+def patch_workflow(wf, prompt, negative="", width=768, height=768, seed=0, guidance=3.5):
+    # FLUX-schnell schema (from MediaLab/studio/workflows/flux-schnell-txt2img.json):
+    #   node 2 ModelSamplingFlux  → width/height
+    #   node 5 CLIPTextEncodeFlux → clip_l + t5xxl + guidance (positive)
+    #   node 6 EmptyLatentImage   → width/height
+    #   node 7 KSampler           → seed (negative is wired to node 5 too; FLUX uses no negative)
+    #   node 9 SaveImage          → filename_prefix
+    wf = json.loads(json.dumps(wf))                                                 # deep copy
+    wf["2"]["inputs"].update({"width": width, "height": height})
+    wf["5"]["inputs"].update({"clip_l": prompt, "t5xxl": prompt, "guidance": guidance})
+    wf["6"]["inputs"].update({"width": width, "height": height})
+    wf["7"]["inputs"]["seed"] = seed or int(time.time()) % (2**31)
+    wf["9"]["inputs"]["filename_prefix"] = f"factory_{seed or int(time.time())%99999}"
+    return wf
+
+def wait_for_output(pid, timeout_s=120):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        h = comfy_history(pid).get(pid)
+        if h:
+            outs = h.get("outputs", {})
+            for nid, o in outs.items():
+                for im in o.get("images", []):
+                    return im.get("filename"), im.get("subfolder", ""), nid
+        time.sleep(0.4)
+    raise TimeoutError(f"comfy timeout after {timeout_s}s for prompt {pid}")
+
+def download_to_output(filename, subfolder, slug):
+    data = comfy_view(filename, subfolder)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    # rename with a hint so bin/assets pass-tagger sees 'composite' (this is the final/flattened image)
+    role = "".join(c for c in slug if c.isalnum() or c == "_")[:30] or "factory"
+    dst = OUTPUT / f"{role}_composite_{filename}"
+    dst.write_bytes(data)
+    return dst
+
+def file_cid(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""): h.update(c)
+    return h.hexdigest()[:16]
+
+def assets_scan(dirpath):
+    """Run `bin/assets scan <dir>` so the output gets cid'd + pass-tagged."""
+    try:
+        out = subprocess.run([sys.executable, str(ASSETS_BIN), "scan", str(dirpath)],
+                             capture_output=True, text=True, timeout=60)
+        return out.stdout.strip() + (("\n" + out.stderr.strip()) if out.stderr.strip() else "")
+    except Exception as e:
+        return f"(assets scan failed: {e})"
+
+def find_cid_for_path(path):
+    """Reverse-lookup: find the cid bin/assets assigned. Falls back to direct hash if manifest
+    lookup misses (race between scan + re-read)."""
+    mp = ATLAS / "assets" / "manifest.json"
+    if mp.exists():
+        m = json.loads(mp.read_text())
+        for cid, a in m["assets"].items():
+            if str(path) in a.get("paths", []): return cid
+    try: return file_cid(path)
+    except Exception: return None
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Templates (save/load)
+# ─────────────────────────────────────────────────────────────────────────────
+def template_save(name, recipe_id, inputs, example_cid=None):
+    name = "".join(c for c in name if c.isalnum() or c in "-_")[:40] or "unnamed"
+    tpl = {
+        "_schema": "factory_template_v0",
+        "name": name,
+        "recipe": recipe_id,
+        "fixed_inputs": {k: v for k, v in inputs.items() if k not in ("prompt", "seed")},
+        "example_cids": [example_cid] if example_cid else [],
+        "created_at": now(),
+    }
+    p = TEMPLATES / f"{name}.json"; p.write_text(json.dumps(tpl, indent=2))
+    return p
+
+def template_load(name):
+    p = TEMPLATES / f"{name}.json"
+    if not p.exists(): raise FileNotFoundError(f"template not found: {p}")
+    return json.loads(p.read_text())
+
+def template_list():
+    return sorted(p.stem for p in TEMPLATES.glob("*.json"))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bundle emit (character_bundle_v0 per the Agent-S proposal)
+# ─────────────────────────────────────────────────────────────────────────────
+def emit_bundle(name, recipe_id, prompt, cids, paths, instruct="", skills=None):
+    bdir = BUNDLES / name; bdir.mkdir(parents=True, exist_ok=True)
+    instruct = instruct or ""
+    skills = list(skills) if skills else []
+    allowed_signals   = ["speak","look_at","point","react","idle","dispose"]
+    opcode_vocabulary = ["RUN","MAIN","EDIT","SCAN","WRAP","ACCEPT"]
+    cid_seed = name + instruct + json.dumps(allowed_signals + opcode_vocabulary, sort_keys=True)
+    bundle = {
+        "_schema": "character_bundle_v1",
+        "cid": hashlib.sha256(cid_seed.encode()).hexdigest()[:16],
+        "metadata": {
+            "name": name, "created_at": now(),
+            "source_prompt": prompt, "recipe": recipe_id,
+            "alignment_crystal": None,                                  # filled by future mocap_rig_anchor step
+        },
+        "instruct":          instruct,
+        "skills":            skills,
+        "allowed_signals":   allowed_signals,
+        "bound_objects":     [],
+        "opcode_vocabulary": opcode_vocabulary,
+        "mesh": {"format": None, "path": None, "rig_format": "armature_25joint_meta_body",
+                 "bind_pose_ref": "/data/Projects/MySpace++/studio/scene_spine.skeleton.json",
+                 "skeleton_joints": 25, "status": "not_built"},
+        "textures": {
+            "pbr_maps": {"albedo": {"format": "png", "path": paths.get("albedo"),
+                                    "cid": cids.get("albedo"), "target_uniform": "u_albedo"},
+                         "normal": None, "ao": None, "roughness": None, "metallic": None},
+            "identity_mask": {"format": "png", "path": paths.get("alpha"),
+                              "cid": cids.get("alpha"), "source": "finegrain_box_segmenter"} if cids.get("alpha") else None,
+            "depth_map": {"format": "png", "path": paths.get("depth"),
+                          "cid": cids.get("depth"), "source": "apple_DepthPro"} if cids.get("depth") else None,
+        },
+        "animation_library": [],                                       # filled by longcat_anim_bake
+        "voice_clone": None,                                            # filled by q3_tts_clone
+        "paperdoll_layers": [],                                         # filled by spriteforge
+        "staging": {
+            "atlas_cid": cids.get("albedo"),
+            "godot_scene_ref": None,                                    # filled by scene_to_godot post-step
+            "ready_for_production": False,
+            "status": "albedo_only" if recipe_id == "quick" else "partial",
+        },
+    }
+    (bdir / "bundle.json").write_text(json.dumps(bundle, indent=2))
+    return bdir / "bundle.json"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main pipeline runner
+# ─────────────────────────────────────────────────────────────────────────────
+def run_recipe(recipe_id, prompt, negative, width, height, seed, guidance,
+               save_template, use_template, bundle_name, verbose=True,
+               instruct="", skills=None):
+    if recipe_id not in RECIPES: raise SystemExit(f"unknown recipe {recipe_id} (use list-recipes)")
+    r = RECIPES[recipe_id]
+
+    # Merge with template if requested
+    if use_template:
+        tpl = template_load(use_template)
+        fi = tpl.get("fixed_inputs", {})
+        negative = negative or fi.get("negative", "")
+        width    = fi.get("width", width)
+        height   = fi.get("height", height)
+        guidance = fi.get("guidance", guidance)
+        style_suffix = fi.get("style_suffix", "")
+        if style_suffix: prompt = f"{prompt}, {style_suffix}"
+        recipe_id = tpl.get("recipe", recipe_id); r = RECIPES[recipe_id]
+        if verbose: print(f"factory: loaded template '{use_template}' (recipe={recipe_id})")
+
+    if not comfy_alive():
+        raise SystemExit("factory: ComfyUI not reachable at :8188 — start it first")
+
+    # Build + submit
+    wf = patch_workflow(base_workflow(r["base_workflow"]), prompt, negative, width, height, seed, guidance)
+    if verbose: print(f"factory: recipe={recipe_id} '{r['what']}'")
+    if verbose: print(f"factory: prompt='{prompt[:80]}' {width}x{height} seed={wf['7']['inputs']['seed']}")
+    pid = comfy_submit(wf)
+    if not pid: raise SystemExit("factory: ComfyUI rejected the workflow")
+    if verbose: print(f"factory: queued in ComfyUI as {pid}, polling…")
+    fn, sub, _ = wait_for_output(pid, timeout_s=180)
+    if verbose: print(f"factory: comfy emitted {fn} (subfolder={sub or '·'})")
+
+    # Pull output local, file through ATLAS bin/assets
+    slug = "".join(c for c in prompt.lower() if c.isalnum() or c == " ")[:40].strip().replace(" ", "_") or "factory"
+    local = download_to_output(fn, sub, slug)
+    if verbose: print(f"factory: saved → {local}")
+    if verbose: print(f"factory: cid'ing via bin/assets …"); print(f"  {assets_scan(OUTPUT)}")
+
+    cid = find_cid_for_path(str(local))
+    if verbose and cid: print(f"factory: cid = {cid}")
+
+    # Run post-steps (currently stubs — print intent and the file the next step would consume)
+    post_outs = {"albedo": str(local)}
+    cids = {"albedo": cid}
+    for step in r["post_steps"]:
+        if verbose: print(f"factory: post-step '{step}' = STUB ({r.get('next_step','no wiring yet')})")
+
+    # Save template
+    if save_template:
+        inputs = {"negative": negative, "width": width, "height": height, "guidance": guidance}
+        p = template_save(save_template, recipe_id, inputs, example_cid=cid)
+        if verbose: print(f"factory: template saved → {p}")
+
+    # Emit bundle
+    bundle_path = None
+    if bundle_name:
+        bundle_path = emit_bundle(bundle_name, recipe_id, prompt, cids, post_outs,
+                                  instruct=instruct, skills=skills)
+        if verbose: print(f"factory: bundle emitted → {bundle_path}")
+
+    return {"cid": cid, "path": str(local), "recipe": recipe_id, "prompt": prompt,
+            "bundle": str(bundle_path) if bundle_path else None,
+            "status": r["status"], "post_steps_run": [], "post_steps_stub": r["post_steps"]}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CLI
+# ─────────────────────────────────────────────────────────────────────────────
+def cmd_list_recipes():
+    print("RECIPES:")
+    for k, r in RECIPES.items():
+        s = r["status"]; tag = "✓" if s == "live" else "▢"
+        print(f"  {tag} {k:10s}  {r['what']}")
+        if s == "stub": print(f"               next: {r.get('next_step','')}")
+
+def cmd_list_templates():
+    ts = template_list()
+    print(f"TEMPLATES ({len(ts)}):")
+    for n in ts:
+        t = template_load(n)
+        ex = (t.get("example_cids") or ["—"])[0] or "—"
+        print(f"  · {n:25s}  recipe={t['recipe']:10s} ex_cid={ex}")
+
+def main():
+    ap = argparse.ArgumentParser(description="factory — prompt → cid'd → bundled")
+    ap.add_argument("prompt", nargs="?", help="text prompt (or subcommand: list-recipes, list-templates)")
+    ap.add_argument("--mode", "-m", default="quick", help="recipe: quick|matted|depth|3d|character")
+    ap.add_argument("--width", "-W", type=int, default=768)
+    ap.add_argument("--height", "-H", type=int, default=768)
+    ap.add_argument("--seed", "-s", type=int, default=0)
+    ap.add_argument("--negative", "-n", default="")
+    ap.add_argument("--guidance", "-g", type=float, default=3.5)
+    ap.add_argument("--save-template", help="persist this recipe as templates/<name>.json")
+    ap.add_argument("--use-template", help="merge templates/<name>.json into this run")
+    ap.add_argument("--bundle", help="emit character_bundle_v1 at bundles/<name>/")
+    ap.add_argument("--instruct", default="", help="agent instruct string baked into bundle")
+    ap.add_argument("--skills", default="", help="csv of skill names baked into bundle")
+    ap.add_argument("--quiet", "-q", action="store_true")
+    args = ap.parse_args()
+
+    if not args.prompt or args.prompt == "list-recipes": return cmd_list_recipes()
+    if args.prompt == "list-templates": return cmd_list_templates()
+
+    skills_list = [s.strip() for s in args.skills.split(",") if s.strip()] if args.skills else []
+    r = run_recipe(args.mode, args.prompt, args.negative, args.width, args.height,
+                   args.seed, args.guidance, args.save_template, args.use_template,
+                   args.bundle, verbose=not args.quiet,
+                   instruct=args.instruct, skills=skills_list)
+    print(json.dumps(r, indent=2))
+
+if __name__ == "__main__":
+    main()

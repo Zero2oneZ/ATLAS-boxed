@@ -1,0 +1,784 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_family_head — per-family disambiguation LoRA heads.
+
+Spec: docs/CIPHER_FAMILY_HEADS.md (Wave 3 agent 13/30 · 2026-06-23).
+
+Lifts router top-1 from 54.93% to ~76% by appending a small (qwen2.5-0.5B + LoRA
+r=8) classifier after the router fires top-3 and all 3 fall inside one family.
+Each head solves a single 3-4 way decision boundary on a scoped label set.
+
+Family clusters (this bin handles ALL of them via --family):
+
+    base   → {base32, base58, base64}                 (3 classes)
+    hash   → {md5, sha256, blake3, hex}               (4 classes)
+    shift  → {rot13, rot47, caesar, atbash}           (4 classes)
+    vig    → {vigenere, beaufort, autokey, gronsfeld} (4 classes · v1.1)
+
+Subcommands:
+
+    bin/cipher_family_head train  --family base [--epochs N] [--dry-run]
+    bin/cipher_family_head eval   --family base
+    bin/cipher_family_head serve  --family base --port 7110
+    bin/cipher_family_head check  --family base     # report install + data state
+
+Reads training rows from `dataset/cipher_ai/curated/<slug>.jsonl` for the
+slugs in --family. Splits stratified (95/5 train/val with deterministic seed)
+because curated rows are NOT pre-split into train.jsonl / val.jsonl per slug
+(top-level `train.jsonl` / `val.jsonl` mix all 22 labels, which is the wrong
+scope for a family head).
+
+Writes:
+
+    models/cipher_family_heads/<family>/v1/
+        adapter/             ← PEFT LoRA adapter (HF format · loadable by PeftModel)
+        tokenizer/           ← shared Qwen2.5 BPE
+        label_map.json       ← {slug: int} stable mapping for the family
+        manifest.json        ← base · lora · training · split · saved_at
+        eval.json            ← top1_acc · confusion · n_val · pass
+
+Architecture (per spec §3.1):
+
+    Base model:      Qwen/Qwen2.5-0.5B
+    LoRA:            r=8 alpha=16 dropout=0.05
+    Target modules:  q_proj, v_proj  (heads classify, not generate)
+    Max input:       256 tokens
+    Output:          constrained logits over n_classes (3 or 4) only
+    Epochs:          3 (early-stop on val_loss)
+    Batch / accum:   4 / 8  → effective 32
+    LR:              3e-4
+    Precision:       FP16
+
+NixOS LD_LIBRARY_PATH self-bootstrap (matches cipher_router_train +
+atlas-server.service · per memory `NixOS LD_LIBRARY_PATH self-bootstrap`).
+"""
+
+from __future__ import annotations
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NixOS self-bootstrap — re-exec with LD_LIBRARY_PATH if torch can't find libstdc++
+# ─────────────────────────────────────────────────────────────────────────────
+import os
+import sys
+
+if "ATLAS_ML_BOOTSTRAPPED" not in os.environ:
+    import glob
+    libstdc_dirs = [
+        d for d in glob.glob("/nix/store/*-stdenv*/lib")
+        + glob.glob("/nix/store/*-gcc-*-lib/lib")
+        + glob.glob("/nix/store/*-steam*/usr/lib64")
+        if os.path.isfile(os.path.join(d, "libstdc++.so.6"))
+    ]
+    nvdrv = "/run/opengl-driver/lib"
+    parts: list[str] = []
+    if os.path.isdir(nvdrv):
+        parts.append(nvdrv)
+    if libstdc_dirs:
+        parts.append(libstdc_dirs[0])
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    if existing:
+        parts.append(existing)
+    if parts:
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+        os.environ["ATLAS_ML_BOOTSTRAPPED"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+import argparse
+import hashlib
+import http.server
+import json
+import math
+import random
+import socketserver
+import time
+from pathlib import Path
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Paths · constants · family definitions
+# ─────────────────────────────────────────────────────────────────────────────
+ATLAS    = Path("/data/Projects/ATLAS")
+CURATED  = ATLAS / "dataset" / "cipher_ai" / "curated"
+MODEL_ROOT = ATLAS / "models" / "cipher_family_heads"
+
+FAMILY_MEMBERS: dict[str, list[str]] = {
+    "base":  ["base32", "base58", "base64"],
+    "hash":  ["md5", "sha256", "blake3", "hex"],
+    "shift": ["rot13", "rot47", "caesar", "atbash"],
+    "vig":   ["vigenere", "beaufort", "autokey", "gronsfeld"],
+}
+
+BASE_MODEL   = os.environ.get("HEAD_BASE_MODEL", "Qwen/Qwen2.5-0.5B")
+LORA_R       = int(os.environ.get("HEAD_LORA_R", "8"))
+LORA_ALPHA   = int(os.environ.get("HEAD_LORA_ALPHA", "16"))
+LORA_DROPOUT = float(os.environ.get("HEAD_LORA_DROPOUT", "0.05"))
+LR           = float(os.environ.get("HEAD_LR", "3e-4"))
+BATCH_SIZE   = int(os.environ.get("HEAD_BATCH_SIZE", "4"))
+GRAD_ACCUM   = int(os.environ.get("HEAD_GRAD_ACCUM", "8"))
+EPOCHS_DEF   = int(os.environ.get("HEAD_EPOCHS", "3"))
+MAX_LEN      = int(os.environ.get("HEAD_MAX_LEN", "256"))
+VAL_FRAC     = float(os.environ.get("HEAD_VAL_FRAC", "0.10"))
+SPLIT_SEED   = int(os.environ.get("HEAD_SPLIT_SEED", "777"))
+TARGET_MODS  = ["q_proj", "v_proj"]   # spec §3.1 — q/v only, NOT k/o
+
+PIP_INSTALL = (
+    f"{ATLAS}/.venv/bin/pip install "
+    "torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121 && "
+    f"{ATLAS}/.venv/bin/pip install transformers peft accelerate datasets bitsandbytes"
+)
+
+# Byte-class hint sets (mirrors cipher_router_train · keeps prompt format aligned)
+_HEX_SET   = set("0123456789abcdefABCDEF")
+_B64_SET   = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+_B58_SET   = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+_B32_SET   = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")
+_ROT47_SET = set("".join(chr(c) for c in range(33, 127)))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+def _family_dir(family: str) -> Path:
+    return MODEL_ROOT / family / "v1"
+
+
+def _resolve_family(family: str) -> list[str]:
+    if family not in FAMILY_MEMBERS:
+        raise SystemExit(json.dumps({
+            "error":   f"unknown family: {family!r}",
+            "known":   sorted(FAMILY_MEMBERS),
+        }, indent=2))
+    return FAMILY_MEMBERS[family]
+
+
+def _load_jsonl(p: Path) -> list[dict]:
+    out: list[dict] = []
+    if not p.exists():
+        return out
+    with p.open() as fh:
+        for line in fh:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return out
+
+
+def _check_deps() -> dict:
+    have: dict[str, object] = {}
+    missing: list[str] = []
+    for mod in ("torch", "transformers", "peft", "datasets", "accelerate"):
+        try:
+            m = __import__(mod)
+            have[mod] = getattr(m, "__version__", True)
+        except ImportError:
+            missing.append(mod)
+            have[mod] = False
+    have["cuda_available"] = False
+    if have.get("torch") and have["torch"] is not False:
+        try:
+            import torch  # type: ignore[import-not-found]
+            have["cuda_available"]    = bool(torch.cuda.is_available())
+            have["cuda_device_count"] = torch.cuda.device_count()
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "have":        have,
+        "missing":     missing,
+        "ready":       not missing,
+        "install_cmd": PIP_INSTALL,
+        "base_model":  BASE_MODEL,
+    }
+
+
+def _family_data_summary(family: str) -> dict:
+    """Inspect curated/<slug>.jsonl files for a family without loading them."""
+    slugs = _resolve_family(family)
+    per_slug: dict[str, dict] = {}
+    total = 0
+    for slug in slugs:
+        p = CURATED / f"{slug}.jsonl"
+        if not p.exists():
+            per_slug[slug] = {"path": str(p), "exists": False, "rows": 0}
+            continue
+        rows = sum(1 for _ in p.open())
+        total += rows
+        per_slug[slug] = {"path": str(p), "exists": True, "rows": rows}
+    return {
+        "family":      family,
+        "members":     slugs,
+        "n_classes":   len(slugs),
+        "total_rows":  total,
+        "per_slug":    per_slug,
+        "all_present": all(v["exists"] for v in per_slug.values()),
+    }
+
+
+def _load_family_rows(family: str, max_per_slug: int | None = None) -> tuple[list[dict], list[dict], dict[str, int]]:
+    """Load + stratified-split rows for a family. Returns (train, val, label_map)."""
+    slugs = _resolve_family(family)
+    label_map = {s: i for i, s in enumerate(slugs)}
+    train: list[dict] = []
+    val:   list[dict] = []
+    rng = random.Random(SPLIT_SEED)
+    for slug in slugs:
+        p = CURATED / f"{slug}.jsonl"
+        rows = _load_jsonl(p)
+        if max_per_slug is not None:
+            rows = rows[:max_per_slug]
+        # deterministic shuffle per slug using seed+slug hash → reproducible splits
+        slug_seed = int(hashlib.blake2b((str(SPLIT_SEED) + slug).encode(),
+                                         digest_size=8).hexdigest(), 16) & 0x7FFFFFFF
+        local_rng = random.Random(slug_seed)
+        local_rng.shuffle(rows)
+        n_val = max(1, int(len(rows) * VAL_FRAC))
+        val.extend(rows[:n_val])
+        train.extend(rows[n_val:])
+        _ = rng  # placate linter — kept for future cross-slug shuffle
+    rng.shuffle(train)
+    rng.shuffle(val)
+    return train, val, label_map
+
+
+def _byte_class_hints(text: str) -> str:
+    if not text:
+        return ""
+    n = len(text)
+    hex_pct   = sum(1 for c in text if c in _HEX_SET) / n
+    b64_pct   = sum(1 for c in text if c in _B64_SET) / n
+    b58_pct   = sum(1 for c in text if c in _B58_SET) / n
+    b32_pct   = sum(1 for c in text if c in _B32_SET) / n
+    rot47_pct = sum(1 for c in text if c in _ROT47_SET) / n
+    alpha_pct = sum(1 for c in text if c.isalpha()) / n
+    upper_pct = sum(1 for c in text if c.isupper()) / n
+    digit_pct = sum(1 for c in text if c.isdigit()) / n
+    has_pad   = "=" in text
+    nonascii  = any(ord(c) > 127 for c in text)
+    return (
+        f"len={n} hex={hex_pct:.2f} b64={b64_pct:.2f} b58={b58_pct:.2f} "
+        f"b32={b32_pct:.2f} rot47={rot47_pct:.2f} alpha={alpha_pct:.2f} "
+        f"upper={upper_pct:.2f} digit={digit_pct:.2f} pad={'1' if has_pad else '0'} "
+        f"ascii={'no' if nonascii else 'yes'}"
+    )
+
+
+def _render_prompt(row_or_text: dict | str, family: str) -> str:
+    text = row_or_text["input"] if isinstance(row_or_text, dict) else row_or_text
+    if len(text) > MAX_LEN * 2:
+        text = text[:MAX_LEN * 2]
+    hints   = _byte_class_hints(text)
+    members = ",".join(FAMILY_MEMBERS[family])
+    return (
+        f"[CIPHER-FAMILY-HEAD:{family}]\n"
+        f"Choose ONE label from the closed set: {{{members}}}.\n"
+        f"BYTE_PROFILE: {hints}\n"
+        f"TEXT: {text}\n"
+        "LABEL: "
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# check subcommand
+# ─────────────────────────────────────────────────────────────────────────────
+def cmd_check(args: argparse.Namespace) -> int:
+    deps = _check_deps()
+    data = _family_data_summary(args.family)
+    out_dir = _family_dir(args.family)
+    rep = {
+        "family":      args.family,
+        "deps":        deps,
+        "data":        data,
+        "out_dir":     str(out_dir),
+        "adapter":     {
+            "path":   str(out_dir / "adapter"),
+            "exists": (out_dir / "adapter").exists(),
+        },
+        "ready_to_train": deps["ready"] and data["all_present"],
+    }
+    print(json.dumps(rep, indent=2))
+    return 0 if rep["ready_to_train"] else 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# train subcommand
+# ─────────────────────────────────────────────────────────────────────────────
+def cmd_train(args: argparse.Namespace) -> int:
+    family  = args.family
+    slugs   = _resolve_family(family)
+    summary = _family_data_summary(family)
+    if not summary["all_present"]:
+        print(json.dumps({
+            "error":   f"missing curated jsonl(s) for family {family}",
+            "summary": summary,
+        }, indent=2))
+        return 2
+
+    out_dir = _family_dir(family)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Dry-run path · runs WITHOUT torch/transformers/peft/datasets · pure stdlib.
+    # This is the smoke test for "did we wire the bin correctly" — gating it on
+    # ML deps would defeat the purpose (spec §task #6: dry-runs cleanly even if
+    # GPU is blocked or deps not yet installed).
+    if args.dry_run:
+        # Smoke-only path: validate split + manifest write WITHOUT touching GPU/HF.
+        train_rows, val_rows, label_map = _load_family_rows(family, max_per_slug=args.dry_run_per_slug)
+        sample_prompt = _render_prompt(train_rows[0], family) if train_rows else ""
+        sample_label  = train_rows[0]["label_slug"] if train_rows else None
+        manifest = {
+            "family":       family,
+            "members":      slugs,
+            "n_classes":    len(slugs),
+            "base_model":   BASE_MODEL,
+            "lora":         {"r": LORA_R, "alpha": LORA_ALPHA, "dropout": LORA_DROPOUT,
+                              "target_modules": TARGET_MODS},
+            "training":     {"epochs": args.epochs, "lr": LR,
+                              "batch_size": BATCH_SIZE, "grad_accum": GRAD_ACCUM,
+                              "effective_batch": BATCH_SIZE * GRAD_ACCUM,
+                              "max_len": MAX_LEN, "precision": "fp16"},
+            "split":        {"train_n": len(train_rows), "val_n": len(val_rows),
+                              "val_frac": VAL_FRAC, "split_seed": SPLIT_SEED,
+                              "labels": len(label_map)},
+            "label_map":    label_map,
+            "dry_run":      True,
+            "saved_at":     __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                              .isoformat().replace("+00:00", "Z"),
+        }
+        # Persist label_map + dry-run manifest so downstream callers can introspect.
+        (out_dir / "label_map.json").write_text(
+            json.dumps(label_map, ensure_ascii=False, indent=2)
+        )
+        (out_dir / "manifest.dryrun.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2)
+        )
+        print(json.dumps({
+            "ok":              True,
+            "mode":            "dry-run",
+            "family":          family,
+            "members":         slugs,
+            "train_n":         len(train_rows),
+            "val_n":           len(val_rows),
+            "label_map":       label_map,
+            "sample_prompt":   sample_prompt[:400] + ("…" if len(sample_prompt) > 400 else ""),
+            "sample_label":    sample_label,
+            "out_dir":         str(out_dir),
+            "manifest_path":   str(out_dir / "manifest.dryrun.json"),
+            "note":            "no GPU touched · no weights loaded · no adapter written",
+        }, indent=2))
+        return 0
+
+    # ─── live training path ───────────────────────────────────────────────────
+    deps = _check_deps()
+    if not deps["ready"]:
+        print(json.dumps({
+            "error":       "missing ML dependencies",
+            "missing":     deps["missing"],
+            "install_cmd": deps["install_cmd"],
+        }, indent=2))
+        return 3
+    import torch  # type: ignore[import-not-found]
+    from transformers import (  # type: ignore[import-not-found]
+        AutoTokenizer, AutoModelForCausalLM, TrainingArguments, Trainer,
+    )
+    from peft import LoraConfig, get_peft_model, TaskType  # type: ignore[import-not-found]
+    from datasets import Dataset  # type: ignore[import-not-found]
+
+    train_rows, val_rows, label_map = _load_family_rows(family)
+    (out_dir / "label_map.json").write_text(
+        json.dumps(label_map, ensure_ascii=False, indent=2)
+    )
+    print(f"[head_train:{family}] base={BASE_MODEL} train_n={len(train_rows)} "
+          f"val_n={len(val_rows)} labels={len(label_map)}", file=sys.stderr)
+
+    tok = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+
+    def _to_ids(row: dict) -> dict:
+        prompt = _render_prompt(row, family)
+        target = row["label_slug"]
+        enc = tok(prompt + target, max_length=MAX_LEN,
+                  truncation=True, padding="max_length")
+        enc["labels"] = enc["input_ids"].copy()
+        return enc
+
+    ds_train = Dataset.from_list(train_rows).map(
+        _to_ids, remove_columns=list(train_rows[0].keys()))
+    ds_val   = Dataset.from_list(val_rows).map(
+        _to_ids, remove_columns=list(val_rows[0].keys()))
+
+    model = AutoModelForCausalLM.from_pretrained(
+        BASE_MODEL, torch_dtype=torch.float16,
+        device_map="auto", trust_remote_code=True,
+    )
+    try:
+        model.gradient_checkpointing_enable()
+        model.config.use_cache = False
+    except Exception:
+        pass
+    peft_cfg = LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,
+        target_modules=TARGET_MODS, bias="none",
+    )
+    model = get_peft_model(model, peft_cfg)
+    model.print_trainable_parameters()
+
+    targs = TrainingArguments(
+        output_dir=str(out_dir / "checkpoints"),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=BATCH_SIZE,
+        per_device_eval_batch_size=BATCH_SIZE,
+        gradient_accumulation_steps=GRAD_ACCUM,
+        learning_rate=LR,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        logging_steps=20,
+        load_best_model_at_end=True,
+        report_to=[],
+        fp16=True,
+        seed=0,
+    )
+    trainer = Trainer(model=model, args=targs,
+                       train_dataset=ds_train, eval_dataset=ds_val)
+    trainer.train()
+
+    model.save_pretrained(str(out_dir / "adapter"))
+    tok.save_pretrained(str(out_dir / "tokenizer"))
+    manifest = {
+        "family":       family,
+        "members":      slugs,
+        "n_classes":    len(slugs),
+        "base_model":   BASE_MODEL,
+        "lora":         {"r": LORA_R, "alpha": LORA_ALPHA, "dropout": LORA_DROPOUT,
+                          "target_modules": TARGET_MODS},
+        "training":     {"epochs": args.epochs, "lr": LR,
+                          "batch_size": BATCH_SIZE, "grad_accum": GRAD_ACCUM,
+                          "effective_batch": BATCH_SIZE * GRAD_ACCUM,
+                          "max_len": MAX_LEN, "precision": "fp16"},
+        "split":        {"train_n": len(train_rows), "val_n": len(val_rows),
+                          "val_frac": VAL_FRAC, "split_seed": SPLIT_SEED,
+                          "labels": len(label_map)},
+        "label_map":    label_map,
+        "saved_at":     __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                          .isoformat().replace("+00:00", "Z"),
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2))
+
+    _run_eval(family, model, tok, val_rows, label_map, out_dir)
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# eval subcommand · reloads adapter from disk and writes eval.json
+# ─────────────────────────────────────────────────────────────────────────────
+def _run_eval(family: str, model, tok, val_rows, label_map, out_dir) -> dict:
+    import torch  # type: ignore[import-not-found]
+    model.eval()
+    correct1 = 0
+    confusion: dict[str, dict[str, int]] = {}
+    label_list = list(label_map.keys())
+    label_ids = {s: tok(" " + s, add_special_tokens=False).input_ids[0]
+                 for s in label_list}
+    with torch.no_grad():
+        for row in val_rows:
+            prompt = _render_prompt(row, family)
+            inp = tok(prompt, return_tensors="pt", truncation=True,
+                      max_length=MAX_LEN).to(model.device)
+            logits = model(**inp).logits[0, -1, :]
+            scores = {s: float(logits[label_ids[s]]) for s in label_list}
+            top1 = max(scores, key=lambda s: scores[s])
+            gold = row["label_slug"]
+            if top1 == gold:
+                correct1 += 1
+            confusion.setdefault(gold, {}).setdefault(top1, 0)
+            confusion[gold][top1] += 1
+    n = max(1, len(val_rows))
+    floor = 0.95 if family == "base" else (0.88 if family == "hash"
+            else 0.92 if family == "shift" else 0.75)
+    rec = {
+        "family":     family,
+        "n_val":      n,
+        "top1_acc":   round(correct1 / n, 4),
+        "confusion":  confusion,
+        "floor_top1": floor,
+        "pass":       (correct1 / n) >= floor,
+        "members":    list(label_map),
+    }
+    (out_dir / "eval.json").write_text(
+        json.dumps(rec, ensure_ascii=False, indent=2))
+    print(json.dumps(rec, indent=2))
+    return rec
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    family   = args.family
+    out_dir  = _family_dir(family)
+    adapter  = out_dir / "adapter"
+    if not adapter.exists():
+        print(json.dumps({
+            "error":   f"no adapter at {adapter} · run `bin/cipher_family_head train --family {family}` first",
+        }, indent=2))
+        return 2
+    deps = _check_deps()
+    if not deps["ready"]:
+        print(json.dumps({"error": "missing ML deps", "missing": deps["missing"],
+                          "install_cmd": deps["install_cmd"]}, indent=2))
+        return 3
+    import torch  # type: ignore[import-not-found]
+    from transformers import AutoTokenizer, AutoModelForCausalLM  # type: ignore[import-not-found]
+    from peft import PeftModel  # type: ignore[import-not-found]
+
+    tok_dir = out_dir / "tokenizer"
+    tok = AutoTokenizer.from_pretrained(str(tok_dir) if tok_dir.exists() else BASE_MODEL,
+                                         trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    base = AutoModelForCausalLM.from_pretrained(
+        BASE_MODEL, torch_dtype=torch.float16,
+        device_map="auto", trust_remote_code=True)
+    model = PeftModel.from_pretrained(base, str(adapter))
+
+    label_map = json.loads((out_dir / "label_map.json").read_text())
+    _, val_rows, _ = _load_family_rows(family)
+    _run_eval(family, model, tok, val_rows, label_map, out_dir)
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# serve subcommand · localhost HTTP head, per-family port
+# ─────────────────────────────────────────────────────────────────────────────
+_SERVE_STATE: dict = {
+    "ready":     False,
+    "error":     None,
+    "family":    None,
+    "model":     None,
+    "tokenizer": None,
+    "label_map": None,
+    "label_ids": None,
+    "manifest":  None,
+    "eval":      None,
+}
+
+
+def _load_for_serve(family: str) -> dict:
+    if _SERVE_STATE["ready"] and _SERVE_STATE["family"] == family:
+        return _SERVE_STATE
+    out_dir = _family_dir(family)
+    adapter = out_dir / "adapter"
+    if not adapter.exists():
+        _SERVE_STATE["error"] = {
+            "code": "no_adapter",
+            "msg":  f"no adapter at {adapter} · train first",
+        }
+        return _SERVE_STATE
+    try:
+        import torch  # type: ignore[import-not-found]
+        from transformers import AutoTokenizer, AutoModelForCausalLM  # type: ignore[import-not-found]
+        from peft import PeftModel  # type: ignore[import-not-found]
+    except ImportError as e:
+        _SERVE_STATE["error"] = {
+            "code": "deps_missing", "msg": str(e),
+            "hint": "see `bin/cipher_family_head check --family base` for install cmd",
+        }
+        return _SERVE_STATE
+    try:
+        tok_dir = out_dir / "tokenizer"
+        tok = AutoTokenizer.from_pretrained(
+            str(tok_dir) if tok_dir.exists() else BASE_MODEL,
+            trust_remote_code=True)
+        if tok.pad_token_id is None:
+            tok.pad_token = tok.eos_token
+        base = AutoModelForCausalLM.from_pretrained(
+            BASE_MODEL, torch_dtype=torch.float16,
+            device_map="auto", trust_remote_code=True)
+        model = PeftModel.from_pretrained(base, str(adapter))
+        model.eval()
+        label_map = json.loads((out_dir / "label_map.json").read_text())
+        manifest  = json.loads((out_dir / "manifest.json").read_text()) \
+                      if (out_dir / "manifest.json").exists() else {}
+        eval_rec  = json.loads((out_dir / "eval.json").read_text()) \
+                      if (out_dir / "eval.json").exists() else {}
+        label_ids = {s: tok(" " + s, add_special_tokens=False).input_ids[0]
+                     for s in label_map}
+        _SERVE_STATE.update({
+            "ready":     True,
+            "family":    family,
+            "model":     model,
+            "tokenizer": tok,
+            "label_map": label_map,
+            "label_ids": label_ids,
+            "manifest":  manifest,
+            "eval":      eval_rec,
+        })
+    except Exception as e:  # noqa: BLE001
+        _SERVE_STATE["error"] = {"code": "load_failed", "msg": str(e)}
+    return _SERVE_STATE
+
+
+def _classify_one(text: str, family: str) -> dict:
+    state = _load_for_serve(family)
+    if not state["ready"]:
+        return {"error": state["error"], "candidates": []}
+    import torch  # type: ignore[import-not-found]
+    t0 = time.time()
+    prompt = _render_prompt(text, family)
+    inp = state["tokenizer"](prompt, return_tensors="pt", truncation=True,
+                              max_length=MAX_LEN).to(state["model"].device)
+    with torch.no_grad():
+        logits = state["model"](**inp).logits[0, -1, :]
+    label_ids = state["label_ids"]
+    scores = {s: float(logits[lid]) for s, lid in label_ids.items()}
+    mx = max(scores.values())
+    exps = {s: math.exp(scores[s] - mx) for s in scores}
+    Z = sum(exps.values())
+    ranked = sorted(scores, key=lambda s: -scores[s])
+    candidates = [{
+        "slug":       s,
+        "logit":      round(scores[s], 4),
+        "confidence": round(exps[s] / Z, 4),
+    } for s in ranked]
+    return {
+        "family":     family,
+        "candidates": candidates,
+        "top1":       candidates[0]["slug"],
+        "top1_conf":  candidates[0]["confidence"],
+        "ms":         int((time.time() - t0) * 1000),
+        "model":      f"cipher_family_heads/{family}/v1",
+        "base":       BASE_MODEL,
+    }
+
+
+def _make_handler(family: str) -> type[http.server.BaseHTTPRequestHandler]:
+    out_dir = _family_dir(family)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            state = _load_for_serve(family)
+            if self.path == "/healthz":
+                self._send(200 if state["ready"] else 503, {
+                    "ok":           state["ready"],
+                    "family":       family,
+                    "adapter_path": str(out_dir / "adapter"),
+                    "base":         BASE_MODEL,
+                    "label_count":  len(state["label_map"] or []),
+                    "error":        state["error"],
+                })
+                return
+            if self.path == "/info":
+                self._send(200, {
+                    "ready":    state["ready"],
+                    "family":   family,
+                    "labels":   list((state["label_map"] or {}).keys()),
+                    "manifest": state["manifest"],
+                    "eval":     state["eval"],
+                })
+                return
+            self._send(404, {"error": f"no such path: {self.path}"})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(n) if n else b""
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid JSON body"})
+                return
+            if self.path == "/classify":
+                text = body.get("text") or ""
+                self._send(200, _classify_one(text, family))
+                return
+            if self.path == "/classify/batch":
+                texts = body.get("texts") or []
+                t0 = time.time()
+                results = [_classify_one(t, family) for t in texts]
+                self._send(200, {"family": family, "results": results,
+                                  "ms": int((time.time() - t0) * 1000)})
+                return
+            self._send(404, {"error": f"no such path: {self.path}"})
+
+    return Handler
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    family = args.family
+    _resolve_family(family)
+    state = _load_for_serve(family)
+    if not state["ready"]:
+        print(json.dumps({
+            "warning": f"binding HTTP for family={family} but head NOT ready — requests will return error JSON",
+            "error":   state["error"],
+            "next":    f"run `bin/cipher_family_head train --family {family}`",
+        }, indent=2), file=sys.stderr)
+    Handler = _make_handler(family)
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer((args.host, args.port), Handler) as httpd:
+        print(json.dumps({
+            "event":  "listening",
+            "family": family,
+            "host":   args.host,
+            "port":   args.port,
+            "ready":  state["ready"],
+        }), file=sys.stderr)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nbye", file=sys.stderr)
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# argparse glue
+# ─────────────────────────────────────────────────────────────────────────────
+def _add_family_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--family", required=True, choices=sorted(FAMILY_MEMBERS),
+                   help="which family head to operate on")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_family_head", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_chk = sub.add_parser("check", help="report deps + data state for a family")
+    _add_family_arg(p_chk)
+    p_chk.set_defaults(func=cmd_check)
+
+    p_tr = sub.add_parser("train", help="train (or dry-run) a family head")
+    _add_family_arg(p_tr)
+    p_tr.add_argument("--epochs", type=int, default=EPOCHS_DEF)
+    p_tr.add_argument("--dry-run", action="store_true",
+                      help="validate split + write manifest.dryrun.json · NO GPU work")
+    p_tr.add_argument("--dry-run-per-slug", type=int, default=100,
+                      help="rows per slug in dry-run (default 100)")
+    p_tr.set_defaults(func=cmd_train)
+
+    p_ev = sub.add_parser("eval", help="reload adapter from disk + write eval.json")
+    _add_family_arg(p_ev)
+    p_ev.set_defaults(func=cmd_eval)
+
+    p_sv = sub.add_parser("serve", help="serve /classify HTTP on a localhost port")
+    _add_family_arg(p_sv)
+    p_sv.add_argument("--host", default="127.0.0.1")
+    p_sv.add_argument("--port", type=int, default=7110)
+    p_sv.set_defaults(func=cmd_serve)
+
+    args = ap.parse_args(argv)
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 1
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

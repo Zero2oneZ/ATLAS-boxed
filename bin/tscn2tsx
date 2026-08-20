@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""tscn2tsx — parse Godot .tscn files and emit React TSX.
+
+Python stdlib only. CLI:
+    tscn2tsx <input.tscn> [<output.tsx>]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_OUT_DIR = Path(
+    "/data/Projects/lyv-realty-ai/frontend/dashboard/src/app/_generated"
+)  # A7 root normalize · was the ~/Projects/lyv-realty-ai tree
+
+# --- Mapping table (AI_SWARM_SUBSTRATE.md §3) -------------------------------
+NODE_MAP: dict[str, dict[str, Any]] = {
+    "Control":         {"tag": "div"},
+    "Label":           {"tag": "span"},
+    "RichTextLabel":   {"tag": "span"},
+    "Button":          {"tag": "button"},
+    "LinkButton":      {"tag": "a"},
+    "LineEdit":        {"tag": "input"},
+    "TextEdit":        {"tag": "textarea"},
+    "TextureRect":     {"tag": "img"},
+    "Panel":           {"tag": "div", "className": "panel"},
+    "PanelContainer":  {"tag": "div", "className": "panel"},
+    "VBoxContainer":   {"tag": "div", "style": {"display": "flex", "flexDirection": "column"}},
+    "HBoxContainer":   {"tag": "div", "style": {"display": "flex", "flexDirection": "row"}},
+    "GridContainer":   {"tag": "div", "style": {"display": "grid"}},
+    "MarginContainer": {"tag": "div", "style": {"padding": "8px"}},
+    "CenterContainer": {"tag": "div", "style": {"display": "flex", "justifyContent": "center", "alignItems": "center"}},
+    "ScrollContainer": {"tag": "div", "style": {"overflow": "auto"}},
+    "TabContainer":    {"tag": "Tabs"},
+    "ColorRect":       {"tag": "div", "style": {"background": "var(--color-rect)"}},
+}
+
+SIGNAL_MAP: dict[str, str] = {
+    "pressed":         "onClick",
+    "button_down":     "onMouseDown",
+    "button_up":       "onMouseUp",
+    "text_changed":    "onChange",
+    "text_submitted":  "onSubmit",
+    "value_changed":   "onChange",
+    "item_selected":   "onSelect",
+    "toggled":         "onToggle",
+    "focus_entered":   "onFocus",
+    "focus_exited":    "onBlur",
+    "mouse_entered":   "onMouseEnter",
+    "mouse_exited":    "onMouseLeave",
+}
+
+# --- Dataclasses ------------------------------------------------------------
+@dataclass
+class ExtResource:
+    rid: str
+    type: str
+    path: str
+
+@dataclass
+class Node:
+    name: str
+    type: str
+    parent: str  # "." = scene root; "" = the node itself when parent omitted
+    props: dict[str, str] = field(default_factory=dict)
+
+@dataclass
+class Connection:
+    signal: str
+    from_node: str
+    to_node: str
+    method: str
+
+@dataclass
+class Scene:
+    header: dict[str, str]
+    ext_resources: list[ExtResource]
+    nodes: list[Node]
+    connections: list[Connection]
+
+
+# --- Parser -----------------------------------------------------------------
+BLOCK_RE = re.compile(r"^\[([^\]]+)\]\s*$")
+ATTR_RE  = re.compile(r'(\w+)\s*=\s*("[^"]*"|[^\s]+)')
+PROP_RE  = re.compile(r'^([\w/\.\-]+)\s*=\s*(.+)$')
+
+def _parse_block_attrs(inside: str) -> tuple[str, dict[str, str]]:
+    parts = inside.split(None, 1)
+    head = parts[0]
+    attrs: dict[str, str] = {}
+    if len(parts) > 1:
+        for m in ATTR_RE.finditer(parts[1]):
+            k, v = m.group(1), m.group(2)
+            if v.startswith('"') and v.endswith('"'):
+                v = v[1:-1]
+            attrs[k] = v
+    return head, attrs
+
+def parse_tscn(text: str) -> Scene:
+    scene = Scene(header={}, ext_resources=[], nodes=[], connections=[])
+    current_node: Node | None = None
+    current_block: str | None = None
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line or line.startswith(";"):
+            continue
+        m = BLOCK_RE.match(line)
+        if m:
+            current_node = None
+            head, attrs = _parse_block_attrs(m.group(1))
+            current_block = head
+            if head == "gd_scene":
+                scene.header = attrs
+            elif head == "ext_resource":
+                scene.ext_resources.append(ExtResource(
+                    rid=attrs.get("id", ""),
+                    type=attrs.get("type", ""),
+                    path=attrs.get("path", ""),
+                ))
+            elif head == "node":
+                current_node = Node(
+                    name=attrs.get("name", "Unnamed"),
+                    type=attrs.get("type", "Node"),
+                    parent=attrs.get("parent", ""),
+                )
+                scene.nodes.append(current_node)
+            elif head == "connection":
+                scene.connections.append(Connection(
+                    signal=attrs.get("signal", ""),
+                    from_node=attrs.get("from", ""),
+                    to_node=attrs.get("to", ""),
+                    method=attrs.get("method", ""),
+                ))
+            continue
+        # property line
+        if current_node is not None and current_block == "node":
+            pm = PROP_RE.match(line)
+            if pm:
+                current_node.props[pm.group(1)] = pm.group(2).strip()
+    return scene
+
+
+# --- Tree builder -----------------------------------------------------------
+def nodes_to_tree(nodes: list[Node]) -> tuple[Node | None, dict[str, list[Node]]]:
+    """Returns (root_node, children_by_path).
+
+    Path of a node = parent path + "/" + name, with root path = ".".
+    A node with parent="" is the root.
+    """
+    children: dict[str, list[Node]] = {}
+    paths: dict[id, str] = {}
+    root: Node | None = None
+    for n in nodes:
+        if n.parent == "":
+            root = n
+            paths[id(n)] = "."
+        elif n.parent == ".":
+            paths[id(n)] = n.name
+            children.setdefault(".", []).append(n)
+        else:
+            paths[id(n)] = f"{n.parent}/{n.name}"
+            children.setdefault(n.parent, []).append(n)
+    return root, children
+
+
+# --- Emitter ----------------------------------------------------------------
+def _pascal_case(s: str) -> str:
+    parts = re.split(r"[^A-Za-z0-9]+", s)
+    return "".join(p[:1].upper() + p[1:] for p in parts if p)
+
+def _node_path(node: Node) -> str:
+    if node.parent == "":
+        return "."
+    if node.parent == ".":
+        return node.name
+    return f"{node.parent}/{node.name}"
+
+def _style_to_jsx(style: dict[str, str]) -> str:
+    inner = ", ".join(f'{k}: "{v}"' for k, v in style.items())
+    return f"{{{{ {inner} }}}}"
+
+def _strip_quotes(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    return s
+
+def _attrs_from_props(node: Node, mapping: dict[str, Any]) -> list[str]:
+    attrs: list[str] = []
+    tag = mapping["tag"]
+    # text content / value
+    if "text" in node.props:
+        text = _strip_quotes(node.props["text"])
+        if tag == "input":
+            attrs.append(f'defaultValue="{text}"')
+        elif tag == "textarea":
+            attrs.append(f'defaultValue="{text}"')
+        elif tag == "img":
+            attrs.append(f'alt="{text}"')
+    if "placeholder_text" in node.props and tag == "input":
+        attrs.append(f'placeholder="{_strip_quotes(node.props["placeholder_text"])}"')
+    if "tooltip_text" in node.props:
+        attrs.append(f'title="{_strip_quotes(node.props["tooltip_text"])}"')
+    # className
+    if "className" in mapping:
+        attrs.append(f'className="{mapping["className"]}"')
+    # style
+    style = dict(mapping.get("style", {}))
+    if style:
+        attrs.append(f'style={_style_to_jsx(style)}')
+    return attrs
+
+def _handlers_for(node: Node, connections: list[Connection]) -> list[str]:
+    """Inline placeholder handlers from [connection] blocks targeting this node."""
+    out: list[str] = []
+    path = _node_path(node)
+    target_name = path.split("/")[-1] if path != "." else node.name
+    for c in connections:
+        if c.from_node != path and c.from_node != target_name:
+            continue
+        handler = SIGNAL_MAP.get(c.signal)
+        if not handler:
+            continue
+        method = c.method or f"_on_{c.signal}"
+        out.append(f'{handler}={{() => {{/* {method} */}}}}')
+    return out
+
+def _text_content(node: Node) -> str:
+    if "text" in node.props:
+        return _strip_quotes(node.props["text"])
+    return ""
+
+def node_to_jsx(
+    node: Node,
+    children_by: dict[str, list[Node]],
+    connections: list[Connection],
+    depth: int,
+) -> str:
+    indent = "  " * depth
+    mapping = NODE_MAP.get(node.type)
+    unknown = mapping is None
+    if unknown:
+        mapping = {"tag": "div"}
+
+    tag = mapping["tag"]
+    attrs = _attrs_from_props(node, mapping)
+    if unknown:
+        attrs.insert(0, f'data-godot-type="{node.type}"')
+    attrs.insert(0, f'data-godot-name="{node.name}"')
+    attrs.extend(_handlers_for(node, connections))
+
+    path = _node_path(node)
+    kids = children_by.get(path, [])
+
+    # leaf inline content (text-only) for span/button/etc.
+    inline_text = _text_content(node) if tag in {"span", "button", "a"} else ""
+
+    open_attrs = (" " + " ".join(attrs)) if attrs else ""
+
+    # self-closing for void elements
+    if tag in {"input", "img"} and not kids:
+        return f"{indent}<{tag}{open_attrs} />"
+
+    if not kids and not inline_text:
+        if unknown:
+            return (
+                f"{indent}<{tag}{open_attrs}>\n"
+                f"{indent}  {{/* TODO: unmapped Godot type {node.type} */}}\n"
+                f"{indent}</{tag}>"
+            )
+        return f"{indent}<{tag}{open_attrs} />"
+
+    parts = [f"{indent}<{tag}{open_attrs}>"]
+    if unknown:
+        # TODO marker is a JSX child expression — safe inside an element body
+        parts.append(f"{indent}  {{/* TODO: unmapped Godot type {node.type} */}}")
+    if inline_text:
+        parts.append(f"{indent}  {inline_text}")
+    for child in kids:
+        parts.append(node_to_jsx(child, children_by, connections, depth + 1))
+    parts.append(f"{indent}</{tag}>")
+    return "\n".join(parts)
+
+
+def _import_lines(scene: Scene) -> list[str]:
+    lines: list[str] = []
+    for r in scene.ext_resources:
+        if r.type == "PackedScene" and r.path.startswith("res://"):
+            base = Path(r.path[len("res://"):]).stem
+            comp = _pascal_case(base)
+            rel = r.path[len("res://"):].replace(".tscn", "")
+            lines.append(f'// import {comp} from "@/_generated/{Path(rel).name}";')
+        elif r.type == "Script" and r.path.startswith("res://"):
+            lines.append(f'// godot script: {r.path}')
+        elif r.type == "Texture2D" and r.path.startswith("res://"):
+            lines.append(f'// godot texture: {r.path}')
+    return lines
+
+
+def emit_tsx(scene: Scene, scene_name: str) -> str:
+    root, children_by = nodes_to_tree(scene.nodes)
+    comp_name = _pascal_case(scene_name)
+    header = [
+        "// AUTO-GENERATED by tscn2tsx — do not edit by hand.",
+        f"// source: {scene_name}.tscn",
+        "/* eslint-disable */",
+    ]
+    header.extend(_import_lines(scene))
+    header.append("")
+    header.append("import * as React from \"react\";")
+    header.append("")
+    if root is None:
+        body = "  <div data-godot-empty />"
+    else:
+        body = node_to_jsx(root, children_by, scene.connections, depth=2)
+    return (
+        "\n".join(header)
+        + f"\nexport default function {comp_name}() {{\n"
+        + "  return (\n"
+        + body
+        + "\n  );\n}\n"
+    )
+
+
+# --- CLI --------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="tscn2tsx", description="Godot .tscn → React TSX")
+    p.add_argument("input", help="path to input .tscn file")
+    p.add_argument("output", nargs="?", default=None, help="optional output .tsx path")
+    args = p.parse_args(argv)
+
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        print(f"tscn2tsx: input not found: {in_path}", file=sys.stderr)
+        return 1
+    try:
+        text = in_path.read_text(encoding="utf-8")
+        scene = parse_tscn(text)
+    except Exception as exc:  # pragma: no cover
+        print(f"tscn2tsx: parse error: {exc}", file=sys.stderr)
+        return 1
+
+    scene_name = in_path.stem
+    tsx = emit_tsx(scene, scene_name)
+
+    if args.output:
+        out_path = Path(args.output)
+    else:
+        out_path = DEFAULT_OUT_DIR / f"{scene_name}.tsx"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(tsx, encoding="utf-8")
+    print(str(out_path))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

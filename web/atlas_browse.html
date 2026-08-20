@@ -1,0 +1,157 @@
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browse · label as you scroll</title>
+<style>
+:root{--bg:#0e1116;--bg2:#161b22;--ln:#2a313c;--fg:#e6edf3;--fg2:#8b98a8;--ac:#7c5cff;--ok:#2ea043;--warn:#d29922;--sh:0 6px 22px rgba(0,0,0,.3)}
+@media(prefers-color-scheme:light){:root{--bg:#f5f6f9;--bg2:#fff;--ln:#e3e7ec;--fg:#111820;--fg2:#5a6672;--sh:0 6px 22px rgba(0,0,0,.08)}}
+:root[data-theme=dark]{--bg:#0e1116;--bg2:#161b22;--ln:#2a313c;--fg:#e6edf3;--fg2:#8b98a8}
+:root[data-theme=light]{--bg:#f5f6f9;--bg2:#fff;--ln:#e3e7ec;--fg:#111820;--fg2:#5a6672}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+.top{display:flex;gap:10px;align-items:center;padding:11px 16px;border-bottom:1px solid var(--ln);background:var(--bg2);position:sticky;top:0;z-index:10;flex-wrap:wrap}
+.top h1{font-size:15px;margin:0}
+.srch{flex:1;min-width:180px;background:var(--bg);border:1px solid var(--ln);border-radius:9px;color:var(--fg);padding:8px 11px;font-size:13px}
+.top button{background:var(--ac);border:0;color:#fff;border-radius:9px;padding:8px 13px;font-size:13px;cursor:pointer}
+.top .seg{background:var(--bg);border:1px solid var(--ln);color:var(--fg2);border-radius:9px;padding:7px 11px;cursor:pointer;font-size:12.5px}
+.top .seg.on{color:var(--fg);border-color:var(--ac)}
+.dev{font-size:11px;color:var(--fg2);width:100%;order:9}
+.grid{padding:12px;display:grid;gap:10px}
+.tile{position:relative;border:1px solid var(--ln);border-radius:11px;overflow:hidden;background:var(--bg2);box-shadow:var(--sh)}
+.tile img{width:100%;display:block;aspect-ratio:3/4;object-fit:cover;background:var(--ln)}
+.tile a.src{position:absolute;inset:0}
+.tags{position:absolute;left:6px;bottom:6px;display:flex;gap:4px;flex-wrap:wrap;pointer-events:none}
+.tag{font-size:9.5px;padding:1px 6px;border-radius:999px;background:rgba(0,0,0,.55);color:#fff;backdrop-filter:blur(3px)}
+.tag.ok{background:rgba(46,160,67,.85)}
+.score{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.clean{outline:2px solid var(--ok)}
+.row{display:flex;gap:10px;align-items:center;padding:9px 12px;border-bottom:1px solid var(--ln);font-size:13px}
+.row a{color:var(--ac);text-decoration:none;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.muted{color:var(--fg2);padding:16px;font-size:13px}
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--bg2);border:1px solid var(--ln);border-radius:10px;padding:9px 15px;box-shadow:var(--sh);font-size:12.5px;z-index:40}
+</style>
+<div class="top">
+  <h1 id=h1>[ZOOM] Browse</h1>
+  <input class="srch" id=q placeholder="search looks to browse + label…" onkeydown="if(event.key==='Enter')go()">
+  <button onclick="go()">Search</button>
+  <span class="seg on" id=seg-browse onclick="mode('browse')">Browse web</span>
+  <span class="seg" id=seg-find onclick="mode('find')">My labeled links</span>
+  <label class="seg"><input type=checkbox id=cleanonly onchange="render()"> clean only</label>
+  <div class="dev" id=dev></div>
+</div>
+<div id=occbar style="display:flex;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--ln);background:var(--bg2);align-items:center">
+  <span style="font-size:12px;color:var(--fg2)">what's the occasion?</span>
+  <span id=occchips style="display:flex;gap:8px;flex-wrap:wrap"></span>
+</div>
+<div class="grid" id=grid><div class="muted">Search to browse a grid. As each image scrolls into view it's analyzed <b>in your browser</b> (Canvas, no download) — clean headshots / blank backgrounds get a green ring and a score, and the <b>link</b> is saved to your searchable index. Nothing is held server-side.</div></div>
+<script>
+const $=s=>document.querySelector(s),el=(t,c)=>{const n=document.createElement(t);if(c)n.className=c;return n};
+async function api(u,b){try{return await(await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})).json()}catch(e){return{}}}
+async function j(u){try{return await(await fetch(u)).json()}catch(e){return{}}}
+function toast(m){const t=el('div','toast');t.textContent=m;document.body.appendChild(t);setTimeout(()=>t.remove(),2600)}
+
+// the browser fingerprints ITSELF → grid size + pass depth (mobile light · PC full). No server call.
+function device(){
+  const cores=navigator.hardwareConcurrency||2, mem=navigator.deviceMemory||4, w=innerWidth;
+  const cols = w<480?2 : w<720?3 : w<1080?4 : 6;
+  const limit = (cores<=2||mem<=2||w<720) ? 12 : (cores<=4?24:40);   // fewer tiles on weak/mobile = speed
+  return {cols, limit, cores, mem, mobile:w<720, pass:(cores<=2||mem<=2)?'light':'full'};
+}
+const DEV=device();
+$('#dev').textContent=`device: ${DEV.cores} cores · ${DEV.mem}GB · ${DEV.mobile?'mobile':'desktop'} → ${DEV.cols}-col grid · ${DEV.limit} tiles · ${DEV.pass} pass`;
+$('#grid').style.gridTemplateColumns=`repeat(${DEV.cols},1fr)`;
+
+let RESULTS=[], MODE='browse', OCC=null, CATEGORY='';
+// force the occasion choice → themes the surface + labels every browse with context (cleans the engine)
+(async()=>{
+  const d=await j('/api/occasions');const box=$('#occchips');
+  (d.occasions||[]).forEach(o=>{const c=el('span','seg');c.textContent=o.emoji+' '+o.framing;c.onclick=()=>pickOccasion(o.id,c);box.appendChild(c)});
+})();
+async function pickOccasion(id,chip){
+  document.querySelectorAll('#occchips .seg').forEach(s=>s.classList.remove('on'));if(chip)chip.classList.add('on');
+  const t=await j('/api/occasion/theme?o='+encodeURIComponent(id));if(!t.ok)return;
+  OCC=t;
+  // Google-font pass — load the occasion's typeface + accent (the theming)
+  if(t.font_url){let lk=$('#occfont')||el('link');lk.id='occfont';lk.rel='stylesheet';lk.href=t.font_url;if(!lk.parentNode)document.head.appendChild(lk);
+    document.body.style.setProperty('font-family',`'${t.font}',system-ui,sans-serif`);}
+  if(t.palette&&t.palette[0])document.documentElement.style.setProperty('--ac',t.palette[0]);
+  $('#h1').textContent=t.emoji+' '+t.framing;
+  $('#q').placeholder=t.framing+' — search '+(t.categories[0]||'looks')+'…';
+  // category sub-filters separate clothes from items
+  const cats=$('#occchips');let cb=$('#catbar');if(!cb){cb=el('span');cb.id='catbar';cb.style.marginLeft='10px';$('#occbar').appendChild(cb)}
+  cb.replaceChildren();CATEGORY='';
+  t.categories.forEach(cat=>{const c=el('span','seg');c.style.fontSize='11px';c.textContent=cat;c.onclick=()=>{CATEGORY=CATEGORY===cat?'':cat;cb.querySelectorAll('.seg').forEach(s=>s.classList.remove('on'));if(CATEGORY)c.classList.add('on');if($('#q').value)go()};cb.appendChild(c)});
+  toast(t.emoji+' '+t.framing+' — the '+(t.needs.length?('needs: '+t.needs.join(', ')):'')+' occasion');
+}
+function mode(m){MODE=m;$('#seg-browse').classList.toggle('on',m==='browse');$('#seg-find').classList.toggle('on',m==='find');go()}
+
+// ── the CLIENT-SIDE cold pass (Canvas · no download · faithful to bin/cold_triage) ──
+function coldPass(img){
+  const S=48,c=document.createElement('canvas');c.width=S;c.height=S;const ctx=c.getContext('2d',{willReadFrequently:true});
+  let d;try{ctx.drawImage(img,0,0,S,S);d=ctx.getImageData(0,0,S,S).data}catch(e){return{tainted:true,flags:[],cleanliness:0}}
+  const bpx=[];for(let y=0;y<S;y++)for(let x=0;x<S;x++)if(x===0||y===0||x===S-1||y===S-1){const i=(y*S+x)*4;bpx.push([d[i],d[i+1],d[i+2]])}
+  const bm=[0,1,2].map(k=>bpx.reduce((s,p)=>s+p[k],0)/bpx.length);
+  const bvar=bpx.reduce((s,p)=>s+(p[0]-bm[0])**2+(p[1]-bm[1])**2+(p[2]-bm[2])**2,0)/bpx.length;
+  const blank=Math.max(0,Math.min(1,1-bvar/2200));
+  let g=0,gn=0;for(let y=0;y<S;y++)for(let x=1;x<S;x++){const i=(y*S+x)*4,jx=(y*S+x-1)*4;g+=Math.abs(d[i]-d[jx]);gn++}
+  const complexity=Math.max(0,Math.min(1,(g/gn)/40)),clarity=1-complexity;
+  const ar=img.naturalWidth/Math.max(img.naturalHeight,1);
+  const cleanliness=+(0.55*blank+0.45*clarity).toFixed(3);
+  const flags=[];
+  if(blank>0.62)flags.push('blank_bg');
+  if(blank>0.55&&ar>=0.55&&ar<=1.6)flags.push('headshot');
+  if(complexity<0.4)flags.push('simple');
+  if(cleanliness>=0.62)flags.push('cold_ready');
+  return{flags,cleanliness,w:img.naturalWidth,h:img.naturalHeight,tainted:false};
+}
+
+// lazily analyze tiles as they enter view (speed: only what's visible)
+const io=new IntersectionObserver((ents)=>{ents.forEach(e=>{if(!e.isIntersecting)return;const t=e.target;io.unobserve(t);analyze(t)})},{rootMargin:'120px'});
+function analyze(tile){
+  const img=tile.querySelector('img');const rec=RESULTS[tile.dataset.i];
+  const run=()=>{
+    const r=coldPass(img);if(r.tainted){return}
+    rec.flags=r.flags;rec.cleanliness=r.cleanliness;
+    const sc=Math.round(r.cleanliness*100);
+    tile.querySelector('.score').textContent=sc;
+    const tags=tile.querySelector('.tags');tags.replaceChildren();
+    r.flags.forEach(f=>{const s=el('span','tag'+(f==='cold_ready'?' ok':''));s.textContent=f.replace('_',' ');tags.appendChild(s)});
+    if(r.flags.includes('cold_ready'))tile.classList.add('clean');
+    // NO-DOWNLOAD label — occasion-scoped: the chosen occasion + category clean the search engine for free
+    const occ=OCC?OCC.occasion:'', cat=CATEGORY;
+    const caseLbl=[occ,cat,$('#q').value.trim()].filter(Boolean).join(' · ');
+    api('/api/label/link',{url:rec.link||rec.image,source:'pinterest',case:caseLbl,
+      flags:[...r.flags,...(occ?['occ:'+occ]:[]),...(cat?['cat:'+cat]:[])],cleanliness:r.cleanliness,w:r.w,h:r.h});
+  };
+  if(img.complete&&img.naturalWidth)run(); else img.onload=run;
+}
+
+async function go(){
+  const q=$('#q').value.trim();const grid=$('#grid');
+  if(MODE==='find'){
+    grid.style.display='block';grid.replaceChildren(el('div','muted'));grid.firstChild.textContent='searching your labeled links…';
+    const d=await j('/api/ingest/search?q='+encodeURIComponent(q||' ')+($('#cleanonly').checked?'&clean=1':''));
+    grid.replaceChildren();
+    const rs=(d.results||[]);
+    if(!rs.length){grid.appendChild(el('div','muted')).textContent='no labeled links yet — browse some first';return}
+    rs.forEach(r=>{const row=el('div','row');const a=el('a');a.href=r.cid&&r.cid.startsWith('lnk_')?'#':'#';a.textContent=(r.flags||[]).join(' · ')+'  ·  promote '+r.promote;
+      row.append(a,Object.assign(el('span','muted'),{textContent:r.case_use||r.source||''}));grid.appendChild(row)});
+    return;
+  }
+  grid.style.display='grid';grid.replaceChildren(Object.assign(el('div','muted'),{textContent:'searching…'}));
+  const r=await api('/api/tool/run',{tool:'pin.search',flags:{query:q,limit:DEV.limit}});
+  const pins=(r.result&&(r.result.pins||r.result.results||r.result))||[];
+  RESULTS=(Array.isArray(pins)?pins:[]).slice(0,DEV.limit).map(p=>({image:p.image||p.thumbnail||p.url||'',link:p.link||p.url||'',title:(p.title||p.description||q||'').slice(0,40),flags:[],cleanliness:0}));
+  render();
+  if(!RESULTS.length)grid.replaceChildren(Object.assign(el('div','muted'),{textContent:'No live picks (connect Pinterest in Setup, or the scrape fallback returned nothing).'}));
+}
+function render(){
+  const grid=$('#grid');grid.style.display='grid';grid.replaceChildren();
+  let rs=RESULTS;if($('#cleanonly').checked)rs=rs.filter(r=>r.flags.includes('cold_ready'));
+  rs.forEach((rec,i)=>{
+    const idx=RESULTS.indexOf(rec);const t=el('div','tile');t.dataset.i=idx;
+    const img=el('img');img.crossOrigin='anonymous';img.referrerPolicy='no-referrer';img.src=rec.image;img.onerror=()=>t.style.opacity=.3;
+    const a=el('a','src');a.href=rec.link||rec.image;a.target='_blank';a.title=rec.title;
+    const sc=el('div','score');sc.textContent=rec.cleanliness?Math.round(rec.cleanliness*100):'…';
+    const tags=el('div','tags');
+    t.append(img,a,sc,tags);grid.appendChild(t);io.observe(t);
+  });
+}
+</script>

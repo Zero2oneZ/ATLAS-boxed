@@ -1,0 +1,453 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""sen_cc_mm_loop — Triadic loop: sen → mm → cc
+Manages ATLAS by continuously sensing, planning, and building.
+
+The three agents:
+  sen — Sentinel scanner (discovers stale domains, DOWN services, TODOs, git state)
+  mm  — MASTERMIND terminal orchestrator (runs headless commands, manages blocks)
+  cc  — Claude Code (executes coding tasks requiring agentic reasoning)
+
+Loop:
+  1. sen scans ATLAS → sen_output.jsonl
+  2. Classify tickets → agent:mm or agent:cc
+  3. mm tasks dispatched → run via `mm run` headlessly
+  4. cc tasks dispatched → written to cc_queue.jsonl
+  5. If cc tasks exist → pause, display them, wait for completion
+  6. Verify → repeat
+
+USAGE:
+  sen_cc_mm_loop start [--interval 300]   # background loop
+  sen_cc_mm_loop once                     # single iteration (dry-run friendly)
+  sen_cc_mm_loop status                   # show queue snapshot
+  sen_cc_mm_loop cc-done <task_id>        # mark a cc task completed
+  sen_cc_mm_loop cc-skip <task_id>        # mark a cc task skipped
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# ── P1 system imports (lazy, best-effort) ────────────────────────────────
+_ATLAS_LOGIC = str(Path("/data/Projects/ATLAS") / "BACKEND" / "logic")
+if _ATLAS_LOGIC not in sys.path:
+    sys.path.insert(0, _ATLAS_LOGIC)
+try:
+    from northstar import scorer as _northstar
+except Exception:
+    _northstar = None
+try:
+    from risk_manager import manager as _risk_mgr
+except Exception:
+    _risk_mgr = None
+
+# ── paths ──────────────────────────────────────────────────────────────
+ATLAS = Path("/data/Projects/ATLAS")
+MASTERMIND = ATLAS / "MASTERMIND"
+LOG_DIR = MASTERMIND / "logs"
+SEN_OUT = MASTERMIND / "sen_output.jsonl"
+MM_TASKS = MASTERMIND / "loop_tasks.jsonl"
+CC_QUEUE = MASTERMIND / "cc_queue.jsonl"
+CC_DONE = MASTERMIND / "cc_done.jsonl"
+CC_SKIPPED = MASTERMIND / "cc_skipped.jsonl"
+LOOP_LOG = LOG_DIR / "sen_cc_mm_loop.jsonl"
+PID_FILE = MASTERMIND / "sen_cc_mm_loop.pid"
+
+# ── helpers ────────────────────────────────────────────────────────────
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def log(tag: str, payload: dict) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    entry = {"t": now_iso(), "tag": tag, "payload": payload}
+    with open(LOOP_LOG, "a") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+
+
+def load_jsonl(p: Path) -> list[dict]:
+    if not p.exists():
+        return []
+    records = []
+    with open(p, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+# ── P1: daily risk reset tracker ─────────────────────────────────────────
+_last_risk_reset_day: str | None = None
+
+def _maybe_daily_reset() -> None:
+    """Run risk_manager daily_reset once per UTC day."""
+    global _last_risk_reset_day
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if _last_risk_reset_day == today:
+        return
+    if _risk_mgr:
+        try:
+            _risk_mgr.daily_reset()
+            log("daily_risk_reset", {"day": today})
+            print(f"[sen_cc_mm_loop] 🔁 Daily risk reset ({today})")
+        except Exception as e:
+            log("daily_risk_reset_fail", {"error": str(e)})
+    _last_risk_reset_day = today
+
+
+def save_jsonl(p: Path, records: list[dict]) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        for r in records:
+            f.write(json.dumps(r, default=str) + "\n")
+
+
+def run(cmd: str, cwd: Path | None = None, timeout: int = 60) -> tuple[str, str, int]:
+    try:
+        result = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(cwd or ATLAS),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired:
+        return "", "timeout", -1
+    except Exception as exc:
+        return "", str(exc), -1
+
+
+# ── phase helpers ──────────────────────────────────────────────────────
+
+def run_sen(clear: bool = True) -> bool:
+    """Run one sen scan. Returns True on success."""
+    flag = "--clear" if clear else ""
+    stdout, stderr, rc = run(f"python3 {ATLAS}/bin/sen --once {flag}", timeout=60)
+    if rc != 0:
+        log("sen_failed", {"stdout": stdout[:500], "stderr": stderr[:500], "rc": rc})
+        print(f"[sen_cc_mm_loop] ⚠ sen scan failed (rc={rc}): {stderr[:200]}")
+        return False
+    log("sen_ok", {"lines_out": stdout.count("\n")})
+    print(f"[sen_cc_mm_loop] ✓ sen scan complete")
+    return True
+
+
+def dispatch_mm(tickets: list[dict]) -> int:
+    """Convert sen tickets to mm task format and append to loop_tasks.jsonl."""
+    if not tickets:
+        return 0
+    mm_tasks = []
+    base_ts = int(time.time())
+    for i, t in enumerate(tickets, start=1):
+        mm_tasks.append({
+            "id": f"sen_{base_ts}_{i}",
+            "cmd": t.get("cmd", ""),
+            "reason": t.get("reason", ""),
+            "source_type": t.get("type"),
+        })
+    save_jsonl(MM_TASKS, mm_tasks)
+    log("mm_dispatched", {"count": len(mm_tasks)})
+    print(f"[sen_cc_mm_loop] → Dispatched {len(mm_tasks)} tasks to mm queue")
+    return len(mm_tasks)
+
+
+def dispatch_cc(tickets: list[dict]) -> list[dict]:
+    """Convert sen tickets to cc queue entries."""
+    if not tickets:
+        return []
+    cc_tasks = []
+    base_ts = int(time.time())
+    for i, t in enumerate(tickets, start=1):
+        task_text = t.get("task", "")
+        # ── P1: northstar score for prioritization ────────────────────────
+        ns_score = 0.0
+        ns_king = "SURFACE"
+        if _northstar:
+            try:
+                ns = _northstar.score_task(
+                    task_id=f"cc_{base_ts}_{i}",
+                    title=task_text[:120],
+                    description=task_text,
+                    scope="sen_cc_mm_loop",
+                    king_hint=None,
+                )
+                ns_score = ns.get("score", 0.0)
+                ns_king = ns.get("king", "SURFACE")
+            except Exception:
+                pass
+        cc_tasks.append({
+            "id": f"cc_{base_ts}_{i}",
+            "type": t.get("type"),
+            "severity": t.get("severity", "info"),
+            "task": task_text,
+            "file": t.get("file"),
+            "line": t.get("line"),
+            "reason": t.get("reason", ""),
+            "cmd": t.get("cmd", ""),
+            "status": "pending",
+            "created": now_iso(),
+            "northstar_score": ns_score,
+            "northstar_king": ns_king,
+        })
+    # Sort by northstar score descending (highest priority first)
+    cc_tasks.sort(key=lambda x: x.get("northstar_score", 0), reverse=True)
+    save_jsonl(CC_QUEUE, cc_tasks)
+    log("cc_dispatched", {"count": len(cc_tasks), "sorted_by": "northstar_score"})
+    print(f"[sen_cc_mm_loop] → Dispatched {len(cc_tasks)} tasks to cc queue")
+    return cc_tasks
+
+
+def run_mm_batch(max_tasks: int = 10) -> int:
+    """Execute mm tasks directly via `mm run`. Returns number processed."""
+    tasks = load_jsonl(MM_TASKS)
+    if not tasks:
+        return 0
+
+    processed = 0
+    for task in tasks[:max_tasks]:
+        cmd = task.get("cmd", "").strip()
+        tid = task.get("id", "?")
+        if not cmd:
+            continue
+
+        print(f"[sen_cc_mm_loop] mm #{tid} | {cmd[:70]}...")
+        stdout, stderr, rc = run(f"mm run {cmd}", timeout=60)
+        processed += 1
+
+        log("mm_result", {
+            "task_id": tid,
+            "cmd": cmd,
+            "rc": rc,
+            "stdout": stdout[:1000],
+            "stderr": stderr[:500],
+        })
+
+        if rc != 0:
+            print(f"[sen_cc_mm_loop]   ⚠ mm #{tid} failed (rc={rc})")
+        else:
+            print(f"[sen_cc_mm_loop]   ✓ mm #{tid} ok")
+
+    # Rewrite queue with remaining tasks
+    remaining = tasks[max_tasks:]
+    if remaining:
+        with open(MM_TASKS, "w") as f:
+            for r in remaining:
+                f.write(json.dumps(r) + "\n")
+    else:
+        if MM_TASKS.exists():
+            MM_TASKS.unlink()
+
+    return processed
+
+
+def show_cc_banner(cc_tasks: list[dict]) -> None:
+    """Pretty-print cc tasks for the human/agent."""
+    print("\n" + "=" * 70)
+    print("  🟣  C C   T A S K S   R E A D Y  ")
+    print("=" * 70)
+    for t in cc_tasks:
+        sev = t.get("severity", "?")
+        icon = {"critical": "🔴", "warning": "🟡", "info": "🔵"}.get(sev, "⚪")
+        print(f"\n  {icon}  ID: {t['id']}")
+        print(f"      Severity : {sev}")
+        print(f"      Type     : {t.get('type', '?')}")
+        if t.get("file"):
+            print(f"      File     : {t['file']}:{t.get('line', '?')}")
+        print(f"      Task     : {t.get('task', '?')}")
+        print(f"      Reason   : {t.get('reason', '?')}")
+        print(f"      Mark done: sen_cc_mm_loop cc-done {t['id']}")
+        print(f"      Skip     : sen_cc_mm_loop cc-skip {t['id']}")
+        print("-" * 50)
+    print("\n[sen_cc_mm_loop] Pausing loop until cc tasks are resolved...")
+
+
+def poll_cc_completion(poll_interval: int = 10) -> None:
+    """Block until cc_queue has no pending tasks."""
+    print(f"[sen_cc_mm_loop] Polling cc queue every {poll_interval}s...")
+    while True:
+        time.sleep(poll_interval)
+        all_cc = load_jsonl(CC_QUEUE)
+        pending = [t for t in all_cc if t.get("status") == "pending"]
+        if not pending:
+            print("[sen_cc_mm_loop] ✓ All cc tasks resolved. Resuming loop.")
+            log("cc_resolved", {"remaining": 0})
+            return
+        if len(pending) <= 3:
+            print(f"[sen_cc_mm_loop] {len(pending)} cc task(s) still pending...")
+        else:
+            print(f"[sen_cc_mm_loop] {len(pending)} cc tasks still pending...")
+
+
+# ── public commands ────────────────────────────────────────────────────
+
+def cmd_once() -> None:
+    """Run a single loop iteration."""
+    _maybe_daily_reset()
+
+    print(f"\n{'=' * 70}")
+    print(f"[sen_cc_mm_loop] ITERATION @ {now_iso()}")
+    print(f"{'=' * 70}")
+
+    # Phase 1: SEN
+    print("[sen_cc_mm_loop] Phase 1: sen scan...")
+    ok = run_sen(clear=True)
+    if not ok:
+        print("[sen_cc_mm_loop] ⚠ sen failed — continuing with stale data if any")
+
+    # Phase 2: classify
+    tickets = load_jsonl(SEN_OUT)
+    mm_tickets = [t for t in tickets if t.get("agent") == "mm" and t.get("cmd")]
+    cc_tickets = [t for t in tickets if t.get("agent") == "cc" and t.get("task")]
+
+    print(f"[sen_cc_mm_loop] Phase 2: classified {len(mm_tickets)} mm / {len(cc_tickets)} cc")
+
+    # Phase 3: MM
+    if mm_tickets:
+        print("[sen_cc_mm_loop] Phase 3: dispatch mm...")
+        dispatch_mm(mm_tickets)
+        processed = run_mm_batch(max_tasks=10)
+        print(f"[sen_cc_mm_loop] Phase 3: mm processed {processed} task(s)")
+    else:
+        print("[sen_cc_mm_loop] Phase 3: no mm tasks")
+
+    # Phase 4: CC
+    if cc_tickets:
+        print("[sen_cc_mm_loop] Phase 4: dispatch cc...")
+        cc_tasks = dispatch_cc(cc_tickets)
+        show_cc_banner(cc_tasks)
+        print("\n[sen_cc_mm_loop] (In 'once' mode — not blocking. Run `start` to block.)")
+    else:
+        print("[sen_cc_mm_loop] Phase 4: no cc tasks")
+
+    log("iteration_complete", {
+        "mm_tickets": len(mm_tickets),
+        "cc_tickets": len(cc_tickets),
+    })
+    print(f"[sen_cc_mm_loop] Iteration complete.")
+
+
+def cmd_start(interval: int) -> None:
+    """Start the continuous triadic loop."""
+    print(f"[sen_cc_mm_loop] Starting triadic loop (interval={interval}s)")
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+    log("loop_start", {"interval": interval, "pid": os.getpid()})
+
+    try:
+        while True:
+            cmd_once()
+            # After iteration, check if we need to block for cc
+            all_cc = load_jsonl(CC_QUEUE)
+            pending = [t for t in all_cc if t.get("status") == "pending"]
+            if pending:
+                show_cc_banner(pending)
+                poll_cc_completion(poll_interval=10)
+            print(f"[sen_cc_mm_loop] Sleeping {interval}s...\n")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n[sen_cc_mm_loop] Interrupted by user.")
+        log("loop_stop", {"reason": "keyboard_interrupt"})
+    finally:
+        PID_FILE.unlink(missing_ok=True)
+
+
+def cmd_status() -> None:
+    """Show current queue state."""
+    mm = load_jsonl(MM_TASKS)
+    cc_all = load_jsonl(CC_QUEUE)
+    cc_pending = [t for t in cc_all if t.get("status") == "pending"]
+    done = load_jsonl(CC_DONE)
+    skipped = load_jsonl(CC_SKIPPED)
+
+    print(f"[sen_cc_mm_loop] STATUS @ {now_iso()}")
+    print(f"  MM queue   : {len(mm)} task(s)")
+    print(f"  CC pending : {len(cc_pending)} task(s)")
+    print(f"  CC done    : {len(done)} task(s)")
+    print(f"  CC skipped : {len(skipped)} task(s)")
+    if cc_pending:
+        print("\n  Pending CC tasks:")
+        for t in cc_pending:
+            print(f"    {t['id']} [{t.get('severity','?')}] {t.get('task','?')[:60]}")
+
+
+def cmd_cc_done(task_id: str, skip: bool = False) -> None:
+    """Mark a cc task as done or skipped."""
+    all_cc = load_jsonl(CC_QUEUE)
+    target = None
+    for t in all_cc:
+        if t.get("id") == task_id:
+            target = t
+            break
+
+    if not target:
+        print(f"[sen_cc_mm_loop] Task {task_id} not found in cc_queue")
+        sys.exit(1)
+
+    target["status"] = "skipped" if skip else "done"
+    target["resolved_at"] = now_iso()
+
+    # Archive to done/skipped
+    dest = CC_SKIPPED if skip else CC_DONE
+    save_jsonl(dest, [target])
+
+    # Rewrite queue without this task
+    remaining = [t for t in all_cc if t.get("id") != task_id]
+    with open(CC_QUEUE, "w") as f:
+        for r in remaining:
+            f.write(json.dumps(r) + "\n")
+
+    action = "skipped" if skip else "done"
+    print(f"[sen_cc_mm_loop] Marked {task_id} as {action}")
+    log(f"cc_{action}", {"task_id": task_id, "type": target.get("type")})
+
+
+# ── main ─────────────────────────────────────────────────────────────────
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="sen→cc→mm triadic loop")
+    ap.add_argument(
+        "action",
+        choices=["start", "once", "status", "cc-done", "cc-skip"],
+        help="Action to perform",
+    )
+    ap.add_argument("--interval", type=int, default=300, help="Seconds between iterations")
+    ap.add_argument("task_id", nargs="?", help="Task ID for cc-done / cc-skip")
+    args = ap.parse_args()
+
+    MASTERMIND.mkdir(parents=True, exist_ok=True)
+
+    if args.action == "start":
+        cmd_start(args.interval)
+    elif args.action == "once":
+        cmd_once()
+    elif args.action == "status":
+        cmd_status()
+    elif args.action == "cc-done":
+        if not args.task_id:
+            ap.error("cc-done requires a task_id")
+        cmd_cc_done(args.task_id, skip=False)
+    elif args.action == "cc-skip":
+        if not args.task_id:
+            ap.error("cc-skip requires a task_id")
+        cmd_cc_done(args.task_id, skip=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

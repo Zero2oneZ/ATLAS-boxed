@@ -1,0 +1,240 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/majors_22x22_loop · 22 × 22 = 484 mined major-arcana transitions
+
+Loop: for every (major_i, major_j) pair · compute a forced SHA-256 hash from
+  genesis_block ⊕ wallet ⊕ major_i_name ⊕ major_j_name ⊕ (i, j)
+
+For each pair · derive:
+  · forced_hash    SHA-256(payload).hex()
+  · location       (first_byte mod 22) → which major it lands on
+  · leading_zeros  mining-difficulty marker
+  · self_loop      lands_on == i (returns to source)
+  · target_lock    lands_on == j (lands on the named target)
+  · drift          lands_on is neither i nor j
+
+Subcommands:
+  matrix         22×22 transition matrix · destination card per (i, j)
+  magnets        rank destinations by inbound-count (most-pulled-into majors)
+  repellents     rank sources by drift-count (most-pushed-away origins)
+  diagonal       the 22 self-loops · (i, i) pairs
+  journey        Fool's Journey · trace 0→1→2→...→21 sequentially using forced hashes
+  top-mined N    N pairs with highest leading-zero count
+  by-major POS   show all 22 transitions FROM major at POS
+"""
+import argparse, hashlib, json, sys
+from collections import Counter
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+
+
+def major_name(pos):
+    return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+
+
+def short_name(pos):
+    """8-char abbreviation for matrix display"""
+    n = major_name(pos)
+    if n.startswith("The "): n = n[4:]
+    return n[:8]
+
+
+def build_loop():
+    genesis_bytes = bytes.fromhex(GENESIS_HASH)
+    wallet_bytes = SATOSHI_ADDR.encode("utf-8")
+    pairs = []
+    for i in range(22):
+        for j in range(22):
+            name_i = major_name(i)
+            name_j = major_name(j)
+            payload = (genesis_bytes + wallet_bytes
+                       + bytes([i, j])
+                       + name_i.encode("utf-8") + b"|"
+                       + name_j.encode("utf-8"))
+            digest = hashlib.sha256(payload).digest()
+            hex_digest = digest.hex()
+            location = digest[0] % 22
+            lz = 0
+            for c in hex_digest:
+                if c == "0": lz += 1
+                else: break
+            pairs.append({
+                "i": i, "from": name_i,
+                "j": j, "to": name_j,
+                "lands_pos": location,
+                "lands_card": major_name(location),
+                "self_loop": location == i,
+                "target_lock": location == j,
+                "drift": location != i and location != j,
+                "forced_hash": hex_digest,
+                "first_byte_hex": f"0x{digest[0]:02X}",
+                "leading_zeros": lz,
+            })
+    return pairs
+
+
+def cmd_matrix(args):
+    pairs = build_loop()
+    by_pair = {(p["i"], p["j"]): p for p in pairs}
+    # Header
+    print(f"\n  22 × 22 MAJORS LOOP · destination card per (from i, to j)")
+    print(f"  genesis: {GENESIS_HASH[:32]}…")
+    print(f"  wallet:  {SATOSHI_ADDR}\n")
+    header = "  FROM\\TO  " + " ".join(f"{j:>2d}" for j in range(22))
+    print(header)
+    for i in range(22):
+        row = f"  {i:>2d}({short_name(i):<8s}) "
+        cells = []
+        for j in range(22):
+            p = by_pair[(i, j)]
+            lp = p["lands_pos"]
+            mark = ""
+            if p["self_loop"]: mark = "*"
+            elif p["target_lock"]: mark = "+"
+            cells.append(f"{lp:>2d}{mark}")
+        row += " ".join(cells)
+        print(row)
+    print(f"\n  legend: cells contain landing_pos (0-21) · * = self-loop · + = target-lock · blank = drift\n")
+    self_loops = sum(1 for p in pairs if p["self_loop"])
+    target_locks = sum(1 for p in pairs if p["target_lock"])
+    drift = sum(1 for p in pairs if p["drift"])
+    print(f"  484 mined pairs:")
+    print(f"    self-loops  (i=lands):   {self_loops:>3} ({100*self_loops/484:.2f}%)  expected uniform: 4.55%")
+    print(f"    target-lock (j=lands):   {target_locks:>3} ({100*target_locks/484:.2f}%)  expected uniform: 4.55%")
+    print(f"    drift                    {drift:>3} ({100*drift/484:.2f}%)  expected uniform: 90.91%")
+
+
+def cmd_magnets(args):
+    pairs = build_loop()
+    dest_count = Counter(p["lands_pos"] for p in pairs)
+    print(f"\n  DESTINATION MAGNETS · cards that PULL the most rotations IN\n")
+    print(f"  {'POS':>3}  {'CARD':<22s}  {'IN-COUNT':>8s}  {'%':>6s}  {'vs uniform':>10s}")
+    for pos, count in sorted(dest_count.items(), key=lambda kv: -kv[1]):
+        pct = 100 * count / 484
+        ratio = count / (484 / 22)
+        print(f"  {pos:>3}  {major_name(pos):<22s}  {count:>8d}  {pct:>5.2f}%  {ratio:>+9.2f}×")
+
+
+def cmd_repellents(args):
+    pairs = build_loop()
+    print(f"\n  SOURCE REPELLENTS · cards whose rotations DRIFT the most (rarely self-loop or target-lock)\n")
+    by_source = {}
+    for p in pairs:
+        by_source.setdefault(p["i"], []).append(p)
+    rows = []
+    for i, rows_i in by_source.items():
+        sl = sum(1 for r in rows_i if r["self_loop"])
+        tl = sum(1 for r in rows_i if r["target_lock"])
+        dr = sum(1 for r in rows_i if r["drift"])
+        rows.append({
+            "i": i, "card": major_name(i),
+            "self_loops": sl, "target_locks": tl, "drift": dr,
+        })
+    rows.sort(key=lambda r: -r["drift"])
+    print(f"  {'POS':>3}  {'CARD':<22s}  {'SELF':>4s}  {'TARGET':>6s}  {'DRIFT':>5s}")
+    for r in rows:
+        print(f"  {r['i']:>3}  {r['card']:<22s}  {r['self_loops']:>4d}  {r['target_locks']:>6d}  {r['drift']:>5d}")
+
+
+def cmd_diagonal(args):
+    pairs = build_loop()
+    diag = [p for p in pairs if p["i"] == p["j"]]
+    print(f"\n  THE 22 DIAGONAL PAIRS · major rotated into itself · where it actually lands\n")
+    print(f"  {'POS':>3}  {'CARD':<22s} → {'LANDS':<22s}  self? zeros  hash_prefix")
+    same_count = 0
+    for p in diag:
+        same = "★" if p["self_loop"] else " "
+        if p["self_loop"]: same_count += 1
+        print(f"  {p['i']:>3}  {p['from']:<22s} → {p['lands_card']:<22s}  {same}     {p['leading_zeros']:>4d}   {p['forced_hash'][:24]}")
+    print(f"\n  {same_count}/22 stayed put after self-rotation ({100*same_count/22:.1f}%)")
+
+
+def cmd_journey(args):
+    """The Fool's Journey · trace 0→1→2→...→21 sequentially using forced-hash transitions.
+    The 'journey' here uses the (i, i+1) pairs as the canonical path forward.
+    """
+    pairs = build_loop()
+    by_pair = {(p["i"], p["j"]): p for p in pairs}
+    print(f"\n  THE FOOL'S JOURNEY · sequential trace 0→1→2→...→21 through forced-hash transitions\n")
+    print(f"  {'STEP':>4}  {'STAGE i→j':<24s}  {'LANDS':<22s}  {'TYPE':<10s}  hash_prefix")
+    self_journey = []
+    drift_journey = []
+    for i in range(21):
+        p = by_pair[(i, i + 1)]
+        t = "SELF" if p["self_loop"] else ("TARGET" if p["target_lock"] else "drift")
+        print(f"  {i:>4}  {p['from']:<10s} → {p['to']:<11s}  {p['lands_card']:<22s}  {t:<10s}  {p['forced_hash'][:24]}")
+        if p["self_loop"]: self_journey.append((i, p))
+        elif p["target_lock"]: drift_journey.append((i, p))
+    # Closure: 21 → 0 (Fool returns)
+    p = by_pair[(21, 0)]
+    t = "SELF" if p["self_loop"] else ("TARGET" if p["target_lock"] else "drift")
+    print(f"  {21:>4}  {p['from']:<10s} → {p['to']:<11s}  {p['lands_card']:<22s}  {t:<10s}  {p['forced_hash'][:24]}   (closure · World → Fool)")
+    target_count = sum(1 for i in range(21) if by_pair[(i, i + 1)]["target_lock"])
+    drift_count = 21 - target_count - len(self_journey)
+    print(f"\n  journey statistics across 22 steps:")
+    print(f"    self-stops (stayed on i):     {len(self_journey)}/22")
+    print(f"    target-locks (advanced to j): {target_count}/22  ← rate at which the journey 'actually progresses'")
+    print(f"    drift (landed elsewhere):     {drift_count}/22")
+
+
+def cmd_top_mined(args):
+    pairs = build_loop()
+    top = sorted(pairs, key=lambda p: -p["leading_zeros"])[:args.n]
+    print(f"\n  TOP {args.n} MOST-MINED MAJOR→MAJOR PAIRS (highest leading-zero count)\n")
+    print(f"  {'FROM':<22s} → {'TO':<22s} → {'LANDS':<22s}  zeros  hash_prefix")
+    for p in top:
+        print(f"  {p['from']:<22s} → {p['to']:<22s} → {p['lands_card']:<22s}  {p['leading_zeros']:>5d}  {p['forced_hash'][:20]}")
+
+
+def cmd_dump(args):
+    """Print ALL 484 forced hashes · persist to .shared/majors_22x22_hashes.json"""
+    pairs = build_loop()
+    print(f"\n  ALL 484 FORCED HASHES · 22 × 22 majors loop · genesis ⊕ wallet ⊕ majors\n")
+    print(f"  {'#':>4}  {'i':>2}  {'j':>2}  {'FROM':<20s} → {'TO':<20s}  {'LANDS':<20s}  z  full forced_hash (SHA-256)")
+    for n, p in enumerate(pairs):
+        print(f"  {n:>4d}  {p['i']:>2d}  {p['j']:>2d}  {p['from']:<20s} → {p['to']:<20s}  {p['lands_card']:<20s}  {p['leading_zeros']}  {p['forced_hash']}")
+    out_file = ATLAS / ".shared" / "majors_22x22_hashes.json"
+    out_file.parent.mkdir(exist_ok=True, parents=True)
+    out_file.write_text(json.dumps({
+        "genesis": GENESIS_HASH, "wallet": SATOSHI_ADDR,
+        "count": len(pairs), "pairs": pairs,
+    }, indent=1))
+    print(f"\n  full 484 records persisted → {out_file}  ({out_file.stat().st_size:,} bytes)", file=sys.stderr)
+
+
+def cmd_by_major(args):
+    pairs = build_loop()
+    pos = args.pos
+    rows = [p for p in pairs if p["i"] == pos]
+    print(f"\n  22 TRANSITIONS FROM MAJOR {pos} = {major_name(pos)}\n")
+    print(f"  {'→J':>3}  {'TARGET':<22s}  {'LANDS':<22s}  type      zeros  hash_prefix")
+    self_count = sum(1 for r in rows if r["self_loop"])
+    target_count = sum(1 for r in rows if r["target_lock"])
+    for r in rows:
+        t = "SELF" if r["self_loop"] else ("TARGET" if r["target_lock"] else "drift")
+        print(f"  {r['j']:>3}  {r['to']:<22s}  {r['lands_card']:<22s}  {t:<8s}  {r['leading_zeros']:>5d}  {r['forced_hash'][:20]}")
+    print(f"\n  self-loops: {self_count}/22 · target-locks: {target_count}/22")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("matrix")
+    sub.add_parser("magnets")
+    sub.add_parser("repellents")
+    sub.add_parser("diagonal")
+    sub.add_parser("journey")
+    p = sub.add_parser("top-mined"); p.add_argument("n", type=int, nargs="?", default=15)
+    p = sub.add_parser("by-major"); p.add_argument("pos", type=int)
+    sub.add_parser("dump")
+    args = ap.parse_args()
+    {"matrix": cmd_matrix, "magnets": cmd_magnets, "repellents": cmd_repellents,
+     "diagonal": cmd_diagonal, "journey": cmd_journey, "top-mined": cmd_top_mined,
+     "by-major": cmd_by_major, "dump": cmd_dump}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

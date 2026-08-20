@@ -1,0 +1,459 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""session_assembly_pass — derive how session cookies + headers are assembled from DOM chunks.
+
+USAGE:
+  session_assembly_pass derive --session CID --output passes/session_assembly_v0.json
+  session_assembly_pass dry-run --session CID
+  session_assembly_pass fixture --output stores/browser_dom_memory/test_fixture.json
+
+Reads browser_dom_memory cells:
+  - capture.headers_cookies  (headers + cookies text)
+  - chunks                 (DOM text chunks with wheel colors)
+
+Produces a pass JSON documenting, for every cookie and header value, which
+known/unknown chunks contribute and how (literal, concat, hash, encoded).
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+MEMORY_DIR = ATLAS / "stores" / "browser_dom_memory"
+OUT_DEFAULT = ATLAS / "passes" / "session_assembly_v0.json"
+
+_KNOWN_WEB_VOCAB = {
+    # HTML tags
+    "a","abbr","address","area","article","aside","audio","b","base","bdi","bdo",
+    "blockquote","body","br","button","canvas","caption","cite","code","col","colgroup",
+    "data","datalist","dd","del","details","dfn","dialog","div","dl","dt","em",
+    "embed","fieldset","figcaption","figure","footer","form","h1","h2","h3","h4",
+    "h5","h6","head","header","hgroup","hr","html","i","iframe","img","input",
+    "ins","kbd","label","legend","li","link","main","map","mark","math","menu",
+    "meta","meter","nav","noscript","object","ol","optgroup","option","output","p",
+    "picture","pre","progress","q","rp","rt","ruby","s","samp","script","search",
+    "section","select","slot","small","source","span","strong","style","sub","summary",
+    "sup","svg","table","tbody","td","template","textarea","tfoot","th","thead",
+    "time","title","tr","track","u","ul","var","video","wbr",
+    # common attributes / JS/CSS keywords
+    "class","id","href","src","alt","title","type","name","value","placeholder",
+    "onclick","onload","onchange","onsubmit","style","rel","target","role","aria",
+    "tabindex","method","action","enctype","charset","lang","defer","async","crossorigin",
+    "javascript","function","const","let","var","return","if","else","for","while",
+    "document","window","console","log","true","false","null","undefined","length",
+    "push","slice","split","join","map","filter","reduce","queryselector","addeventlistener",
+    "innerhtml","innertext","textcontent","getelementbyid","createelement","appendchild",
+    "css","color","background","margin","padding","border","width","height","display",
+    "position","top","left","right","bottom","font","size","family","weight","align",
+    "flex","grid","block","inline","none","hidden","visible","absolute","relative",
+    "px","em","rem","vh","vw","percent","auto","important","session","cookie","auth",
+    "token","bearer","authorization","csrf","xsrf","nonce","sid","userid","username",
+}
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "session_assembly_pass",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _load_session(session_cid: str) -> dict:
+    p = MEMORY_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _find_cell(cells: list[dict], actions: set[str]) -> dict | None:
+    for c in reversed(cells):
+        if c.get("action") in actions:
+            return c
+    return None
+
+
+def _parse_capture(text: str) -> tuple[dict, list[dict]]:
+    """Parse the capture.headers_cookies dom_text into headers dict and cookies list."""
+    headers: dict[str, str] = {}
+    cookies: list[dict] = []
+    if not text:
+        return headers, cookies
+
+    # Split HEADERS and COOKIES sections
+    parts = re.split(r"\nCOOKIES:\n", text, maxsplit=1)
+    head_part = parts[0]
+    cookie_part = parts[1] if len(parts) > 1 else ""
+
+    # Headers section may be one line like:
+    # status:200 url:http://... headers:{...}
+    # or multi-line key: value pairs.
+    head_body = re.sub(r"^HEADERS:\s*\n?", "", head_part, flags=re.I)
+    # Try JSON-ish headers block: headers:{...} followed by end or whitespace
+    m = re.search(r"headers:\s*(\{.*?\})\s*$", head_body, re.DOTALL)
+    if not m:
+        m = re.search(r"headers:\s*(\{.*?\})\s+\w+:", head_body, re.DOTALL)
+    if m:
+        try:
+            headers = json.loads(m.group(1).replace("'", '"'))
+        except Exception:
+            pass
+    # Also accept raw key:value lines
+    for line in head_body.splitlines():
+        if ":" not in line or line.lower().startswith("status:") or line.lower().startswith("url:"):
+            continue
+        k, v = line.split(":", 1)
+        headers[k.strip()] = v.strip()
+
+    # Cookies
+    for line in cookie_part.splitlines():
+        line = line.strip()
+        if not line or not "=" in line:
+            continue
+        name, rest = line.split("=", 1)
+        # rest may contain ; domain=...; path=...
+        pieces = [p.strip() for p in rest.split(";")]
+        value = pieces[0] if pieces else ""
+        attrs = {}
+        for p in pieces[1:]:
+            if "=" in p:
+                ak, av = p.split("=", 1)
+                attrs[ak.strip().lower()] = av.strip()
+        cookies.append({
+            "name": name.strip(),
+            "value": value,
+            "domain": attrs.get("domain", ""),
+            "path": attrs.get("path", ""),
+            "raw": line,
+        })
+    return headers, cookies
+
+
+def _classify_chunk(chunk: str) -> str:
+    if chunk.lower() in _KNOWN_WEB_VOCAB:
+        return "known"
+    # pure numbers are known-ish
+    if re.fullmatch(r"\d+", chunk):
+        return "known"
+    return "unknown"
+
+
+def _is_hash_like(value: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9+/=_-]{16,}", value))
+
+
+def _is_hex_like(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8,}", value))
+
+
+def _chunk_contribution(value: str, chunk: str) -> dict | None:
+    """Determine how a chunk contributes to a value, if at all."""
+    vlow = value.lower()
+    clow = chunk.lower()
+    if clow in vlow:
+        return {"match": "substring", "position": vlow.index(clow)}
+    # prefix match (value starts with chunk-ish)
+    if vlow.startswith(clow):
+        return {"match": "prefix"}
+    if vlow.endswith(clow):
+        return {"match": "suffix"}
+    # encoded forms
+    b64 = base64.b64encode(chunk.encode()).decode().rstrip("=")
+    if b64 and b64 in value:
+        return {"match": "base64"}
+    hexed = chunk.encode().hex()
+    if hexed in value.lower():
+        return {"match": "hex"}
+    # hash suffix/prefix
+    if len(chunk) >= 6 and len(value) >= 16:
+        for h in (hashlib.md5, hashlib.sha1, hashlib.sha256):
+            digest = h(chunk.encode()).hexdigest()
+            if digest in value.lower():
+                return {"match": f"hash-{h.__name__}"}
+            if digest[:16] in value.lower():
+                return {"match": f"hash-{h.__name__}-prefix"}
+    return None
+
+
+def _derive_assembly(target_kind: str, target_name: str, value: str, chunks: list[dict]) -> dict:
+    """Build an assembly rule for one header/cookie value."""
+    value_lower = value.lower()
+    contributors: list[dict] = []
+    covered = [False] * len(value)
+    unknown_spans: list[tuple[int, int]] = []
+
+    # Try each chunk
+    for c in chunks:
+        chunk = c.get("chunk", "")
+        if not chunk:
+            continue
+        ctype = _classify_chunk(chunk)
+        contrib = _chunk_contribution(value, chunk)
+        if not contrib:
+            continue
+        pos = contrib.get("position", 0)
+        end = pos + len(chunk)
+        # clamp
+        if end > len(value):
+            end = len(value)
+            pos = max(0, end - len(chunk))
+        for i in range(pos, end):
+            if i < len(covered):
+                covered[i] = True
+        contributors.append({
+            "chunk": chunk,
+            "class": ctype,
+            "match": contrib["match"],
+            "wheel_color": c.get("wheel_color", "#808080"),
+            "wheel_sign": c.get("wheel_sign", "?"),
+        })
+
+    # Collapse adjacent covered positions to find unknown spans
+    start = None
+    for i, ok in enumerate(covered):
+        if not ok and start is None:
+            start = i
+        if ok and start is not None:
+            unknown_spans.append((start, i))
+            start = None
+    if start is not None:
+        unknown_spans.append((start, len(value)))
+
+    uncovered_chars = sum(e - s for s, e in unknown_spans)
+    coverage = 1.0 - (uncovered_chars / max(len(value), 1))
+
+    # Decide assembly type
+    if not contributors:
+        assembly_type = "unknown"
+    elif coverage >= 0.95:
+        assembly_type = "literal" if len(contributors) == 1 and len(contributors[0]["chunk"]) == len(value) else "concat"
+    elif uncovered_chars > 0 and contributors:
+        assembly_type = "partial"
+    elif _is_hash_like(value):
+        assembly_type = "hash"
+    elif _is_hex_like(value):
+        assembly_type = "hex"
+    else:
+        assembly_type = "encoded"
+
+    return {
+        "target_kind": target_kind,
+        "target_name": target_name,
+        "value_preview": value[:80] + ("..." if len(value) > 80 else ""),
+        "value_length": len(value),
+        "assembly_type": assembly_type,
+        "coverage": round(coverage, 4),
+        "contributors": contributors,
+        "unknown_spans": [value[s:e] for s, e in unknown_spans],
+        "unknown_span_count": len(unknown_spans),
+    }
+
+
+def _parse_chunks_text(text: str) -> list[dict]:
+    """Parse the CHUNKS: dom_text emitted by browser_dom_memory into chunk objects."""
+    out = []
+    if not text:
+        return out
+    # Lines look like:  chunk :: Aries #ff2400 0°
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("CHUNKS:"):
+            continue
+        if " :: " not in line:
+            continue
+        chunk_part, rest = line.split(" :: ", 1)
+        # rest: sign #hex deg°  (wheel_pos_deg may be missing for neutral)
+        pieces = rest.split()
+        sign = pieces[0] if pieces else "?"
+        color = pieces[1] if len(pieces) > 1 else "#808080"
+        deg = 0
+        if len(pieces) > 2:
+            try:
+                deg = int(pieces[2].rstrip("°"))
+            except Exception:
+                pass
+        out.append({
+            "chunk": chunk_part.lower(),
+            "wheel_sign": sign,
+            "wheel_color": color,
+            "wheel_pos_deg": deg,
+        })
+    return out
+
+
+def _derive_session_assembly(session_cid: str) -> dict:
+    mem = _load_session(session_cid)
+    cells = mem.get("cells", [])
+
+    capture_cell = _find_cell(cells, {"capture.headers_cookies", "capture"})
+    chunks_cell = _find_cell(cells, {"chunks"})
+
+    headers, cookies = _parse_capture(capture_cell.get("dom_text", "") if capture_cell else "")
+    chunks = (chunks_cell.get("meta", {}) or {}).get("chunks", []) if chunks_cell else []
+    if not chunks and chunks_cell:
+        chunks = _parse_chunks_text(chunks_cell.get("dom_text", ""))
+
+    # Build known/unknown lists from chunks
+    known_chunks = [c for c in chunks if _classify_chunk(c.get("chunk", "")) == "known"]
+    unknown_chunks = [c for c in chunks if _classify_chunk(c.get("chunk", "")) == "unknown"]
+
+    rules: list[dict] = []
+    for name, value in headers.items():
+        if not value or len(value) < 2:
+            continue
+        rules.append(_derive_assembly("header", name, value, chunks))
+    for cookie in cookies:
+        rules.append(_derive_assembly("cookie", cookie["name"], cookie["value"], chunks))
+
+    # Aggregate stats
+    by_type: dict[str, int] = {}
+    for r in rules:
+        by_type[r["assembly_type"]] = by_type.get(r["assembly_type"], 0) + 1
+
+    return {
+        "version": "v0",
+        "name": "session_assembly_v0",
+        "description": "Inferred assembly rules for session cookies and request headers from browser DOM chunks",
+        "updated_at": _iso(),
+        "session_cid": session_cid,
+        "source_cells": {
+            "capture": capture_cell.get("action") if capture_cell else None,
+            "capture_addr": capture_cell.get("addr") if capture_cell else None,
+            "chunks": chunks_cell.get("action") if chunks_cell else None,
+            "chunks_addr": chunks_cell.get("addr") if chunks_cell else None,
+        },
+        "header_count": len(headers),
+        "cookie_count": len(cookies),
+        "chunk_count": len(chunks),
+        "known_chunk_count": len(known_chunks),
+        "unknown_chunk_count": len(unknown_chunks),
+        "assembly_rule_count": len(rules),
+        "assembly_type_counts": by_type,
+        "known_chunks": [{"chunk": c.get("chunk"), "color": c.get("wheel_color")} for c in known_chunks[:64]],
+        "unknown_chunks": [{"chunk": c.get("chunk"), "color": c.get("wheel_color")} for c in unknown_chunks[:64]],
+        "rules": rules,
+    }
+
+
+def _make_fixture() -> dict:
+    """Create a synthetic browser_dom_memory session with chunks + capture for testing."""
+    session_cid = "test_session_assembly_fixture"
+    now = _iso()
+    fixture = {
+        "cells": [
+            {
+                "addr": 0,
+                "action": "snapshot.full",
+                "dom_text": "DOM:\n<html><body><div>auth session nonce abc123XYZ hello world token</div></body></html>",
+                "hash": hashlib.sha256(b"snapshot").hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+            },
+            {
+                "addr": 1,
+                "action": "chunks",
+                "dom_text": "CHUNKS:\nauth :: Aries #ff2400 0°\nsession :: Taurus #c00000 30°\nnonce :: Gemini #ff7f00 60°\nabc123xyz :: Cancer #808080 90°\nhello :: Leo #ffff00 120°\nworld :: Virgo #00ff00 150°\ntoken :: Libra #0000ff 180°",
+                "hash": hashlib.sha256(b"chunks").hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+                "meta": {
+                    "chunks": [
+                        {"chunk": "auth", "wheel_sign": "Aries", "wheel_color": "#ff2400", "wheel_pos_deg": 0},
+                        {"chunk": "session", "wheel_sign": "Taurus", "wheel_color": "#c00000", "wheel_pos_deg": 30},
+                        {"chunk": "nonce", "wheel_sign": "Gemini", "wheel_color": "#ff7f00", "wheel_pos_deg": 60},
+                        {"chunk": "abc123xyz", "wheel_sign": "Cancer", "wheel_color": "#808080", "wheel_pos_deg": 90},
+                        {"chunk": "hello", "wheel_sign": "Leo", "wheel_color": "#ffff00", "wheel_pos_deg": 120},
+                        {"chunk": "world", "wheel_sign": "Virgo", "wheel_color": "#00ff00", "wheel_pos_deg": 150},
+                        {"chunk": "token", "wheel_sign": "Libra", "wheel_color": "#0000ff", "wheel_pos_deg": 180},
+                    ]
+                },
+            },
+            {
+                "addr": 2,
+                "action": "capture.headers_cookies",
+                "dom_text": "HEADERS:\nstatus:200 url:http://127.0.0.1:8998/ headers:{\"Authorization\":\"Bearer abc123XYZ_session_token\",\"X-Nonce\":\"abc123xyz\",\"Content-Type\":\"application/json\"}\n\nCOOKIES:\nsession_id=abc123XYZ_session_token; domain=.example.com; path=/\nnonce=abc123xyz; domain=.example.com; path=/\ngreeting=hello-world; domain=.example.com; path=/\nunknown_hash=deadbeefcafebabe; domain=.example.com; path=/",
+                "hash": hashlib.sha256(b"capture").hexdigest()[:32],
+                "tokens": [],
+                "token_count": 0,
+            },
+        ],
+        "active_addr": 2,
+        "started_at": now,
+    }
+    return fixture, session_cid
+
+
+def cmd_fixture(args):
+    fixture, session_cid = _make_fixture()
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(fixture, indent=2), encoding="utf-8")
+    _log_event("session_assembly_pass.fixture", {"session": session_cid, "path": str(out)})
+    print(json.dumps({"ok": True, "session": session_cid, "path": str(out)}))
+
+
+def cmd_dry_run(args):
+    result = _derive_session_assembly(args.session)
+    print(json.dumps({
+        "ok": True,
+        "session": args.session,
+        "headers": result["header_count"],
+        "cookies": result["cookie_count"],
+        "chunks": result["chunk_count"],
+        "rules": result["assembly_rule_count"],
+        "type_counts": result["assembly_type_counts"],
+    }, indent=2))
+
+
+def cmd_derive(args):
+    result = _derive_session_assembly(args.session)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _log_event("session_assembly_pass.derive", {
+        "session": args.session,
+        "rules": result["assembly_rule_count"],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "session": args.session,
+        "rules": result["assembly_rule_count"],
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="session_assembly_pass — derive cookie/header assembly from DOM chunks")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("derive", help="emit session assembly pass JSON")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_derive)
+
+    p = sub.add_parser("dry-run", help="print summary without writing file")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.set_defaults(func=cmd_dry_run)
+
+    p = sub.add_parser("fixture", help="write a synthetic session fixture for testing")
+    p.add_argument("--output", default=str(MEMORY_DIR / "test_session_assembly_fixture.json"))
+    p.set_defaults(func=cmd_fixture)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

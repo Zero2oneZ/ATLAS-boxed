@@ -1,0 +1,710 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_native — M3.A deterministic expert pool.
+
+Spec: docs/CIPHER_SUPERMODEL.md §1 head=encrypt|decrypt · §4 (M3.A).
+
+ONE binary covering the most-used dCode tools natively in Python · zero
+deps · sub-ms latency · 100% deterministic. The /api/cipher/solve endpoint
+consults this BEFORE falling back to bin/dcode_headless (M3.C).
+
+Slugs covered (22):
+
+  Substitution / shift:
+    rot13 rot47 atbash caesar a1z26 leet bacon
+
+  Polyalphabetic:
+    vigenere autokey beaufort gronsfeld
+
+  Transposition / grid:
+    rail-fence polybius
+
+  Encodings:
+    base64 base32 base58 hex binary morse
+
+  Hashes / checksums:
+    sha256 md5 blake3 crc32 luhn
+
+CLI:
+
+    bin/cipher_native list
+    bin/cipher_native run <slug> --op encrypt|decrypt --input TEXT [--param k=v ...]
+    bin/cipher_native detect <text>     # rank all detectors → top guesses
+
+Output always JSON: {ok, slug, op, output, confidence, provenance, ms, params}
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64 as _b64
+import binascii
+import hashlib
+import json
+import string
+import sys
+import time
+import zlib
+from typing import Callable
+
+A2Z = string.ascii_uppercase
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+MORSE = {
+    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.",
+    "G": "--.", "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..",
+    "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.",
+    "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
+    "Y": "-.--", "Z": "--..",
+    "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
+    "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.",
+}
+MORSE_REV = {v: k for k, v in MORSE.items()}
+
+BACON_MAP = {
+    "A": "AAAAA", "B": "AAAAB", "C": "AAABA", "D": "AAABB", "E": "AABAA",
+    "F": "AABAB", "G": "AABBA", "H": "AABBB", "I": "ABAAA", "J": "ABAAA",
+    "K": "ABAAB", "L": "ABABA", "M": "ABABB", "N": "ABBAA", "O": "ABBAB",
+    "P": "ABBBA", "Q": "ABBBB", "R": "BAAAA", "S": "BAAAB", "T": "BAABA",
+    "U": "BAABB", "V": "BAABB", "W": "BABAA", "X": "BABAB", "Y": "BABBA",
+    "Z": "BABBB",
+}
+BACON_REV = {v: k for k, v in BACON_MAP.items()}
+
+LEET_MAP = {"A": "4", "B": "8", "E": "3", "G": "6", "I": "1", "L": "1",
+            "O": "0", "S": "5", "T": "7", "Z": "2"}
+LEET_REV = {v: k for k, v in LEET_MAP.items()}
+
+POLYBIUS_5x5 = "ABCDEFGHIKLMNOPQRSTUVWXYZ"  # I/J merged
+
+
+# ─── substitution / shift ──────────────────────────────────────────
+
+
+def caesar_shift(text: str, shift: int) -> str:
+    out = []
+    for ch in text:
+        if ch.isupper():
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        elif ch.islower():
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def encrypt_rot13(text: str, **_) -> str:
+    return caesar_shift(text, 13)
+
+
+def decrypt_rot13(text: str, **_) -> str:
+    return caesar_shift(text, 13)
+
+
+def encrypt_rot47(text: str, **_) -> str:
+    out = []
+    for ch in text:
+        if 33 <= ord(ch) <= 126:
+            out.append(chr(33 + (ord(ch) - 33 + 47) % 94))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+decrypt_rot47 = encrypt_rot47
+
+
+def encrypt_atbash(text: str, **_) -> str:
+    out = []
+    for ch in text:
+        if ch.isupper():
+            out.append(chr(90 - (ord(ch) - 65)))
+        elif ch.islower():
+            out.append(chr(122 - (ord(ch) - 97)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+decrypt_atbash = encrypt_atbash
+
+
+def encrypt_caesar(text: str, **kw) -> str:
+    return caesar_shift(text, int(kw.get("shift", 3)))
+
+
+def decrypt_caesar(text: str, **kw) -> str:
+    return caesar_shift(text, -int(kw.get("shift", 3)))
+
+
+def encrypt_a1z26(text: str, **kw) -> str:
+    sep = kw.get("sep", "-")
+    return sep.join(str(ord(ch) - 64) for ch in text.upper() if ch.isalpha())
+
+
+def decrypt_a1z26(text: str, **kw) -> str:
+    sep = kw.get("sep", "-")
+    out = []
+    for tok in text.split(sep):
+        tok = tok.strip()
+        if not tok or not tok.isdigit():
+            continue
+        n = int(tok)
+        if 1 <= n <= 26:
+            out.append(A2Z[n - 1])
+    return "".join(out)
+
+
+def encrypt_leet(text: str, **_) -> str:
+    return "".join(LEET_MAP.get(c.upper(), c) for c in text)
+
+
+def decrypt_leet(text: str, **_) -> str:
+    return "".join(LEET_REV.get(c, c) for c in text)
+
+
+def encrypt_bacon(text: str, **_) -> str:
+    return " ".join(BACON_MAP.get(c.upper(), "") for c in text if c.isalpha())
+
+
+def decrypt_bacon(text: str, **_) -> str:
+    return "".join(BACON_REV.get(tok, "?") for tok in text.split() if tok)
+
+
+# ─── polyalphabetic ─────────────────────────────────────────────────
+
+
+def _keyize(key: str) -> str:
+    return "".join(c.upper() for c in key if c.isalpha())
+
+
+def _vigenere(text: str, key: str, encrypt: bool) -> str:
+    key = _keyize(key) or "A"
+    out, ki = [], 0
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            k = ord(key[ki % len(key)]) - 65
+            shift = k if encrypt else -k
+            out.append(chr((ord(ch) - base + shift) % 26 + base))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def encrypt_vigenere(text: str, **kw) -> str:
+    return _vigenere(text, kw.get("key", "ATLAS"), True)
+
+
+def decrypt_vigenere(text: str, **kw) -> str:
+    return _vigenere(text, kw.get("key", "ATLAS"), False)
+
+
+def encrypt_autokey(text: str, **kw) -> str:
+    key = _keyize(kw.get("key", "ATLAS"))
+    out, ki, full_key = [], 0, list(key)
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            k = ord(full_key[ki]) - 65
+            out.append(chr((ord(ch) - base + k) % 26 + base))
+            full_key.append(ch.upper())
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def decrypt_autokey(text: str, **kw) -> str:
+    key = list(_keyize(kw.get("key", "ATLAS")))
+    out, ki = [], 0
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            k = ord(key[ki]) - 65
+            p = chr((ord(ch) - base - k) % 26 + base)
+            out.append(p)
+            key.append(p.upper())
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def encrypt_beaufort(text: str, **kw) -> str:
+    key = _keyize(kw.get("key", "ATLAS")) or "A"
+    out, ki = [], 0
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            k = ord(key[ki % len(key)]) - 65
+            out.append(chr((k - (ord(ch) - base)) % 26 + base))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+decrypt_beaufort = encrypt_beaufort  # involutive
+
+
+def encrypt_gronsfeld(text: str, **kw) -> str:
+    key = "".join(c for c in str(kw.get("key", "31415")) if c.isdigit()) or "0"
+    out, ki = [], 0
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            shift = int(key[ki % len(key)])
+            out.append(chr((ord(ch) - base + shift) % 26 + base))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def decrypt_gronsfeld(text: str, **kw) -> str:
+    key = "".join(c for c in str(kw.get("key", "31415")) if c.isdigit()) or "0"
+    out, ki = [], 0
+    for ch in text:
+        if ch.isalpha():
+            base = 65 if ch.isupper() else 97
+            shift = int(key[ki % len(key)])
+            out.append(chr((ord(ch) - base - shift) % 26 + base))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+# ─── transposition / grid ───────────────────────────────────────────
+
+
+def encrypt_rail_fence(text: str, **kw) -> str:
+    rails = max(2, int(kw.get("rails", 3)))
+    fence: list[list[str]] = [[] for _ in range(rails)]
+    rail, drop = 0, 1
+    for ch in text:
+        fence[rail].append(ch)
+        rail += drop
+        if rail == 0 or rail == rails - 1:
+            drop = -drop
+    return "".join("".join(r) for r in fence)
+
+
+def decrypt_rail_fence(text: str, **kw) -> str:
+    rails = max(2, int(kw.get("rails", 3)))
+    n = len(text)
+    pattern = [0] * n
+    rail, drop = 0, 1
+    for i in range(n):
+        pattern[i] = rail
+        rail += drop
+        if rail == 0 or rail == rails - 1:
+            drop = -drop
+    out = [""] * n
+    idx = 0
+    for r in range(rails):
+        for i in range(n):
+            if pattern[i] == r:
+                out[i] = text[idx]
+                idx += 1
+    return "".join(out)
+
+
+def encrypt_polybius(text: str, **_) -> str:
+    out = []
+    for ch in text.upper():
+        if ch == "J":
+            ch = "I"
+        if ch in POLYBIUS_5x5:
+            i = POLYBIUS_5x5.index(ch)
+            out.append(f"{i // 5 + 1}{i % 5 + 1}")
+    return " ".join(out)
+
+
+def decrypt_polybius(text: str, **_) -> str:
+    toks = text.split()
+    out = []
+    for t in toks:
+        if len(t) == 2 and t.isdigit():
+            r, c = int(t[0]) - 1, int(t[1]) - 1
+            if 0 <= r < 5 and 0 <= c < 5:
+                out.append(POLYBIUS_5x5[r * 5 + c])
+    return "".join(out)
+
+
+# ─── encodings ──────────────────────────────────────────────────────
+
+
+def encrypt_base64(text: str, **_) -> str:
+    return _b64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def decrypt_base64(text: str, **_) -> str:
+    s = text.strip().replace("\n", "").replace(" ", "")
+    pad = (-len(s)) % 4
+    return _b64.b64decode(s + "=" * pad).decode("utf-8", "replace")
+
+
+def encrypt_base32(text: str, **_) -> str:
+    return _b64.b32encode(text.encode("utf-8")).decode("ascii")
+
+
+def decrypt_base32(text: str, **_) -> str:
+    s = text.strip().upper().replace(" ", "")
+    pad = (-len(s)) % 8
+    return _b64.b32decode(s + "=" * pad).decode("utf-8", "replace")
+
+
+def encrypt_base58(text: str, **_) -> str:
+    data = text.encode("utf-8")
+    n = int.from_bytes(data, "big") if data else 0
+    out = ""
+    while n > 0:
+        n, r = divmod(n, 58)
+        out = B58_ALPHABET[r] + out
+    pad = len(data) - len(data.lstrip(b"\x00"))
+    return B58_ALPHABET[0] * pad + (out or B58_ALPHABET[0])
+
+
+def decrypt_base58(text: str, **_) -> str:
+    s = text.strip()
+    n = 0
+    for ch in s:
+        if ch not in B58_ALPHABET:
+            raise ValueError(f"non-b58 char: {ch!r}")
+        n = n * 58 + B58_ALPHABET.index(ch)
+    pad = len(s) - len(s.lstrip(B58_ALPHABET[0]))
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return (b"\x00" * pad + body).decode("utf-8", "replace")
+
+
+def encrypt_hex(text: str, **_) -> str:
+    return text.encode("utf-8").hex()
+
+
+def decrypt_hex(text: str, **_) -> str:
+    s = "".join(c for c in text if c in "0123456789abcdefABCDEF")
+    if len(s) % 2:
+        s = "0" + s
+    try:
+        return bytes.fromhex(s).decode("utf-8", "replace")
+    except binascii.Error:
+        return ""
+
+
+def encrypt_binary(text: str, **_) -> str:
+    return " ".join(f"{b:08b}" for b in text.encode("utf-8"))
+
+
+def decrypt_binary(text: str, **_) -> str:
+    bits = "".join(c for c in text if c in "01")
+    if not bits:
+        return ""
+    pad = (-len(bits)) % 8
+    bits = "0" * pad + bits
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)).decode("utf-8", "replace")
+
+
+def encrypt_morse(text: str, **_) -> str:
+    out = []
+    for ch in text.upper():
+        if ch in MORSE:
+            out.append(MORSE[ch])
+        elif ch == " ":
+            out.append("/")
+    return " ".join(out)
+
+
+def decrypt_morse(text: str, **_) -> str:
+    out = []
+    for word in text.strip().split("/"):
+        for tok in word.strip().split():
+            if tok in MORSE_REV:
+                out.append(MORSE_REV[tok])
+        out.append(" ")
+    return "".join(out).rstrip()
+
+
+# ─── hashes / checksums ─────────────────────────────────────────────
+
+
+def encrypt_sha256(text: str, **_) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def encrypt_md5(text: str, **_) -> str:
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
+def encrypt_blake3(text: str, **_) -> str:
+    try:
+        from blake3 import blake3 as _b3
+        return _b3(text.encode("utf-8")).hexdigest()
+    except ImportError:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest() + ".sha256_bridge"
+
+
+def encrypt_crc32(text: str, **_) -> str:
+    return f"{zlib.crc32(text.encode('utf-8')) & 0xFFFFFFFF:08x}"
+
+
+def encrypt_luhn(text: str, **_) -> str:
+    digits = [int(c) for c in str(text) if c.isdigit()]
+    if not digits:
+        return ""
+    s = 0
+    for i, d in enumerate(reversed(digits)):
+        if i % 2:
+            d *= 2
+            if d > 9:
+                d -= 9
+        s += d
+    return str((10 - s % 10) % 10)
+
+
+def decrypt_luhn(text: str, **_) -> str:
+    digits = [int(c) for c in str(text) if c.isdigit()]
+    s = 0
+    for i, d in enumerate(reversed(digits)):
+        if i % 2:
+            d *= 2
+            if d > 9:
+                d -= 9
+        s += d
+    return "valid" if s % 10 == 0 else "invalid"
+
+
+# ─── detect (per-slug prior · 0..1) ─────────────────────────────────
+
+
+def detect_rot13(text: str) -> float:
+    if not text:
+        return 0.0
+    decoded = caesar_shift(text, 13)
+    return _alpha_text_score(decoded)
+
+
+def detect_atbash(text: str) -> float:
+    if not text:
+        return 0.0
+    return _alpha_text_score(encrypt_atbash(text))
+
+
+def detect_caesar(text: str) -> float:
+    if not text:
+        return 0.0
+    best = 0.0
+    for shift in range(1, 26):
+        if shift == 13:
+            continue
+        s = _alpha_text_score(caesar_shift(text, shift))
+        if s > best:
+            best = s
+    return best * 0.9  # gentler than rot13 since shift unknown
+
+
+def detect_base64(text: str) -> float:
+    s = text.strip().replace("\n", "").replace(" ", "")
+    if not s or len(s) % 4 not in (0, 2, 3):
+        return 0.0
+    valid = set(string.ascii_letters + string.digits + "+/=")
+    if not all(c in valid for c in s):
+        return 0.0
+    try:
+        decoded = decrypt_base64(s)
+        return _alpha_text_score(decoded) * 0.9
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def detect_hex(text: str) -> float:
+    s = "".join(c for c in text if not c.isspace())
+    if not s or len(s) % 2:
+        return 0.0
+    if not all(c in "0123456789abcdefABCDEF" for c in s):
+        return 0.0
+    return min(1.0, len(s) / 32) * 0.95
+
+
+def detect_binary(text: str) -> float:
+    bits = "".join(c for c in text if c in "01")
+    if not bits or len(bits) < 8 or len(bits) % 8:
+        return 0.0
+    non = sum(1 for c in text if c not in "01 \t\n")
+    return 0.95 if non == 0 else 0.0
+
+
+def detect_morse(text: str) -> float:
+    s = text.strip()
+    if not s:
+        return 0.0
+    chars = set(s)
+    if not chars.issubset(set(".- /\n\t")):
+        return 0.0
+    if "." not in s and "-" not in s:
+        return 0.0
+    return 0.97
+
+
+def detect_base58(text: str) -> float:
+    s = text.strip()
+    if not s or len(s) < 4:
+        return 0.0
+    if not all(c in B58_ALPHABET for c in s):
+        return 0.0
+    return min(1.0, len(s) / 40) * 0.85
+
+
+def detect_base32(text: str) -> float:
+    s = text.strip().upper().replace(" ", "")
+    if not s or len(s) % 8 not in (0, 2, 4, 5, 7):
+        return 0.0
+    if not all(c in (string.ascii_uppercase + "234567=") for c in s):
+        return 0.0
+    return 0.85
+
+
+def _alpha_text_score(s: str) -> float:
+    """Crude English-likeness · per-char bigram-ish hit ratio."""
+    if not s:
+        return 0.0
+    common_bigrams = ("TH", "HE", "IN", "ER", "AN", "RE", "ND", "ON", "EN", "AT",
+                      "OU", "ED", "HA", "TO", "OR", "IT", "IS", "HI", "ES", "NG")
+    up = s.upper()
+    if not any(c.isalpha() for c in up):
+        return 0.0
+    hits = sum(1 for bg in common_bigrams if bg in up)
+    alpha_n = sum(1 for c in up if c.isalpha())
+    space_n = up.count(" ")
+    return min(1.0, (hits * 0.08) + (space_n / max(1, len(up)) * 0.4) + (alpha_n / max(1, len(up)) * 0.3))
+
+
+# ─── registry ───────────────────────────────────────────────────────
+
+
+REGISTRY: dict[str, dict[str, Callable | None]] = {
+    "rot13":     {"encrypt": encrypt_rot13,     "decrypt": decrypt_rot13,     "detect": detect_rot13},
+    "rot47":     {"encrypt": encrypt_rot47,     "decrypt": decrypt_rot47,     "detect": None},
+    "atbash":    {"encrypt": encrypt_atbash,    "decrypt": decrypt_atbash,    "detect": detect_atbash},
+    "caesar":    {"encrypt": encrypt_caesar,    "decrypt": decrypt_caesar,    "detect": detect_caesar},
+    "a1z26":     {"encrypt": encrypt_a1z26,     "decrypt": decrypt_a1z26,     "detect": None},
+    "leet":      {"encrypt": encrypt_leet,      "decrypt": decrypt_leet,      "detect": None},
+    "bacon":     {"encrypt": encrypt_bacon,     "decrypt": decrypt_bacon,     "detect": None},
+    "vigenere":  {"encrypt": encrypt_vigenere,  "decrypt": decrypt_vigenere,  "detect": None},
+    "autokey":   {"encrypt": encrypt_autokey,   "decrypt": decrypt_autokey,   "detect": None},
+    "beaufort":  {"encrypt": encrypt_beaufort,  "decrypt": decrypt_beaufort,  "detect": None},
+    "gronsfeld": {"encrypt": encrypt_gronsfeld, "decrypt": decrypt_gronsfeld, "detect": None},
+    "rail-fence": {"encrypt": encrypt_rail_fence, "decrypt": decrypt_rail_fence, "detect": None},
+    "polybius":  {"encrypt": encrypt_polybius,  "decrypt": decrypt_polybius,  "detect": None},
+    "base64":    {"encrypt": encrypt_base64,    "decrypt": decrypt_base64,    "detect": detect_base64},
+    "base32":    {"encrypt": encrypt_base32,    "decrypt": decrypt_base32,    "detect": detect_base32},
+    "base58":    {"encrypt": encrypt_base58,    "decrypt": decrypt_base58,    "detect": detect_base58},
+    "hex":       {"encrypt": encrypt_hex,       "decrypt": decrypt_hex,       "detect": detect_hex},
+    "hex-to-ascii":   {"encrypt": encrypt_hex,       "decrypt": decrypt_hex,       "detect": detect_hex},
+    "binary":    {"encrypt": encrypt_binary,    "decrypt": decrypt_binary,    "detect": detect_binary},
+    "binary-to-ascii":{"encrypt": encrypt_binary,    "decrypt": decrypt_binary,    "detect": detect_binary},
+    "morse":     {"encrypt": encrypt_morse,     "decrypt": decrypt_morse,     "detect": detect_morse},
+    "morse-code":{"encrypt": encrypt_morse,     "decrypt": decrypt_morse,     "detect": detect_morse},
+    "sha256":    {"encrypt": encrypt_sha256,    "decrypt": None,              "detect": None},
+    "md5":       {"encrypt": encrypt_md5,       "decrypt": None,              "detect": None},
+    "blake3":    {"encrypt": encrypt_blake3,    "decrypt": None,              "detect": None},
+    "crc32":     {"encrypt": encrypt_crc32,     "decrypt": None,              "detect": None},
+    "luhn":      {"encrypt": encrypt_luhn,      "decrypt": decrypt_luhn,      "detect": None},
+}
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    print(json.dumps({
+        "slugs": sorted(REGISTRY.keys()),
+        "count": len(REGISTRY),
+        "with_detect": sorted(s for s, fns in REGISTRY.items() if fns.get("detect")),
+        "with_decrypt": sorted(s for s, fns in REGISTRY.items() if fns.get("decrypt")),
+    }, indent=2))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    t0 = time.time()
+    slug = args.slug.lower()
+    if slug not in REGISTRY:
+        out = {"ok": False, "error": f"unknown slug: {slug}", "slug": slug}
+        print(json.dumps(out, indent=2)); return 2
+    fn = REGISTRY[slug].get(args.op)
+    if fn is None:
+        out = {"ok": False, "error": f"slug {slug!r} does not support op={args.op!r}", "slug": slug}
+        print(json.dumps(out, indent=2)); return 2
+    params = dict(_parse_kv(args.param or []))
+    try:
+        output = fn(args.input, **params)
+        ok = output is not None
+    except Exception as e:  # noqa: BLE001
+        output = ""
+        ok = False
+        err = repr(e)
+    rec = {
+        "ok":          ok,
+        "slug":        slug,
+        "op":          args.op,
+        "output":      output,
+        "confidence":  1.0 if ok else 0.0,
+        "provenance":  "native:cipher_native",
+        "params":      params,
+        "ms":          int((time.time() - t0) * 1000),
+    }
+    if not ok and "err" in dir():
+        rec["error"] = err
+    print(json.dumps(rec, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+    text = args.input
+    scores: list[dict] = []
+    for slug, fns in REGISTRY.items():
+        det = fns.get("detect")
+        if det is None:
+            continue
+        try:
+            s = float(det(text))
+        except Exception:  # noqa: BLE001
+            continue
+        if s > 0:
+            scores.append({"slug": slug, "score": round(s, 4)})
+    scores.sort(key=lambda r: -r["score"])
+    print(json.dumps({"candidates": scores[:args.top_k]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _parse_kv(items: list[str]):
+    for it in items:
+        if "=" not in it:
+            raise SystemExit(f"--param '{it}' must be key=value")
+        k, v = it.split("=", 1)
+        yield k.strip(), v
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_native", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="show supported slugs").set_defaults(func=cmd_list)
+
+    pr = sub.add_parser("run", help="run one cipher op")
+    pr.add_argument("slug")
+    pr.add_argument("--op", required=True, choices=["encrypt", "decrypt"])
+    pr.add_argument("--input", required=True)
+    pr.add_argument("--param", action="append", default=[], help="repeatable · key=value")
+    pr.set_defaults(func=cmd_run)
+
+    pd = sub.add_parser("detect", help="rank cipher candidates for a blob")
+    pd.add_argument("input")
+    pd.add_argument("--top-k", type=int, default=5)
+    pd.set_defaults(func=cmd_detect)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

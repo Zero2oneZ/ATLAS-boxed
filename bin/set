@@ -1,0 +1,272 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""set — collect annotations into typed, content-addressed Sets → render → share.
+
+L2/L3 of the Visual Prompting Architecture (docs/VISUAL_PROMPTING_ARCHITECTURE_2026-07-21.md).
+A Set is a named, ordered, typed bag of annotations gathered ACROSS TABS from the context DAG —
+the shareable unit. It renders (a pure cascade) to many artifacts by swapping intent, and carries
+the product / finder-fee seams for the marketplace (L4) without any new substrate.
+
+  set new <name> --kind board|slideshow|report|product-set|microapp
+  set collect <set> [--since SEQ --kind K --limit N]   pull recent annotations from the DAG
+  set add <set> <node_cid>                              add one annotation node
+  set show <set>                                        the set + its items
+  set list
+  set render <set> --as webapp                          → self-contained shareable HTML (+ asset)
+  set share <set> [--fee-bps N --as SHARER]             mint share_cid + attribution (L4 seam)
+
+Invariants: content-address everything · append-only · source-truth keyed (url+xpath) · render is
+a pure cascade. Store: stores/sets.sqlite. Reads: stores/context_dag.sqlite.
+"""
+from __future__ import annotations
+import argparse, hashlib, html, importlib.util, json, sqlite3, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "sets.sqlite"
+DAG = ATLAS / "stores" / "context_dag.sqlite"
+RENDERER_VERSION = "v1"
+KINDS = ["board", "slideshow", "report", "product-set", "microapp"]
+
+
+import atlaslib
+_cid, _now, _load = atlaslib.cid, atlaslib.now, atlaslib.load_bin
+
+
+def db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS sets(set_cid TEXT PRIMARY KEY, name TEXT, kind TEXT, params_json TEXT, created TEXT);
+    CREATE TABLE IF NOT EXISTS set_items(set_cid TEXT, item_cid TEXT, seq INTEGER, url TEXT, name TEXT,
+        emoji TEXT, operation TEXT, selector TEXT, xpath TEXT, text TEXT, product_json TEXT, added TEXT,
+        UNIQUE(set_cid, item_cid));
+    CREATE TABLE IF NOT EXISTS shares(share_cid TEXT PRIMARY KEY, set_cid TEXT, sharer TEXT, finder_fee_bps INTEGER, created TEXT);
+    CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, share_cid TEXT, item TEXT,
+        gross REAL, finder_fee_bps INTEGER, sharer TEXT, seller TEXT, ts TEXT);
+    """)
+    return c
+
+
+def _dag():
+    if not DAG.exists(): return None
+    c = sqlite3.connect(DAG); c.row_factory = sqlite3.Row; return c
+
+
+# annotation node kinds in the context DAG (what a committed grab lands as)
+ANNO_KINDS = ("note", "innovate", "navigate", "grab", "design")
+
+
+def _annotation_cid(p):
+    """Source-truth identity: same element on same page → same cid (doctrine L0)."""
+    enc = p.get("encapsulator", {}) or {}
+    return "an:" + _cid(p.get("url", ""), enc.get("xpath", ""), enc.get("css_selector", ""))
+
+
+def _item_from_node(row):
+    try:
+        p = json.loads(row["data_json"] or "{}")
+    except Exception:
+        p = {}
+    if not p.get("url"):
+        return None                      # invalid: no source truth (doctrine invariant 3)
+    enc = p.get("encapsulator", {}) or {}
+    prod = p.get("product")
+    return dict(item_cid=_annotation_cid(p), url=p.get("url", ""), name=p.get("name", "(unnamed)"),
+                emoji=p.get("emoji", "📌"), operation=p.get("operation", "notes"),
+                selector=enc.get("css_selector") or enc.get("selector", ""), xpath=enc.get("xpath", ""),
+                text=(p.get("text") or "")[:400], product_json=json.dumps(prod) if prod else None)
+
+
+def cmd_new(a):
+    c = db(); sc = _cid(a.name, a.kind, _now())
+    c.execute("INSERT OR REPLACE INTO sets(set_cid,name,kind,params_json,created) VALUES(?,?,?,?,?)",
+              (sc, a.name, a.kind, "{}", _now())); c.commit()
+    print(json.dumps({"set": sc, "name": a.name, "kind": a.kind}))
+
+
+def _resolve(c, ref):
+    r = c.execute("SELECT * FROM sets WHERE set_cid=? OR name=? ORDER BY created DESC LIMIT 1", (ref, ref)).fetchone()
+    return r
+
+
+def cmd_collect(a):
+    c = db(); s = _resolve(c, a.set)
+    if not s: print(json.dumps({"error": "no such set"})); return
+    d = _dag()
+    if not d: print(json.dumps({"error": "no context DAG yet"})); return
+    q = "SELECT * FROM nodes WHERE kind IN ({}) ".format(",".join("?" * len(ANNO_KINDS)))
+    args = list(ANNO_KINDS)
+    if a.since: q += "AND seq > ? "; args.append(a.since)
+    if a.kind: q = q.replace("kind IN ({})".format(",".join("?" * len(ANNO_KINDS))), "kind = ?"); args = [a.kind] + args[len(ANNO_KINDS):]
+    q += "ORDER BY seq DESC LIMIT ?"; args.append(a.limit)
+    n0 = c.execute("SELECT COUNT(*) FROM set_items WHERE set_cid=?", (s["set_cid"],)).fetchone()[0]
+    seq = n0
+    for row in reversed(d.execute(q, args).fetchall()):     # chronological
+        it = _item_from_node(row)
+        if not it: continue
+        c.execute("""INSERT OR IGNORE INTO set_items(set_cid,item_cid,seq,url,name,emoji,operation,selector,xpath,text,product_json,added)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (s["set_cid"], it["item_cid"], seq, it["url"], it["name"], it["emoji"], it["operation"],
+                   it["selector"], it["xpath"], it["text"], it["product_json"], _now())); seq += 1
+    c.commit()
+    n1 = c.execute("SELECT COUNT(*) FROM set_items WHERE set_cid=?", (s["set_cid"],)).fetchone()[0]
+    print(json.dumps({"set": s["name"], "collected": n1 - n0, "total": n1, "content_cid": _content_cid(c, s["set_cid"])}))
+
+
+def cmd_add(a):
+    c = db(); s = _resolve(c, a.set); d = _dag()
+    if not (s and d): print(json.dumps({"error": "set or DAG missing"})); return
+    row = d.execute("SELECT * FROM nodes WHERE node_cid=?", (a.node,)).fetchone()
+    if not row: print(json.dumps({"error": "no such node"})); return
+    it = _item_from_node(row)
+    if not it: print(json.dumps({"error": "node has no source url (invalid annotation)"})); return
+    seq = c.execute("SELECT COALESCE(MAX(seq),-1)+1 FROM set_items WHERE set_cid=?", (s["set_cid"],)).fetchone()[0]
+    c.execute("""INSERT OR IGNORE INTO set_items(set_cid,item_cid,seq,url,name,emoji,operation,selector,xpath,text,product_json,added)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (s["set_cid"], it["item_cid"], seq, it["url"], it["name"], it["emoji"], it["operation"],
+               it["selector"], it["xpath"], it["text"], it["product_json"], _now())); c.commit()
+    print(json.dumps({"added": it["item_cid"], "name": it["name"]}))
+
+
+def _items(c, sc): return c.execute("SELECT * FROM set_items WHERE set_cid=? ORDER BY seq", (sc,)).fetchall()
+def _content_cid(c, sc): return _cid(*[r["item_cid"] for r in _items(c, sc)]) if _items(c, sc) else "empty"
+
+
+def cmd_show(a):
+    c = db(); s = _resolve(c, a.set)
+    if not s: print(json.dumps({"error": "no such set"})); return
+    its = _items(c, s["set_cid"])
+    print(f"── set {s['name']} · {s['kind']} · {s['set_cid']} · {len(its)} items · content {_content_cid(c, s['set_cid'])} ──")
+    from urllib.parse import urlparse
+    for it in its:
+        dom = urlparse(it["url"]).netloc or "?"
+        prod = " 💲" if it["product_json"] else ""
+        print(f"  [{it['seq']:2}] {it['emoji']} {it['name']:22} · {it['operation']:8}{prod} · {dom:22} · {it['selector'][:34]}")
+
+
+def cmd_list(a):
+    c = db()
+    for s in c.execute("SELECT s.*, (SELECT COUNT(*) FROM set_items i WHERE i.set_cid=s.set_cid) n FROM sets s ORDER BY created DESC"):
+        print(f"  {s['set_cid']} · {s['name']:24} · {s['kind']:11} · {s['n']} items")
+    if not c.execute("SELECT 1 FROM sets LIMIT 1").fetchone():
+        print("  (no sets — `set new <name> --kind board`)")
+
+
+# ── L3 render: Set + intent → artifact (a pure cascade, cached by render_cid) ──
+def _esc(s): return html.escape(str(s or ""))
+
+def _render_webapp(s, items):
+    from urllib.parse import urlparse
+    is_prod = s["kind"] == "product-set"
+    cards = []
+    for it in items:
+        dom = urlparse(it["url"]).netloc or "source"
+        prod = json.loads(it["product_json"]) if it["product_json"] else None
+        buy = ""
+        if is_prod or prod:
+            price = (prod or {}).get("price", "")
+            buy = (f'<div class="buy"><span class="price">{_esc(price)}</span>'
+                   f'<a class="btn" href="{_esc(it["url"])}" target="_blank" rel="noopener">Buy ↗</a></div>')
+        cards.append(f"""<article class="card">
+      <div class="chead"><span class="emoji">{_esc(it['emoji'])}</span>
+        <span class="nm">{_esc(it['name'])}</span><span class="op">{_esc(it['operation'])}</span></div>
+      <p class="tx">{_esc(it['text'][:220])}</p>
+      {buy}
+      <div class="src"><a href="{_esc(it['url'])}" target="_blank" rel="noopener">{_esc(dom)} ↗</a>
+        <code>{_esc(it['selector'][:48])}</code></div>
+    </article>""")
+    return f"""<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>{_esc(s['name'])}</title><style>
+:root{{--bg:oklch(16% .02 265);--bg2:oklch(21% .025 265);--ln:oklch(32% .03 265);
+ --fg:oklch(93% .02 265);--fg2:oklch(66% .03 265);--acc:oklch(72% .19 296);--acc2:oklch(80% .13 190)}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);
+ font:15px/1.5 ui-sans-serif,system-ui,-apple-system}}
+header{{padding:26px 20px;border-bottom:1px solid var(--ln);background:linear-gradient(120deg,var(--bg2),var(--bg))}}
+header h1{{margin:0;font-size:22px}}header .k{{color:var(--acc2);font-size:12px;letter-spacing:.14em;text-transform:uppercase}}
+main{{max-width:920px;margin:0 auto;padding:20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}}
+.card{{background:var(--bg2);border:1px solid var(--ln);border-radius:14px;padding:14px}}
+.chead{{display:flex;align-items:center;gap:8px;margin-bottom:6px}}
+.emoji{{font-size:20px}}.nm{{font-weight:700;flex:1}}.op{{font-size:10px;color:var(--acc2);border:1px solid var(--ln);border-radius:9px;padding:1px 7px;text-transform:uppercase;letter-spacing:.05em}}
+.tx{{color:var(--fg2);font-size:13px;margin:6px 0}}
+.buy{{display:flex;align-items:center;justify-content:space-between;margin:8px 0}}
+.price{{font-weight:700;color:var(--acc2)}}
+.btn{{background:var(--acc);color:#04101c;text-decoration:none;font-weight:600;font-size:13px;padding:6px 14px;border-radius:9px}}
+.src{{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;font-size:11px}}
+.src a{{color:var(--acc)}}.src code{{color:var(--fg2);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+footer{{text-align:center;color:var(--fg2);font-size:11px;padding:24px}}
+</style></head><body>
+<header><div class="k">{_esc(s['kind'])} · {len(items)} items</div><h1>{_esc(s['name'])}</h1></header>
+<main>{''.join(cards)}</main>
+<footer>assembled with ATLAS · visual prompting · set {s['set_cid']}</footer>
+</body></html>"""
+
+
+def cmd_render(a):
+    c = db(); s = _resolve(c, a.set)
+    if not s: print(json.dumps({"error": "no such set"})); return
+    items = _items(c, s["set_cid"])
+    if not items: print(json.dumps({"error": "empty set — `set collect` first"})); return
+    render_cid = _cid(RENDERER_VERSION, _content_cid(c, s["set_cid"]), a.as_)   # deterministic cascade key
+    out = ATLAS / "r0" / "sets"; out.mkdir(parents=True, exist_ok=True)
+    fp = out / f"{s['name'].replace('/', '_')}.{a.as_}.html"
+    if a.as_ == "webapp":
+        fp.write_text(_render_webapp(s, items))
+    else:
+        print(json.dumps({"error": f"renderer '{a.as_}' not built yet (webapp only)",
+                          "note": "slides/report/microapp are more renderers over the same Set"})); return
+    # register into the Hub asset store (CID-addressed artifact)
+    asset = None
+    try:
+        r = subprocess.run([str(ATLAS / "bin" / "asset"), "register", str(fp), "--workflow", "set_render"],
+                           capture_output=True, text=True, timeout=20)
+        asset = (r.stdout or "").strip()[:80]
+    except Exception:
+        pass
+    # pin the artifact into CCU
+    atlaslib.register_root("artifact:" + render_cid, "set_artifact",
+                           f"{a.as_} of '{s['name']}' ({len(items)} items)",
+                           label=f"artifact:{s['name']}:{a.as_}",
+                           dims={"case_use": a.as_, "set_cid": s["set_cid"]})
+    print(json.dumps({"rendered": a.as_, "render_cid": render_cid, "artifact": str(fp.relative_to(ATLAS)),
+                      "items": len(items), "asset": asset, "shareable": True}, indent=2))
+
+
+def cmd_share(a):
+    c = db(); s = _resolve(c, a.set)
+    if not s: print(json.dumps({"error": "no such set"})); return
+    share_cid = _cid("share", s["set_cid"], a.sharer or "anon", _now())
+    c.execute("INSERT OR REPLACE INTO shares(share_cid,set_cid,sharer,finder_fee_bps,created) VALUES(?,?,?,?,?)",
+              (share_cid, s["set_cid"], a.sharer or "anon", a.fee_bps, _now())); c.commit()
+    try:
+        ccu, cc = atlaslib._ccu_conn()
+        ccu.pin(cc, "share:" + share_cid, "set:" + s["set_cid"], "shares", from_kind="share", to_kind="set",
+                scope="r0:global", dims={"sharer": a.sharer or "anon", "finder_fee_bps": a.fee_bps}); cc.commit()
+    except Exception:
+        pass
+    print(json.dumps({"share_cid": share_cid, "set": s["name"], "sharer": a.sharer or "anon",
+                      "finder_fee_bps": a.fee_bps,
+                      "note": "L4 seam: a buy through this share routes the finder-fee to the sharer; "
+                              "higher fee_bps → better marketplace ranking (ledger + ranker are the next build)"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="set")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new"); n.add_argument("name"); n.add_argument("--kind", default="board", choices=KINDS)
+    co = sub.add_parser("collect"); co.add_argument("set"); co.add_argument("--since", type=int)
+    co.add_argument("--kind"); co.add_argument("--limit", type=int, default=100)
+    ad = sub.add_parser("add"); ad.add_argument("set"); ad.add_argument("node")
+    for cmd in ("show",): sub.add_parser(cmd).add_argument("set")
+    sub.add_parser("list")
+    rn = sub.add_parser("render"); rn.add_argument("set"); rn.add_argument("--as", dest="as_", default="webapp")
+    sh = sub.add_parser("share"); sh.add_argument("set"); sh.add_argument("--fee-bps", dest="fee_bps", type=int, default=0)
+    sh.add_argument("--as", dest="sharer")
+    a = ap.parse_args()
+    {"new": cmd_new, "collect": cmd_collect, "add": cmd_add, "show": cmd_show, "list": cmd_list,
+     "render": cmd_render, "share": cmd_share}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

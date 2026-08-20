@@ -1,0 +1,407 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codie_consolidate — CODIE family consolidation per docs/state_of_drive/STATE_CODIE_FAMILY.md
+
+Reads the state report and executes the consolidation plan:
+
+   PRE                          POST
+   ───────────────────────────  ──────────────────────────────────────────────
+   /data/Projects/codie-infer/  /data/Projects/codie-infer/         LIVE (8096)
+     serve.py                    serve.py  (env CODIE_MODELS_DIR=/data/Projects/codie-v3/models)
+     codie-infer.service         codie-infer.service  (Environment+= CODIE_MODELS_DIR)
+   /data/Projects/codie-v3/     /data/Projects/codie-v3/            CANONICAL
+     codie-v4*.gguf                models/codie-v4*.gguf  (the GGUFs move here)
+   /data/Projects/codie-oracle/ /data/Projects/_archive/codie-oracle/ ARCHIVED (fallback PEFT still served via HF adapter)
+   /data/Projects/CodieShow/    (deleted — demo only · sync_test.py snapshot kept in events.sqlite meta)
+
+Usage:
+   bin/codie_consolidate --dry-run            # default · prints the move plan
+   bin/codie_consolidate --apply --yes        # actually move + rewrite + emit events
+   bin/codie_consolidate --status             # show live state (health + dir sizes)
+
+Safety:
+   * Never touches the LIVE process (pid for :8096) — only updates the unit file
+     on disk · operator does `systemctl daemon-reload && systemctl restart codie-infer`
+     EXPLICITLY after --apply.
+   * GGUF move is `mv -n` (no-clobber) + writes a symlink at the old path back to
+     the new location for one release cycle.
+   * codie-oracle is MOVED (not deleted) into _archive/ — the HF adapter
+     `tomlee3ddesign/Codie` continues to drive the PEFT tier (it pulls from
+     HuggingFace, not from /data/Projects/codie-oracle).
+   * CodieShow contents are snapshotted (relay.py + sync_test.py + results.json
+     as base64 inside the event meta) BEFORE rm -rf, so the demo is recoverable
+     from events.sqlite even after deletion.
+"""
+from __future__ import annotations
+import argparse, base64, hashlib, json, os, shutil, subprocess, sys, time
+import urllib.request, urllib.error
+from pathlib import Path
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+ROOT          = Path("/data/Projects")
+CODIE_INFER   = ROOT / "codie-infer"
+CODIE_V3      = ROOT / "codie-v3"
+CODIE_ORACLE  = ROOT / "codie-oracle"
+CODIE_SHOW    = ROOT / "CodieShow"
+
+V3_MODELS_DIR = CODIE_V3 / "models"
+ARCHIVE_DIR   = ROOT / "_archive"
+ARCHIVE_ORACLE = ARCHIVE_DIR / "codie-oracle"
+
+ATLAS         = Path("/data/Projects/ATLAS")
+ATLAS_BIN     = ATLAS / "bin"
+ATLAS_ATOMS   = ATLAS / "atoms"
+REPOS_JSON    = ATLAS_ATOMS / "repos.json"
+ROUTER_CFG    = ATLAS / "addons" / "router" / "config.json"
+SERVICE_FILE  = CODIE_INFER / "codie-infer.service"
+SERVE_PY      = CODIE_INFER / "serve.py"
+STATE_DOC     = ATLAS / "docs" / "state_of_drive" / "STATE_CODIE_FAMILY.md"
+
+GGUF_GLOBS    = ["codie-v4*.gguf"]
+HEALTH_URL    = "http://127.0.0.1:8096/health"
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+def _du(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        out = subprocess.check_output(["du", "-sb", str(path)], stderr=subprocess.DEVNULL)
+        return int(out.split()[0])
+    except Exception:
+        return 0
+
+def _human(b: int) -> str:
+    for unit in ("B","KB","MB","GB","TB"):
+        if b < 1024: return f"{b:.1f}{unit}"
+        b /= 1024
+    return f"{b:.1f}PB"
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1<<20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+def _health() -> dict:
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=2.0) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"status": "down", "err": str(e)}
+
+def _emit(kind: str, meta: dict, dry: bool, path: str | None = None):
+    """Emit one atlas_log event (skipped on dry-run)."""
+    if dry:
+        print(f"   [event:DRY] kind={kind} meta_keys={list(meta.keys())}")
+        return
+    try:
+        cmd = [str(ATLAS_BIN / "atlas_log"), "emit",
+               "--bin", "codie_consolidate", "--kind", kind]
+        if path:
+            cmd += ["--path", path]
+        cmd += ["--meta", json.dumps(meta, default=str)]
+        subprocess.run(cmd, check=False, capture_output=True)
+    except Exception as e:
+        print(f"   [event:ERR] {e}", file=sys.stderr)
+
+# ── Move plan (declarative) ──────────────────────────────────────────────────
+def build_plan() -> list[dict]:
+    """Return ordered list of move records · each runnable independently."""
+    plan = []
+
+    # Phase 1: stage v3/models/ directory
+    plan.append({
+        "phase": 1, "kind": "mkdir", "id": "v3-models-dir",
+        "path": str(V3_MODELS_DIR),
+        "note": "host directory for canonical GGUFs",
+    })
+
+    # Phase 2: move codie-v3/*.gguf → codie-v3/models/*.gguf · leave back-symlinks
+    if CODIE_V3.exists():
+        for glob in GGUF_GLOBS:
+            for src in sorted(CODIE_V3.glob(glob)):
+                if src.is_symlink() or not src.is_file():
+                    continue
+                dst = V3_MODELS_DIR / src.name
+                plan.append({
+                    "phase": 2, "kind": "move_with_backlink", "id": f"gguf-{src.name}",
+                    "from": str(src), "to": str(dst),
+                    "size": src.stat().st_size,
+                    "note": "GGUF artifact → canonical models/ dir · backlink kept 1 cycle",
+                })
+
+    # Phase 3: rewrite codie-infer.service · add CODIE_MODELS_DIR + description bump
+    plan.append({
+        "phase": 3, "kind": "edit_service_unit", "id": "service-env",
+        "path": str(SERVICE_FILE),
+        "add_env": {"CODIE_MODELS_DIR": str(V3_MODELS_DIR)},
+        "desc_replace": (
+            "CODIE LoRA inference server — Qwen2.5-0.5B + tomlee3ddesign/Codie (port 8096)",
+            "CODIE inference cascade · Ollama codie-v4 → PEFT tomlee3ddesign/Codie → cold "
+            "(port 8096 · models from /data/Projects/codie-v3/models)",
+        ),
+        "note": "operator must `systemctl daemon-reload && systemctl restart codie-infer` AFTER apply",
+    })
+
+    # Phase 4: archive codie-oracle (move whole dir → _archive/codie-oracle)
+    if CODIE_ORACLE.exists():
+        plan.append({
+            "phase": 4, "kind": "archive_dir", "id": "archive-oracle",
+            "from": str(CODIE_ORACLE), "to": str(ARCHIVE_ORACLE),
+            "size": _du(CODIE_ORACLE),
+            "note": "PEFT tier keeps working — HF adapter `tomlee3ddesign/Codie` is the live source",
+        })
+
+    # Phase 5: snapshot + delete CodieShow
+    if CODIE_SHOW.exists():
+        files = sorted([p for p in CODIE_SHOW.rglob("*") if p.is_file()])
+        plan.append({
+            "phase": 5, "kind": "snapshot_then_delete", "id": "del-codieshow",
+            "path": str(CODIE_SHOW),
+            "files": [str(p.relative_to(CODIE_SHOW)) for p in files],
+            "size": _du(CODIE_SHOW),
+            "note": "demo only — relay.py + sync_test.py snapshotted to events.sqlite meta",
+        })
+
+    # Phase 6: update ATLAS atoms/repos.json (codie-oracle path → archive path)
+    plan.append({
+        "phase": 6, "kind": "edit_atoms_repos", "id": "atoms-repos-oracle-path",
+        "path": str(REPOS_JSON),
+        "patch": {"name": "codie-oracle",
+                  "old_path": str(CODIE_ORACLE), "new_path": str(ARCHIVE_ORACLE)},
+        "note": "repo registry tracks the new archive location",
+    })
+
+    # Phase 7: leave addons/router/config.json untouched (codie-oracle is a
+    # MODEL NAME there · still served by codie-infer via PEFT tier · no rename needed)
+    plan.append({
+        "phase": 7, "kind": "noop_router_check", "id": "router-cfg-noop",
+        "path": str(ROUTER_CFG),
+        "note": "model names `codie-oracle/codie-cold/codie-chain` still resolve via :8096 · no edit",
+    })
+
+    return plan
+
+# ── Apply primitives ─────────────────────────────────────────────────────────
+def do_mkdir(rec, dry):
+    p = Path(rec["path"])
+    if dry:
+        print(f"   mkdir -p {p}")
+        return
+    p.mkdir(parents=True, exist_ok=True)
+    _emit("mkdir", {"path": str(p)}, dry, path=str(p))
+
+def do_move_with_backlink(rec, dry):
+    src, dst = Path(rec["from"]), Path(rec["to"])
+    if dry:
+        print(f"   mv -n {src} {dst}")
+        print(f"   ln -s {dst} {src}   # back-symlink (one release cycle)")
+        return
+    if dst.exists():
+        print(f"   [skip] {dst} already exists · not overwriting", file=sys.stderr)
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sha = _sha256(src)
+    shutil.move(str(src), str(dst))
+    src.symlink_to(dst)
+    _emit("gguf_move", {"from": str(src), "to": str(dst), "sha256_16": sha,
+                        "bytes": rec.get("size", 0), "backlink": True},
+          dry, path=str(dst))
+
+def do_edit_service_unit(rec, dry):
+    p = Path(rec["path"])
+    if not p.exists():
+        print(f"   [warn] {p} missing · skipping", file=sys.stderr)
+        return
+    txt = p.read_text()
+    old_desc, new_desc = rec["desc_replace"]
+    new_txt = txt.replace(old_desc, new_desc) if old_desc in txt else txt
+    env_lines = [f"Environment={k}={v}" for k, v in rec["add_env"].items()]
+    if "CODIE_MODELS_DIR" not in new_txt:
+        # insert before [Install] block
+        ins = "\n".join(env_lines) + "\n"
+        new_txt = new_txt.replace("\n[Install]", f"\n{ins}[Install]")
+    if dry:
+        print(f"   patch {p}:")
+        print(f"     - Description: …{old_desc[:50]}…")
+        print(f"     + Description: …{new_desc[:50]}…")
+        for line in env_lines:
+            print(f"     + {line}")
+        return
+    p.write_text(new_txt)
+    _emit("service_unit_patched",
+          {"path": str(p), "added_env": rec["add_env"],
+           "operator_must_run": "systemctl daemon-reload && systemctl restart codie-infer"},
+          dry, path=str(p))
+
+def do_archive_dir(rec, dry):
+    src, dst = Path(rec["from"]), Path(rec["to"])
+    if dry:
+        print(f"   mkdir -p {dst.parent}")
+        print(f"   mv {src} {dst}    # {_human(rec.get('size',0))}")
+        return
+    if dst.exists():
+        print(f"   [skip] {dst} already exists", file=sys.stderr)
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    _emit("archive_dir", {"from": str(src), "to": str(dst),
+                          "bytes": rec.get("size", 0)},
+          dry, path=str(dst))
+
+def do_snapshot_then_delete(rec, dry):
+    p = Path(rec["path"])
+    if dry:
+        print(f"   snapshot {len(rec['files'])} files from {p} → events.sqlite meta")
+        print(f"   rm -rf {p}   # {_human(rec.get('size',0))}")
+        return
+    snap = {}
+    for rel in rec["files"]:
+        fp = p / rel
+        if fp.is_file() and fp.stat().st_size < 256 * 1024:  # cap 256KB/file
+            snap[rel] = base64.b64encode(fp.read_bytes()).decode()
+        else:
+            snap[rel] = {"size": fp.stat().st_size, "sha256_16": _sha256(fp),
+                         "skipped": "too_large"}
+    _emit("codieshow_snapshot",
+          {"path": str(p), "files_b64": snap,
+           "bytes": rec.get("size", 0),
+           "doctrine": "demo only · recoverable from events.sqlite"},
+          dry, path=str(p))
+    shutil.rmtree(p)
+    _emit("rmrf", {"path": str(p), "reason": "demo-only · snapshot in events"},
+          dry, path=str(p))
+
+def do_edit_atoms_repos(rec, dry):
+    p = Path(rec["path"])
+    if not p.exists():
+        print(f"   [warn] {p} missing", file=sys.stderr)
+        return
+    data = json.loads(p.read_text())
+    patch = rec["patch"]
+    repos = data.get("repos", data) if isinstance(data, dict) else data
+    if isinstance(data, dict) and "repos" in data:
+        repos = data["repos"]
+    target = next((r for r in repos if r.get("name") == patch["name"]), None)
+    if target is None:
+        print(f"   [warn] repo `{patch['name']}` not found in {p}", file=sys.stderr)
+        return
+    if dry:
+        print(f"   patch {p}: repo[{patch['name']}].path")
+        print(f"     - {target.get('path')}")
+        print(f"     + {patch['new_path']}")
+        return
+    target["path"] = patch["new_path"]
+    p.write_text(json.dumps(data, indent=1) + "\n")
+    _emit("atoms_repos_patched",
+          {"path": str(p), "repo": patch["name"],
+           "old": patch["old_path"], "new": patch["new_path"]},
+          dry, path=str(p))
+
+def do_noop_router_check(rec, dry):
+    p = Path(rec["path"])
+    if dry:
+        print(f"   check {p} · expect model names still served by :8096 · NO EDIT")
+        return
+    # verify
+    try:
+        cfg = json.loads(p.read_text())
+        provs = cfg.get("Providers", [])
+        codie = next((x for x in provs if x.get("name") == "codie"), None)
+        models = codie.get("models", []) if codie else []
+        _emit("router_cfg_verified",
+              {"path": str(p), "codie_models": models,
+               "note": "no edit needed · names are aliases routed through :8096"},
+              dry, path=str(p))
+    except Exception as e:
+        print(f"   [warn] router cfg check: {e}", file=sys.stderr)
+
+DISPATCH = {
+    "mkdir":                 do_mkdir,
+    "move_with_backlink":    do_move_with_backlink,
+    "edit_service_unit":     do_edit_service_unit,
+    "archive_dir":           do_archive_dir,
+    "snapshot_then_delete":  do_snapshot_then_delete,
+    "edit_atoms_repos":      do_edit_atoms_repos,
+    "noop_router_check":     do_noop_router_check,
+}
+
+# ── Top-level commands ──────────────────────────────────────────────────────
+def cmd_status(args):
+    print("CODIE family — live state")
+    print("─" * 60)
+    h = _health()
+    print(f"  serving :8096   → {h.get('status')}  cascade={h.get('cascade','?')}")
+    if isinstance(h.get("tiers"), dict):
+        for tier, info in h["tiers"].items():
+            print(f"    tier:{tier:6s} {info}")
+    print()
+    print(f"  codie-infer    → {_human(_du(CODIE_INFER))}   exists={CODIE_INFER.exists()}")
+    print(f"  codie-v3       → {_human(_du(CODIE_V3))}   exists={CODIE_V3.exists()}")
+    print(f"  codie-v3/models→ {_human(_du(V3_MODELS_DIR))}   exists={V3_MODELS_DIR.exists()}")
+    print(f"  codie-oracle   → {_human(_du(CODIE_ORACLE))}   exists={CODIE_ORACLE.exists()}")
+    print(f"  CodieShow      → {_human(_du(CODIE_SHOW))}   exists={CODIE_SHOW.exists()}")
+    print(f"  _archive/oracle→ {_human(_du(ARCHIVE_ORACLE))}   exists={ARCHIVE_ORACLE.exists()}")
+
+def cmd_plan(args, dry: bool):
+    """Print or execute the plan."""
+    plan = build_plan()
+    mode = "DRY-RUN" if dry else "APPLY"
+    print(f"CODIE consolidation · {mode} · {len(plan)} steps")
+    print("=" * 70)
+    by_phase = {}
+    for rec in plan:
+        by_phase.setdefault(rec["phase"], []).append(rec)
+    for phase in sorted(by_phase):
+        print(f"\n── Phase {phase} ──")
+        for rec in by_phase[phase]:
+            print(f" [{rec['id']}] {rec['kind']} — {rec.get('note','')}")
+            handler = DISPATCH.get(rec["kind"])
+            if handler is None:
+                print(f"   [skip] unknown kind: {rec['kind']}", file=sys.stderr)
+                continue
+            handler(rec, dry)
+    if dry:
+        print("\n" + "─" * 70)
+        print("NEXT: rerun with --apply --yes to execute · operator then:")
+        print("   sudo systemctl daemon-reload && sudo systemctl restart codie-infer")
+    else:
+        print("\n" + "─" * 70)
+        print("DONE. Operator MUST now run:")
+        print("   sudo systemctl daemon-reload && sudo systemctl restart codie-infer")
+        print("Verify: curl -s http://127.0.0.1:8096/health | jq .")
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="CODIE family consolidation (codie-infer + codie-v3 keep · codie-oracle archive · CodieShow delete)")
+    ap.add_argument("--dry-run", action="store_true", default=True,
+                    help="(default) print plan · no filesystem changes")
+    ap.add_argument("--apply", action="store_true",
+                    help="actually execute the plan")
+    ap.add_argument("--yes", action="store_true",
+                    help="required with --apply · non-interactive confirmation")
+    ap.add_argument("--status", action="store_true",
+                    help="show live state and exit")
+    args = ap.parse_args()
+
+    if args.status:
+        cmd_status(args); return 0
+
+    if args.apply:
+        if not args.yes:
+            print("ERROR: --apply requires --yes (non-interactive confirm)", file=sys.stderr)
+            return 2
+        # health pre-check — refuse to apply if server is down (avoids racing a restart)
+        h = _health()
+        if h.get("status") != "ok":
+            print(f"REFUSING to apply · codie-infer is not healthy: {h}", file=sys.stderr)
+            print("Fix the server first (or pass --dry-run to inspect plan).", file=sys.stderr)
+            return 3
+        cmd_plan(args, dry=False)
+        return 0
+
+    cmd_plan(args, dry=True)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

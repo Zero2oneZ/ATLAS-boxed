@@ -1,0 +1,441 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""case_chart — HyperShade-style node graph of the workflow_dag per case.
+
+Per memory `tool-chain-optimization-per-case`: walks workflow_dag_v0.jsonl +
+the case directory + events.sqlite to determine per-step status (done/pending/
+blocked) and renders the WHOLE PIPELINE as a Maya/Max HyperShade · Houdini ·
+ComfyUI-style node graph (SVG inline · single-file HTML).
+
+Each node shows: step_id + Lucide icon + status pip + thumbnail PNG (when
+output exists) + runtime estimate. Edges show prereq deps. The optimizer's
+recommended next step is HIGHLIGHTED.
+
+USAGE:
+  bin/case_chart marissa
+  bin/case_chart marissa --intent consistent          # optimizer-aware
+  bin/case_chart marissa --out /tmp/chart.html
+  bin/case_chart marissa --include-notes              # surface notes per step
+  bin/case_chart --list-cases                         # all known cases
+"""
+import argparse, html as ht, importlib.machinery, importlib.util, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DAG_PATH  = ATLAS / "passes" / "workflow_dag_v0.jsonl"
+CASES_DIR = ATLAS / "loras" / "datasets"
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+
+FOPT = _load("flow_optimize", ATLAS / "bin" / "flow_optimize")
+
+
+# ── load DAG + case state ────────────────────────────────────────────────────
+def load_dag() -> dict:
+    out = {"steps": {}, "flows": {}, "branches": {}, "domains": {}}
+    for line in DAG_PATH.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try: r = json.loads(line)
+        except json.JSONDecodeError: continue
+        k = r.get("_kind")
+        if k == "step":   out["steps"][r["step_id"]] = r
+        elif k == "flow": out["flows"][r["name"]] = r
+        elif k == "branch": out["branches"][r["name"]] = r
+        elif k == "domain": out["domains"][r["name"]] = r
+    return out
+
+
+def step_status(step_id: str, step: dict, state: dict, case_dir: Path | None) -> tuple[str, str | None]:
+    """Returns (status, thumb_path_or_None). status ∈ done|pending|blocked."""
+    # Domain-driven heuristics over the case's filesystem
+    domain = step.get("domain", "")
+    sid    = step_id.lower()
+    cd     = case_dir
+    if cd is None:
+        return "pending", None
+    # ── alpha ──
+    if domain == "alpha" or "bg" in sid:
+        if state.get("has_cropped"):
+            cropped = list((cd / "cropped").glob("*.png"))[:1] if (cd / "cropped").exists() else []
+            return "done", str(cropped[0]) if cropped else None
+        return "pending", None
+    # ── case ──
+    if domain == "case":
+        if sid.startswith("s06") or "case_attributes" in sid:
+            return ("done", str(cd / "attributes.json")) if state.get("has_attributes") else ("pending", None)
+        if "lora_new_case" in sid:
+            return ("done", None) if state.get("exists") else ("pending", None)
+        if "case_render" in sid:
+            r = list(cd.glob("renders/*.png"))[:1]
+            return ("done", str(r[0])) if r else ("pending", None)
+    # ── lora ──
+    if domain == "lora":
+        if "lora_intake" in sid:
+            return ("done", None) if state.get("has_cropped") else ("pending", None)
+        if "lora_train" in sid:
+            t = ATLAS / "loras" / f"{cd.name}.safetensors"
+            return ("done", None) if t.exists() else ("pending", None)
+        if "zeroshot" in sid:
+            return ("done", None) if state.get("has_zeroshot") else ("pending", None)
+        if "spread" in sid or "curate" in sid or "variation" in sid:
+            return ("done", None) if state.get("has_variation") else ("pending", None)
+    # ── ortho ──
+    if domain == "ortho":
+        if "charsheet" in sid:
+            cs = list(cd.glob("**/charsheet*.png"))[:1]
+            return ("done", str(cs[0])) if cs else ("pending", None)
+        if "scene_to_orbit" in sid:
+            orbit = list(cd.glob("**/orbit_*.png"))[:1]
+            return ("done", str(orbit[0])) if orbit else ("pending", None)
+    # ── rig ──
+    if domain == "rig":
+        if "biped_rig" in sid:
+            glb = list(cd.glob("**/biped_rigged*.glb"))[:1]
+            return ("done", None) if glb else ("pending", None)
+        if "biped_locate" in sid:
+            return ("done", None) if state.get("has_attributes") else ("pending", None)
+    # ── pose ──
+    if domain == "pose":
+        return "pending", None
+    # ── mesh ──
+    if domain == "mesh":
+        glb = list(cd.glob("**/*.glb"))
+        if glb: return "done", None
+        return "pending", None
+    # ── label/bundle ──
+    if domain == "label" or domain == "bundle":
+        return "pending", None
+    return "pending", None
+
+
+# ── SVG layout ───────────────────────────────────────────────────────────────
+DOMAIN_ORDER = ["alpha", "pose", "depth", "normal", "ortho", "mesh", "rig", "case",
+                "lora", "i2i", "cascade", "video", "label", "bundle", "archviz"]
+NODE_W = 200; NODE_H = 72
+COL_W  = NODE_W + 40
+ROW_H  = NODE_H + 20
+TOP    = 80
+LEFT   = 24
+
+STATUS_COLOR = {
+    "done":     "oklch(70% 0.15 145)",  # green
+    "pending":  "oklch(70% 0.06 80)",   # warm grey-yellow
+    "blocked":  "oklch(55% 0.18 25)",   # red-ish
+    "next":     "oklch(80% 0.20 60)",   # bright gold (highlight)
+}
+DOMAIN_TINT = {
+    "alpha":"#1a2230","pose":"#1d1a30","depth":"#1d2a3a","normal":"#1d2638",
+    "ortho":"#241d33","mesh":"#2d1d33","rig":"#33241d","case":"#1d3328",
+    "lora":"#332b1d","i2i":"#1d3333","cascade":"#33331d","video":"#33231d",
+    "label":"#251d33","bundle":"#1d281f","archviz":"#33291d",
+}
+
+
+def build_layout(dag: dict, state: dict, case_dir: Path | None,
+                  highlight_step: str | None = None) -> dict:
+    """Returns {nodes:[...], edges:[...], width, height}."""
+    by_domain: dict[str, list[tuple[str, dict, str, str | None]]] = {}
+    for sid, step in dag["steps"].items():
+        d = step.get("domain", "?")
+        if d not in DOMAIN_ORDER: continue
+        status, thumb = step_status(sid, step, state, case_dir)
+        if highlight_step and sid == highlight_step:
+            status = "next"
+        by_domain.setdefault(d, []).append((sid, step, status, thumb))
+
+    # Sort each domain by step_id alphanum (S01 < S02 < ...)
+    for d in by_domain:
+        by_domain[d].sort(key=lambda r: r[0])
+
+    nodes = []
+    coords: dict[str, tuple[int, int]] = {}
+    for col_idx, dom in enumerate(DOMAIN_ORDER):
+        if dom not in by_domain: continue
+        x = LEFT + col_idx * COL_W
+        for row_idx, (sid, step, status, thumb) in enumerate(by_domain[dom]):
+            y = TOP + row_idx * ROW_H
+            coords[sid] = (x, y)
+            nodes.append({"step_id": sid, "step": step, "status": status,
+                          "thumb": thumb, "x": x, "y": y, "domain": dom})
+
+    # Edges from prereq lists (only if both ends exist in coords)
+    edges = []
+    for n in nodes:
+        for pre in n["step"].get("prereq") or []:
+            # prereq may be free-form text · pick last token that looks like step_id
+            for tok in str(pre).replace("|", " ").split():
+                if tok in coords:
+                    x1, y1 = coords[tok]; x2, y2 = n["x"], n["y"]
+                    edges.append({"from": tok, "to": n["step_id"],
+                                   "x1": x1 + NODE_W, "y1": y1 + NODE_H // 2,
+                                   "x2": x2,          "y2": y2 + NODE_H // 2})
+                    break
+
+    width  = LEFT + len(DOMAIN_ORDER) * COL_W + 24
+    max_rows = max((len(v) for v in by_domain.values()), default=1)
+    height = TOP + max_rows * ROW_H + 60
+    return {"nodes": nodes, "edges": edges, "width": width, "height": height,
+            "by_domain": by_domain}
+
+
+def lucide_path_for_domain(dom: str) -> str:
+    """Compact Lucide-style icon paths per domain (24x24 viewBox · stroke only)."""
+    M = {
+        "alpha":   "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14l7 7 M14 21l7-7",
+        "pose":    "M12 4a2 2 0 1 1 0 4 2 2 0 0 1 0-4z M12 8v6 M9 12h6 M10 14l-2 6 M14 14l2 6",
+        "depth":   "M3 6h18 M3 12h18 M3 18h18 M6 3v18 M12 3v18 M18 3v18",
+        "normal":  "M12 3l3 7-3 4-3-4z M12 14l3 7-3-4-3 4z",
+        "ortho":   "M3 3h18v18H3z M3 9h18 M3 15h18 M9 3v18 M15 3v18",
+        "mesh":    "M12 3l9 5v8l-9 5-9-5V8z M3 8l9 5 9-5 M12 13v8",
+        "rig":     "M12 3v4 M10 7h4 M9 11l3 4 3-4 M6 18l6-3 6 3 M9 22l3-4 3 4",
+        "case":    "M5 4h14v16H5z M5 8h14 M9 12h6",
+        "lora":    "M4 8h2v8H4z M9 4h2v16H9z M14 6h2v12h-2z M19 10h2v4h-2z",
+        "i2i":     "M4 4h7v7H4z M13 13h7v7h-7z M11 7l2-2 M13 13l-2 2",
+        "cascade": "M5 3v6h6 M5 9l7 4 7-4 M5 15v6h6 M5 21l7-4 7 4",
+        "video":   "M3 6a2 2 0 0 1 2-2h11v16H5a2 2 0 0 1-2-2z M16 8l5-3v14l-5-3z",
+        "label":   "M3 12V3h9l9 9-9 9z M7 7a1 1 0 1 0 0-2 1 1 0 0 0 0 2z",
+        "bundle":  "M12 2l9 4-9 4-9-4z M3 10l9 4 9-4 M3 14l9 4 9-4 M3 18l9 4 9-4",
+        "archviz": "M3 21l9-18 9 18z M9 15l3-6 3 6",
+    }
+    return M.get(dom, "M3 3h18v18H3z")
+
+
+def render_node_svg(n: dict, thumb_data_uri: str | None) -> str:
+    bg = DOMAIN_TINT.get(n["domain"], "#1a1a1a")
+    status_color = STATUS_COLOR[n["status"]]
+    title = ht.escape(n["step_id"])
+    bin_ = ht.escape((n["step"].get("bin") or "")[:32])
+    rt   = n["step"].get("runtime_s", 0)
+    gpu  = "GPU" if n["step"].get("gpu") else "CPU"
+    extra = ""
+    if thumb_data_uri:
+        extra = (f'<image href="{thumb_data_uri}" x="{n["x"]+138}" y="{n["y"]+6}" '
+                 f'width="56" height="56" preserveAspectRatio="xMidYMid slice" '
+                 f'clip-path="inset(0 round 4)"/>')
+    elif n["status"] == "done":
+        extra = (f'<rect x="{n["x"]+138}" y="{n["y"]+6}" width="56" height="56" '
+                 f'rx="4" fill="oklch(40% 0.05 120)" opacity="0.5"/>'
+                 f'<text x="{n["x"]+166}" y="{n["y"]+40}" fill="#aaa" '
+                 f'font-size="10" text-anchor="middle">done</text>')
+    icon_path = lucide_path_for_domain(n["domain"])
+    icon_svg = (f'<g transform="translate({n["x"]+10},{n["y"]+10}) scale(1.0)" '
+                f'fill="none" stroke="#eee" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+                f'<path d="{icon_path}"/></g>')
+    pip = (f'<circle cx="{n["x"]+NODE_W-10}" cy="{n["y"]+12}" r="6" fill="{status_color}"/>')
+    return (
+        f'<g class="node" data-step="{n["step_id"]}">'
+        f'<rect x="{n["x"]}" y="{n["y"]}" width="{NODE_W}" height="{NODE_H}" rx="8" '
+        f'fill="{bg}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>'
+        f'{icon_svg}'
+        f'{pip}'
+        f'<text x="{n["x"]+44}" y="{n["y"]+22}" fill="#fff" font-size="12" font-weight="600">{title}</text>'
+        f'<text x="{n["x"]+44}" y="{n["y"]+40}" fill="rgba(255,255,255,0.65)" font-size="10">{bin_}</text>'
+        f'<text x="{n["x"]+44}" y="{n["y"]+56}" fill="rgba(255,255,255,0.55)" font-size="10">{rt}s · {gpu}</text>'
+        f'{extra}'
+        f'</g>'
+    )
+
+
+def render_edge_svg(e: dict) -> str:
+    # cubic bezier from out-port to in-port
+    cx = (e["x1"] + e["x2"]) / 2
+    return (f'<path d="M{e["x1"]},{e["y1"]} C{cx},{e["y1"]} {cx},{e["y2"]} {e["x2"]},{e["y2"]}" '
+            f'fill="none" stroke="rgba(255,255,255,0.15)" stroke-width="1.2"/>')
+
+
+def domain_header_svg(by_domain: dict) -> str:
+    out = []
+    for col_idx, dom in enumerate(DOMAIN_ORDER):
+        if dom not in by_domain: continue
+        x = LEFT + col_idx * COL_W
+        out.append(f'<text x="{x+10}" y="50" fill="rgba(255,255,255,0.55)" '
+                   f'font-size="11" font-weight="600">{dom.upper()}</text>')
+    return "\n".join(out)
+
+
+def render_chart(case: str, *, intent: str | None = None,
+                  include_notes: bool = False, out_path: Path | None = None) -> Path:
+    case_dir = CASES_DIR / case
+    if not case_dir.exists():
+        sys.exit(f"case directory does not exist: {case_dir}")
+
+    dag = load_dag()
+    state = FOPT.case_state(case)
+
+    # Optimizer · highlight the next step it would recommend
+    highlight_step = None; rec = None
+    if intent:
+        rec = FOPT.optimize(case, intent, top_n=1)
+        unlock = rec.get("cheapest_unlock")
+        if unlock and unlock.get("step") in dag["steps"]:
+            highlight_step = unlock["step"]
+
+    layout = build_layout(dag, state, case_dir, highlight_step=highlight_step)
+
+    # Thumbnail loading · data URI for portable HTML
+    import base64
+    def thumb_uri(path_str: str | None) -> str | None:
+        if not path_str: return None
+        p = Path(path_str)
+        if not p.exists(): return None
+        try:
+            b = p.read_bytes()[:524288]   # cap at 512KB per thumb
+            ext = p.suffix.lower().lstrip(".") or "png"
+            mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                    "webp": "image/webp"}.get(ext, "image/png")
+            return f"data:{mime};base64," + base64.b64encode(b).decode()
+        except Exception: return None
+
+    nodes_svg = "\n".join(render_node_svg(n, thumb_uri(n["thumb"])) for n in layout["nodes"])
+    edges_svg = "\n".join(render_edge_svg(e) for e in layout["edges"])
+    headers   = domain_header_svg(layout["by_domain"])
+
+    notes = []
+    if include_notes:
+        try:
+            CASE_NOTE = _load("case_note", ATLAS / "bin" / "case_note")
+            notes = CASE_NOTE.listing(case)
+        except Exception: pass
+
+    # Stats bar
+    done_n    = sum(1 for n in layout["nodes"] if n["status"] == "done")
+    pending_n = sum(1 for n in layout["nodes"] if n["status"] == "pending")
+    next_n    = sum(1 for n in layout["nodes"] if n["status"] == "next")
+    total_n   = len(layout["nodes"])
+    pct       = round(100 * done_n / max(1, total_n), 1)
+
+    intent_block = ""
+    if rec:
+        notes_html = "".join(f"<li>{ht.escape(n)}</li>" for n in rec.get("missing_prereqs", []))
+        unlock = rec.get("cheapest_unlock")
+        unlock_html = ""
+        if unlock:
+            unlock_html = (f'<div class="unlock"><b>cheapest unlock</b>: <code>{ht.escape(unlock["step"])}</code> '
+                            f'(~{unlock["runtime_s"]}s · unlocks {ht.escape(unlock["unlocks"])}) '
+                            f'· prereq: {ht.escape(unlock["prereq"])}</div>')
+        intent_block = (
+            f'<div class="intent-card">'
+            f'<h3>optimizer · intent={ht.escape(intent or "")}</h3>'
+            f'<div><b>recommended flow</b>: {ht.escape(rec["recommended_flow"] or "")} '
+            f'· score {rec["score"]} · runtime ~{rec["expected_runtime_s"]}s</div>'
+            f'<div><b>branch overrides</b>: {ht.escape(json.dumps(rec.get("branch_overrides", {})))}</div>'
+            f'{("<ul>" + notes_html + "</ul>") if notes_html else ""}'
+            f'{unlock_html}'
+            f'</div>'
+        )
+
+    notes_block = ""
+    if notes:
+        rows = "".join(
+            f'<li><span class="ts">{ht.escape(n.get("ts","")[:19])}</span> '
+            f'<span class="kind k-{ht.escape(n.get("kind","note"))}">{ht.escape(n.get("kind",""))}</span> '
+            + (f'<span class="step">@{ht.escape(n.get("attached_to_step",""))}</span> ' if n.get("attached_to_step") else "")
+            + f'{ht.escape(n.get("body",""))}</li>'
+            for n in notes
+        )
+        notes_block = f'<div class="notes-card"><h3>notes ({len(notes)})</h3><ol>{rows}</ol></div>'
+
+    html = (
+        '<!doctype html><meta charset=utf-8>'
+        f'<title>case_chart · {ht.escape(case)}</title>\n'
+        '<style>\n'
+        '  body { background:#0a0a0a; color:#eee; font-family:monospace; margin:0; padding:16px; }\n'
+        '  h1 { margin:0 0 8px; font-size:18px; font-weight:600; }\n'
+        '  .stats { display:flex; gap:24px; margin:12px 0 16px; font-size:13px; opacity:0.85; }\n'
+        '  .stats b { color:#fff; }\n'
+        '  .chart { background:#080808; border-radius:8px; overflow:auto; border:1px solid rgba(255,255,255,0.08); }\n'
+        '  svg { display:block; }\n'
+        '  .node:hover rect { stroke:rgba(255,255,255,0.5); }\n'
+        '  .intent-card,.notes-card { background:#111; border:1px solid rgba(255,255,255,0.1); '
+        '       border-radius:8px; padding:12px 16px; margin:12px 0; }\n'
+        '  .intent-card h3,.notes-card h3 { margin:0 0 8px; font-size:14px; }\n'
+        '  .intent-card ul { margin:6px 0; padding-left:20px; }\n'
+        '  .unlock { margin-top:8px; padding:8px; background:#1a1a1a; border-radius:4px; }\n'
+        '  .notes-card ol { margin:0; padding-left:20px; }\n'
+        '  .notes-card li { margin:4px 0; font-size:12px; }\n'
+        '  .ts { color:#888; }\n'
+        '  .kind { padding:1px 6px; border-radius:3px; font-size:10px; background:#222; margin:0 6px; }\n'
+        '  .k-idea { background:#22324a; } .k-description { background:#2a3a25; }\n'
+        '  .k-constraint { background:#3a2525; } .k-caption { background:#3a2f25; }\n'
+        '  .k-reference { background:#2a2a3a; } .k-todo { background:#3a3325; }\n'
+        '  .step { color:#9bb; font-size:10px; }\n'
+        '  code { background:#1a1a1a; padding:1px 4px; border-radius:3px; }\n'
+        '  .legend { display:flex; gap:14px; font-size:11px; opacity:0.7; margin-top:8px; }\n'
+        '  .legend span { display:inline-flex; align-items:center; gap:4px; }\n'
+        '  .pip { width:10px; height:10px; border-radius:50%; display:inline-block; }\n'
+        '</style>\n'
+        f'<h1>case_chart · {ht.escape(case)} · substrate ' + ht.escape(json.loads((ATLAS/"passes"/"substrate.merged.json").read_text())["_substrate_hash"][:12]) + '</h1>\n'
+        f'<div class="stats">'
+        f'  <span><b>{done_n}</b>/{total_n} steps complete ({pct}%)</span>'
+        f'  <span><b>{pending_n}</b> pending</span>'
+        f'  <span><b>{next_n}</b> highlighted next</span>'
+        f'  <span>case_dir: <code>{ht.escape(str(case_dir))}</code></span>'
+        f'</div>'
+        '<div class="legend">'
+        f'<span><span class="pip" style="background:{STATUS_COLOR["done"]}"></span>done</span>'
+        f'<span><span class="pip" style="background:{STATUS_COLOR["pending"]}"></span>pending</span>'
+        f'<span><span class="pip" style="background:{STATUS_COLOR["blocked"]}"></span>blocked</span>'
+        f'<span><span class="pip" style="background:{STATUS_COLOR["next"]}"></span>next (optimizer)</span>'
+        '</div>'
+        + intent_block + notes_block +
+        f'<div class="chart">'
+        f'  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {layout["width"]} {layout["height"]}" '
+        f'       width="{layout["width"]}" height="{layout["height"]}">'
+        '    <defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">'
+        '      <path d="M40 0L0 0 0 40" fill="none" stroke="rgba(255,255,255,0.04)" stroke-width="1"/>'
+        '    </pattern></defs>'
+        f'    <rect width="{layout["width"]}" height="{layout["height"]}" fill="url(#grid)"/>\n'
+        + headers + "\n"
+        + edges_svg + "\n"
+        + nodes_svg + "\n"
+        '  </svg>'
+        '</div>'
+    )
+
+    out = out_path or (case_dir / "chart.html")
+    out.write_text(html)
+    return out
+
+
+def list_cases():
+    for d in sorted(CASES_DIR.iterdir()):
+        if not d.is_dir(): continue
+        state = FOPT.case_state(d.name)
+        flags = []
+        if state.get("consent_signed"):  flags.append("consent")
+        if state.get("has_cropped"):     flags.append("cropped")
+        if state.get("has_charsheet"):   flags.append("charsheet")
+        if state.get("has_lora"):        flags.append("LoRA")
+        if state.get("has_attributes"):  flags.append("attrs")
+        print(f"  {d.name:<18s}  {','.join(flags) or '(empty)'}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("case", nargs="?")
+    ap.add_argument("--intent", choices=FOPT.INTENTS)
+    ap.add_argument("--include-notes", action="store_true")
+    ap.add_argument("--out", help="output HTML path (default: <case_dir>/chart.html)")
+    ap.add_argument("--list-cases", action="store_true")
+    args = ap.parse_args()
+
+    if args.list_cases:
+        list_cases(); return
+    if not args.case:
+        sys.exit("provide a case name OR --list-cases")
+    out_path = Path(args.out) if args.out else None
+    p = render_chart(args.case, intent=args.intent,
+                       include_notes=args.include_notes, out_path=out_path)
+    print(f"  ✓ {p}  ({p.stat().st_size//1024} KB)")
+    print(f"    file://{p}")
+
+
+if __name__ == "__main__":
+    main()

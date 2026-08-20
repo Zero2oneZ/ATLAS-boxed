@@ -1,0 +1,304 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_search — rank+filter the media pool.
+
+Two modes:
+  - default     v0 static scorer: text-match + recency + face + pinned + source + quality
+  - --vector    cosine similarity against rag_summary embeddings (RAG retrieval)
+
+Usage:
+  bin/media_search "studio portrait, soft light"
+  bin/media_search "..." --vector              # semantic / RAG search
+  bin/media_search "..." --vector --hybrid     # cosine 0.6 · text-match 0.4
+  bin/media_search --tag headshot --tag editorial
+  bin/media_search --query "..." --top 20 --json
+  bin/media_search --case model_alpha          # rank for an existing LoRA case
+  bin/media_search --face --top 50             # only items with face_detected=true
+
+RECREATE NOTES:
+  - All queries terminate against index.db. Scorer is in-Python; swap by
+    editing _score() / _vector_search() or wiring a plugin in
+    media_pool/scorer.toml later.
+  - --vector requires bin/media_prompt + bin/media_embed to have run.
+  - --json output is what bin/media_promote consumes when chaining.
+"""
+import argparse, json, math, os, sqlite3, struct, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+DB = POOL / "index.db"
+LIB = POOL / "library"
+
+# Phase F1: defensive schema loader (reader · media_pool section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+WEIGHTS = {
+    "text":     2.0,
+    "recency":  0.4,
+    "face":     1.0,
+    "pinned":   1.5,
+    "source":   0.3,
+    "quality":  0.8,
+}
+SOURCE_PREF = {"uploads": 1.0, "pinterest": 0.9, "pictures": 0.7,
+               "downloads": 0.5, "_raw": 0.3}
+
+
+def _conn():
+    if not DB.exists(): sys.exit(f"no index.db at {DB} — run bin/media_ingest")
+    c = sqlite3.connect(str(DB))
+    _apply_schema(c, sections=["media_pool"])
+    return c
+
+
+def _load_text_index(c, hashes):
+    """For each hash, gather labels into one big lowercased string."""
+    out = {h: [] for h in hashes}
+    rows = c.execute(
+        f"SELECT hash, key, value FROM labels WHERE hash IN ({','.join('?'*len(hashes))})",
+        hashes).fetchall()
+    for h, k, v in rows:
+        out[h].append(f"{k}={v}".lower())
+    tag_rows = c.execute(
+        f"SELECT hash, tag FROM tags WHERE hash IN ({','.join('?'*len(hashes))})",
+        hashes).fetchall()
+    for h, t in tag_rows:
+        out[h].append(t.lower())
+    return {h: " ".join(parts) for h, parts in out.items()}
+
+
+def _query_tokens(q):
+    return [t.lower() for t in (q or "").split() if len(t) > 2]
+
+
+def _has_face_query(q):
+    q = (q or "").lower()
+    return any(w in q for w in ("portrait","face","head","selfie","headshot","beauty"))
+
+
+def _score(item, label_blob, query, *, pinned_set=()):
+    tokens = _query_tokens(query)
+    text = 0.0
+    for t in tokens:
+        if t in label_blob:
+            text += 1.0
+    if tokens: text = text / len(tokens)
+
+    # recency (newer = higher); ingested_at parse safe-ish
+    rec = 0.0
+    if item["ingested_at"]:
+        try:
+            age_days = max(0.0, (time.time() - time.mktime(
+                time.strptime(item["ingested_at"], "%Y-%m-%dT%H:%M:%SZ"))) / 86400.0)
+            rec = 1.0 / math.log(age_days + 2.0)
+        except Exception: pass
+
+    face = 0.0
+    if _has_face_query(query) and ("face_detected=true" in label_blob):
+        face = 1.0
+
+    pinned = 1.0 if item["hash"] in pinned_set else 0.0
+    src_w = SOURCE_PREF.get(item["source"] or "_raw", 0.3)
+
+    # quality from label if present
+    quality = 0.0
+    if "quality_estimate=" in label_blob:
+        try:
+            # rough parse: "quality_estimate=0.83"
+            i = label_blob.find("quality_estimate=")
+            quality = float(label_blob[i+len("quality_estimate="):i+len("quality_estimate=")+5])
+        except Exception: pass
+
+    total = (WEIGHTS["text"] * text +
+             WEIGHTS["recency"] * rec +
+             WEIGHTS["face"] * face +
+             WEIGHTS["pinned"] * pinned +
+             WEIGHTS["source"] * src_w +
+             WEIGHTS["quality"] * quality)
+    return total, {"text": text, "recency": rec, "face": face,
+                   "pinned": pinned, "src_w": src_w, "quality": quality}
+
+
+def _embed_query(text, model):
+    """Hit ollama /api/embeddings for a query string."""
+    OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    payload = {"model": model, "prompt": text}
+    req = urllib.request.Request(
+        OLLAMA + "/api/embeddings",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode()).get("embedding") or []
+
+
+def _cosine(a, b):
+    dot = sum(x*y for x, y in zip(a, b))
+    na = math.sqrt(sum(x*x for x in a)) or 1.0
+    nb = math.sqrt(sum(y*y for y in b)) or 1.0
+    return dot / (na * nb)
+
+
+def _vector_search(c, query, model, top_n, *, source_filter=None, tag_filter=None,
+                   face_only=False):
+    """Cosine similarity over stored embeddings.  Returns list of (hash, score)."""
+    qvec = _embed_query(query, model)
+    if not qvec:
+        return []
+    rows = c.execute(
+        "SELECT hash, vec FROM embeddings WHERE model = ?", (model,)
+    ).fetchall()
+    if not rows:
+        return []
+    dim = len(qvec)
+    scored = []
+    for h, blob in rows:
+        try:
+            vec = list(struct.unpack(f"<{len(blob)//4}f", blob))
+        except Exception:
+            continue
+        if len(vec) != dim:  # mismatched model? skip
+            continue
+        s = _cosine(qvec, vec)
+        scored.append((h, s))
+    # apply filters
+    if source_filter or tag_filter or face_only:
+        keep = set()
+        if source_filter:
+            keep.update(r[0] for r in c.execute(
+                "SELECT hash FROM items WHERE source IN ("
+                + ",".join("?"*len(source_filter)) + ")", source_filter))
+        if tag_filter:
+            for t in tag_filter:
+                ks = set(r[0] for r in c.execute(
+                    "SELECT DISTINCT hash FROM labels WHERE value=?", (t,)))
+                keep = (keep & ks) if keep else ks
+        if face_only:
+            ks = set(r[0] for r in c.execute(
+                "SELECT DISTINCT hash FROM labels WHERE key='face_detected' AND value='true'"))
+            keep = (keep & ks) if keep else ks
+        scored = [(h, s) for (h, s) in scored if h in keep]
+    scored.sort(key=lambda r: r[1], reverse=True)
+    return scored[:top_n]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("query", nargs="?", default="")
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--tag", action="append", default=[],
+                    help="filter: must have this tag (can repeat)")
+    ap.add_argument("--face", action="store_true",
+                    help="filter: only items where face_detected=true")
+    ap.add_argument("--source", action="append", default=[],
+                    help="filter: only these sources (pictures/pinterest/...)")
+    ap.add_argument("--case", help="filter using a case's trigger as text query")
+    ap.add_argument("--vector", action="store_true",
+                    help="cosine similarity over rag_summary embeddings (RAG mode)")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="combine --vector (0.6) with text-match (0.4)")
+    ap.add_argument("--embed-model", default=os.environ.get("ATLAS_EMBED_MODEL", "nomic-embed-text"))
+    ap.add_argument("--json", action="store_true", help="JSON output")
+    args = ap.parse_args()
+
+    c = _conn()
+    query = args.query
+    if args.case:
+        mp = ATLAS / "loras" / "datasets" / args.case / "manifest.json"
+        if mp.is_file():
+            try:
+                trig = json.loads(mp.read_text()).get("trigger", "")
+                query = (query + " " + trig).strip()
+            except Exception: pass
+
+    # ── vector mode (RAG) ──────────────────────────────────────────
+    if args.vector or args.hybrid:
+        if not query:
+            sys.exit("vector search needs a query")
+        v_scored = _vector_search(
+            c, query, args.embed_model, args.top * (4 if args.hybrid else 1),
+            source_filter=args.source or None,
+            tag_filter=args.tag or None,
+            face_only=args.face,
+        )
+        if not v_scored:
+            sys.exit(f"no embeddings in pool — run bin/media_prompt + bin/media_embed first")
+        if not args.hybrid:
+            # pure vector
+            results = []
+            for h, sim in v_scored[:args.top]:
+                row = c.execute("SELECT ext, source FROM items WHERE hash=?",
+                                (h,)).fetchone()
+                summary = c.execute("SELECT value FROM labels WHERE hash=? AND key='rag_summary'",
+                                    (h,)).fetchone()
+                results.append({"hash": h, "ext": row[0] if row else "",
+                                "source": row[1] if row else "?",
+                                "cosine": round(sim, 4),
+                                "rag_summary": (summary[0] if summary else "")[:200]})
+            if args.json:
+                print(json.dumps({"query": query, "mode": "vector",
+                                  "top": results}, indent=2)); return
+            print(f"  query (vector): {query!r}   top {len(results)}")
+            for r in results:
+                print(f"  {r['cosine']:6.3f}  {r['hash']}{r['ext']}  [{r['source']}]")
+                print(f"          {r['rag_summary']}")
+            return
+        # hybrid: keep vector scoring as multiplier on the static path
+        vec_score = {h: s for h, s in v_scored}
+    else:
+        vec_score = None
+
+    where = ["1=1"]
+    params = []
+    if args.source:
+        where.append("source IN (" + ",".join("?"*len(args.source)) + ")")
+        params += args.source
+    sql = f"SELECT hash, source, ingested_at FROM items WHERE {' AND '.join(where)}"
+    rows = c.execute(sql, params).fetchall()
+    if not rows:
+        print("(no items match base filter)"); return
+
+    hashes = [r[0] for r in rows]
+    blobs = _load_text_index(c, hashes)
+    items = [{"hash": r[0], "source": r[1], "ingested_at": r[2]} for r in rows]
+
+    pinned = set(r[0] for r in c.execute("""
+        SELECT ci.hash FROM collection_items ci
+        JOIN collections col ON col.id = ci.collection_id
+        WHERE col.kind = 'user'""").fetchall())
+
+    scored = []
+    for it in items:
+        blob = blobs.get(it["hash"], "")
+        if args.face and "face_detected=true" not in blob:
+            continue
+        if args.tag and not all(t.lower() in blob for t in args.tag):
+            continue
+        s, parts = _score(it, blob, query, pinned_set=pinned)
+        if vec_score is not None:
+            v = vec_score.get(it["hash"], 0.0)
+            s = 0.4 * s + 0.6 * (v * 10.0)   # rescale cosine → comparable magnitude
+            parts["vec_cos"] = round(v, 3)
+        scored.append({"hash": it["hash"], "source": it["source"],
+                       "score": round(s, 3), "parts": parts,
+                       "blob_preview": blob[:140]})
+
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    top = scored[:args.top]
+
+    if args.json:
+        print(json.dumps({"query": query, "n_filtered": len(scored),
+                          "top": top}, indent=2))
+        return
+
+    print(f"  query: {query!r}   filtered: {len(scored)} → top {len(top)}")
+    for r in top:
+        ext_row = c.execute("SELECT ext FROM items WHERE hash=?", (r["hash"],)).fetchone()
+        ext = ext_row[0] if ext_row else ""
+        print(f"  {r['score']:6.2f}  {r['hash']}{ext}  [{r['source']}]")
+        print(f"          {r['blob_preview']}")
+
+
+if __name__ == "__main__":
+    main()

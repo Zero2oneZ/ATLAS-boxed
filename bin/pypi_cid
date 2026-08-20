@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""pypi_cid — Python equivalent of gently-npm-cid. Kills pip dependency hell.
+
+Slice every PyPI package into BLAKE3-CIDv1 slices, store in local sqlite,
+optionally pin to IPFS. Bundle requirements.txt → ONE bundle CID.
+Reproducible Python builds via cryptographic dep pinning.
+
+Doctrine:
+  - atlas-platform-sovereignty-2026-06-21.md (no-copy + dep-death)
+  - node-supply-chain-sec.md (gently-npm-cid sibling pattern)
+  - atlas-pcss-russian-doll-orchestrator-law (artifacts as content-addressed)
+
+Schema:
+  slice    (cid, bytes, size) — content-addressed bytes
+  manifest (package, version, cid, json) — per (name, version) ingestion record
+  bundle   (bundle_cid, json, created_at) — requirements.txt → ONE CID
+
+Usage:
+  pypi_cid init                                 init .pypi/store.sqlite
+  pypi_cid ingest numpy                         fetch + slice + store
+  pypi_cid ingest numpy --version 1.26.4
+  pypi_cid ingest-file ./vendored/numpy.tar.gz --name numpy --version 1.26.4
+  pypi_cid list                                 list all manifests
+  pypi_cid manifest numpy [--version V]
+  pypi_cid get <cid>                            write slice bytes to stdout
+  pypi_cid stats                                slice + bytes + manifest counts
+  pypi_cid bundle <requirements.txt> --out <path>
+                                                requirements.txt → bundle CID
+  pypi_cid royalty                              ingest the standard ML library list
+
+The "royalty" set: numpy · pandas · scikit-learn · pytorch · transformers ·
+tokenizers · datasets · accelerate · peft · diffusers · gradio · streamlit ·
+pillow · opencv-python-headless · onnxruntime · requests · httpx · fastapi ·
+uvicorn · pydantic · matplotlib · scipy · tqdm
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import sys
+import tarfile
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+DEFAULT_DB = Path("/data/Projects/ATLAS/.pypi/store.sqlite")
+PYPI_API   = "https://pypi.org/pypi/{}/json"
+PYPI_VER   = "https://pypi.org/pypi/{}/{}/json"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §10 (pypi).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+ROYALTY = [
+    # Core scientific stack
+    "numpy", "scipy", "pandas", "matplotlib", "scikit-learn", "seaborn", "plotly", "bokeh",
+    # Deep learning
+    "torch", "transformers", "tokenizers", "datasets", "accelerate", "peft", "diffusers",
+    # UI / serving (the 6-surface leverage substrate per ecosystem-bridges doctrine)
+    "gradio", "streamlit", "fastapi", "uvicorn", "pydantic", "starlette",
+    # MCP — fastmcp turns any OpenAPI into MCP server in ~3 LOC, kills the
+    # ~50-LOC adapter estimate in atlas-gradio-share-render-doctrine
+    "fastmcp", "mcp", "gradio-client",
+    # Imaging / inference
+    "pillow", "opencv-python-headless", "onnxruntime",
+    # Networking / utility
+    "requests", "httpx", "tqdm", "aiohttp", "websockets",
+    # Notebook environment (jupyter is heavy — only ipython/ipykernel for hot eval)
+    "ipython", "ipykernel",
+    # Financial-shizzle (Tom-named 2026-06-21 PM)
+    "yfinance", "alpaca-py", "ccxt", "polygon-api-client", "alpha-vantage",
+    "pandas-ta", "ta", "finta", "backtrader", "vectorbt",
+    "riskfolio-lib", "pyfolio", "empyrical",
+    "ib_insync",  # less relevant if Tom uses TopstepX; included for completeness
+]
+
+FINANCIAL_ONLY = [
+    "yfinance", "alpaca-py", "ccxt", "polygon-api-client", "alpha-vantage",
+    "pandas-ta", "ta", "finta", "backtrader", "vectorbt",
+    "riskfolio-lib", "pyfolio", "empyrical", "ib_insync",
+    # depend on pandas (already in ROYALTY) — ensure ingested first
+]
+
+
+def blake_hex(data: bytes, n: int = 32) -> str:
+    """Returns content hash. blake3 if available; else blake2b. n = hex chars."""
+    try:
+        import blake3
+        return blake3.blake3(data).hexdigest()[:n]
+    except ImportError:
+        return hashlib.blake2b(data, digest_size=n // 2).hexdigest()
+
+
+def open_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    _apply_schema(con, sections=["pypi"])
+    return con
+
+
+def resolve_version(pkg: str, version: str | None = None) -> tuple[str, str, bool]:
+    """Returns (resolved_version, sdist_url, is_sdist). Prefers sdist (.tar.gz) over wheel."""
+    url = PYPI_VER.format(pkg, version) if version else PYPI_API.format(pkg)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"PyPI lookup failed for {pkg}@{version}: {e}")
+
+    resolved = body["info"]["version"]
+    releases = body["releases"].get(resolved, [])
+    sdist_url = None
+    for entry in releases:
+        if entry.get("packagetype") == "sdist":
+            sdist_url = entry["url"]
+            break
+    if not sdist_url:
+        # Fallback: any tarball; or first wheel
+        for entry in releases:
+            if entry["url"].endswith(".tar.gz"):
+                sdist_url = entry["url"]; break
+        if not sdist_url and releases:
+            sdist_url = releases[0]["url"]  # likely a .whl; v1.1 handles
+    if not sdist_url:
+        raise RuntimeError(f"no distribution found for {pkg}@{resolved}")
+    return resolved, sdist_url, sdist_url.endswith(".tar.gz")
+
+
+def fetch_tarball(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=120) as resp:
+        return resp.read()
+
+
+def slice_tarball(tgz: bytes, con: sqlite3.Connection) -> list[dict]:
+    """Unpack tarball, content-address each file, INSERT OR IGNORE slices.
+    Returns list of {path, cid, size} dicts (the SliceRef equivalent)."""
+    slices = []
+    bio = io.BytesIO(tgz)
+    with tarfile.open(fileobj=bio, mode="r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            f = tar.extractfile(member)
+            if f is None:
+                continue
+            bytes_ = f.read()
+            # Strip leading "<pkg>-<version>/" PyPI sdist convention
+            path = member.name
+            if "/" in path:
+                _, _, path = path.partition("/")
+            cid = blake_hex(bytes_)
+            con.execute(
+                "INSERT OR IGNORE INTO slice (cid, bytes, size) VALUES (?, ?, ?)",
+                (cid, bytes_, len(bytes_)),
+            )
+            slices.append({"path": path, "cid": cid, "size": len(bytes_)})
+    return slices
+
+
+def ingest_one(con: sqlite3.Connection, pkg: str, version: str | None = None,
+               quiet: bool = False) -> dict:
+    """Ingest one package. Returns manifest dict."""
+    t0 = time.time()
+    resolved, url, is_sdist = resolve_version(pkg, version)
+    if not is_sdist and not quiet:
+        print(f"  ⚠ {pkg}@{resolved} has no sdist; using {url.rsplit('/',1)[-1]} (wheel — v1.1 will handle better)", file=sys.stderr)
+
+    tgz = fetch_tarball(url)
+    fetch_secs = round(time.time() - t0, 1)
+
+    t1 = time.time()
+    slices = slice_tarball(tgz, con)
+    slice_secs = round(time.time() - t1, 1)
+
+    # Compute manifest CID
+    manifest = {
+        "package": pkg, "version": resolved, "tarball": url,
+        "sdist": is_sdist, "slice_count": len(slices),
+        "slices": slices, "manifest_cid": "",
+    }
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    manifest_cid = blake_hex(canonical)
+    manifest["manifest_cid"] = manifest_cid
+
+    now = int(time.time())
+    con.execute(
+        "INSERT OR REPLACE INTO manifest (package, version, cid, json, created_at) VALUES (?,?,?,?,?)",
+        (pkg, resolved, manifest_cid, json.dumps(manifest), now),
+    )
+    con.commit()
+
+    if not quiet:
+        total_bytes = sum(s["size"] for s in slices)
+        print(f"  ✅ {pkg}@{resolved}  slices={len(slices)}  bytes={total_bytes:,}  "
+              f"fetch={fetch_secs}s  slice={slice_secs}s  cid={manifest_cid[:16]}")
+    return manifest
+
+
+def cmd_init(args):
+    open_db(Path(args.db))
+    print(f"✅ initialized {args.db}")
+
+
+def cmd_ingest(args):
+    con = open_db(Path(args.db))
+    ingest_one(con, args.package, args.version)
+
+
+def cmd_ingest_file(args):
+    con = open_db(Path(args.db))
+    tgz = Path(args.path).read_bytes()
+    slices = slice_tarball(tgz, con)
+    manifest = {
+        "package": args.name, "version": args.version,
+        "tarball": f"file://{Path(args.path).resolve()}",
+        "sdist": args.path.endswith(".tar.gz"),
+        "slice_count": len(slices), "slices": slices, "manifest_cid": "",
+    }
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    manifest_cid = blake_hex(canonical)
+    manifest["manifest_cid"] = manifest_cid
+    now = int(time.time())
+    con.execute(
+        "INSERT OR REPLACE INTO manifest (package, version, cid, json, created_at) VALUES (?,?,?,?,?)",
+        (args.name, args.version, manifest_cid, json.dumps(manifest), now),
+    )
+    con.commit()
+    print(f"✅ {args.name}@{args.version} (offline)  slices={len(slices)}  cid={manifest_cid[:16]}")
+
+
+def cmd_list(args):
+    con = open_db(Path(args.db))
+    print(f"{'PACKAGE':<35s} {'VERSION':<15s} {'SLICES':>7s}  CID")
+    for pkg, ver, cid, json_ in con.execute(
+        "SELECT package, version, cid, json FROM manifest ORDER BY package, version"
+    ):
+        m = json.loads(json_)
+        print(f"{pkg:<35s} {ver:<15s} {m['slice_count']:>7d}  {cid[:16]}")
+
+
+def cmd_manifest(args):
+    con = open_db(Path(args.db))
+    if args.version:
+        row = con.execute(
+            "SELECT json FROM manifest WHERE package = ? AND version = ?",
+            (args.package, args.version),
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT json FROM manifest WHERE package = ? ORDER BY version DESC LIMIT 1",
+            (args.package,),
+        ).fetchone()
+    if not row:
+        print(f"ERR: no manifest for {args.package}", file=sys.stderr)
+        sys.exit(2)
+    print(row[0])
+
+
+def cmd_get(args):
+    con = open_db(Path(args.db))
+    row = con.execute("SELECT bytes FROM slice WHERE cid = ?", (args.cid,)).fetchone()
+    if not row:
+        print(f"ERR: no slice for cid {args.cid}", file=sys.stderr)
+        sys.exit(2)
+    sys.stdout.buffer.write(row[0])
+
+
+def cmd_stats(args):
+    con = open_db(Path(args.db))
+    slices = con.execute("SELECT COUNT(*), SUM(size) FROM slice").fetchone()
+    mans   = con.execute("SELECT COUNT(*) FROM manifest").fetchone()[0]
+    bundles = con.execute("SELECT COUNT(*) FROM bundle").fetchone()[0]
+    print(f"slices:    {slices[0] or 0:,}")
+    print(f"bytes:     {slices[1] or 0:,}  ({(slices[1] or 0)//1024//1024} MB)")
+    print(f"manifests: {mans}")
+    print(f"bundles:   {bundles}")
+    print()
+    # Top packages by slice count
+    print("top packages by slice count:")
+    for pkg, n in con.execute(
+        "SELECT package, json FROM manifest"
+    ).fetchall()[:0]: pass  # placeholder; below loops properly
+    rows = []
+    for pkg, ver, json_ in con.execute("SELECT package, version, json FROM manifest"):
+        m = json.loads(json_)
+        rows.append((pkg, ver, m['slice_count']))
+    rows.sort(key=lambda r: -r[2])
+    for pkg, ver, n in rows[:10]:
+        print(f"  {pkg:<35s} {ver:<10s} {n:>5d} slices")
+
+
+def cmd_bundle(args):
+    con = open_db(Path(args.db))
+    req = Path(args.requirements_txt).read_text()
+    manifests = []
+    for line in req.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Parse "pkg" or "pkg==version" or "pkg>=version"
+        for sep in ("==", ">=", "<=", "~=", ">", "<"):
+            if sep in line:
+                pkg, _, ver = line.partition(sep)
+                pkg, ver = pkg.strip(), (ver.strip() if sep == "==" else None)
+                break
+        else:
+            pkg, ver = line, None
+        try:
+            m = ingest_one(con, pkg, ver)
+            manifests.append({"package": m["package"], "version": m["version"],
+                              "manifest_cid": m["manifest_cid"]})
+        except Exception as e:
+            print(f"  ❌ {pkg}: {e}", file=sys.stderr)
+
+    bundle = {"requirements_source": str(Path(args.requirements_txt).resolve()),
+              "manifests": manifests, "count": len(manifests),
+              "created_at": int(time.time())}
+    bundle_bytes = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode()
+    bundle_cid = blake_hex(bundle_bytes)
+    bundle["bundle_cid"] = bundle_cid
+
+    con.execute(
+        "INSERT OR REPLACE INTO bundle (bundle_cid, json, created_at) VALUES (?,?,?)",
+        (bundle_cid, json.dumps(bundle), int(time.time())),
+    )
+    con.commit()
+
+    Path(args.out).write_text(json.dumps(bundle, indent=2))
+    print()
+    print(f"📦 bundle written to {args.out}")
+    print(f"📌 bundle CID:        {bundle_cid}")
+    print(f"📋 manifests:         {len(manifests)}")
+
+
+def cmd_ingest_list(args, packages: list[str], label: str = "packages"):
+    con = open_db(Path(args.db))
+    t0 = time.time()
+    print(f"ingesting {len(packages)} {label}...")
+    succ, fail = 0, 0
+    for pkg in packages:
+        try:
+            ingest_one(con, pkg)
+            succ += 1
+        except Exception as e:
+            print(f"  ❌ {pkg}: {e}", file=sys.stderr)
+            fail += 1
+    elapsed = round(time.time() - t0, 1)
+    print()
+    print(f"{label} ingest complete: {succ} ok · {fail} failed · {elapsed}s wall")
+    cmd_stats(args)
+
+
+def cmd_royalty(args):
+    cmd_ingest_list(args, ROYALTY, label="royalty packages")
+
+
+def cmd_dedup(args):
+    """Show dedup savings — the NVIDIA-wheel argument made quantitative."""
+    con = open_db(Path(args.db))
+    naive_total = 0
+    for (json_,) in con.execute("SELECT json FROM manifest"):
+        m = json.loads(json_)
+        naive_total += sum(s["size"] for s in m["slices"])
+    actual = con.execute("SELECT SUM(size) FROM slice").fetchone()[0] or 0
+    if naive_total == 0:
+        print("no manifests"); return
+    saved = naive_total - actual
+    pct = (saved / naive_total) * 100 if naive_total else 0
+    print(f"naive total (sum of all manifest slice bytes): {naive_total:>15,}  ({naive_total//1024//1024} MB)")
+    print(f"actual store (deduped slice bytes):            {actual:>15,}  ({actual//1024//1024} MB)")
+    print(f"dedup savings:                                 {saved:>15,}  ({saved//1024//1024} MB · {pct:.1f}%)")
+    print()
+    print("top-shared slices (across packages):")
+    sql = """
+        SELECT s.cid, s.size, COUNT(*) AS appears_in
+        FROM slice s
+        JOIN (SELECT DISTINCT package, version, json FROM manifest) m
+          ON instr(m.json, s.cid) > 0
+        GROUP BY s.cid HAVING appears_in > 1
+        ORDER BY (s.size * (appears_in - 1)) DESC LIMIT 15
+    """
+    try:
+        for cid, size, n in con.execute(sql):
+            print(f"  {cid[:16]}  size={size:>12,}  in {n} packages  saved≈{size*(n-1):>12,}")
+    except sqlite3.OperationalError:
+        print("  (dedup detail query slow on large stores; skipping)")
+
+
+def cmd_serve(args):
+    """HTTP CDN: /cid/<cid> · /manifest/<pkg> · /bundle/<cid> · /resolve · /stats.
+    Zero deps — stdlib http.server. Reverse-proxy with Caddy for TLS."""
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+    open_db(Path(args.db)).close()  # warm/init schema; per-request conns below
+    db_path = str(Path(args.db))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args_):  # quieter logs
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % args_}\n")
+
+        @property
+        def db(self):  # per-request connection, safe for threaded server
+            if not hasattr(self, "_db"):
+                self._db = sqlite3.connect(db_path)
+            return self._db
+
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _bytes(self, code, blob, ctype="application/octet-stream"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(blob)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if not parts:
+                    return self._json(200, {"service": "pypi_cid serve", "endpoints":
+                        ["/cid/<cid>", "/manifest/<pkg>?version=<v>", "/bundle/<bundle_cid>",
+                         "/resolve?package=<p>&version=<v>", "/stats", "/dedup"]})
+                if parts[0] == "stats":
+                    sl = self.db.execute("SELECT COUNT(*), SUM(size) FROM slice").fetchone()
+                    mans = self.db.execute("SELECT COUNT(*) FROM manifest").fetchone()[0]
+                    bun = self.db.execute("SELECT COUNT(*) FROM bundle").fetchone()[0]
+                    return self._json(200, {"slices": sl[0] or 0, "bytes": sl[1] or 0,
+                                             "manifests": mans, "bundles": bun})
+                if parts[0] == "cid" and len(parts) == 2:
+                    row = self.db.execute("SELECT bytes FROM slice WHERE cid = ?", (parts[1],)).fetchone()
+                    if not row: return self._json(404, {"error": "slice not found", "cid": parts[1]})
+                    return self._bytes(200, row[0])
+                if parts[0] == "manifest" and len(parts) == 2:
+                    q = parse_qs(u.query)
+                    ver = (q.get("version") or [None])[0]
+                    if ver:
+                        row = self.db.execute("SELECT json FROM manifest WHERE package=? AND version=?",
+                                          (parts[1], ver)).fetchone()
+                    else:
+                        row = self.db.execute("SELECT json FROM manifest WHERE package=? ORDER BY version DESC LIMIT 1",
+                                          (parts[1],)).fetchone()
+                    if not row: return self._json(404, {"error": "manifest not found"})
+                    return self._json(200, json.loads(row[0]))
+                if parts[0] == "bundle" and len(parts) == 2:
+                    row = self.db.execute("SELECT json FROM bundle WHERE bundle_cid=?", (parts[1],)).fetchone()
+                    if not row: return self._json(404, {"error": "bundle not found"})
+                    return self._json(200, json.loads(row[0]))
+                if parts[0] == "resolve":
+                    q = parse_qs(u.query)
+                    pkg = (q.get("package") or [None])[0]
+                    ver = (q.get("version") or [None])[0]
+                    if not pkg: return self._json(400, {"error": "package= required"})
+                    if ver:
+                        row = self.db.execute("SELECT cid, version FROM manifest WHERE package=? AND version=?",
+                                          (pkg, ver)).fetchone()
+                    else:
+                        row = self.db.execute("SELECT cid, version FROM manifest WHERE package=? ORDER BY version DESC LIMIT 1",
+                                          (pkg,)).fetchone()
+                    if not row: return self._json(404, {"error": "no manifest"})
+                    return self._json(200, {"package": pkg, "version": row[1], "manifest_cid": row[0]})
+                if parts[0] == "dedup":
+                    sl = self.db.execute("SELECT SUM(size) FROM slice").fetchone()[0] or 0
+                    naive = 0
+                    for (j,) in self.db.execute("SELECT json FROM manifest"):
+                        naive += sum(s["size"] for s in json.loads(j)["slices"])
+                    return self._json(200, {"naive_bytes": naive, "actual_bytes": sl,
+                                            "saved_bytes": naive - sl,
+                                            "savings_pct": round((naive - sl) / naive * 100, 2) if naive else 0})
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReusableTCPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    print(f"📡 pypi_cid serve · http://{args.host}:{args.port} · db={args.db}")
+    with ReusableTCPServer((args.host, args.port), Handler) as srv:
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init").set_defaults(func=cmd_init)
+
+    i = sub.add_parser("ingest", help="fetch + slice PyPI package")
+    i.add_argument("package")
+    i.add_argument("--version")
+    i.set_defaults(func=cmd_ingest)
+
+    ifile = sub.add_parser("ingest-file", help="offline ingest from .tar.gz")
+    ifile.add_argument("path")
+    ifile.add_argument("--name", required=True)
+    ifile.add_argument("--version", required=True)
+    ifile.set_defaults(func=cmd_ingest_file)
+
+    sub.add_parser("list", help="list all manifests").set_defaults(func=cmd_list)
+
+    m = sub.add_parser("manifest", help="dump manifest JSON")
+    m.add_argument("package"); m.add_argument("--version")
+    m.set_defaults(func=cmd_manifest)
+
+    g = sub.add_parser("get", help="write slice bytes to stdout")
+    g.add_argument("cid")
+    g.set_defaults(func=cmd_get)
+
+    sub.add_parser("stats", help="summary stats").set_defaults(func=cmd_stats)
+
+    b = sub.add_parser("bundle", help="requirements.txt → bundle CID")
+    b.add_argument("requirements_txt")
+    b.add_argument("--out", required=True)
+    b.set_defaults(func=cmd_bundle)
+
+    sub.add_parser("royalty", help="ingest standard ML library list").set_defaults(func=cmd_royalty)
+
+    fin = sub.add_parser("financial", help="ingest financial-only subset (pandas-deps)")
+    fin.set_defaults(func=lambda a: (cmd_ingest_list(a, FINANCIAL_ONLY)))
+
+    sub.add_parser("dedup", help="show cross-package dedup savings (NVIDIA argument)").set_defaults(func=cmd_dedup)
+
+    s = sub.add_parser("serve", help="HTTP CDN for slices/manifests/bundles (the inversion)")
+    s.add_argument("--host", default="0.0.0.0")
+    s.add_argument("--port", type=int, default=9080)
+    s.set_defaults(func=cmd_serve)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,193 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_intake — Stage 0 of the LoRA spread pipeline.
+
+Takes a folder of raw photos, normalizes them into a LoRA-ready dataset:
+  - resize so the short side >= 1024 (preserve aspect)
+  - dedupe near-identical frames (perceptual hash)
+  - emit a placeholder .txt caption per image with the client's trigger token
+  - write manifest.json (trigger, count, source hashes)
+  - require a consent.json before downstream stages can run
+
+Usage:
+  bin/lora_intake --client <id> --photos <dir> --trigger <token>
+  bin/lora_intake --client <id> --photos <dir>          # trigger defaults to <client>_woman
+  bin/lora_intake --client <id> --re-caption            # rewrite captions from manifest
+
+Reads from:  loras/datasets/<client>/raw/*.{png,jpg,jpeg,webp}
+Writes to:   loras/datasets/<client>/cropped/img_NNNN.png
+             loras/datasets/<client>/cropped/img_NNNN.txt
+             loras/datasets/<client>/manifest.json
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Stage 0 of the pipeline (master doc at loras/CLAUDE.md). No GPU. No comfy.
+  - Pure local: PIL resize + 8x8 average-hash perceptual dedupe + caption .txt.
+  - Caption format: "<trigger>, <caption_seed>" — one line per .txt file.
+    ai-toolkit reads each .txt during training as the caption for img_NNNN.png.
+  - manifest.json is the ground truth for what's in cropped/. --re-caption
+    reads it back to bulk-update captions without re-cropping.
+  - Warning if < 15 images is informational only; we still write the dataset.
+    The training stage refuses on < 10 (see bin/lora_train preflight).
+  - Consent warning printed at end is REQUIRED — downstream stages refuse to
+    run without consent.json. Do not weaken the consent gate.
+"""
+import argparse, hashlib, json, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOG_P = ATLAS / "logs" / "lora_intake.jsonl"
+
+EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _phash(im):
+    """Tiny 8x8 average-hash perceptual fingerprint. Cheap dedupe."""
+    g = im.convert("L").resize((8, 8))
+    px = list(g.getdata())
+    avg = sum(px) / 64
+    return sum((1 << i) for i, v in enumerate(px) if v >= avg)
+
+
+def _hamming(a, b):
+    return bin(a ^ b).count("1")
+
+
+def main():
+    from PIL import Image
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--client", required=True)
+    ap.add_argument("--photos", help="raw photos dir (default: loras/datasets/<client>/raw)")
+    ap.add_argument("--trigger", default=None,
+                    help="LoRA trigger token (default: <client>_woman)")
+    ap.add_argument("--min-side", type=int, default=1024)
+    ap.add_argument("--dedupe-distance", type=int, default=4,
+                    help="hamming distance below this = duplicate (default 4)")
+    ap.add_argument("--re-caption", action="store_true",
+                    help="rewrite caption .txt files from manifest only")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    trigger = args.trigger or f"{args.client}_woman"
+    ds_root = ATLAS / "loras" / "datasets" / args.client
+    raw_dir = Path(args.photos) if args.photos else ds_root / "raw"
+    out_dir = ds_root / "cropped"
+
+    if not raw_dir.is_dir():
+        sys.exit(f"no raw photos dir: {raw_dir}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sources = sorted([p for p in raw_dir.iterdir() if p.suffix.lower() in EXTS])
+    if not sources:
+        sys.exit(f"no photos in {raw_dir}  (looked for {sorted(EXTS)})")
+
+    # re-caption fast path
+    manifest_p = ds_root / "manifest.json"
+    if args.re_caption:
+        if not manifest_p.exists():
+            sys.exit("no manifest.json yet — run a full intake first")
+        m = json.loads(manifest_p.read_text())
+        for entry in m["images"]:
+            (out_dir / entry["caption_file"]).write_text(f"{trigger}, {entry['caption_seed']}\n")
+        m["trigger"] = trigger
+        manifest_p.write_text(json.dumps(m, indent=2))
+        print(f"  ✓ re-captioned {len(m['images'])} images with trigger='{trigger}'")
+        return
+
+    hashes_seen = []   # [(phash, src_name)]
+    written = []
+    skipped = []
+    idx = 0
+    for src in sources:
+        try:
+            im = Image.open(src).convert("RGB")
+        except Exception as e:
+            skipped.append((src.name, f"open_failed:{e}"))
+            continue
+
+        ph = _phash(im)
+        dup = None
+        for prev_h, prev_name in hashes_seen:
+            if _hamming(ph, prev_h) <= args.dedupe_distance:
+                dup = prev_name; break
+        if dup:
+            skipped.append((src.name, f"duplicate_of:{dup}"))
+            continue
+        hashes_seen.append((ph, src.name))
+
+        w, h = im.size
+        short = min(w, h)
+        if short < args.min_side:
+            scale = args.min_side / short
+            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+
+        idx += 1
+        out_name = f"img_{idx:04d}.png"
+        out_p = out_dir / out_name
+        cap_p = out_dir / f"img_{idx:04d}.txt"
+        caption_seed = "studio portrait, soft lighting"
+        if args.dry:
+            print(f"  [dry] {src.name}  →  {out_name}  ({im.size[0]}x{im.size[1]})")
+        else:
+            im.save(out_p, "PNG")
+            cap_p.write_text(f"{trigger}, {caption_seed}\n")
+        written.append({
+            "src": src.name,
+            "out": out_name,
+            "caption_file": f"img_{idx:04d}.txt",
+            "phash": f"{ph:016x}",
+            "size": list(im.size),
+            "caption_seed": caption_seed,
+            "sha256_src": hashlib.sha256(src.read_bytes()).hexdigest()[:16],
+        })
+
+    if not args.dry:
+        manifest = {
+            "client": args.client,
+            "trigger": trigger,
+            "created_at": _now(),
+            "raw_dir": str(raw_dir),
+            "cropped_dir": str(out_dir),
+            "image_count": len(written),
+            "skipped_count": len(skipped),
+            "min_side": args.min_side,
+            "dedupe_distance": args.dedupe_distance,
+            "consent_required": True,
+            "images": written,
+            "skipped": [{"src": s, "reason": r} for s, r in skipped],
+        }
+        manifest_p.write_text(json.dumps(manifest, indent=2))
+        _log("intake_done", client=args.client, kept=len(written),
+             skipped=len(skipped), trigger=trigger)
+
+    print(f"  ✓ kept   {len(written)} images")
+    print(f"  · skipped {len(skipped)} (dedupe/open-fail)")
+    print(f"  → {out_dir}")
+    print(f"  → manifest: {manifest_p}")
+    consent_p = ds_root / "consent.json"
+    if not consent_p.exists():
+        print()
+        print(f"  ⚠ no consent.json at {consent_p}")
+        print(f"    downstream stages will refuse to run until this exists.")
+        print(f"    minimum shape:")
+        print(f"    {{\"client\": \"{args.client}\", \"name\": \"<real name>\", "
+              f"\"acknowledges_ai_likeness\": true, \"signed_at\": \"<date>\"}}")
+    if len(written) < 15:
+        print()
+        print(f"  ℹ {len(written)} images is below the LoRA training minimum (~15-25).")
+        print(f"    Zero-shot via PuLID still works on 1+ images.")
+
+
+if __name__ == "__main__":
+    main()

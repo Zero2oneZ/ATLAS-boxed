@@ -1,0 +1,109 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""precision — the router's deterministic vocabulary floor.
+
+Loads passes/vocab_v0.json and scores a prompt on two closed vocabularies
+(procedural, vague) plus specificity markers → a precision score in [0,1] and a
+verdict {PRECISE, MIXED, VAGUE} + a routing recommendation. Deterministic and
+auditable by design — this is the floor the LoRA difficulty classifier sits on.
+
+  precision score "<text>"     full JSON breakdown
+  precision test               labelled battery (precise vs vague vs procedural)
+"""
+from __future__ import annotations
+import sys, re, json, argparse
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+V = json.loads((ATLAS/"passes/vocab_v0.json").read_text())
+
+def _flatten(d):
+    # categorized {category: [phrases]} → one flat list (categories are for audit)
+    return [w for cat in d.values() for w in cat]
+
+def _phrase_re(phrases):
+    # word-boundary alternation; supports "..." (up to ~4 intervening words) and \d+
+    pats = []
+    for p in sorted(phrases, key=len, reverse=True):
+        p = p.replace("...", "\x00")           # word-gap placeholder
+        p = p.replace(" ", r"\s+")
+        p = p.replace("\x00", r"\w+(?:\s+\w+){0,3}")
+        pats.append(p)
+    return re.compile(rf"(?<!\w)(?:{'|'.join(pats)})(?!\w)", re.I)
+
+PROC_RE = _phrase_re(_flatten(V["procedural"]))
+VAGUE_RE = _phrase_re(_flatten(V["vague"]))
+SPEC_RES = {k: re.compile(p) for k, p in V["specificity_regex"].items()}
+W = V["weights"]; TH = V["thresholds"]
+
+def score(text: str) -> dict:
+    t = text.strip()
+    words = max(1, len(t.split()))
+    proc = PROC_RE.findall(t)
+    vague = [m.group(0) for m in VAGUE_RE.finditer(t)]
+    spec = {}
+    for k, rx in SPEC_RES.items():
+        hits = rx.findall(t)
+        if hits: spec[k] = len(hits)
+    spec_n = sum(spec.values())
+    procedural = len(proc) > 0
+
+    spec_density = spec_n / words
+    vague_density = len(vague) / words
+    s = (W["base"]
+         + W["spec_density"] * spec_density
+         - W["vague_density"] * vague_density
+         + (W["procedural_bonus"] if procedural else 0.0))
+    s = max(0.0, min(1.0, s))
+
+    verdict = "PRECISE" if s >= TH["precise"] else ("VAGUE" if s < TH["vague"] else "MIXED")
+    if procedural:
+        rec = V["recommendations"]["procedural"]
+    elif verdict == "PRECISE":
+        rec = V["recommendations"]["precise"]
+    elif verdict == "VAGUE":
+        rec = V["recommendations"]["vague_low_stakes"]  # stakes layer (LoRA) flips this to _high_stakes
+    else:
+        rec = V["recommendations"]["mixed"]
+
+    return {
+        "precision": round(s, 3), "verdict": verdict, "procedural": procedural,
+        "procedural_hits": sorted(set(m.lower() for m in proc)),
+        "vague_hits": sorted(set(v.lower() for v in vague)),
+        "specificity": spec,
+        "recommendation": rec,
+    }
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+BATTERY = [
+    ("Sum every integer from 1 to 100", "procedural-precise"),
+    ("Return exactly a 404 for missing routes in server.py", "precise-nonproc"),
+    ("Derive the variational ground-state energy of the hydrogen atom", "precise-serious"),
+    ("Count how many integers from 0 to 30 are at least 20", "procedural-precise"),
+    ("can you sort of clean up the stuff in this file and make it better", "VAGUE-lowstakes"),
+    ("just handle the thing basically and deal with whatever comes up", "VAGUE-lowstakes"),
+    ("basically explain the quantum entanglement thing kind of simply", "vague-but-technical"),
+    ("summarize the main points of this document", "mixed-ok"),
+    ("what is the capital of France", "precise-trivial"),
+    ("maybe improve some of the various things and tidy up a bit", "VAGUE-lowstakes"),
+]
+
+def cmd_score(a):
+    print(json.dumps(score(a.text), indent=2))
+
+def cmd_test(_):
+    print(f"{'verdict':8s} {'prec':5s} {'proc':4s}  label / prompt")
+    for text, label in BATTERY:
+        r = score(text)
+        print(f"{r['verdict']:8s} {r['precision']:.2f}  {('Y' if r['procedural'] else '·'):^4s} "
+              f"{label:20s} | {text[:44]}")
+        if r["vague_hits"]:
+            print(f"           vague: {', '.join(r['vague_hits'][:6])}")
+
+def main():
+    ap = argparse.ArgumentParser(prog="precision")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("score"); s.add_argument("text"); s.set_defaults(fn=cmd_score)
+    sub.add_parser("test").set_defaults(fn=cmd_test)
+    a = ap.parse_args(); a.fn(a)
+
+if __name__ == "__main__": main()

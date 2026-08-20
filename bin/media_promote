@@ -1,0 +1,107 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""media_promote — copy selected media_pool items into a case's raw/ folder.
+
+Then optionally runs bin/lora_intake to fold them into the case dataset.
+
+Usage:
+  bin/media_promote --case <id> --hash <hex> [--hash <hex> ...]
+  bin/media_promote --case <id> --query "..." --top 20
+  bin/media_promote --case <id> --query "..." --top 20 --then-intake
+  bin/media_promote --case <id> --tag headshot --top 10
+
+RECREATE NOTES:
+  - Promotion writes a usage event ('promoted_to_case', context=<case>) so the
+    learning scorer (future v2) can pick up positive signals.
+  - Hash-based filenames are kept (no rename) — bin/lora_intake will then
+    normalize + caption them.
+"""
+import argparse, json, shutil, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+POOL = ATLAS / "media_pool"
+LIB = POOL / "library"
+DB = POOL / "index.db"
+BIN = ATLAS / "bin"
+
+# Phase F1: canonical schema loader (writer · media_pool section)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--case", required=True, help="LoRA case id (loras/datasets/<id>/)")
+    ap.add_argument("--hash", action="append", default=[],
+                    help="explicit hash(es); can repeat")
+    ap.add_argument("--query", help="text query (passed to bin/media_search)")
+    ap.add_argument("--tag", action="append", default=[],
+                    help="filter: must have tag (passed to media_search)")
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--face", action="store_true")
+    ap.add_argument("--then-intake", action="store_true",
+                    help="run bin/lora_intake after promotion")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    case_dir = ATLAS / "loras" / "datasets" / args.case
+    if not case_dir.is_dir():
+        sys.exit(f"no such case: {case_dir}  (run bin/lora_new_case {args.case})")
+    raw = case_dir / "raw"
+    raw.mkdir(exist_ok=True)
+
+    hashes = list(args.hash)
+    if args.query or args.tag or args.face:
+        sargs = [str(BIN / "media_search"), "--json", "--top", str(args.top)]
+        if args.query: sargs.append(args.query)
+        for t in args.tag: sargs += ["--tag", t]
+        if args.face: sargs.append("--face")
+        r = subprocess.run(sargs, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0: sys.exit(r.stderr or "media_search failed")
+        try:
+            data = json.loads(r.stdout)
+            hashes.extend([row["hash"] for row in data.get("top", [])])
+        except Exception as e:
+            sys.exit(f"failed parsing media_search output: {e}")
+
+    if not hashes:
+        sys.exit("no hashes to promote (provide --hash, --query, or --tag)")
+
+    c = sqlite3.connect(str(DB))
+    _apply_schema(c, sections=["media_pool"])
+    copied = 0
+    for h in hashes:
+        row = c.execute("SELECT ext, source FROM items WHERE hash=?", (h,)).fetchone()
+        if not row:
+            print(f"  ✗ {h}  not in pool"); continue
+        ext, source = row
+        src = LIB / f"{h}{ext}"
+        if not src.exists():
+            print(f"  ✗ {h}  missing on disk: {src}"); continue
+        dest = raw / f"pool_{h}{ext}"
+        if dest.exists():
+            print(f"  · {h}  already in case raw/  ({dest.name})")
+            continue
+        if args.dry:
+            print(f"  [dry]  {src.name}  →  {dest}")
+            continue
+        shutil.copy2(src, dest)
+        c.execute("""INSERT INTO usage(hash,event,context,ts) VALUES (?,?,?,?)""",
+                  (h, "promoted_to_case", args.case, _now()))
+        print(f"  ✓ {h}  →  {dest.name}  [{source}]")
+        copied += 1
+    c.commit()
+
+    if copied and args.then_intake and not args.dry:
+        print(f"\n  → bin/lora_intake --client {args.case}")
+        subprocess.call([str(BIN / "lora_intake"), "--client", args.case])
+
+    if not args.dry:
+        print(f"\n  ✓ promoted {copied} items into {raw}")
+
+
+if __name__ == "__main__":
+    main()

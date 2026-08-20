@@ -1,0 +1,159 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""new_app — scaffold a new ATLAS demo app from apps/_templates/.
+
+Each app gets its own folder under apps/ with:
+  - app.py / surface.py / requirements.txt / run.sh / .gitignore
+  - CLAUDE.md (per-app AI context)
+  - skills.md (provides / requires / promotion notes)
+  - README.md
+  - .git/ (auto-initialized with an initial commit)
+
+Usage:
+  bin/new_app <name>                            # default kind=gradio
+  bin/new_app <name> --kind streamlit
+  bin/new_app <name> --port 7861 --purpose "..."
+  bin/new_app <name> --no-git
+  bin/new_app <name> --dry
+  bin/new_app <name> --force                    # overwrite existing app
+
+RECREATE NOTES (for a future AI):
+  - Master doc:  /data/Projects/ATLAS/apps/CLAUDE.md
+  - Templates:   /data/Projects/ATLAS/apps/_templates/<kind>/*.template
+  - Placeholders: {{APP_NAME}} / {{APP_DIR}} / {{APP_PURPOSE}} / {{APP_PORT}}
+  - Ports: Gradio uses 7860+; Streamlit uses 8501+. Auto-pick next free.
+  - git init runs in the new app dir; commit message is "scaffold <name> (kind=<kind>)"
+"""
+import argparse, os, shutil, socket, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+APPS = ATLAS / "apps"
+TPL = APPS / "_templates"
+
+PORT_RANGE = {
+    "gradio":    range(7860, 7900),
+    "streamlit": range(8501, 8600),
+}
+
+
+def _free_port(start_range):
+    for p in start_range:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        try:
+            r = s.connect_ex(("127.0.0.1", p))
+            if r != 0:
+                return p
+        finally:
+            s.close()
+    return start_range.start
+
+
+def _render(text, mapping):
+    for k, v in mapping.items():
+        text = text.replace("{{" + k + "}}", v)
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("name", help="app folder name (alnum + _-)")
+    ap.add_argument("--kind", choices=("gradio", "streamlit"), default="gradio")
+    ap.add_argument("--port", type=int, default=None,
+                    help="port (default: next free in the kind's range)")
+    ap.add_argument("--purpose", default="Demo of an ATLAS tool.",
+                    help="one-line purpose; appears in README + UI + CLAUDE.md")
+    ap.add_argument("--no-git", action="store_true", help="skip git init")
+    ap.add_argument("--force", action="store_true", help="overwrite existing app dir")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if not args.name.replace("_", "").replace("-", "").isalnum():
+        sys.exit(f"invalid app name: {args.name!r}  (alnum + _-)")
+
+    tpl_dir = TPL / args.kind
+    if not tpl_dir.is_dir():
+        sys.exit(f"missing template dir: {tpl_dir}")
+
+    dest = APPS / args.name
+    if dest.exists() and not args.force:
+        sys.exit(f"app already exists: {dest}  (re-run with --force to overwrite)")
+
+    port = args.port or _free_port(PORT_RANGE[args.kind])
+    mapping = {
+        "APP_NAME":    args.name,
+        "APP_DIR":     args.name,
+        "APP_PORT":    str(port),
+        "APP_PURPOSE": args.purpose,
+        "KIND":        args.kind,
+        "CREATED_AT":  time.strftime("%Y-%m-%d", time.gmtime()),
+    }
+
+    print(f"name:      {args.name}")
+    print(f"kind:      {args.kind}")
+    print(f"port:      {port}")
+    print(f"purpose:   {args.purpose}")
+    print(f"dest:      {dest}")
+    print(f"git init:  {'no' if args.no_git else 'yes'}")
+    print()
+
+    tpl_files = sorted(tpl_dir.glob("*.template"))
+    if args.dry:
+        for src in tpl_files:
+            out_name = src.name[:-len(".template")]
+            print(f"  [dry]  {out_name}  ←  {src.name}")
+        return
+
+    if dest.exists() and args.force:
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+
+    for src in tpl_files:
+        out_name = src.name[:-len(".template")]
+        text = _render(src.read_text(), mapping)
+        out_p = dest / out_name
+        out_p.write_text(text)
+        # make .sh executable
+        if out_name.endswith(".sh"):
+            os.chmod(out_p, 0o755)
+        print(f"  ✓ {out_name}")
+
+    # marker file
+    (dest / ".atlas_app_v1").write_text(
+        f'{{"name":"{args.name}","kind":"{args.kind}","port":{port},'
+        f'"created_at":"{mapping["CREATED_AT"]}","templates_version":"v1"}}\n')
+
+    # git init + initial commit
+    if not args.no_git:
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=str(dest), check=True)
+            subprocess.run(["git", "add", "."], cwd=str(dest), check=True)
+            subprocess.run(["git", "-c", "user.name=Tom Lee",
+                            "-c", "user.email=tomlee3ddesign@gmail.com",
+                            "commit", "-q", "-m",
+                            f"scaffold {args.name} (kind={args.kind})"],
+                           cwd=str(dest), check=True)
+            print(f"  ✓ git init + initial commit")
+        except subprocess.CalledProcessError as e:
+            print(f"  ⚠ git init failed (rc={e.returncode}); continuing", file=sys.stderr)
+
+    # auto-register the new app's GUI elements so the catalog + status table
+    # in docs/architecture/gui-elements.md stay in sync.
+    ui_cat = ATLAS / "bin" / "ui_catalog"
+    if ui_cat.exists():
+        try:
+            subprocess.run([sys.executable, str(ui_cat), "--register", args.name],
+                           check=False)
+        except Exception as e:
+            print(f"  ⚠ ui_catalog --register failed: {e}", file=sys.stderr)
+
+    print()
+    print("next:")
+    print(f"  1. edit  {dest}/surface.py   (business logic)")
+    print(f"  2. edit  {dest}/app.py       (UI bindings)")
+    print(f"  3. run   cd {dest} && ./run.sh")
+    print(f"  4. open  http://127.0.0.1:{port}")
+
+
+if __name__ == "__main__":
+    main()

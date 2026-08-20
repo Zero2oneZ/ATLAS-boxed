@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""atlas_connection_map — combine surface, doctrine, app, and workflow indices
+into a single living graph of ATLAS.
+
+Outputs:
+  stores/atlas_connection_map.json       machine-readable graph
+  docs/architecture/atlas_connection_map.md  human-readable summary
+
+Usage:
+  python3 bin/atlas_connection_map
+  python3 bin/atlas_connection_map --regenerate   # rebuild all inputs first
+"""
+from __future__ import annotations
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+from collections import Counter, defaultdict
+
+ATLAS = Path("/data/Projects/ATLAS")
+STORES = ATLAS / "stores"
+DOCS = ATLAS / "docs" / "architecture"
+WEB = ATLAS / "web"
+BB = ATLAS / "bb"
+APPS = ATLAS / "apps"
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _run(cmd: list[str]) -> None:
+    try:
+        subprocess.run(cmd, cwd=ATLAS, check=True, capture_output=True)
+    except Exception as e:
+        print(f"[warn] {' '.join(cmd)} failed: {e}", file=sys.stderr)
+
+
+def regenerate_inputs():
+    # Full ATLAS scan so web/surface_index.json covers all HTML surfaces, not only web/.
+    _run([sys.executable, "bin/atlas_deep_scan", "--scope", str(ATLAS)])
+    _run([sys.executable, "bin/atlas_doctrine_index", "--depth", "4"])
+    _run([sys.executable, "bin/atlas_apps_index"])
+
+
+def load_workflows() -> list[dict]:
+    wf_path = BB / "workflow_registry.json"
+    if not wf_path.exists():
+        return []
+    data = _load_json(wf_path)
+    workflows = data.get("workflows", [])
+    return workflows if isinstance(workflows, list) else list(workflows.values())
+
+
+def load_bb_assets() -> list[dict]:
+    """Load linked bb manifests (domain_graph, orchestrator_loop, etc.)."""
+    assets = []
+    if not BB.exists():
+        return assets
+    for p in sorted(BB.glob("*.json")):
+        if p.name == "MANIFEST.json":
+            continue
+        try:
+            data = _load_json(p)
+            cid = data.get("cid") or data.get("manifest_cid") or ""
+            name = p.stem
+            n_nodes = len(data.get("nodes", [])) if isinstance(data.get("nodes"), (list, dict)) else 0
+            assets.append({
+                "path": str(p),
+                "rel_path": f"bb/{p.name}",
+                "name": name,
+                "cid": cid,
+                "n_nodes": n_nodes,
+            })
+        except Exception:
+            pass
+    return assets
+
+
+def build_map(regenerate: bool) -> dict:
+    if regenerate:
+        regenerate_inputs()
+
+    surfaces = _load_json(WEB / "surface_index.json").get("surfaces", [])
+    doctrine = _load_json(STORES / "doctrine_index.json")
+    apps = _load_json(APPS / "apps_index.json").get("apps", [])
+    workflows = load_workflows()
+    bb_assets = load_bb_assets()
+
+    # Cross-link surfaces to apps by heuristic name overlap
+    surface_to_apps = defaultdict(list)
+    for app in apps:
+        name_norm = app["name"].lower().replace("_", "")
+        for surf in surfaces:
+            surf_norm = Path(surf["rel_path"]).stem.lower().replace("_", "")
+            if name_norm in surf_norm or surf_norm in name_norm:
+                surface_to_apps[surf["rel_path"]].append(app["name"])
+
+    # Cross-link bb assets to surfaces by name overlap
+    asset_to_surfaces = defaultdict(list)
+    for asset in bb_assets:
+        asset_norm = asset["name"].lower().replace("_", "")
+        for surf in surfaces:
+            surf_norm = Path(surf["rel_path"]).stem.lower().replace("_", "")
+            if asset_norm in surf_norm or surf_norm in asset_norm:
+                asset_to_surfaces[asset["name"]].append(surf["rel_path"])
+
+    # Conflict summary
+    kind_counts = Counter(s["frontend_kind"] for s in surfaces)
+    react_surfaces = [s["rel_path"] for s in surfaces if s["frontend_kind"] == "react"]
+    theme2077_surfaces = [s["rel_path"] for s in surfaces if s["frontend_kind"] == "theme2077"]
+
+    nodes = (
+        [{"id": s["rel_path"], "kind": "html_surface", **{k: v for k, v in s.items() if k not in ("path",)}} for s in surfaces]
+        + [{"id": f"app:{a['name']}", "kind": "app", "name": a["name"], "title": a.get("title", ""), "surfaces": a.get("surfaces", []), "files": len(a.get("files", []))} for a in apps]
+        + [{"id": f"doctrine:{e['rel_path']}", "kind": "doctrine", **e} for e in doctrine.get("entries", [])]
+        + [{"id": f"workflow:{i}", "kind": "workflow", **w} for i, w in enumerate(workflows)]
+        + [{"id": f"bb:{a['name']}", "kind": "bb_asset", **a} for a in bb_assets]
+    )
+
+    edges = []
+    for surf in surfaces:
+        rel = surf["rel_path"]
+        for app_name in surface_to_apps.get(rel, []):
+            edges.append({"from": f"app:{app_name}", "to": rel, "kind": "serves"})
+        for asset_name, surfs in asset_to_surfaces.items():
+            if rel in surfs:
+                edges.append({"from": f"bb:{asset_name}", "to": rel, "kind": "consumed-by"})
+
+    return {
+        "version": "atlas_connection_map_v0",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "root": str(ATLAS),
+        "summary": {
+            "n_html_surfaces": len(surfaces),
+            "n_apps": len(apps),
+            "n_doctrine_files": doctrine.get("n_entries", 0),
+            "n_workflows": len(workflows),
+            "n_bb_assets": len(bb_assets),
+            "n_nodes": len(nodes),
+            "n_edges": len(edges),
+            "frontend_kinds": dict(kind_counts),
+            "react_surfaces": react_surfaces,
+            "theme2077_surfaces": theme2077_surfaces,
+        },
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+def to_md(m: dict) -> str:
+    s = m["summary"]
+    lines = [
+        "# ATLAS Connection Map",
+        f"**Root**: `{m['root']}`  ",
+        f"**Generated**: {m['generated_at']}  ",
+        f"**Nodes**: {s['n_nodes']} | **Edges**: {s['n_edges']}",
+        "",
+        "## Counts",
+        "",
+        "| Kind | Count |",
+        "|------|-------|",
+        f"| HTML surfaces | {s['n_html_surfaces']} |",
+        f"| Apps | {s['n_apps']} |",
+        f"| Doctrine files | {s['n_doctrine_files']} |",
+        f"| Workflows | {s['n_workflows']} |",
+        f"| .bb assets | {s['n_bb_assets']} |",
+        "",
+        "## Frontend stack breakdown",
+        "",
+        "| Kind | Surfaces |",
+        "|------|----------|",
+    ]
+    for k, v in s["frontend_kinds"].items():
+        lines.append(f"| {k} | {v} |")
+
+    lines += [
+        "",
+        "## Conflicts",
+        "",
+        f"- **React surfaces**: {', '.join(s['react_surfaces']) or '—'}",
+        f"- **theme2077 surfaces**: {', '.join(s['theme2077_surfaces']) or '—'}",
+        "- **Legacy inline-style surfaces** dominate the catalog; most should migrate to `theme2077_base.css` or be explicitly canonized.",
+        "",
+        "## Edges sample",
+        "",
+    ]
+    for e in m["edges"][:30]:
+        lines.append(f"- `{e['from']}` **{e['kind']}** → `{e['to']}`")
+    if len(m["edges"]) > 30:
+        lines.append(f"- … and {len(m['edges']) - 30} more edges")
+
+    lines += ["", "---", "*Generated by atlas_connection_map*"]
+    return "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description="ATLAS connection map builder")
+    p.add_argument("--regenerate", action="store_true", help="Rebuild input indices before combining")
+    p.add_argument("--json-out", default=str(STORES / "atlas_connection_map.json"))
+    p.add_argument("--md-out", default=str(DOCS / "atlas_connection_map.md"))
+    args = p.parse_args()
+
+    m = build_map(args.regenerate)
+
+    os.makedirs(Path(args.json_out).parent, exist_ok=True)
+    os.makedirs(Path(args.md_out).parent, exist_ok=True)
+
+    with open(args.json_out, "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=2, ensure_ascii=False)
+    print(f"[out] {args.json_out}")
+
+    with open(args.md_out, "w", encoding="utf-8") as f:
+        f.write(to_md(m))
+    print(f"[out] {args.md_out}")
+
+    print(f"\nConnection map: {m['summary']['n_nodes']} nodes, {m['summary']['n_edges']} edges")
+
+
+if __name__ == "__main__":
+    main()

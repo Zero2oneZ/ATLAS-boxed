@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# nano_watch — watch Chrome's OptGuideOnDeviceModel/weights.bin for updates,
+# archive each version content-addressed, log to ATLAS bus (optional).
+#
+# Usage:
+#   nano_watch              # default paths · forever · inotifywait
+#   nano_watch --poll       # polling mode (no inotify · macOS / NixOS fallback)
+#   nano_watch --once       # check current state · archive if new · exit
+#
+# Env:
+#   NANO_PROFILES = colon-separated list of profile dirs to watch
+#                   default: known Linux/Brave/Chromium paths
+#   NANO_ARCHIVE  = where to keep snapshots (default: addons/nano_serve/archive)
+#   NANO_HOOK     = optional command to run on update (gets the new path as $1)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ARCHIVE="${NANO_ARCHIVE:-addons/nano_serve/archive}"
+mkdir -p "$ARCHIVE"
+chmod 700 "$ARCHIVE"
+
+# Default profile dirs (Linux + common alternatives)
+DEFAULT_PROFILES=(
+    "$HOME/.config/google-chrome/OptGuideOnDeviceModel"
+    "$HOME/.config/google-chrome-beta/OptGuideOnDeviceModel"
+    "$HOME/.config/chromium/OptGuideOnDeviceModel"
+    "$HOME/.config/BraveSoftware/Brave-Browser/OptGuideOnDeviceModel"
+)
+if [[ -n "${NANO_PROFILES:-}" ]]; then
+    IFS=":" read -ra PROFILES <<< "$NANO_PROFILES"
+else
+    PROFILES=("${DEFAULT_PROFILES[@]}")
+fi
+
+# Pick a hash impl
+hash_file() {
+    if command -v b3sum >/dev/null; then
+        b3sum --length 16 "$1" | awk '{print $1}' | head -c 32
+    else
+        # blake2b 16-byte digest = 32 hex (same width as blake3[:32] in ATLAS)
+        python3 -c "import hashlib,sys; print(hashlib.blake2b(open(sys.argv[1],'rb').read(), digest_size=16).hexdigest())" "$1"
+    fi
+}
+
+archive_one() {
+    local src="$1"
+    [[ -f "$src" ]] || return 0
+    local cid
+    cid="$(hash_file "$src")"
+    local dst="$ARCHIVE/${cid}.weights.bin"
+    if [[ -f "$dst" ]]; then
+        return 0  # already archived · same bytes
+    fi
+    cp "$src" "$dst.tmp"
+    mv "$dst.tmp" "$dst"
+    chmod 600 "$dst"
+    local size
+    size="$(stat -c%s "$dst" 2>/dev/null || stat -f%z "$dst")"
+    local ts
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "{\"ts\":\"$ts\",\"event\":\"nano_weights_archived\",\"src\":\"$src\",\"cid\":\"$cid\",\"bytes\":$size}" \
+        >> "$ARCHIVE/.log"
+    echo "[nano_watch] archived  cid=$cid  size=${size}  src=$src"
+    # update 'current' symlink
+    ln -sfn "${cid}.weights.bin" "$ARCHIVE/current.weights.bin"
+    # optional hook
+    if [[ -n "${NANO_HOOK:-}" ]]; then
+        "$NANO_HOOK" "$dst" "$cid" "$size" || true
+    fi
+}
+
+scan_once() {
+    for prof in "${PROFILES[@]}"; do
+        local wb="$prof/weights.bin"
+        [[ -f "$wb" ]] && archive_one "$wb"
+    done
+}
+
+watch_inotify() {
+    echo "[nano_watch] inotify mode · watching ${#PROFILES[@]} profile dirs"
+    for p in "${PROFILES[@]}"; do
+        if [[ -d "$p" ]]; then echo "  ✓ $p"; else mkdir -p "$p"; echo "  (created) $p"; fi
+    done
+    scan_once
+    inotifywait -m -e close_write,create,move --format '%w%f' "${PROFILES[@]}" 2>/dev/null \
+        | while read -r path; do
+            case "$path" in
+                */weights.bin)  archive_one "$path" ;;
+            esac
+        done
+}
+
+watch_poll() {
+    echo "[nano_watch] polling mode (60s interval)"
+    while true; do
+        scan_once
+        sleep 60
+    done
+}
+
+case "${1:-}" in
+    --once) scan_once; exit 0 ;;
+    --poll) watch_poll ;;
+    "")     if command -v inotifywait >/dev/null; then watch_inotify; else watch_poll; fi ;;
+    *) echo "usage: nano_watch [--once|--poll]"; exit 2 ;;
+esac

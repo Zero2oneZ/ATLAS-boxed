@@ -1,0 +1,71 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/gematria_grant · admin-only · issues a signed unlock token for bin/gematria
+
+Usage:
+  bin/gematria_grant <user_cid> [--ttl <seconds_or_span>] [--scope <scope>]
+
+Spans: 30m | 1h | 24h | 7d   (defaults to 30m if --ttl omitted)
+Scopes: single_query | session_30min | tenant_24h | all_ciphers | no_scrape (default: single_query)
+
+Requires env ATLAS_CAPABILITY=admin OR ORC_CAPABILITY=admin.
+Master HMAC secret auto-created on first invocation in secrets_store (service=gematria_unlock_master, tenant=ATLAS).
+
+Outputs the token to stdout. Hand it to the user · they pass it as `--unlock-token <token>` to bin/gematria.
+"""
+import argparse, hmac, hashlib, os, secrets, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+from secrets_store import secret_get, secret_set  # noqa: E402
+
+UNLOCK_SECRET_NAME = "gematria_unlock_master"
+DEFAULT_TENANT = "ATLAS"
+SPANS = {"30m": 1800, "1h": 3600, "24h": 86400, "7d": 604800}
+
+
+def _ensure_master_secret() -> str:
+    s = secret_get(UNLOCK_SECRET_NAME, tenant=DEFAULT_TENANT)
+    if s:
+        return s
+    new = secrets.token_hex(32)
+    secret_set(UNLOCK_SECRET_NAME, new, tenant=DEFAULT_TENANT)
+    print(f"  [first-run] minted new gematria_unlock_master into secrets_store (tenant={DEFAULT_TENANT})", file=sys.stderr)
+    return new
+
+
+def main():
+    ap = argparse.ArgumentParser(description="issue a signed unlock token for bin/gematria")
+    ap.add_argument("user_cid", help="recipient identity (e.g. forge-6dda204f or any caller cid)")
+    ap.add_argument("--ttl", default="30m", help="seconds OR span (30m|1h|24h|7d) · default 30m")
+    ap.add_argument("--scope", default="single_query", choices=["single_query", "session_30min", "tenant_24h", "all_ciphers", "no_scrape"])
+    args = ap.parse_args()
+
+    cap = os.environ.get("ATLAS_CAPABILITY") or os.environ.get("ORC_CAPABILITY")
+    if cap != "admin":
+        print("bin/gematria_grant requires capability=admin · set ATLAS_CAPABILITY=admin in your shell", file=sys.stderr)
+        sys.exit(2)
+
+    if args.ttl in SPANS:
+        ttl_s = SPANS[args.ttl]
+    else:
+        try:
+            ttl_s = int(args.ttl)
+        except ValueError:
+            ap.error(f"--ttl must be seconds OR one of {list(SPANS)}")
+
+    secret = _ensure_master_secret()
+    expiry = int(time.time()) + ttl_s
+    msg = f"{args.user_cid}.{expiry}.{args.scope}".encode()
+    sig = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()[:32]
+    token = f"{args.user_cid}.{expiry}.{args.scope}.{sig}"
+
+    print(token)
+    print(f"\n  issued to:  {args.user_cid}", file=sys.stderr)
+    print(f"  scope:      {args.scope}", file=sys.stderr)
+    print(f"  expires:    {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(expiry))} ({ttl_s}s)", file=sys.stderr)
+    print(f"\n  hand to user → bin/gematria <text> --unlock-token {token[:20]}...", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

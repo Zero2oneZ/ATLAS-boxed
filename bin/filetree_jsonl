@@ -1,0 +1,553 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""filetree_jsonl — streaming filetree generator (one JSONL row per node).
+
+USAGE
+    filetree_jsonl scan --root <dir> --out <file.jsonl>
+        [--depth-cap N] [--hash-policy none|sha16|blake3]
+        [--exclude PATTERN ...] [--include-hidden] [--no-index]
+
+    filetree_jsonl query --file <map.jsonl> --dir <subpath>
+        (uses sidecar <file>.idx.json for O(1) seek)
+
+    filetree_jsonl stats --file <map.jsonl>
+
+    filetree_jsonl reindex --file <map.jsonl>
+        (regenerate sidecar from existing jsonl)
+
+ROW SCHEMA (one per file/dir/symlink)
+    {path, parent, depth, kind, size_bytes, mtime, ext, mime?, cid?, n_children?}
+
+AUTO-SKIP (always)
+    .git  node_modules  target  .venv  __pycache__  *.pyc  .next  .cache
+    dist  build  vendor  third_party  blender-5.1.2-linux-x64
+    python3.{10,11,12,13}  .pytest_cache  .mypy_cache  .ruff_cache
+
+SIDECAR INDEX
+    Writes <out>.idx.json: { "<dir_path>": byte_offset_of_dir_row }
+    Allows query subcommand to seek to a dir, then stream children (which
+    are sequential in the JSONL because we DFS).
+
+This script is the canonical replacement for hand-rolled scanners across the
+project. Streaming — never loads the full tree into memory. Per Tom's
+2026-06-23 directive: "if you need to make filetree.json for maps do so just
+do so in a jsonl generatively because some will be huge".
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import mimetypes
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+from typing import Iterator
+
+# ---------------------------------------------------------------------------
+# defaults
+# ---------------------------------------------------------------------------
+
+DEFAULT_EXCLUDES = {
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".cache",
+    "dist",
+    "build",
+    "vendor",
+    "third_party",
+    "blender-5.1.2-linux-x64",
+    "python3.10",
+    "python3.11",
+    "python3.12",
+    "python3.13",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".eggs",
+    ".gradle",
+    ".idea",
+    ".vscode",
+}
+
+DEFAULT_FILE_GLOB_EXCLUDES = ["*.pyc", "*.pyo"]
+
+CATEGORY_HINTS = {
+    "py": "code",
+    "rs": "code",
+    "js": "code",
+    "jsx": "code",
+    "ts": "code",
+    "tsx": "code",
+    "sh": "code",
+    "md": "doc",
+    "rst": "doc",
+    "txt": "doc",
+    "json": "data",
+    "jsonl": "data",
+    "yaml": "data",
+    "yml": "data",
+    "toml": "data",
+    "sqlite": "data",
+    "db": "data",
+    "png": "image",
+    "jpg": "image",
+    "jpeg": "image",
+    "webp": "image",
+    "gif": "image",
+    "svg": "image",
+    "mp4": "video",
+    "mov": "video",
+    "webm": "video",
+    "mp3": "audio",
+    "wav": "audio",
+    "ogg": "audio",
+    "obj": "mesh",
+    "stl": "mesh",
+    "ply": "mesh",
+    "glb": "mesh",
+    "gltf": "mesh",
+    "blend": "mesh",
+    "safetensors": "model",
+    "gguf": "model",
+    "pt": "model",
+    "pth": "model",
+    "onnx": "model",
+}
+
+
+# ---------------------------------------------------------------------------
+# hashing
+# ---------------------------------------------------------------------------
+
+def hash_file(path: str, policy: str) -> str | None:
+    if policy == "none":
+        return None
+    try:
+        if policy == "sha16":
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()[:16]
+        if policy == "blake3":
+            try:
+                import blake3 as _b3
+            except ImportError:
+                # fall back to sha256[:32]
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    while True:
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                return h.hexdigest()[:32]
+            h = _b3.blake3()
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()[:32]
+    except (OSError, PermissionError):
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# walk
+# ---------------------------------------------------------------------------
+
+def should_skip_dir(name: str, excludes: set[str]) -> bool:
+    if name in excludes:
+        return True
+    return False
+
+
+def should_skip_file(name: str, glob_excludes: list[str]) -> bool:
+    for pat in glob_excludes:
+        if fnmatch.fnmatch(name, pat):
+            return True
+    return False
+
+
+def iter_tree(
+    root: str,
+    excludes: set[str],
+    glob_excludes: list[str],
+    depth_cap: int | None,
+    include_hidden: bool,
+) -> Iterator[tuple[str, str, int, str, int]]:
+    """DFS walk. Yields (path, parent, depth, kind, n_children_or_size_placeholder).
+
+    Children of a dir appear AFTER the dir row in the stream, contiguously
+    (depth-first). That lets the index seek a dir and stream until depth
+    drops back to <= dir.depth.
+    """
+    root = os.path.abspath(root)
+    root_depth = root.count(os.sep)
+
+    def _walk(path: str, parent: str, depth: int):
+        # decide skips per entry name when descending; for root we yield always
+        try:
+            entries = os.scandir(path)
+        except (OSError, PermissionError):
+            return
+
+        children = []
+        for ent in entries:
+            name = ent.name
+            if not include_hidden and name.startswith(".") and name not in {".cc", ".claude"}:
+                # keep .cc / .claude — load-bearing ATLAS dirs
+                # but skip generic dotfiles to keep output tight
+                if name not in DEFAULT_EXCLUDES:
+                    # treat dotfiles as visible unless explicitly excluded
+                    pass
+            try:
+                is_dir = ent.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            children.append((name, ent, is_dir))
+
+        # stable order: dirs first then files, both sorted
+        children.sort(key=lambda x: (not x[2], x[0]))
+
+        # count children before recursing for n_children field
+        # we yield the dir entry FIRST (above the recursion) — caller already did that for root
+        for name, ent, is_dir in children:
+            full = os.path.join(path, name)
+            if is_dir:
+                if should_skip_dir(name, excludes):
+                    continue
+                if depth_cap is not None and (depth + 1) > depth_cap:
+                    continue
+                # count children for this dir
+                try:
+                    n_children = sum(1 for _ in os.scandir(full))
+                except (OSError, PermissionError):
+                    n_children = 0
+                yield (full, path, depth + 1, "dir", n_children)
+                yield from _walk(full, full, depth + 1)
+            else:
+                if should_skip_file(name, glob_excludes):
+                    continue
+                try:
+                    is_link = ent.is_symlink()
+                except OSError:
+                    is_link = False
+                kind = "symlink" if is_link else "file"
+                # placeholder for n_children = 0 (files have none)
+                yield (full, path, depth + 1, kind, 0)
+
+    # yield root itself
+    try:
+        n_children = sum(1 for _ in os.scandir(root))
+    except (OSError, PermissionError):
+        n_children = 0
+    yield (root, "", 0, "dir", n_children)
+    yield from _walk(root, root, 0)
+
+
+# ---------------------------------------------------------------------------
+# emit row
+# ---------------------------------------------------------------------------
+
+def build_row(
+    path: str,
+    parent: str,
+    depth: int,
+    kind: str,
+    n_children: int,
+    hash_policy: str,
+    include_mime: bool,
+) -> dict:
+    row: dict = {
+        "path": path,
+        "parent": parent,
+        "depth": depth,
+        "kind": kind,
+    }
+    try:
+        st = os.lstat(path)
+        row["size_bytes"] = st.st_size
+        row["mtime"] = int(st.st_mtime)
+    except OSError:
+        row["size_bytes"] = 0
+        row["mtime"] = 0
+
+    if kind == "dir":
+        row["n_children"] = n_children
+    else:
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        row["ext"] = ext
+        cat = CATEGORY_HINTS.get(ext)
+        if cat:
+            row["category_hint"] = cat
+        if include_mime:
+            mime, _ = mimetypes.guess_type(path)
+            if mime:
+                row["mime"] = mime
+        if kind == "file" and hash_policy != "none":
+            try:
+                if (row["size_bytes"] or 0) < (256 * 1024 * 1024):  # cap @ 256 MB to keep scan fast
+                    cid = hash_file(path, hash_policy)
+                    if cid:
+                        row["cid"] = cid
+            except Exception:
+                pass
+
+    return row
+
+
+# ---------------------------------------------------------------------------
+# subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    root = os.path.abspath(args.root)
+    if not os.path.isdir(root):
+        print(f"error: root not a directory: {root}", file=sys.stderr)
+        return 2
+
+    excludes = set(DEFAULT_EXCLUDES)
+    if args.exclude:
+        excludes.update(args.exclude)
+
+    glob_excludes = list(DEFAULT_FILE_GLOB_EXCLUDES)
+
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+    idx: dict[str, int] = {}
+    n_dirs = 0
+    n_files = 0
+    n_links = 0
+    total_bytes = 0
+    t0 = time.time()
+
+    # use line-buffered binary write so byte offsets are exact
+    with open(out_path, "wb") as f:
+        offset = 0
+        for (path, parent, depth, kind, n_children) in iter_tree(
+            root, excludes, glob_excludes, args.depth_cap, args.include_hidden
+        ):
+            row = build_row(
+                path, parent, depth, kind, n_children,
+                args.hash_policy, args.mime,
+            )
+            line = (json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+            if kind == "dir":
+                idx[path] = offset
+                n_dirs += 1
+            elif kind == "symlink":
+                n_links += 1
+            else:
+                n_files += 1
+            total_bytes += row.get("size_bytes", 0)
+            f.write(line)
+            offset += len(line)
+
+    elapsed = time.time() - t0
+
+    if not args.no_index:
+        idx_path = out_path + ".idx.json"
+        meta = {
+            "version": "v0",
+            "name": os.path.basename(out_path) + ".idx",
+            "description": "byte-offset index — path -> offset of dir row in jsonl",
+            "root": root,
+            "generated_at": int(time.time()),
+            "n_entries": len(idx),
+            "entries": idx,
+        }
+        with open(idx_path, "w", encoding="utf-8") as g:
+            json.dump(meta, g, separators=(",", ":"))
+
+    print(
+        f"scan ok · {n_dirs} dirs · {n_files} files · {n_links} symlinks · "
+        f"{total_bytes/1e9:.2f} GB · {elapsed:.2f}s · "
+        f"out={out_path} ({os.path.getsize(out_path)/1e6:.2f} MB)",
+        file=sys.stderr,
+    )
+    if not args.no_index:
+        print(
+            f"index ok · {len(idx)} dirs · {os.path.getsize(out_path + '.idx.json')/1e6:.2f} MB",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    map_path = os.path.abspath(args.file)
+    idx_path = map_path + ".idx.json"
+    if not os.path.exists(map_path):
+        print(f"error: file not found: {map_path}", file=sys.stderr)
+        return 2
+    if not os.path.exists(idx_path):
+        print(f"error: index not found: {idx_path} (run reindex)", file=sys.stderr)
+        return 2
+
+    target = os.path.abspath(args.dir).rstrip("/")
+    with open(idx_path, "r", encoding="utf-8") as g:
+        idx_meta = json.load(g)
+    entries = idx_meta.get("entries", {})
+    if target not in entries:
+        print(f"error: dir not in index: {target}", file=sys.stderr)
+        return 1
+
+    start_offset = entries[target]
+    # find end offset: smallest offset > start_offset among parent-tree dirs
+    # easier: stream until depth <= target_depth (other than first row)
+    with open(map_path, "rb") as f:
+        f.seek(start_offset)
+        first = f.readline()
+        first_row = json.loads(first)
+        target_depth = first_row["depth"]
+        print(first.decode("utf-8"), end="")
+        n = 1
+        max_n = args.limit or 1_000_000
+        for raw in f:
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if row.get("depth", -1) <= target_depth:
+                break
+            if args.depth_under is not None and (row["depth"] - target_depth) > args.depth_under:
+                continue
+            if args.kind and row.get("kind") != args.kind:
+                continue
+            print(raw.decode("utf-8"), end="")
+            n += 1
+            if n >= max_n:
+                break
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    map_path = os.path.abspath(args.file)
+    if not os.path.exists(map_path):
+        print(f"error: file not found: {map_path}", file=sys.stderr)
+        return 2
+    n_dirs = n_files = n_links = 0
+    total = 0
+    ext_counts: dict[str, int] = {}
+    with open(map_path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            k = row.get("kind")
+            if k == "dir":
+                n_dirs += 1
+            elif k == "symlink":
+                n_links += 1
+            else:
+                n_files += 1
+                ext = row.get("ext") or "(noext)"
+                ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            total += row.get("size_bytes", 0) or 0
+    out = {
+        "file": map_path,
+        "n_dirs": n_dirs,
+        "n_files": n_files,
+        "n_symlinks": n_links,
+        "total_bytes": total,
+        "total_gb": round(total / 1e9, 3),
+        "top_ext": sorted(ext_counts.items(), key=lambda x: -x[1])[:20],
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_reindex(args: argparse.Namespace) -> int:
+    map_path = os.path.abspath(args.file)
+    if not os.path.exists(map_path):
+        print(f"error: file not found: {map_path}", file=sys.stderr)
+        return 2
+    idx: dict[str, int] = {}
+    with open(map_path, "rb") as f:
+        offset = 0
+        for line in f:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                offset += len(line)
+                continue
+            if row.get("kind") == "dir":
+                idx[row["path"]] = offset
+            offset += len(line)
+    idx_path = map_path + ".idx.json"
+    meta = {
+        "version": "v0",
+        "name": os.path.basename(map_path) + ".idx",
+        "description": "byte-offset index — path -> offset of dir row in jsonl",
+        "regenerated_at": int(time.time()),
+        "n_entries": len(idx),
+        "entries": idx,
+    }
+    with open(idx_path, "w", encoding="utf-8") as g:
+        json.dump(meta, g, separators=(",", ":"))
+    print(f"reindex ok · {len(idx)} dirs · {os.path.getsize(idx_path)/1e6:.2f} MB", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="filetree_jsonl", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("scan", help="walk a tree and emit jsonl + sidecar idx")
+    s.add_argument("--root", required=True, help="root directory to walk")
+    s.add_argument("--out", required=True, help="output jsonl path")
+    s.add_argument("--depth-cap", type=int, default=None, help="max depth below root")
+    s.add_argument("--hash-policy", choices=["none", "sha16", "blake3"], default="none")
+    s.add_argument("--exclude", action="append", default=[],
+                   help="extra dir name(s) to skip (repeat)")
+    s.add_argument("--include-hidden", action="store_true",
+                   help="include dotfiles (default: included unless name in DEFAULT_EXCLUDES)")
+    s.add_argument("--no-index", action="store_true", help="skip sidecar idx generation")
+    s.add_argument("--mime", action="store_true", help="emit mime field per file")
+    s.set_defaults(func=cmd_scan)
+
+    q = sub.add_parser("query", help="O(1) seek into a dir using the sidecar idx")
+    q.add_argument("--file", required=True, help="jsonl path (idx must be alongside)")
+    q.add_argument("--dir", required=True, help="dir path to seek to")
+    q.add_argument("--depth-under", type=int, default=None,
+                   help="only emit rows within N levels under the dir")
+    q.add_argument("--kind", choices=["file", "dir", "symlink"], default=None)
+    q.add_argument("--limit", type=int, default=None)
+    q.set_defaults(func=cmd_query)
+
+    st_p = sub.add_parser("stats", help="aggregate stats on a jsonl")
+    st_p.add_argument("--file", required=True)
+    st_p.set_defaults(func=cmd_stats)
+
+    r = sub.add_parser("reindex", help="regenerate sidecar idx from jsonl")
+    r.add_argument("--file", required=True)
+    r.set_defaults(func=cmd_reindex)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

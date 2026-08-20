@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""collapse_block — freeze a cascade scene's full state into an immutable block.
+
+The modifier-stack-collapse pattern from Maya/Max/ZBrush. Takes a scene_cid
+(or cascade session prompt), bundles every artifact tied to it — the scene
+JSON, all rendered PNGs, the .tscn export, the spine, the cascade history
+filtered by this scene — into a content-addressed directory blocks/<block_cid>/.
+
+Going forward, the block_cid is the canonical reference. New edits to the
+session continue on the live track; the block stays frozen as a building
+primitive any future scene can spawn or reference.
+
+USAGE:
+  bin/collapse_block --scene <cid>                # collapse one scene
+  bin/collapse_block --session "<prompt>"         # via cascade session
+  bin/collapse_block --scene <cid> --name "..."   # human-readable name in registry
+  bin/collapse_block --scene <cid> --dry          # show what would be bundled
+"""
+import argparse, datetime, hashlib, json, shutil, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+SCENES = ATLAS / "scenes"
+PREVIEWS = ATLAS / "previews"
+GODOT = ATLAS / "godot"
+SESSIONS = ATLAS / "cascade_sessions"
+BLOCKS = ATLAS / "blocks"
+HISTORY = ATLAS / "cascade_signals.jsonl"
+REGISTRY_P = ATLAS / "passes/block_registry_v0.json"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+def _sha256_file(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def _sha256_text(t): return hashlib.sha256(t.encode()).hexdigest()
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(HISTORY, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def find_artifacts(scene_cid):
+    """Return a dict of {kind: [paths]} of every file matching this scene_cid."""
+    art = {}
+    sp = SCENES / f"{scene_cid}.json"
+    if sp.exists(): art["scene"] = [sp]
+    art["previews"] = sorted(PREVIEWS.glob(f"{scene_cid}*"))
+    tscn = GODOT / f"{scene_cid}.tscn"
+    if tscn.exists(): art["tscn"] = [tscn]
+    # spine and prompts are colocated with scenes (same cid, different ext)
+    spine = SCENES / f"{scene_cid}.spine.json"
+    if spine.exists(): art["spine"] = [spine]
+    prompt_txt = SCENES / f"{scene_cid}.prompt"
+    if prompt_txt.exists(): art["prompt"] = [prompt_txt]
+    return art
+
+def session_for_scene(scene_cid):
+    """Find the cascade session whose stage2.cid matches this scene."""
+    for sf in SESSIONS.glob("*.json"):
+        try:
+            st = json.loads(sf.read_text())
+            if ((st.get("stage2") or {}).get("cid")) == scene_cid:
+                return sf, st
+        except Exception: continue
+    return None, None
+
+def history_for_scene(scene_cid):
+    """Filter cascade_signals.jsonl rows that reference this scene_cid."""
+    if not HISTORY.exists(): return []
+    out = []
+    for line in HISTORY.open():
+        try:
+            rec = json.loads(line)
+            if rec.get("scene_cid") == scene_cid or rec.get("sid") and \
+               (rec.get("event") in ("decompose","confirm","reject","unconfirm","merge",
+                                     "entity_confirm","entity_reject","entity_unconfirm",
+                                     "cell_label_add","cell_label_want")):
+                out.append(rec)
+        except Exception: continue
+    return out
+
+def summarize_labels(scene):
+    ents = scene.get("entities") or []
+    style = None
+    roles = set()
+    for e in ents:
+        labels = e.get("labels") or {}
+        sf = (labels.get("style_family") or {}).get("value")
+        if sf and not style: style = sf
+        r = (labels.get("narrative_role") or {}).get("value") or e.get("narrative_role")
+        if r: roles.add(r)
+    return {
+        "n_entities": len(ents),
+        "style_family": style,
+        "narrative_roles": sorted(roles),
+        "labels_filled_per_entity": (
+            len((ents[0] or {}).get("labels") or {}) if ents else 0),
+    }
+
+def cmd_collapse(args):
+    if args.session:
+        sf = SESSIONS / f"{_sid(args.session)}.json"
+        if not sf.exists(): sys.exit(f"no session for prompt: {args.session!r}")
+        st = json.loads(sf.read_text())
+        scene_cid = (st.get("stage2") or {}).get("cid")
+        if not scene_cid: sys.exit("session has no stage 2 scene")
+    elif args.scene:
+        scene_cid = args.scene
+    else:
+        sys.exit("provide --scene <cid> or --session '<prompt>'")
+
+    sp = SCENES / f"{scene_cid}.json"
+    if not sp.exists(): sys.exit(f"scene not found: {sp}")
+
+    artifacts = find_artifacts(scene_cid)
+    sf_path, session_state = session_for_scene(scene_cid)
+    history = history_for_scene(scene_cid)
+    scene = json.loads(sp.read_text())
+
+    if args.dry:
+        print(f"  [dry] would bundle scene_cid={scene_cid}")
+        for kind, paths in artifacts.items():
+            for p in paths: print(f"    [{kind}] {p}")
+        if sf_path: print(f"    [session] {sf_path}")
+        print(f"    [history] {len(history)} cascade_signal rows")
+        return
+
+    # stage all into a temp dir, then content-address rename
+    BLOCKS.mkdir(exist_ok=True)
+    tmp_dir = BLOCKS / f"_staging_{_now().replace(':','-')}"
+    tmp_dir.mkdir()
+    (tmp_dir / "previews").mkdir()
+    manifest_artifacts = {}
+
+    # scene.json
+    target = tmp_dir / "scene.json"
+    shutil.copy2(sp, target)
+    manifest_artifacts["scene"] = {"path": "scene.json", "sha256": _sha256_file(target)}
+
+    # previews
+    prev_list = []
+    for p in artifacts.get("previews", []):
+        dst = tmp_dir / "previews" / p.name
+        shutil.copy2(p, dst)
+        prev_list.append({"path": f"previews/{p.name}", "sha256": _sha256_file(dst)})
+    manifest_artifacts["previews"] = prev_list
+
+    # tscn
+    for p in artifacts.get("tscn", []):
+        dst = tmp_dir / "scene.tscn"
+        shutil.copy2(p, dst)
+        manifest_artifacts["tscn"] = {"path": "scene.tscn", "sha256": _sha256_file(dst)}
+
+    # cascade session + history
+    if sf_path:
+        dst = tmp_dir / "cascade_session.json"
+        shutil.copy2(sf_path, dst)
+        manifest_artifacts["cascade_session"] = {"path": "cascade_session.json", "sha256": _sha256_file(dst)}
+    if history:
+        dst = tmp_dir / "cascade_history.jsonl"
+        dst.write_text("".join(json.dumps(r, default=str) + "\n" for r in history))
+        manifest_artifacts["history"] = {"path": "cascade_history.jsonl", "sha256": _sha256_file(dst),
+                                          "n_rows": len(history)}
+
+    manifest = {
+        "_schema": "block_v0",
+        "parent_scene_cid": scene_cid,
+        "parent_block_cid": args.parent_block,
+        "name": args.name or f"scene-{scene_cid[:8]}",
+        "created_at": _now(),
+        "user_prompt": scene.get("user_prompt") or "",
+        "artifacts": manifest_artifacts,
+        "labels_summary": summarize_labels(scene),
+    }
+    # block_cid = hash of canonical manifest contents (deterministic)
+    canon = json.dumps({"artifacts": manifest_artifacts,
+                        "parent_scene_cid": scene_cid,
+                        "name": manifest["name"]},
+                       sort_keys=True, separators=(",",":"))
+    manifest["block_cid"] = _sha256_text(canon)[:16]
+    (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # rename to final location
+    final_dir = BLOCKS / manifest["block_cid"]
+    if final_dir.exists():
+        shutil.rmtree(tmp_dir)
+        print(f"  · block {manifest['block_cid']} already exists — content-addressed match, no-op")
+    else:
+        tmp_dir.rename(final_dir)
+
+    # update registry
+    REGISTRY_P.parent.mkdir(parents=True, exist_ok=True)
+    if REGISTRY_P.exists():
+        reg = json.loads(REGISTRY_P.read_text())
+    else:
+        reg = {"_schema": "block_registry_v0", "blocks": {}}
+    reg["blocks"][manifest["block_cid"]] = {
+        "name": manifest["name"],
+        "parent_scene_cid": scene_cid,
+        "created_at": manifest["created_at"],
+        "user_prompt": (manifest["user_prompt"] or "")[:120],
+        "n_entities": manifest["labels_summary"]["n_entities"],
+        "style_family": manifest["labels_summary"]["style_family"],
+    }
+    tmp = REGISTRY_P.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(reg, indent=2))
+    tmp.replace(REGISTRY_P)
+
+    _log("block_collapsed", block_cid=manifest["block_cid"], parent_scene_cid=scene_cid,
+         name=manifest["name"], n_artifacts=sum(len(v) if isinstance(v, list) else 1
+                                                 for v in manifest_artifacts.values()))
+    print(f"  ✓ block_cid={manifest['block_cid']}  name={manifest['name']!r}")
+    print(f"    → {final_dir}")
+    print(f"    artifacts: {len(prev_list)} previews + scene + " +
+          ("tscn + " if "tscn" in manifest_artifacts else "") +
+          ("history + " if "history" in manifest_artifacts else "") +
+          ("session" if "cascade_session" in manifest_artifacts else ""))
+
+def cmd_list(args):
+    if not REGISTRY_P.exists():
+        print("  (no blocks collapsed yet)")
+        return
+    reg = json.loads(REGISTRY_P.read_text())
+    blocks = reg.get("blocks") or {}
+    print(f"  {len(blocks)} block(s) in registry:")
+    for cid, meta in sorted(blocks.items(), key=lambda x: x[1].get("created_at", "")):
+        print(f"    [{cid}]  {meta.get('name','?'):30s}  ents={meta.get('n_entities','?'):>3}  "
+              f"style={meta.get('style_family','?'):>10s}  ← {meta.get('user_prompt','')[:60]!r}")
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_c = sub.add_parser("collapse", help="freeze a scene as an immutable block")
+    p_c.set_defaults(fn=cmd_collapse)
+    p_c.add_argument("--scene")
+    p_c.add_argument("--session")
+    p_c.add_argument("--name", help="human-readable label for the registry")
+    p_c.add_argument("--parent-block", help="prior block_cid this one descends from")
+    p_c.add_argument("--dry", action="store_true")
+
+    p_l = sub.add_parser("list", help="list collapsed blocks in the registry")
+    p_l.set_defaults(fn=cmd_list)
+
+    args = ap.parse_args()
+    if not args.cmd:
+        # default to collapse if positional args present
+        ap.print_help(); sys.exit(0)
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

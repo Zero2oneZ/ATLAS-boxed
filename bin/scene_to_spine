@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""scene_to_spine — convert scene_merged_v0 → scene_spine_v0 (Blender input contract).
+
+The cascade's approved per-entity edits + rejections get folded in here, so what
+hits Blender is the human-confirmed scene, not the raw scenemerge output.
+
+Reads (one of):
+  - <scene_cid>                       — load /data/Projects/ATLAS/scenes/<cid>.json
+  - --session "<prompt>"              — load cascade session by prompt
+                                        (applies entity_confirms: drop rejected, apply edits)
+  - --merged /path/to/scene.json      — explicit file
+
+Emits scene_spine_v0:
+{
+  "_schema": "scene_spine_v0",
+  "frame": "metaxr",
+  "source_cid": "<scene cid>",
+  "cid": "<spine cid>",
+  "camera": {...},          # passed through; Blender side can emit a matching camera
+  "light_rig": {...},
+  "nodes": [
+    {"id":"rabbit","pos":[0,0,-1.2],"scale":[0.3,0.4,0.5],"glb":"...","class":"creature_small",
+     "approved":true,"depth_band":"foreground","pose":"sitting","facing":"camera","adjectives":[...]}
+  ]
+}
+
+USAGE:
+  bin/scene_to_spine <scene_cid>
+  bin/scene_to_spine --session "a dragon perched on a stone in a forest"
+  bin/scene_to_spine --merged /path/to/scene_merged_v0.json --out /tmp/spine.json
+
+The spine matches /data/Projects/MySpace++/studio/scene_to_blender.py's expected input
+shape (frame + nodes with id/pos/glb), plus extra fields (scale + cascade metadata) that
+the next iteration of the Blender bridge will consume.
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DEFAULT_PRIM = ATLAS / "assets/primitives/cube.glb"
+
+def _sid(prompt): return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+def load_session(prompt):
+    p = ATLAS / "cascade_sessions" / f"{_sid(prompt)}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+def load_scene_by_cid(cid):
+    p = ATLAS / "scenes" / f"{cid}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+def apply_entity_confirms(scene, confirms, keep_rejected=False):
+    out = []
+    for ent in (scene.get("entities") or []):
+        name = ent.get("name", "")
+        c = (confirms or {}).get(name) or {}
+        if c.get("rejected") and not keep_rejected:
+            continue
+        merged = dict(ent)
+        for k, v in (c.get("edited") or {}).items():
+            if k == "world_pos_z":
+                wp = list(merged.get("world_pos") or [0, 0, 0])
+                try: wp[2] = float(v)
+                except Exception: pass
+                merged["world_pos"] = wp
+                continue
+            try: merged[k] = json.loads(v)
+            except Exception: merged[k] = v
+        merged["_approved"] = bool(c.get("ok"))
+        merged["_rejected"] = bool(c.get("rejected"))
+        out.append(merged)
+    return out
+
+def spine_node(ent, primitive_glb):
+    size = ent.get("size_m") or [0.5, 0.5, 0.5]
+    return {
+        "id": ent.get("name", "unnamed"),
+        "pos": [float(x) for x in (ent.get("world_pos") or [0, 0, 0])],
+        "scale": [float(x) for x in size],
+        "glb": str(primitive_glb),
+        "class": ent.get("class"),
+        "approved": ent.get("_approved", False),
+        "rejected": ent.get("_rejected", False),
+        "depth_band": ent.get("depth_band"),
+        "pose": ent.get("pose"),
+        "facing": ent.get("facing"),
+        "adjectives": ent.get("adjectives") or [],
+    }
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scene_cid", nargs="?")
+    ap.add_argument("--session", help="cascade prompt to load")
+    ap.add_argument("--merged", help="explicit scene_merged_v0 path")
+    ap.add_argument("--out", default="-")
+    ap.add_argument("--primitive-glb", default=str(DEFAULT_PRIM))
+    ap.add_argument("--include-rejected", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    confirms = {}
+    cid = None
+    if args.session:
+        st = load_session(args.session)
+        if not st: sys.exit(f"no cascade session for prompt: {args.session!r}")
+        confirms = st.get("entity_confirms") or {}
+        cid = (st.get("stage2") or {}).get("cid")
+        if not cid: sys.exit("session has no stage 2 scene yet — run merge first")
+        scene = load_scene_by_cid(cid)
+    elif args.merged:
+        scene = json.loads(Path(args.merged).read_text())
+        cid = scene.get("cid")
+    elif args.scene_cid:
+        scene = load_scene_by_cid(args.scene_cid)
+        cid = args.scene_cid
+    else:
+        ap.error("provide scene_cid OR --session OR --merged")
+
+    if not scene: sys.exit("scene not found")
+
+    entities = apply_entity_confirms(scene, confirms, keep_rejected=args.include_rejected)
+    nodes = [spine_node(e, args.primitive_glb) for e in entities]
+    spine = {
+        "_schema": "scene_spine_v0",
+        "frame": "metaxr",
+        "source_cid": cid,
+        "camera": scene.get("camera"),
+        "light_rig": scene.get("light_rig"),
+        "nodes": nodes,
+    }
+    canon = json.dumps([(n["id"], n["pos"], n["scale"]) for n in nodes], sort_keys=True)
+    spine["cid"] = hashlib.sha256(canon.encode()).hexdigest()[:16]
+
+    out_text = json.dumps(spine, indent=2)
+    if args.out == "-":
+        print(out_text)
+    else:
+        Path(args.out).write_text(out_text)
+        if not args.quiet:
+            print(f"  spine → {args.out}  cid={spine['cid']}  nodes={len(nodes)}", file=sys.stderr)
+
+if __name__ == "__main__":
+    main()

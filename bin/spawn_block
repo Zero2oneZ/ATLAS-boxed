@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""spawn_block — instantiate a collapsed block as a new live cascade session.
+
+Reads blocks/<block_cid>/manifest.json + scene.json, copies the scene under
+a NEW cid into scenes/, creates a new cascade_session preloaded with the
+scene as stage 2 (already merged, entities pre-confirmed from the block's
+labeled state). The new session is editable; edits accumulate on top.
+Collapsing again creates a new block whose parent_block_cid points back.
+
+USAGE:
+  bin/spawn_block <block_cid>                          # default prompt = "spawned from <name>"
+  bin/spawn_block <block_cid> --as "<new prompt>"      # custom session prompt
+  bin/spawn_block <block_cid> --dry                    # show what would be created
+"""
+import argparse, datetime, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BLOCKS = ATLAS / "blocks"
+SCENES = ATLAS / "scenes"
+SESSIONS = ATLAS / "cascade_sessions"
+HISTORY = ATLAS / "cascade_signals.jsonl"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+def _sha256_text(t): return hashlib.sha256(t.encode()).hexdigest()
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(HISTORY, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("block_cid")
+    ap.add_argument("--as", dest="as_prompt", help="custom prompt for the new session")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    bdir = BLOCKS / args.block_cid
+    if not bdir.exists(): sys.exit(f"block not found: {bdir}")
+    manifest = json.loads((bdir / "manifest.json").read_text())
+    src_scene = json.loads((bdir / "scene.json").read_text())
+
+    # generate a new scene cid that's different from the block's parent_scene_cid
+    new_prompt = args.as_prompt or f"spawned from {manifest.get('name', args.block_cid)}"
+    new_scene_cid = _sha256_text(new_prompt + ":" + args.block_cid + ":" + _now())[:16]
+
+    # the new session's sid is keyed by its prompt as usual
+    new_sid = _sid(new_prompt)
+
+    new_scene = dict(src_scene)
+    new_scene["cid"] = new_scene_cid
+    new_scene["spawned_from_block"] = args.block_cid
+    new_scene["spawned_at"] = _now()
+    new_scene["user_prompt"] = new_prompt
+
+    # pre-confirm every entity (the block is already approved by construction)
+    confirms = {}
+    for e in (new_scene.get("entities") or []):
+        nm = e.get("name")
+        if nm:
+            confirms[nm] = {"ok": True, "rejected": False,
+                            "from_block": args.block_cid, "at": _now()}
+
+    new_session = {
+        "prompt": new_prompt,
+        "stage": 2,
+        "diff": {},   # no diff — scene is pre-merged from the block
+        "confirms": confirms,
+        "entity_confirms": confirms,
+        "spawned_from_block": args.block_cid,
+        "stage2": {
+            "cid": new_scene_cid,
+            "stale": False,
+            "spawned_from_block": args.block_cid,
+            "enriched": src_scene.get("encoded_prompt") or "",
+        },
+    }
+
+    if args.dry:
+        print(f"  [dry] would create:")
+        print(f"    scenes/{new_scene_cid}.json  ({len(new_scene.get('entities') or [])} entities)")
+        print(f"    cascade_sessions/{new_sid}.json  ({len(confirms)} entities pre-confirmed)")
+        return
+
+    SCENES.mkdir(exist_ok=True)
+    SESSIONS.mkdir(exist_ok=True)
+    (SCENES / f"{new_scene_cid}.json").write_text(json.dumps(new_scene, indent=2))
+    (SESSIONS / f"{new_sid}.json").write_text(json.dumps(new_session, indent=2))
+
+    _log("block_spawned", block_cid=args.block_cid, parent_scene_cid=manifest.get("parent_scene_cid"),
+         new_scene_cid=new_scene_cid, new_session_sid=new_sid, prompt=new_prompt)
+    print(f"  ✓ spawned block {args.block_cid}")
+    print(f"    new scene_cid:   {new_scene_cid}")
+    print(f"    new session sid: {new_sid}  (prompt={new_prompt!r})")
+    print(f"    next: open 🎬 cascade with this prompt — stage 2 is preloaded, all entities pre-confirmed")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""layer_text_gen — text spec → FLUX-generated texture → cell_layer add.
+
+Composes three existing pieces:
+  1. qwen2.5:0.5b via ollama parses the text into a structured layer spec
+     {name, channel, blend, strength, flux_prompt}
+  2. FLUX-schnell via ComfyUI generates the source PNG from flux_prompt
+  3. We append the layer to labels.surface_layers on the target entity
+
+Pure composition — no new model dependencies. Cost ~$0 (local qwen + local FLUX).
+
+USAGE:
+  bin/layer_text_gen --scene <cid> --entity rabbit --text "cyber armor plates on chest, glowing blue"
+  bin/layer_text_gen --scene <cid> --entity rabbit --text "..." --channel albedo --blend alpha_over
+  bin/layer_text_gen --scene <cid> --entity rabbit --text "..." --strength 0.8 --size 512
+  bin/layer_text_gen --scene <cid> --entity rabbit --text "..." --dry  # show plan, skip the FLUX call
+"""
+import argparse, datetime, hashlib, json, re, subprocess, sys, time, urllib.request, uuid
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LAYERS_DIR = ATLAS / "layers"
+LOG_P = ATLAS / "cascade_signals.jsonl"
+OLLAMA = "http://localhost:11434/api/generate"
+
+VALID_CHANNELS = ["albedo", "normal", "ao", "emission", "roughness", "metallic"]
+VALID_BLENDS = ["alpha_over", "multiply", "add", "screen", "overlay",
+                "normal_overlay", "color_grade", "replace", "emission_add"]
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _load_s2i():
+    return SourceFileLoader("scene_to_image",
+                            str(ATLAS / "bin" / "scene_to_image")).load_module()
+
+# ── qwen2.5:0.5b → structured layer spec ─────────────────────────────────
+def parse_spec(text, entity_class=None):
+    """Ask qwen2.5:0.5b to extract layer parameters from natural language."""
+    prompt = (
+        "You parse text into a JSON object describing a 3D texture layer. "
+        "Output ONLY the JSON, no explanation. Fields: "
+        '{"name": "short_snake_case", '
+        '"channel": "albedo|normal|ao|emission|roughness|metallic", '
+        '"blend": "alpha_over|multiply|add|screen|overlay|emission_add|replace", '
+        '"strength": 0.0-1.0, '
+        '"flux_prompt": "a richly detailed prompt for generating this texture as a tileable image"}\n\n'
+        f"Text: \"{text}\"\n\n"
+        f"Examples:\n"
+        '  "glowing blue cyber circuits" → {"name":"cyber_circuits","channel":"emission","blend":"emission_add","strength":0.8,"flux_prompt":"glowing blue circuit board patterns on dark metal, tileable texture"}\n'
+        '  "rusted iron plates" → {"name":"rusted_iron","channel":"albedo","blend":"alpha_over","strength":0.9,"flux_prompt":"weathered rusted iron metal plate texture, tileable"}\n'
+        '  "soft fur texture" → {"name":"soft_fur","channel":"albedo","blend":"alpha_over","strength":1.0,"flux_prompt":"soft animal fur texture macro detail, tileable"}\n\n'
+        "Output the JSON now:"
+    )
+    payload = json.dumps({
+        "model": "qwen2.5:0.5b", "prompt": prompt, "stream": False,
+        "options": {"temperature": 0.3, "num_predict": 300},
+    }).encode()
+    req = urllib.request.Request(OLLAMA, data=payload,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode())
+    except Exception as e:
+        return None, f"llm error: {e}"
+    response = (d.get("response") or "").strip()
+    # extract first {...} block
+    m = re.search(r'\{[^}]+\}', response, re.DOTALL)
+    if not m:
+        return None, f"no JSON in llm response: {response[:200]!r}"
+    try:
+        spec = json.loads(m.group(0))
+    except Exception as e:
+        return None, f"parse error: {e}  raw: {m.group(0)[:200]!r}"
+    return spec, None
+
+# ── FLUX-schnell texture generation ──────────────────────────────────────
+def generate_texture(prompt, out_path, size=512, seed=42, steps=4):
+    s2i = _load_s2i()
+    wf = s2i.workflow_flux_schnell(prompt, seed=seed, steps=steps,
+                                    width=size, height=size)
+    r = s2i.submit(wf)
+    h = s2i.poll_history(r["prompt_id"], timeout=120)
+    for _, out in (h.get("outputs") or {}).items():
+        if "images" in out and out["images"]:
+            ii = out["images"][0]
+            data = s2i.fetch_image(ii["filename"], ii.get("subfolder", ""))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(data)
+            return out_path, None
+    return None, "no image in FLUX response"
+
+# ── append to surface_layers ─────────────────────────────────────────────
+def add_layer(scene_path, entity_name, spec, png_path, z_order=5):
+    scene = json.loads(scene_path.read_text())
+    entity = None
+    for e in (scene.get("entities") or []):
+        if e.get("name") == entity_name:
+            entity = e; break
+    if not entity:
+        return False, f"entity {entity_name!r} not in scene"
+    now = _now()
+    entity.setdefault("labels", {}).setdefault(
+        "surface_layers", {"value": [], "by": "layer_text_gen", "at": now})
+    stack = entity["labels"]["surface_layers"]["value"]
+    stack = [l for l in stack if l.get("name") != spec["name"]]
+    stack.append({
+        "name": spec["name"], "source": str(png_path),
+        "channel": spec["channel"], "blend": spec["blend"],
+        "strength": float(spec.get("strength", 1.0)),
+        "region": "everywhere",
+        "z_order": z_order, "by": "layer_text_gen:qwen2.5+flux",
+        "flux_prompt": spec.get("flux_prompt"),
+        "source_text": spec.get("_source_text"),
+        "added_at": now,
+    })
+    stack.sort(key=lambda l: l.get("z_order", 0))
+    entity["labels"]["surface_layers"]["value"] = stack
+    entity["labels"]["surface_layers"]["at"] = now
+    tmp = scene_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(scene_path)
+    return True, None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--entity", required=True)
+    ap.add_argument("--text", required=True, help="natural language layer description")
+    ap.add_argument("--channel", choices=VALID_CHANNELS,
+                    help="override LLM-derived channel")
+    ap.add_argument("--blend", choices=VALID_BLENDS,
+                    help="override LLM-derived blend")
+    ap.add_argument("--strength", type=float, help="override LLM-derived strength")
+    ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--z-order", type=int, default=5)
+    ap.add_argument("--dry", action="store_true", help="parse spec but don't run FLUX or update scene")
+    args = ap.parse_args()
+
+    sp = ATLAS / "scenes" / f"{args.scene}.json"
+    if not sp.exists(): sys.exit(f"scene not found: {sp}")
+
+    print(f"  ▶ parsing spec via qwen2.5:0.5b...")
+    t0 = time.time()
+    spec, err = parse_spec(args.text)
+    if err: sys.exit(f"  ✗ {err}")
+    spec["_source_text"] = args.text
+    if args.channel:  spec["channel"]  = args.channel
+    if args.blend:    spec["blend"]    = args.blend
+    if args.strength: spec["strength"] = args.strength
+    dt_llm = time.time() - t0
+    print(f"  ✓ spec parsed in {dt_llm:.1f}s")
+    print(f"      name:        {spec.get('name')}")
+    print(f"      channel:     {spec.get('channel')}")
+    print(f"      blend:       {spec.get('blend')}")
+    print(f"      strength:    {spec.get('strength', 1.0)}")
+    print(f"      flux_prompt: {spec.get('flux_prompt')!r}")
+
+    if args.dry:
+        print(f"\n  (dry — no FLUX call, no layer added)")
+        return
+
+    # generate texture via FLUX-schnell
+    out_dir = LAYERS_DIR / args.entity
+    out_path = out_dir / f"{spec['name']}.png"
+    print(f"\n  ▶ generating texture via FLUX-schnell (~10s)...")
+    t0 = time.time()
+    p, err = generate_texture(spec["flux_prompt"], out_path,
+                               size=args.size, seed=args.seed, steps=args.steps)
+    if err: sys.exit(f"  ✗ {err}")
+    dt_flux = time.time() - t0
+    print(f"  ✓ generated in {dt_flux:.1f}s · {p}  ({p.stat().st_size:,} bytes)")
+
+    # append to surface_layers
+    ok, err = add_layer(sp, args.entity, spec, p, z_order=args.z_order)
+    if not ok: sys.exit(f"  ✗ {err}")
+    print(f"\n  ✓ added layer {spec['name']!r} to {args.entity}/{spec['channel']}")
+    print(f"    blend={spec['blend']} strength={spec.get('strength',1.0)} z_order={args.z_order}")
+    print(f"    next: bin/layer_composite --scene {args.scene} --entity {args.entity}")
+
+    _log("layer_text_gen_run", scene_cid=args.scene, entity=args.entity,
+         text=args.text[:200], spec_name=spec.get("name"),
+         channel=spec.get("channel"), blend=spec.get("blend"),
+         strength=spec.get("strength"), llm_s=round(dt_llm, 2),
+         flux_s=round(dt_flux, 2), png=str(p))
+
+if __name__ == "__main__":
+    main()

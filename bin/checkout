@@ -1,0 +1,143 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""checkout — a cart IS a Set (kind='cart'); a checkout is an order rendered from its items.
+
+The try-on app collects clothing picks the user drops onto a photo into a CART, then — if they want —
+renders a CHECKOUT that gathers the added items and creates its own self-contained checkout connection
+(a hosted order payload; the payment provider is pluggable, default a shareable link). Reuses the
+existing sets store (stores/sets.sqlite: sets + set_items.product_json + shares/ledger finder-fee),
+so a cart shows up in api_sets like any other Set. No new token, no BWZX (frozen) — a plain order record.
+
+  checkout cart-new  [--name N] [--owner W]                 mint an empty cart (a Set of kind 'cart')
+  checkout add <cart> --title T --price P [--url U] [--image CID] [--currency USD] [--sku S]
+  checkout show <cart>                                       items + subtotal
+  checkout render <cart> [--provider link|stripe|manual]     → order_cid + a checkout connection payload
+  checkout order <order_cid>                                 fetch a rendered order
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "sets.sqlite"        # reuse the Set store — a cart is a Set
+CO = ATLAS / "stores" / "checkout.sqlite"    # rendered orders (self-contained checkout connections)
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _cid(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
+
+def sdb():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS sets(set_cid TEXT PRIMARY KEY, name TEXT, kind TEXT, params_json TEXT, created TEXT);
+      CREATE TABLE IF NOT EXISTS set_items(set_cid TEXT, item_cid TEXT, seq INTEGER, url TEXT, name TEXT,
+        emoji TEXT, operation TEXT, selector TEXT, xpath TEXT, text TEXT, product_json TEXT, added TEXT,
+        UNIQUE(set_cid, item_cid));
+    """); c.commit(); return c
+
+def codb():
+    first = not CO.exists()
+    c = sqlite3.connect(CO); c.row_factory = sqlite3.Row; c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS orders(order_cid TEXT PRIMARY KEY, cart_cid TEXT, owner TEXT,
+        provider TEXT, currency TEXT, subtotal_cents INTEGER, line_items TEXT, checkout_url TEXT,
+        status TEXT, created TEXT)""")
+    c.commit()
+    if first:
+        try: os.chmod(CO, 0o600)
+        except Exception: pass
+    return c
+
+def _pin(kind, key, desc, dims):
+    try:
+        import atlaslib
+        atlaslib.register_root(key, kind, desc, scope="rlp-atlas", label=desc[:60], dims=dims)
+    except Exception: pass
+
+def cart_new(name=None, owner="anon"):
+    name = name or f"cart-{_now()[:10]}"
+    cc = "cart_" + _cid(f"{name}|{owner}|{_now()}|{os.urandom(4).hex()}")
+    c = sdb()
+    c.execute("INSERT OR REPLACE INTO sets(set_cid,name,kind,params_json,created) VALUES(?,?,?,?,?)",
+              (cc, name, "cart", json.dumps({"owner": owner}), _now())); c.commit(); c.close()
+    _pin("cart", f"cart:{cc}", f"cart {name} · owner {owner}", {"owner": owner})
+    return {"cart_cid": cc, "name": name, "kind": "cart", "owner": owner}
+
+def add(cart, title, price, url=None, image=None, currency="USD", sku=None):
+    c = sdb()
+    s = c.execute("SELECT * FROM sets WHERE set_cid=? OR name=?", (cart, cart)).fetchone()
+    if not s: c.close(); return {"error": f"no cart '{cart}' — run: checkout cart-new"}
+    cents = int(round(float(price) * 100))
+    prod = {"title": title, "price_cents": cents, "currency": currency, "url": url, "image": image, "sku": sku}
+    item_cid = _cid(json.dumps(prod, sort_keys=True))
+    seq = c.execute("SELECT COALESCE(MAX(seq),-1)+1 FROM set_items WHERE set_cid=?", (s["set_cid"],)).fetchone()[0]
+    c.execute("""INSERT OR IGNORE INTO set_items(set_cid,item_cid,seq,url,name,emoji,operation,selector,xpath,text,product_json,added)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (s["set_cid"], item_cid, seq, url or "", title, "🛍️", "add_to_cart", "", "", title, json.dumps(prod), _now()))
+    c.commit(); n = c.execute("SELECT COUNT(*) FROM set_items WHERE set_cid=?", (s["set_cid"],)).fetchone()[0]; c.close()
+    return {"cart_cid": s["set_cid"], "added": title, "price": f"{price} {currency}", "item_cid": item_cid, "items": n}
+
+def _items(c, cart_cid):
+    out = []
+    for r in c.execute("SELECT product_json,item_cid FROM set_items WHERE set_cid=? ORDER BY seq", (cart_cid,)):
+        try: p = json.loads(r["product_json"] or "{}")
+        except Exception: p = {}
+        p["item_cid"] = r["item_cid"]; out.append(p)
+    return out
+
+def show(cart):
+    c = sdb()
+    s = c.execute("SELECT * FROM sets WHERE set_cid=? OR name=?", (cart, cart)).fetchone()
+    if not s: c.close(); return {"error": f"no cart '{cart}'"}
+    items = _items(c, s["set_cid"]); c.close()
+    sub = sum(i.get("price_cents", 0) for i in items)
+    cur = items[0]["currency"] if items else "USD"
+    return {"cart_cid": s["set_cid"], "name": s["name"], "items": items, "count": len(items),
+            "subtotal": f"{sub/100:.2f} {cur}", "subtotal_cents": sub}
+
+def render(cart, provider="link"):
+    c = sdb()
+    s = c.execute("SELECT * FROM sets WHERE set_cid=? OR name=?", (cart, cart)).fetchone()
+    if not s: c.close(); return {"error": f"no cart '{cart}'"}
+    owner = "anon"
+    try: owner = json.loads(s["params_json"] or "{}").get("owner", "anon")
+    except Exception: pass
+    items = _items(c, s["set_cid"]); c.close()
+    if not items: return {"error": "cart is empty"}
+    sub = sum(i.get("price_cents", 0) for i in items); cur = items[0].get("currency", "USD")
+    order_cid = "ord_" + _cid(f"{s['set_cid']}|{sub}|{_now()}|{os.urandom(4).hex()}")
+    # the self-contained checkout connection: a hosted order the webtab renders. Provider is pluggable;
+    # 'link' = a shareable hosted-order URL (served by the app), 'stripe'/'manual' fill in later.
+    checkout_url = f"/s/checkout/{order_cid}"
+    o = codb()
+    o.execute("INSERT OR REPLACE INTO orders VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (order_cid, s["set_cid"], owner, provider, cur, sub, json.dumps(items), checkout_url, "open", _now()))
+    o.commit(); o.close()
+    _pin("order", f"order:{order_cid}", f"checkout {order_cid} · {len(items)} items · {sub/100:.2f} {cur}",
+         {"cart": s["set_cid"], "subtotal_cents": sub, "provider": provider})
+    return {"order_cid": order_cid, "cart_cid": s["set_cid"], "owner": owner, "provider": provider,
+            "currency": cur, "subtotal": f"{sub/100:.2f} {cur}", "line_items": len(items),
+            "checkout_url": checkout_url, "status": "open",
+            "note": "self-contained checkout connection · render checkout_url in the app; wire a provider to capture payment"}
+
+def order(order_cid):
+    o = codb(); r = o.execute("SELECT * FROM orders WHERE order_cid=?", (order_cid,)).fetchone(); o.close()
+    if not r: return {"error": f"no order '{order_cid}'"}
+    d = dict(r); d["line_items"] = json.loads(d["line_items"] or "[]"); return d
+
+def main():
+    ap = argparse.ArgumentParser(prog="checkout")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cn = sub.add_parser("cart-new"); cn.add_argument("--name"); cn.add_argument("--owner", default="anon")
+    ad = sub.add_parser("add"); ad.add_argument("cart"); ad.add_argument("--title", required=True); ad.add_argument("--price", required=True)
+    ad.add_argument("--url"); ad.add_argument("--image"); ad.add_argument("--currency", default="USD"); ad.add_argument("--sku")
+    sh = sub.add_parser("show"); sh.add_argument("cart")
+    rn = sub.add_parser("render"); rn.add_argument("cart"); rn.add_argument("--provider", default="link", choices=["link", "stripe", "manual"])
+    od = sub.add_parser("order"); od.add_argument("order_cid")
+    a = ap.parse_args()
+    if a.cmd == "cart-new": print(json.dumps(cart_new(a.name, a.owner), indent=2))
+    elif a.cmd == "add":    print(json.dumps(add(a.cart, a.title, a.price, a.url, a.image, a.currency, a.sku), indent=2))
+    elif a.cmd == "show":   print(json.dumps(show(a.cart), indent=2))
+    elif a.cmd == "render": print(json.dumps(render(a.cart, a.provider), indent=2))
+    elif a.cmd == "order":  print(json.dumps(order(a.order_cid), indent=2))
+
+if __name__ == "__main__":
+    main()

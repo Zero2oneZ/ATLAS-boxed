@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""narrative_pass — every cell gets a narrative paragraph + a deterministic role tag.
+
+Fills the last current want (narrative_role) AND adds the text-everywhere primitive:
+labels.narrative_paragraph carries a 40-80 word vivid description of each cell, grounded
+in its behaviors + adjectives + pose + neighbors + jurisdiction.
+
+Two label outputs per entity:
+  labels.narrative_role       — deterministic 1-3 word tag (lookup from class+behaviors)
+  labels.narrative_paragraph  — LLM-generated 40-80 word paragraph via qwen2.5:0.5b
+
+Role is free (instant lookup). Paragraph costs ~$0.0001 at qwen2.5:0.5b, cached forever.
+
+USAGE:
+  bin/narrative_pass --scene <cid>           # one scene
+  bin/narrative_pass --all                   # walk scenes/*.json
+  bin/narrative_pass --session "<prompt>"    # via cascade
+  bin/narrative_pass --scene <cid> --dry     # don't write
+  bin/narrative_pass --scene <cid> --no-llm  # roles only, skip paragraph
+"""
+import argparse, datetime, hashlib, json, sys, urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+OLLAMA   = "http://localhost:11434/api/generate"
+LLM_MODEL = "qwen2.5:0.5b"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sid(p): return hashlib.sha256(p.encode()).hexdigest()[:16]
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── role derivation (deterministic, no LLM) ─────────────────────────────
+def derive_role(behaviors, cls):
+    b = behaviors or {}
+    c = cls or ""
+    agg = float(b.get("aggression") or 0)
+    agency = float(b.get("agency") or 0)
+    mobility = float(b.get("mobility") or 0)
+    restivity = float(b.get("restivity") or 0)
+    if c == "creature_large":
+        if agg > 0.4: return "predator_guardian"
+        if restivity > 0.7: return "slumbering_titan"
+        return "wandering_beast"
+    if c == "creature_small":
+        if agg > 0.4: return "feral_threat"
+        if agency > 0.4: return "companion_pet"
+        return "ambient_critter"
+    if c == "humanoid":
+        if agg > 0.5: return "hostile_npc"
+        if agency > 0.7: return "active_npc"
+        return "background_human"
+    if c.startswith("vehicle_"):
+        return "transport_dynamic" if mobility > 0.4 else "transport_parked"
+    if c.startswith("furniture_"): return "background_prop"
+    if c == "fixture_aperture":    return "passage_point"
+    if c == "fixture_light":       return "light_source"
+    if c == "structural_wall":     return "boundary_geometry"
+    if c == "structural_floor":    return "ground_anchor"
+    if c == "structural_ceiling":  return "overhead_anchor"
+    if c == "natural_tree":        return "landmark_flora"
+    if c == "natural_terrain":     return "terrain_anchor"
+    if c == "natural_water":       return "water_feature"
+    if c == "natural_sky":         return "skybox"
+    if c == "object_handheld":     return "interactable_item"
+    if c == "object_decoration":   return "ambient_decoration"
+    if c == "object_tech":         return "interactive_device"
+    if c == "food_solid":          return "consumable"
+    if c == "food_liquid":         return "consumable_liquid"
+    if c == "clothing_armor":      return "wearable"
+    if c == "abstract_shape":      return "design_element"
+    return "background_element"
+
+# ── paragraph generation via local qwen2.5:0.5b ─────────────────────────
+def build_prompt(entity, scene):
+    name = entity.get("name", "?")
+    cls = entity.get("class") or "?"
+    adj = ", ".join(entity.get("adjectives") or []) or "no notable adjectives"
+    pose = entity.get("pose") or "neutral pose"
+    band = entity.get("depth_band") or "midground"
+    beh = (entity.get("labels") or {}).get("behaviors", {}).get("value") or entity.get("behaviors") or {}
+    juris = ", ".join(beh.get("jurisdiction") or []) or "any environment"
+    neighbors = [e.get("name") for e in (scene.get("entities") or [])
+                 if e.get("name") and e.get("name") != name][:4]
+    nbr_str = ", ".join(neighbors) if neighbors else "alone"
+    user_prompt = scene.get("user_prompt") or ""
+    return (
+        f"Write a single vivid paragraph (40-80 words, present tense, third person) "
+        f"describing this scene element. Focus on what it is and why it belongs in the scene. "
+        f"No dialogue, no events, no fluff. Just the description.\n\n"
+        f"Element: {name}\n"
+        f"Type: {cls}\n"
+        f"Adjectives: {adj}\n"
+        f"Pose: {pose}\n"
+        f"Position: {band}\n"
+        f"Belongs in: {juris}\n"
+        f"Neighbors: {nbr_str}\n"
+        f"Scene context: {user_prompt}\n\n"
+        f"Paragraph:"
+    )
+
+def call_llm(prompt, timeout=30):
+    payload = json.dumps({
+        "model": LLM_MODEL, "prompt": prompt, "stream": False,
+        "options": {"temperature": 0.7, "num_predict": 200, "top_p": 0.9},
+    }).encode()
+    req = urllib.request.Request(OLLAMA, data=payload,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode())
+        return (d.get("response") or "").strip(), None
+    except urllib.error.URLError as e:
+        return None, f"ollama unreachable: {e}"
+    except Exception as e:
+        return None, f"llm error: {e}"
+
+# ── per-scene labeling ──────────────────────────────────────────────────
+def label_scene(scene_path, no_llm=False, dry=False, quiet=False):
+    try: scene = json.loads(Path(scene_path).read_text())
+    except Exception as e: return 0, 0, 0, str(e)
+    now = _now()
+    n_roles = n_paragraphs = n_resolved = 0
+    llm_failures = []
+    for e in (scene.get("entities") or []):
+        e.setdefault("labels", {})
+        e.setdefault("wants", [])
+        beh = (e.get("labels") or {}).get("behaviors", {}).get("value") or e.get("behaviors") or {}
+        # role — always fillable, deterministic
+        role = derive_role(beh, e.get("class"))
+        e["labels"]["narrative_role"] = {"value": role, "by": "narrative_pass", "at": now}
+        e["narrative_role"] = role
+        n_roles += 1
+        # paragraph — LLM call
+        if not no_llm:
+            prompt = build_prompt(e, scene)
+            text, err = call_llm(prompt)
+            if text:
+                e["labels"]["narrative_paragraph"] = {"value": text, "by": "narrative_pass",
+                                                      "model": LLM_MODEL, "at": now}
+                e["narrative_paragraph"] = text
+                n_paragraphs += 1
+                if not quiet:
+                    print(f"    · {e.get('name'):20s} role={role:20s}  par={text[:60]!r}...")
+            else:
+                llm_failures.append(err or "unknown")
+        # drop matching wants
+        before = len(e["wants"])
+        e["wants"] = [w for w in e["wants"]
+                      if w.get("key") not in ("narrative_role", "narrative_paragraph")]
+        n_resolved += before - len(e["wants"])
+    if not dry:
+        tmp = Path(str(scene_path) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(scene_path)
+    _log("narrative_pass_run", scene_cid=scene.get("cid"),
+         roles=n_roles, paragraphs=n_paragraphs, wants_resolved=n_resolved,
+         llm_failures=len(llm_failures), no_llm=bool(no_llm), dry=bool(dry))
+    return n_roles, n_paragraphs, n_resolved, (llm_failures[0] if llm_failures else None)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--session")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--no-llm", action="store_true", help="roles only, skip paragraph generation")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    if args.session:
+        sp = ATLAS / "cascade_sessions" / f"{_sid(args.session)}.json"
+        if not sp.exists(): sys.exit(f"no cascade session for prompt: {args.session!r}")
+        st = json.loads(sp.read_text())
+        args.scene = (st.get("stage2") or {}).get("cid")
+        if not args.scene: sys.exit("session has no stage 2 scene yet")
+
+    if args.scene:
+        sp = ATLAS / "scenes" / f"{args.scene}.json"
+        if not sp.exists(): sys.exit(f"scene not found: {sp}")
+        n_r, n_p, n_w, last_err = label_scene(sp, args.no_llm, args.dry, args.quiet)
+        if last_err and not args.quiet:
+            print(f"  ⚠ llm errors during run, latest: {last_err}")
+        print(f"  ✓ {args.scene}: roles={n_r}  paragraphs={n_p}  wants_resolved={n_w}"
+              + (" (dry)" if args.dry else "") + (" (no-llm)" if args.no_llm else ""))
+        return
+
+    if args.all:
+        n_scenes = tot_r = tot_p = tot_w = 0
+        for sp in sorted((ATLAS / "scenes").glob("*.json")):
+            n_r, n_p, n_w, _ = label_scene(sp, args.no_llm, args.dry, True)
+            if n_r:
+                n_scenes += 1; tot_r += n_r; tot_p += n_p; tot_w += n_w
+        print(f"  ✓ {n_scenes} scenes  roles={tot_r}  paragraphs={tot_p}  wants_resolved={tot_w}"
+              + (" (no-llm)" if args.no_llm else ""))
+        return
+
+    ap.error("provide --scene OR --all OR --session")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,79 @@
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nixstring · buzzsaw · picture passes</title>
+<style>
+  html,body{margin:0;background:#0d0f14;color:#e6edf3;font:15px/1.5 system-ui,sans-serif}
+  header{padding:16px 20px;border-bottom:1px solid #252c38;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  h1{margin:0;font-size:17px}h1 small{color:#8b98a8;font-weight:400;font-size:12px}
+  input[type=text]{background:#161b22;border:1px solid #252c38;border-radius:9px;color:#e6edf3;padding:8px 11px;font:13px system-ui;min-width:220px}
+  button{background:linear-gradient(135deg,#7c5cff,#ff2d95);border:0;color:#fff;font-weight:700;border-radius:10px;padding:9px 15px;cursor:pointer}
+  button.ghost{background:#1b2130;color:#e6edf3;font-weight:600}
+  #status{color:#8b98a8;font-size:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px;padding:18px 20px}
+  .pass{background:#12161d;border:1px solid #252c38;border-radius:12px;overflow:hidden}
+  .pass canvas{width:100%;display:block;background:#0a0c10;image-rendering:auto}
+  .pass .lbl{padding:7px 10px;font-size:12px;display:flex;justify-content:space-between;align-items:center}
+  .pass .lbl b{font-weight:600}.pass .lbl span{color:#8b98a8;font-size:10px;font-family:ui-monospace,monospace}
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px}
+  input[type=file]{display:none}
+</style>
+<header>
+  <h1>🪚 buzzsaw <small>— canvas RAM chews an image into labeled shader passes</small></h1>
+  <button class="ghost" onclick="document.getElementById('up').click()">[EMOJI] Upload</button>
+  <input type="text" id="url" placeholder="or an image url (pinterest/store) — proxied">
+  <button onclick="fromUrl()">Load</button>
+  <button onclick="run()">🪚 Buzzsaw</button>
+  <span id="status"></span>
+</header>
+<div class="grid" id="grid"></div>
+<input type="file" id="up" accept="image/*">
+<script>
+const $=s=>document.querySelector(s);
+let IMG=null, cache={};
+// ── the passes: each is a shader over the pixel buffer (the "browser RAM") → a labeled layer ──
+const PASSES = [
+  {key:'original', hue:'#8b98a8', fn:(d)=>d},
+  {key:'grayscale', hue:'#e6edf3', fn:(d)=>{for(let i=0;i<d.length;i+=4){const l=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];d[i]=d[i+1]=d[i+2]=l;}return d;}},
+  {key:'edges · sobel', hue:'#7c5cff', fn:sobel},
+  {key:'threshold · mask', hue:'#2ea043', fn:(d)=>{for(let i=0;i<d.length;i+=4){const l=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];const v=l>128?255:0;d[i]=d[i+1]=d[i+2]=v;}return d;}},
+  {key:'posterize · palette', hue:'#ff2d95', fn:(d)=>{const q=v=>Math.round(v/64)*64;for(let i=0;i<d.length;i+=4){d[i]=q(d[i]);d[i+1]=q(d[i+1]);d[i+2]=q(d[i+2]);}return d;}},
+  {key:'red channel', hue:'#ff5555', fn:(d)=>{for(let i=0;i<d.length;i+=4){d[i+1]=0;d[i+2]=0;}return d;}},
+  {key:'green channel', hue:'#55dd77', fn:(d)=>{for(let i=0;i<d.length;i+=4){d[i]=0;d[i+2]=0;}return d;}},
+  {key:'blue channel', hue:'#5599ff', fn:(d)=>{for(let i=0;i<d.length;i+=4){d[i]=0;d[i+1]=0;}return d;}},
+];
+function sobel(d, w, h){
+  const g=new Uint8ClampedArray(d.length); const lum=i=>0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=(y*w+x)*4;
+    const gx=lum(((y-1)*w+x+1)*4)+2*lum((y*w+x+1)*4)+lum(((y+1)*w+x+1)*4)-lum(((y-1)*w+x-1)*4)-2*lum((y*w+x-1)*4)-lum(((y+1)*w+x-1)*4);
+    const gy=lum(((y+1)*w+x-1)*4)+2*lum(((y+1)*w+x)*4)+lum(((y+1)*w+x+1)*4)-lum(((y-1)*w+x-1)*4)-2*lum(((y-1)*w+x)*4)-lum(((y-1)*w+x+1)*4);
+    const m=Math.min(255,Math.hypot(gx,gy));g[i]=g[i+1]=g[i+2]=m;g[i+3]=255;}
+  d.set(g);return d;
+}
+function load(src){ const im=new Image(); im.crossOrigin='anonymous';
+  im.onload=()=>{IMG=im;$('#status').textContent='loaded '+im.naturalWidth+'×'+im.naturalHeight+' — hit Buzzsaw';cache={};run();};
+  im.onerror=()=>$('#status').textContent='load failed (CORS? try upload or the proxy)'; im.src=src; }
+$('#up').onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>load(r.result);r.readAsDataURL(f);};
+function fromUrl(){const u=$('#url').value.trim();if(!u)return;load(u.startsWith('http')?('/api/imgproxy?url='+encodeURIComponent(u)):u);}
+function run(){
+  if(!IMG){$('#status').textContent='load an image first';return;}
+  const W=Math.min(240,IMG.naturalWidth), H=Math.round(W*IMG.naturalHeight/IMG.naturalWidth);
+  const base=document.createElement('canvas');base.width=W;base.height=H;const bx=base.getContext('2d');bx.drawImage(IMG,0,0,W,H);
+  let src; try{src=bx.getImageData(0,0,W,H);}catch(e){$('#status').textContent='canvas tainted — use upload or the proxy';return;}
+  const grid=$('#grid');grid.replaceChildren();
+  let t0=performance.now();
+  PASSES.forEach(p=>{
+    const key=p.key+'@'+W;
+    let url=cache[key];
+    if(!url){ const cv=document.createElement('canvas');cv.width=W;cv.height=H;const cx=cv.getContext('2d');
+      const id=cx.createImageData(W,H); id.data.set(src.data);
+      const out=p.fn(id.data, W, H); id.data.set(out); cx.putImageData(id,0,0);
+      url=cv.toDataURL(); cache[key]=url; }               // CACHE the pass (recipe = key)
+    const tile=document.createElement('div');tile.className='pass';
+    tile.innerHTML='<canvas></canvas><div class="lbl"><b><span class="dot" style="background:'+p.hue+'"></span>'+p.key+'</b><span>'+W+'×'+H+'</span></div>';
+    const c=tile.querySelector('canvas');const im=new Image();im.onload=()=>{c.width=W;c.height=H;c.getContext('2d').drawImage(im,0,0);};im.src=url;
+    grid.append(tile);
+  });
+  $('#status').textContent='🪚 '+PASSES.length+' passes in '+Math.round(performance.now()-t0)+'ms (cached: '+Object.keys(cache).length+')';
+}
+// default: our own render output (same-origin → canvas-clean)
+load('/api/studio/img?f=reclothe_smoke.png');
+</script>

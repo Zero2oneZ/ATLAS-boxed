@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# ouro_launch — Launch an agent, run a job, capture history as -<>-<>-<>- chain
+# Usage: ouro_launch --agent claude-main-z21 --jurisdiction BACKEND/logic/guild_hub --task "Add click tracking" --command "python3 fix.py"
+
+import sys, argparse, shlex
+from pathlib import Path
+
+sys.path.insert(0, str(Path("/data/Projects/ATLAS/BACKEND/logic/ouro_chain")))
+from runner import launch_job
+
+def main():
+    p = argparse.ArgumentParser(description="Ouro chain launcher — agent → job → historical -<>- pieces")
+    p.add_argument("--agent", required=True, help="Agent ID (e.g. claude-main-z21)")
+    p.add_argument("--jurisdiction", required=True, help="Scope/jurisdiction (e.g. BACKEND/logic/guild_hub)")
+    p.add_argument("--task", required=True, help="Human description of the task")
+    p.add_argument("--command", required=True, help="Shell command to run (e.g. 'python3 script.py arg1')")
+    p.add_argument("--model", default="qwen3.5:0.8b", help="Model name")
+    p.add_argument("--print-chain", action="store_true", help="Print the compiled chain to stdout")
+    p.add_argument("--svg", action="store_true", help="Also compile and save SVG·.bb chain")
+    p.add_argument("--serve", action="store_true", help="POST chain to ouro_chain server for HTTP serving")
+    args = p.parse_args()
+
+    print(f"[ouro_launch] Agent: {args.agent}")
+    print(f"[ouro_launch] Jurisdiction: {args.jurisdiction}")
+    print(f"[ouro_launch] Task: {args.task}")
+    cmd_list = shlex.split(args.command)
+    print(f"[ouro_launch] Command: {' '.join(cmd_list)}")
+    print("")
+
+    path = launch_job(
+        agent_id=args.agent,
+        jurisdiction=args.jurisdiction,
+        task=args.task,
+        command=cmd_list,
+        model=args.model
+    )
+
+    print(f"[ouro_launch] Chain saved: {path}")
+
+    if args.print_chain:
+        print("\n" + "="*60)
+        print(path.read_text())
+        print("="*60)
+
+    # SVG compile
+    svg_path = None
+    if args.svg:
+        from runner import OuroRunner, AgentJob
+        from datetime import datetime, timezone
+        # Reconstruct job with same started_at so filenames align
+        mtime_iso = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+        job = AgentJob(
+            agent_id=args.agent,
+            jurisdiction=args.jurisdiction,
+            task=args.task,
+            model=args.model,
+            started_at=mtime_iso,
+        )
+        runner = OuroRunner(job)
+        import re
+        md_text = path.read_text()
+        sys.path.insert(0, str(Path("/data/Projects/ATLAS/BACKEND/logic/ouro_chain")))
+        from server import _parse_chain_md
+        job.pieces = _parse_chain_md(md_text)
+        svg_path = runner.save_svg()
+        # Rename to match .md stem so viewer can find it
+        aligned_svg = path.with_suffix(".svg")
+        if svg_path != aligned_svg:
+            svg_path.rename(aligned_svg)
+            svg_path = aligned_svg
+        print(f"[ouro_launch] SVG saved: {svg_path}")
+
+    # Serve to ouro_chain HTTP server
+    if args.serve and svg_path:
+        import urllib.request, json as _json
+        payload = _json.dumps({
+            "chain_id": f"{args.agent}_{path.stem.split('_')[-3]}",
+            "pieces": job.pieces,
+            "interactive": True,
+        }).encode()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:7822/api/compile", data=payload, headers={"Content-Type": "application/json"})
+            resp = urllib.request.urlopen(req, timeout=10)
+            print(f"[ouro_launch] Server response: {resp.read().decode()}")
+        except Exception as e:
+            print(f"[ouro_launch] Serve warning: {e}")
+
+    # Post chain path to DCC
+    import subprocess, json
+    body = {
+        "chain_file": str(path),
+        "svg_file": str(svg_path) if svg_path else None,
+        "agent_id": args.agent,
+        "jurisdiction": args.jurisdiction,
+        "task": args.task,
+    }
+    try:
+        subprocess.run(
+            ["/data/Projects/ATLAS/bin/dcc", "claim", "checkpoint", f"ouro.{args.agent}", json.dumps(body)],
+            check=False, capture_output=True, text=True, timeout=10
+        )
+    except Exception:
+        pass
+
+if __name__ == "__main__":
+    main()

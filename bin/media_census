@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""media_census — lasso-style scan over the media + model graveyard.
+
+Walks /home/tom and /data/Projects, classifies every interesting node
+(model / image / video / texture / shader / alpha / workflow / audio /
+lora / vae / clip / controlnet / dataset), and emits a flat JSONL of
+findings + a summary card.
+
+Usage:
+  media_census                          full scan + summary (default)
+  media_census --scan                   force re-scan (overwrite jsonl)
+  media_census --summary                print summary only (re-uses jsonl)
+  media_census --kind <k>               filter rows by kind
+  media_census --family <f>             filter rows by model_family
+  media_census --bigger-than <bytes>    filter rows by size
+  media_census --top <n>                top N largest of each kind
+  media_census --json                   raw jsonl to stdout (no formatting)
+
+Writes:
+  /data/Projects/ATLAS/media_census.jsonl
+  /data/Projects/ATLAS/media_census_summary.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ATLAS_ROOT = Path("/data/Projects/ATLAS")
+JSONL = ATLAS_ROOT / "media_census.jsonl"
+SUMMARY = ATLAS_ROOT / "media_census_summary.json"
+
+ROOTS = [
+    Path("/home/tom/models"),
+    Path("/home/tom/Models"),
+    Path("/home/tom/Datasets"),
+    Path("/home/tom/Pictures"),
+    Path("/home/tom/Videos"),
+    Path("/home/tom/Music"),
+    Path("/home/tom/Documents"),
+    Path("/data/Projects/ComfyUI"),  # A7 root normalize · was the ~/Projects/ComfyUI tree
+    Path("/data/Projects/MediaLab"),
+    Path("/data/Projects/FLUX.1-dev"),
+    Path("/data/Projects/ATLAS/media_pool"),
+    Path("/data/Projects/ATLAS/assets"),
+    Path("/data/Projects/ATLAS/artifacts"),
+    Path("/data/Projects/ATLAS/atoms"),
+    Path("/data/Projects/ATLAS/passes"),
+    Path("/data/Projects/ATLAS/forge"),
+    Path("/data/Projects/ATLAS/studio"),
+]
+
+SKIP_DIRS = {
+    ".git", "node_modules", "target", ".venv", ".nerfstudio.venv",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".cache", ".npm", ".local/share/Trash", "build", "dist",
+    ".chain", ".cc", ".claude", ".gently", ".tools",
+}
+
+# Minimum sizes per kind (bytes) — below these is noise.
+MIN_SIZE = {
+    "model":      10 * 1024 * 1024,   # 10 MB
+    "lora":        1 * 1024 * 1024,
+    "vae":         1 * 1024 * 1024,
+    "controlnet": 10 * 1024 * 1024,
+    "clip":        1 * 1024 * 1024,
+    "image":            1024,
+    "video":      100 * 1024,
+    "texture":         1024,
+    "shader":             0,
+    "alpha":           1024,
+    "workflow":         100,
+    "audio":           1024,
+    "dataset":      1 * 1024 * 1024,
+}
+
+# Extension → primary kind
+EXT_KIND = {
+    ".safetensors": "model",
+    ".ckpt":        "model",
+    ".gguf":        "model",
+    ".pt":          "model",
+    ".pth":         "model",
+    ".bin":         "model",
+    ".onnx":        "model",
+    ".pb":          "model",
+    ".h5":          "model",
+    ".png":  "image", ".jpg": "image", ".jpeg": "image",
+    ".webp": "image", ".tiff": "image", ".tif": "image",
+    ".bmp":  "image", ".avif": "image",
+    ".mp4":  "video", ".mov": "video", ".webm": "video",
+    ".mkv":  "video", ".avi": "video", ".gif": "video",
+    ".m4v":  "video", ".flv": "video",
+    ".exr":  "texture", ".hdr": "texture", ".tx": "texture",
+    ".dds":  "texture", ".ktx": "texture", ".ktx2": "texture",
+    ".glsl": "shader", ".frag": "shader", ".vert": "shader",
+    ".hlsl": "shader", ".wgsl": "shader", ".shader": "shader",
+    ".comp": "shader", ".geom": "shader",
+    ".wav":  "audio", ".mp3": "audio", ".flac": "audio",
+    ".ogg":  "audio", ".aac": "audio", ".m4a": "audio",
+    ".obj":  "mesh", ".glb": "mesh", ".gltf": "mesh",
+    ".fbx":  "mesh", ".stl": "mesh", ".ply": "mesh",
+    ".usdc": "mesh", ".usda": "mesh", ".usd": "mesh",
+    ".blend": "mesh",
+}
+
+# Path-substring → model family
+FAMILY_PATTERNS = [
+    (re.compile(r"flux", re.I),                "flux"),
+    (re.compile(r"sdxl|sd_xl|sd-xl", re.I),    "sdxl"),
+    (re.compile(r"sd3\.5|sd_3_5|sd-3\.5", re.I), "sd35"),
+    (re.compile(r"sd15|sd_1_5|sd-1\.5|v1-5", re.I), "sd15"),
+    (re.compile(r"hunyuan", re.I),             "hunyuan"),
+    (re.compile(r"ltx", re.I),                 "ltx"),
+    (re.compile(r"\bwan\b|wan2|wan-2", re.I),  "wan"),
+    (re.compile(r"trellis", re.I),             "trellis"),
+    (re.compile(r"pixal3d|pixal-3d", re.I),    "pixal3d"),
+    (re.compile(r"kokoro", re.I),              "kokoro"),
+    (re.compile(r"musicgen|audiogen", re.I),   "musicgen"),
+    (re.compile(r"qwen", re.I),                "qwen"),
+    (re.compile(r"llama", re.I),               "llama"),
+    (re.compile(r"deepseek", re.I),            "deepseek"),
+    (re.compile(r"clip", re.I),                "clip"),
+    (re.compile(r"\bt5\b", re.I),              "t5"),
+    (re.compile(r"depth-anything|depthanything", re.I), "depth-anything"),
+    (re.compile(r"sam[-_]?2|segment-anything", re.I), "sam"),
+    (re.compile(r"controlnet|control_net|cn-", re.I), "controlnet"),
+    (re.compile(r"birefnet|rembg|u2net", re.I), "matting"),
+    (re.compile(r"pulid", re.I),               "pulid"),
+    (re.compile(r"animatediff|animate-diff", re.I), "animatediff"),
+    (re.compile(r"dwpose|openpose", re.I),     "pose"),
+]
+
+# Path-substring → tag classification refinement
+PATH_TAGS = [
+    (re.compile(r"/loras?/", re.I),       ["lora"]),
+    (re.compile(r"/vae/", re.I),          ["vae"]),
+    (re.compile(r"/clip/", re.I),         ["clip-encoder"]),
+    (re.compile(r"/clip_vision/", re.I),  ["clip-vision"]),
+    (re.compile(r"/controlnet/", re.I),   ["controlnet"]),
+    (re.compile(r"/text_encoders/", re.I),["text-encoder"]),
+    (re.compile(r"/embeddings/", re.I),   ["embedding"]),
+    (re.compile(r"/checkpoints?/", re.I), ["checkpoint"]),
+    (re.compile(r"/unet/", re.I),         ["unet"]),
+    (re.compile(r"/diffusion_models/", re.I), ["diffusion-model"]),
+    (re.compile(r"/upscale_models?/", re.I),  ["upscaler"]),
+    (re.compile(r"/ipadapter/", re.I),    ["ip-adapter"]),
+    (re.compile(r"/photomaker/", re.I),   ["photomaker"]),
+    (re.compile(r"/workflows?/", re.I),   ["comfy-workflow"]),
+    (re.compile(r"alpha[_./-]|/mask[_./-]?|/matte/", re.I), ["alpha-mask"]),
+    (re.compile(r"\.cache/huggingface", re.I), ["hf-cache"]),
+    (re.compile(r"/datasets?/", re.I),    ["dataset"]),
+]
+
+
+def classify(path: Path, size: int):
+    """Return (kind, family, tags) or (None, None, None) to skip."""
+    ext = path.suffix.lower()
+    name = path.name.lower()
+    s    = str(path)
+
+    # Special: ComfyUI workflow JSON
+    if ext == ".json":
+        if "/workflows" in s.lower() or "comfy" in s.lower() or "workflow" in name:
+            return "workflow", None, ["comfy-workflow"]
+        return None, None, None  # skip generic JSON
+
+    kind = EXT_KIND.get(ext)
+    if kind is None:
+        return None, None, None
+
+    # Skip below minimum size threshold for the kind
+    if size < MIN_SIZE.get(kind, 0):
+        return None, None, None
+
+    # Family detection
+    family = None
+    for rx, fam in FAMILY_PATTERNS:
+        if rx.search(s):
+            family = fam
+            break
+
+    # Tag refinement from path substrings
+    tags = []
+    for rx, t in PATH_TAGS:
+        if rx.search(s):
+            tags.extend(t)
+
+    # If model in /loras/ → reclassify kind to lora
+    if kind == "model" and "lora" in tags:
+        kind = "lora"
+    if kind == "model" and "vae" in tags:
+        kind = "vae"
+    if kind == "model" and "controlnet" in tags:
+        kind = "controlnet"
+    if kind == "model" and "clip-encoder" in tags or "text-encoder" in tags:
+        kind = "clip"
+
+    # Alpha detection by filename
+    if kind == "image" and re.search(r"alpha|matte|mask", name):
+        tags.append("alpha-channel")
+
+    return kind, family, tags
+
+
+def walk(root: Path):
+    """Yield (path, size) for every regular file under root, with skip rules."""
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        # Prune skip dirs in-place
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not (st.st_mode & 0o170000 == 0o100000):  # not regular file
+                continue
+            yield p, st.st_size
+
+
+def scan(out_path: Path):
+    """Walk all ROOTS, classify, write JSONL. Return summary dict."""
+    counts        = Counter()
+    family_counts = Counter()
+    bytes_by_kind = Counter()
+    largest_by_kind = defaultdict(list)  # kind -> [(size, path)]
+    n_total = 0
+    n_kept  = 0
+
+    with out_path.open("w") as f:
+        for root in ROOTS:
+            for path, size in walk(root):
+                n_total += 1
+                kind, family, tags = classify(path, size)
+                if kind is None:
+                    continue
+                n_kept += 1
+                row = {
+                    "kind":   kind,
+                    "path":   str(path),
+                    "size":   size,
+                    "ext":    path.suffix.lower(),
+                    "family": family,
+                    "tags":   tags,
+                    "parent": str(path.parent),
+                    "root":   str(root),
+                }
+                f.write(json.dumps(row) + "\n")
+                counts[kind] += 1
+                if family:
+                    family_counts[family] += 1
+                bytes_by_kind[kind] += size
+                largest_by_kind[kind].append((size, str(path)))
+
+    # Trim largest lists to top-10
+    top_largest = {}
+    for k, lst in largest_by_kind.items():
+        lst.sort(reverse=True)
+        top_largest[k] = [{"size": s, "path": p} for s, p in lst[:10]]
+
+    summary = {
+        "scanned_files": n_total,
+        "kept_files":    n_kept,
+        "by_kind":       dict(counts.most_common()),
+        "bytes_by_kind": dict(bytes_by_kind.most_common()),
+        "by_family":     dict(family_counts.most_common()),
+        "top_largest_per_kind": top_largest,
+        "roots_scanned": [str(r) for r in ROOTS if r.exists()],
+    }
+    SUMMARY.write_text(json.dumps(summary, indent=2))
+    return summary
+
+
+def load_jsonl(path: Path):
+    rows = []
+    if not path.exists():
+        return rows
+    with path.open() as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def hum(n: int) -> str:
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024:
+            return f"{n:6.1f}{unit}"
+        n /= 1024
+    return f"{n:6.1f}P"
+
+
+def print_summary(s: dict):
+    print(f"=== media census · scanned {s['scanned_files']:,} files · kept {s['kept_files']:,} ===")
+    print()
+    print("kind                count            bytes")
+    for kind, count in s["by_kind"].items():
+        b = s["bytes_by_kind"].get(kind, 0)
+        print(f"  {kind:<18}{count:>8,}    {hum(b):>10}")
+    print()
+    print("model families")
+    for fam, count in s["by_family"].items():
+        print(f"  {fam:<18}{count:>8,}")
+    print()
+    print("top 3 largest per kind:")
+    for kind, top in s["top_largest_per_kind"].items():
+        print(f"  [{kind}]")
+        for row in top[:3]:
+            print(f"    {hum(row['size']):>10}  {row['path']}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scan",        action="store_true", help="force re-scan")
+    ap.add_argument("--summary",     action="store_true", help="print summary only")
+    ap.add_argument("--kind")
+    ap.add_argument("--family")
+    ap.add_argument("--bigger-than", type=int)
+    ap.add_argument("--top",         type=int)
+    ap.add_argument("--json",        action="store_true")
+    args = ap.parse_args()
+
+    if args.kind or args.family or args.bigger_than or args.top or args.json:
+        rows = load_jsonl(JSONL)
+        if args.kind:
+            rows = [r for r in rows if r["kind"] == args.kind]
+        if args.family:
+            rows = [r for r in rows if r.get("family") == args.family]
+        if args.bigger_than:
+            rows = [r for r in rows if r["size"] >= args.bigger_than]
+        if args.top:
+            rows.sort(key=lambda r: r["size"], reverse=True)
+            rows = rows[: args.top]
+        if args.json:
+            for r in rows:
+                print(json.dumps(r))
+            return
+        for r in rows:
+            print(f"  {hum(r['size']):>10}  [{r['kind']:<10}] {r.get('family') or '-':<12} {r['path']}")
+        return
+
+    if args.summary and JSONL.exists() and not args.scan:
+        s = json.loads(SUMMARY.read_text())
+        print_summary(s)
+        return
+
+    print(f"scanning… (this may take a couple minutes)", file=sys.stderr)
+    s = scan(JSONL)
+    print(f"wrote {JSONL}", file=sys.stderr)
+    print(f"wrote {SUMMARY}", file=sys.stderr)
+    print(file=sys.stderr)
+    print_summary(s)
+
+
+if __name__ == "__main__":
+    main()

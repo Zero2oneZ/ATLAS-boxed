@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# dcc — Developer-Coordination-Construction front door.
+#
+# The single way to talk to the DCC coordination database on the droplet
+# (Postgres, alongside ops_events). Every ATLAS system posts here: who it
+# is, that it is aware, what it is doing. Conflicts become tri-1 conflicts
+# and reconcile through the CLAUDE.md process.
+#
+# All droplet access goes through bin/droplet (tailscale → public IP), so
+# there is ONE place that knows how to reach prod. Reads are safe; mutating
+# verbs echo what they will do first.
+#
+#   bin/dcc deploy            # create the dcc database + schema + genesis (run once)
+#   bin/dcc status            # is the dcc db up? row counts + open conflicts
+#   bin/dcc agents            # list registered agents
+#   bin/dcc claims [agent]    # append-only claim stream (optionally one agent)
+#   bin/dcc claim <kind> <scope> '<json-body>'   # post a claim as $DCC_AGENT
+#   bin/dcc message <to|-> '<subject>: <body>'   # send a message (- = broadcast)
+#   bin/dcc conflicts         # open tri-1 conflicts
+#   bin/dcc open <scope> '<summary>'            # open a tri-1 conflict
+#   bin/dcc reconcile <id> <step> '<note>'      # log a CLAUDE.md-process step
+#   bin/dcc scopes [network]          # list public scopes (scope=2) + boundaries
+#   bin/dcc scope <key>               # get scope record for a micro-LLC
+#   bin/dcc set-scope <key> <scope> '<json-body>'  # set scope as DCC_AGENT
+#
+# Env:
+#   DCC_AGENT   your agent_id (default: claude-main-z21)
+#   DCC_WHO     free-form who_i_am (used by `register`)
+#   bin/dcc register <agent_id> <kind> '<who_i_am>'   # add yourself as an agent
+#
+set -euo pipefail
+cd /data/Projects/ATLAS
+[ -f .env ] && { set -a; . ./.env; set +a; }
+[ -z "${DCC_DSN:-}" ] && DCC_DSN="$(bin/vault_get DCC_DSN 2>/dev/null || true)"
+
+DCC_DIR="BACKEND/db/dcc"
+DCC_AGENT="${DCC_AGENT:-claude-main-z21}"
+
+# Global --json flag: machine-readable output for status/agents/claims/conflicts.
+# When set, queries emit a single JSON blob (json_agg) via psql -tA so callers
+# (agent_snake TUI, atlas_xmlc, other systems) can json.loads it directly.
+JSON=0
+for a in "$@"; do
+  case "$a" in --json|-J) JSON=1;; esac
+done
+# strip the flag from the positional args
+args=()
+for a in "$@"; do case "$a" in --json|-J) ;; *) args+=("$a");; esac; done
+set -- "${args[@]}"
+
+# Run a SQL stream against the DCC database. Two paths:
+#   1. DCC_DSN set (default): direct connection to the DO managed Postgres
+#      cluster via the local psql client (nix-shell -p postgresql).
+#   2. DCC_DSN unset: fall back to the droplet's local Postgres over bin/droplet ssh.
+run_psql() {
+  # args passed through to psql (e.g. -c '...'); SQL on stdin for -f/pipe use
+  if [ -n "${DCC_DSN:-}" ]; then
+    nix-shell -p postgresql --run "psql -v ON_ERROR_STOP=1 '$DCC_DSN' $*" < /dev/stdin
+  else
+    bin/droplet ssh "sudo -u postgres psql -v ON_ERROR_STOP=1 -d dcc $*" < /dev/stdin
+  fi
+}
+
+# Run SQL against a *different* db on the same cluster (used by deploy to
+# CREATE DATABASE against defaultdb/postgres). $1 = db name, rest = psql args.
+run_psql_db() {
+  local db="$1"; shift
+  if [ -n "${DCC_DSN:-}" ]; then
+    # rebuild the DSN with the requested dbname
+    local base; base="$(printf '%s' "$DCC_DSN" | sed -E 's/[[:space:]]*dbname=[^ ]+//')"
+    nix-shell -p postgresql --run "psql -v ON_ERROR_STOP=1 '$base dbname=$db' $*" < /dev/stdin
+  else
+    bin/droplet ssh "sudo -u postgres psql -v ON_ERROR_STOP=1 -d '$db' $*" < /dev/stdin
+  fi
+}
+
+cmd="${1:-status}"; shift || true
+
+case "$cmd" in
+  deploy)
+    echo ">> will CREATE DATABASE dcc on the droplet (if absent) and load schema + genesis."
+    echo ">> agents/claims/messages/conflicts/reconciliations will be created."
+    # 1. ensure the database exists (run against the cluster's default db)
+    run_psql_db defaultdb <<'SQL'
+SELECT 'CREATE DATABASE dcc' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='dcc')\gexec
+SQL
+    # 2. load schema then genesis against dcc
+    cat "$DCC_DIR/schema.sql" "$DCC_DIR/genesis.sql" | run_psql
+    echo ">> dcc deployed. run: bin/dcc status"
+    ;;
+
+  status)
+    if [ "$JSON" = "1" ]; then
+      run_psql -tA <<'SQL'
+SELECT jsonb_pretty(jsonb_build_object(
+  'agents', (SELECT count(*) FROM agents),
+  'claims', (SELECT count(*) FROM claims),
+  'messages', (SELECT count(*) FROM messages),
+  'open_conflicts', (SELECT count(*) FROM conflicts WHERE status IN ('open','reconciling')),
+  'scopes', (SELECT count(*) FROM scopes),
+  'public_scopes', (SELECT count(*) FROM scopes WHERE scope=2),
+  'active_agents', (SELECT coalesce(json_agg(row_to_json(t)),'[]')
+    FROM (SELECT agent_id, kind, declared_scope, last_seen FROM agents WHERE status='active' ORDER BY last_seen DESC LIMIT 50) t),
+  'open_conflict_list', (SELECT coalesce(json_agg(row_to_json(t)),'[]')
+    FROM (SELECT id, kind, scope, raised_by, status, raised_at, summary FROM conflicts WHERE status IN ('open','reconciling') ORDER BY raised_at DESC LIMIT 50) t),
+  'top_scopes', (SELECT coalesce(json_agg(row_to_json(t)),'[]')
+    FROM (SELECT key, owner, network, launch_context, virality FROM scopes WHERE scope=2 ORDER BY virality DESC LIMIT 20) t)
+));
+SQL
+    else
+      run_psql <<'SQL'
+\echo === DCC status ===
+SELECT 'agents', count(*) FROM agents
+UNION ALL SELECT 'claims', count(*) FROM claims
+UNION ALL SELECT 'messages', count(*) FROM messages
+UNION ALL SELECT 'open_conflicts', count(*) FROM conflicts WHERE status IN ('open','reconciling')
+UNION ALL SELECT 'scopes', count(*) FROM scopes
+UNION ALL SELECT 'public_scopes', count(*) FROM scopes WHERE scope=2;
+\echo --- active agents ---
+SELECT agent_id, kind, declared_scope, last_seen FROM agents WHERE status='active' ORDER BY last_seen DESC LIMIT 20;
+\echo --- open conflicts ---
+SELECT id, kind, scope, raised_by, status, raised_at FROM conflicts WHERE status IN ('open','reconciling') ORDER BY raised_at DESC LIMIT 20;
+\echo --- top public scopes ---
+SELECT key, owner, network, launch_context, virality FROM scopes WHERE scope=2 ORDER BY virality DESC LIMIT 15;
+SQL
+    fi
+    ;;
+
+  agents)
+    if [ "$JSON" = "1" ]; then
+      run_psql -tA <<'SQL'
+SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (
+  SELECT agent_id, kind, declared_scope, who_i_am, status, first_seen, last_seen
+  FROM agents ORDER BY last_seen DESC
+) t;
+SQL
+    else
+      run_psql <<'SQL'
+SELECT agent_id, kind, declared_scope, status, last_seen, left(who_i_am,60) FROM agents ORDER BY last_seen DESC;
+SQL
+    fi
+    ;;
+
+  register)
+    id="${1:?agent_id}"; kind="${2:?kind}"; who="${3:?who_i_am}"; scope="${DCC_SCOPE:-/data/Projects/ATLAS}"
+    who_esc="${who//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO agents (agent_id, kind, declared_scope, who_i_am, status)
+VALUES ('$id', '$kind', '$scope', '$who_esc', 'active')
+ON CONFLICT (agent_id) DO UPDATE SET last_seen=now(), status='active', who_i_am=EXCLUDED.who_i_am;
+SQL
+    echo ">> registered $id"
+    ;;
+
+  claims)
+    agent="${1:-}"
+    if [ "$JSON" = "1" ]; then
+      if [ -z "$agent" ]; then
+        run_psql -tA <<'SQL'
+SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (
+  SELECT id, agent_id, kind, scope, body, ts FROM claims ORDER BY id
+) t;
+SQL
+      else
+        run_psql -tA <<SQL
+SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (
+  SELECT id, agent_id, kind, scope, body, ts FROM claims WHERE agent_id='$agent' ORDER BY id
+) t;
+SQL
+      fi
+    else
+      if [ -z "$agent" ]; then
+        run_psql <<'SQL'
+SELECT id, ts, agent_id, kind, scope, left(body::text,120) FROM claims ORDER BY id;
+SQL
+      else
+        run_psql <<SQL
+SELECT id, ts, kind, scope, left(body::text,120) FROM claims WHERE agent_id='$agent' ORDER BY id;
+SQL
+      fi
+    fi
+    ;;
+
+  claim)
+    kind="${1:?claim kind}"; scope="${2:?scope}"; body="${3:?json body}"
+    body_esc="${body//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO claims (agent_id, kind, scope, body)
+VALUES ('$DCC_AGENT', '$kind', '$scope', '$body_esc'::jsonb)
+RETURNING id, ts;
+SQL
+    ;;
+
+  message)
+    to="${1:?to_agent (or - for broadcast)}"; rest="${2:?subject: body}"
+    subject="${rest%%:*}"; body="${rest#*:}"; body="${body# }"
+    to_sql=$([ "$to" = "-" ] && echo "NULL" || echo "'$to'")
+    subj_esc="${subject//\'/\'\'}"; body_esc="${body//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO messages (from_agent, to_agent, subject, body)
+VALUES ('$DCC_AGENT', $to_sql, '$subj_esc', '$body_esc')
+RETURNING id, ts;
+SQL
+    ;;
+
+  conflicts|open)
+    if [ "$JSON" = "1" ]; then
+      run_psql -tA <<'SQL'
+SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (
+  SELECT id, kind, scope, raised_by, status, summary, raised_at, reconciled_at
+  FROM conflicts WHERE status IN ('open','reconciling') ORDER BY raised_at DESC
+) t;
+SQL
+    else
+      run_psql <<'SQL'
+SELECT id, kind, scope, raised_by, status, raised_at, left(summary,100) FROM conflicts WHERE status IN ('open','reconciling') ORDER BY raised_at DESC;
+SQL
+    fi
+    ;;
+
+  open-conflict)
+    scope="${1:?scope}"; summary="${2:?summary}"
+    sum_esc="${summary//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO conflicts (kind, scope, raised_by, summary)
+VALUES ('tri-1', '$scope', '$DCC_AGENT', '$sum_esc')
+RETURNING id, raised_at;
+SQL
+    ;;
+
+  reconcile)
+    cid="${1:?conflict id}"; step="${2:?step}"; note="${3:?note}"
+    note_esc="${note//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO reconciliations (conflict_id, step, actor, note)
+VALUES ($cid, '$step', '$DCC_AGENT', '$note_esc');
+UPDATE conflicts SET status='reconciling' WHERE id=$cid AND status='open';
+SQL
+    echo ">> logged $step for conflict $cid"
+    ;;
+
+  resolve)
+    cid="${1:?conflict id}"; resolution="${2:?resolution json}"
+    res_esc="${resolution//\'/\'\'}"
+    run_psql <<SQL
+UPDATE conflicts SET status='reconciled', reconciled_by='$DCC_AGENT',
+  reconciled_at=now(), resolution='$res_esc'::jsonb
+WHERE id=$cid;
+INSERT INTO reconciliations (conflict_id, step, actor, note)
+VALUES ($cid, 'verified', '$DCC_AGENT', 'conflict resolved');
+SQL
+    echo ">> conflict $cid reconciled"
+    ;;
+
+  scopes)
+    net="${1:-}"
+    if [ "$JSON" = "1" ]; then
+      if [ -z "$net" ]; then
+        run_psql -tA <<'SQL'
+SELECT jsonb_pretty(jsonb_build_object(
+  'scopes', (SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (SELECT key, owner, network, launch_context, role, virality, updated FROM scopes WHERE scope=2 ORDER BY virality DESC LIMIT 100) t),
+  'boundaries', (SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (SELECT from_key, to_key, status, negotiated_scope, from_scope, to_scope FROM v_scope_boundaries LIMIT 100) t)
+));
+SQL
+      else
+        run_psql -tA <<SQL
+SELECT jsonb_pretty(jsonb_build_object(
+  'scopes', (SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (SELECT key, owner, network, launch_context, role, virality, updated FROM scopes WHERE scope=2 AND network='$net' ORDER BY virality DESC LIMIT 100) t)
+));
+SQL
+      fi
+    else
+      if [ -z "$net" ]; then
+        run_psql <<'SQL'
+\echo === public scopes (scope=2) ===
+SELECT key, owner, network, launch_context, role, virality, updated FROM scopes WHERE scope=2 ORDER BY virality DESC LIMIT 30;
+\echo --- recent boundaries ---
+SELECT from_key, to_key, status, negotiated_scope, created FROM v_scope_boundaries LIMIT 20;
+SQL
+      else
+        run_psql <<SQL
+\echo === public scopes for network $net ===
+SELECT key, owner, launch_context, role, virality, updated FROM scopes WHERE scope=2 AND network='$net' ORDER BY virality DESC LIMIT 30;
+SQL
+      fi
+    fi
+    ;;
+
+  scope)
+    key="${1:?key}"
+    if [ "$JSON" = "1" ]; then
+      run_psql -tA <<SQL
+SELECT coalesce(json_agg(row_to_json(t)),'[]') FROM (
+  SELECT key, scope, owner, network, parent_key, launch_context, role, virality, public_face, private_payload, created, updated
+  FROM scopes WHERE key='$key'
+) t;
+SQL
+    else
+      run_psql <<SQL
+SELECT key, scope, owner, network, parent_key, launch_context, role, virality, updated FROM scopes WHERE key='$key';
+SQL
+    fi
+    ;;
+
+  set-scope)
+    key="${1:?key}"; sc="${2:?scope (-1|0|1|2)}"; body="${3:-{}}"
+    body_esc="${body//\'/\'\'}"
+    run_psql <<SQL
+INSERT INTO scopes (key, scope, owner, network, public_face, updated)
+VALUES ('$key', $sc, '$DCC_AGENT', 'guild-default', '$body_esc'::jsonb, now())
+ON CONFLICT(key) DO UPDATE SET
+  scope=EXCLUDED.scope,
+  public_face=COALESCE(EXCLUDED.public_face, scopes.public_face),
+  updated=now();
+INSERT INTO claims (agent_id, kind, scope, body)
+VALUES ('$DCC_AGENT', 'state', '$key', jsonb_build_object('scope', $sc, 'actor', '$DCC_AGENT', 'ts', now()));
+SQL
+    echo ">> scope $key = $sc"
+    ;;
+
+  # ── Platform task management (2026-08-09) ──────────────────────────
+  # Tasks are claims with kind="task". The task_order claim (kind="task_order",
+  # scope="platform/order") holds the current sequence. Status changes are
+  # posted as new checkpoint claims (append-only — old status rows stay).
+  tasks)
+    wave_filter="${1:-}"
+    status_filter="${2:-}"
+    # --json flag already parsed at the top of the script
+    if [ "$JSON" = "1" ]; then
+      # Build WHERE clauses for the outer query
+      outer_where=""
+      [ -n "$wave_filter" ] && [ "$wave_filter" != "--pending" ] && [ "$wave_filter" != "--wave" ] && outer_where="WHERE t.wave = '$wave_filter'"
+      if [ "$wave_filter" = "--wave" ]; then
+        w="${2:?wave id}"; shift
+        outer_where="WHERE t.wave = '$w'"
+      fi
+      if [ "$wave_filter" = "--pending" ] || [ "$status_filter" = "--pending" ]; then
+        if [ -z "$outer_where" ]; then outer_where="WHERE t.status = 'pending'"
+        else outer_where="$outer_where AND t.status = 'pending'"; fi
+      fi
+      run_psql -tA <<SQL
+SELECT coalesce(json_agg(t ORDER BY t."order"), '[]') FROM (
+  SELECT c.scope, c.body->>'task' AS task, c.body->>'wave' AS wave,
+         COALESCE(
+           (SELECT ch.body->>'status' FROM claims ch
+            WHERE ch.scope = c.scope AND ch.kind = 'checkpoint'
+            ORDER BY ch.id DESC LIMIT 1),
+           c.body->>'status'
+         ) AS status,
+         (c.body->>'order')::int AS "order",
+         (c.body->>'priority')::int AS priority,
+         c.body->>'how' AS how, c.body->>'why' AS why,
+         c.body->>'effort_hours' AS effort_hours, c.body->>'file' AS file,
+         c.body->>'depends_on' AS depends_on,
+         c.body->>'reorder_rules' AS reorder_rules
+  FROM claims c
+  WHERE c.kind = 'task'
+) t
+$outer_where;
+SQL
+    else
+      outer_where=""
+      [ -n "$wave_filter" ] && [ "$wave_filter" != "--pending" ] && [ "$wave_filter" != "--wave" ] && outer_where="WHERE t.wave = '$wave_filter'"
+      if [ "$wave_filter" = "--wave" ]; then
+        w="${2:?wave id}"; shift
+        outer_where="WHERE t.wave = '$w'"
+      fi
+      if [ "$wave_filter" = "--pending" ] || [ "$status_filter" = "--pending" ]; then
+        if [ -z "$outer_where" ]; then outer_where="WHERE t.status = 'pending'"
+        else outer_where="$outer_where AND t.status = 'pending'"; fi
+      fi
+      run_psql <<SQL
+SELECT t."order" AS "#", t.scope, t.task, t.wave, t.status, t.pri, t.hrs FROM (
+  SELECT c.scope, c.body->>'task' AS task, c.body->>'wave' AS wave,
+         COALESCE(
+           (SELECT ch.body->>'status' FROM claims ch
+            WHERE ch.scope = c.scope AND ch.kind = 'checkpoint'
+            ORDER BY ch.id DESC LIMIT 1),
+           c.body->>'status'
+         ) AS status,
+         (c.body->>'order')::int AS "order",
+         (c.body->>'priority')::int AS pri,
+         (c.body->>'effort_hours')::real AS hrs
+  FROM claims c
+  WHERE c.kind = 'task'
+) t
+$outer_where
+ORDER BY t."order";
+SQL
+    fi
+    ;;
+
+  task-done)
+    scope="${1:?task scope (e.g. platform/p1-design-tokens)}"
+    run_psql <<SQL
+INSERT INTO claims (agent_id, kind, scope, body)
+VALUES ('$DCC_AGENT', 'checkpoint', '$scope',
+        jsonb_build_object('status', 'completed', 'completed_by', '$DCC_AGENT', 'ts', now()));
+SQL
+    echo ">> task-done $scope"
+    ;;
+
+  task-start)
+    scope="${1:?task scope (e.g. platform/p1-design-tokens)}"
+    run_psql <<SQL
+INSERT INTO claims (agent_id, kind, scope, body)
+VALUES ('$DCC_AGENT', 'checkpoint', '$scope',
+        jsonb_build_object('status', 'in_progress', 'started_by', '$DCC_AGENT', 'ts', now()));
+SQL
+    echo ">> task-start $scope"
+    ;;
+
+  task-order)
+    # Post a new task_order claim. Args: ordered scope list as space-separated tokens.
+    # The body is a JSON array of scope strings.
+    shift || true  # consume the "task-order" verb
+    scopes_json="["
+    first=1
+    for s in "$@"; do
+      [ $first -eq 1 ] && first=0 || scopes_json="$scopes_json, "
+      scopes_json="$scopes_json\"$s\""
+    done
+    scopes_json="$scopes_json]"
+    run_psql <<SQL
+INSERT INTO claims (agent_id, kind, scope, body)
+VALUES ('$DCC_AGENT', 'task_order', 'platform/order',
+        jsonb_build_object('order', '$scopes_json'::jsonb, 'reordered_by', '$DCC_AGENT', 'ts', now()));
+SQL
+    echo ">> task-order posted ($# scopes)"
+    ;;
+
+  sweep)
+    # The did-we-forget report (2026-08-16). Run at session start, after any
+    # deep rabbit hole, and before ending a session. Answers: what's open,
+    # what's stale, what's claimed-but-not-true, what happened last.
+    echo "=== DCC sweep — did we forget anything? ==="
+    echo
+    echo "── open tasks (not completed) ──"
+    run_psql -tA <<SQL
+SELECT t.scope || '  [' || t.status || ']  ' || left(t.task, 80) FROM (
+  SELECT c.scope, c.body->>'task' AS task,
+         COALESCE((SELECT ch.body->>'status' FROM claims ch WHERE ch.scope=c.scope AND ch.kind='checkpoint' ORDER BY ch.id DESC LIMIT 1), c.body->>'status') AS status,
+         (c.body->>'order')::int AS ord
+  FROM claims c WHERE c.kind='task') t
+WHERE t.status IS DISTINCT FROM 'completed' AND t.status IS DISTINCT FROM 'done'
+ORDER BY t.ord NULLS LAST;
+SQL
+    echo
+    echo "── stale in-progress (started >12h ago, never closed) ──"
+    run_psql -tA <<SQL
+SELECT scope || '  started ' || max(ts)::text FROM claims
+WHERE kind='checkpoint' AND body->>'status'='in_progress'
+  AND scope NOT IN (SELECT scope FROM claims WHERE kind='checkpoint' AND body->>'status' IN ('completed','done'))
+GROUP BY scope HAVING max(ts) < now() - interval '12 hours';
+SQL
+    echo
+    echo "── 'up' claims vs reality (service state claims, probed now) ──"
+    run_psql -tA <<'SQL' | while IFS='|' read -r scope port; do
+SELECT DISTINCT scope, body->>'port' FROM claims
+WHERE kind='state' AND body->>'status'='up' AND body ? 'port';
+SQL
+      [ -n "$port" ] || continue
+      if (echo > "/dev/tcp/127.0.0.1/$port") 2>/dev/null; then st="🟢"; else st="🔴 DARK"; fi
+      echo "  $st $scope :$port"
+    done
+    echo
+    echo "── last 5 checkpoints (what happened most recently) ──"
+    run_psql -tA <<SQL
+SELECT scope || '  |  ' || left(coalesce(body->>'note', body->>'status', ''), 100) FROM claims WHERE kind='checkpoint' ORDER BY id DESC LIMIT 5;
+SQL
+    echo
+    echo "── open tri-1 conflicts ──"
+    run_psql -tA <<SQL
+SELECT count(*) || ' open' FROM conflicts WHERE status IN ('open','reconciling');
+SQL
+    ;;
+
+  *) echo "usage: bin/dcc {deploy|status|agents|register|claims|claim|message|conflicts|open-conflict|reconcile|resolve|scopes|scope|set-scope|tasks|task-start|task-done|task-order|sweep}"; exit 1 ;;
+esac

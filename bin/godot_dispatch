@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""godot_dispatch — unified Godot CLI for ATLAS (per docs/GEN_GODOT_PLAN.md).
+
+Single dispatcher that wraps the 5 existing Godot bins + a new Blender->Godot
+bridge.  This is a router — it shells to the underlying tools, never
+re-implements them.
+
+Subcommands:
+  scene           — per-scene .tscn from scenes/<cid>.json (wraps scene_to_godot)
+  gdscript        — CharacterBody3D stub per archetype (wraps gaea_npc)
+  export-tscn     — full .tscn scaffold from game_brief (wraps gaea_tscn)
+  build-mobile    — Android .apk (wraps gaea_build --platform android)
+  build-html5     — HTML5/WASM (wraps gaea_build --platform web)
+  build-desktop   — Linux/Win/Mac (wraps gaea_build --platform <os>)
+  live-link       — JSON-RPC into a running editor over Godot LSP :6005
+  package-asset   — zip godot_project/ -> assets/by_category/scene/
+  material        — DAEDALUS shader_stack -> .tres (wraps gaea_material)
+  import-mesh     — Blender .glb -> minimal .tscn referencing the mesh
+  list            — enumerate every .tscn known to ATLAS
+  doctor          — detect Godot binary, print install hint if missing
+
+Output convention (per spec §2):
+  .tscn  -> assets/by_model/godot/<asset_cid>.tscn
+  .zip   -> assets/by_category/scene/<asset_cid>.zip
+  .gd    -> assets/by_category/gdscript/<asset_cid>.gd
+  .tres  -> assets/by_category/material/<asset_cid>.tres
+  build  -> assets/by_category/build/<asset_cid>.<ext>
+
+All outputs are auto-registered via bin/atlas_asset register and
+stamped with $ATLAS_SESSION_CID via bin/atlas_log emit.
+
+GAEA (lurker-ca444aef) is the owning agent.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ── paths ───────────────────────────────────────────────────────────────
+ATLAS = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+BIN = ATLAS / "bin"
+SCENES = ATLAS / "scenes"
+GODOT_LEGACY = ATLAS / "godot"
+ASSETS = ATLAS / "assets"
+BY_MODEL = ASSETS / "by_model"
+BY_CAT = ASSETS / "by_category"
+BUILDS = ATLAS / "BUILDS"
+LOG = ATLAS / "logs" / "godot_dispatch.jsonl"
+
+# Default GDScript live-link port (Godot's LSP)
+LIVE_LINK_PORT = 6005
+
+# Per-spec asset-category mapping
+CAT_FOR_EXT = {
+    ".tscn": ("by_model", "godot"),
+    ".gd":   ("by_category", "gdscript"),
+    ".tres": ("by_category", "material"),
+    ".zip":  ("by_category", "scene"),
+    ".apk":  ("by_category", "build"),
+    ".exe":  ("by_category", "build"),
+    ".html": ("by_category", "build"),
+    ".wasm": ("by_category", "build"),
+    ".x86_64": ("by_category", "build"),
+    ".app":  ("by_category", "build"),
+}
+
+# atlas_asset register categories must be from its strict vocab.
+# Map our outputs onto that vocab. The 'scene' / 'object' / 'mesh' values
+# below all match atlas_asset's --category choices.
+ATLAS_ASSET_CATEGORY = {
+    ".tscn": "scene",
+    ".gd":   "prompt_card",   # closest existing kind for code-as-asset
+    ".tres": "texture",       # materials live next to textures
+    ".zip":  "scene",
+    ".apk":  "scene",
+    ".exe":  "scene",
+    ".html": "scene",
+    ".wasm": "scene",
+    ".x86_64": "scene",
+    ".app":  "scene",
+    ".glb":  "mesh",
+}
+
+
+# ── helpers ─────────────────────────────────────────────────────────────
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def session_cid() -> str:
+    return os.environ.get("ATLAS_SESSION_CID") or ""
+
+
+def sha16(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:16]
+
+
+def cid_of_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def recipe_cid(payload: dict) -> str:
+    """Deterministic recipe_cid = sha256(canonical_inputs)[:16]."""
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return sha16(body.encode())
+
+
+def detect_godot() -> str | None:
+    """Find the godot binary in PATH or via env."""
+    for env in ("GODOT_BIN", "GODOT4_BIN"):
+        v = os.environ.get(env)
+        if v and Path(v).is_file():
+            return v
+    for name in ("godot", "godot4", "godot-4", "godot.x86_64"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def install_hint() -> str:
+    return (
+        "Godot binary not found.\n"
+        "  Install options:\n"
+        "    NixOS:   nix profile install nixpkgs#godot_4\n"
+        "    Linux:   curl -L https://github.com/godotengine/godot/releases\n"
+        "             /download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip"
+        "  Or set:   GODOT_BIN=/path/to/godot.x86_64\n"
+        "  Then re-run this command. Output planning still works without it."
+    )
+
+
+def log_jsonl(rec: dict) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def atlas_log_emit(kind: str, path: str | None = None,
+                   workflow: str = "godot_dispatch", recipe: str = "",
+                   meta: dict | None = None) -> None:
+    """Append-only event log via bin/atlas_log."""
+    cmd = [str(BIN / "atlas_log"), "emit",
+           "--bin", "godot_dispatch",
+           "--kind", "emit_artifact"]
+    if path:
+        cmd += ["--path", str(path)]
+    if workflow:
+        cmd += ["--workflow", workflow]
+    if recipe:
+        cmd += ["--recipe-cid", recipe]
+    sid = session_cid()
+    if sid:
+        cmd += ["--session", sid]
+    if meta:
+        cmd += ["--meta", json.dumps(meta, sort_keys=True)]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def asset_register(path: Path, subject: str = "",
+                   provenance: str = "generated",
+                   label: str = "godot_dispatch") -> str:
+    """Auto-register via bin/atlas_asset; returns asset_cid (sha256[:16]).
+
+    Falls back to local CID if the registrar is unavailable so the dispatcher
+    never blocks on registry hiccups.
+    """
+    cid = cid_of_file(path) if path.is_file() else recipe_cid(
+        {"path": str(path), "ts": now_iso()})
+    cat = ATLAS_ASSET_CATEGORY.get(path.suffix.lower(), "scene")
+    cmd = [str(BIN / "atlas_asset"), "register", str(path),
+           "--category", cat,
+           "--provenance", provenance,
+           "--label", label]
+    if subject:
+        cmd += ["--subject", subject]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            try:
+                rec = json.loads(r.stdout)
+                if isinstance(rec, dict) and rec.get("cid"):
+                    return rec["cid"]
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return cid
+
+
+def canonical_path(src: Path, asset_cid: str) -> Path:
+    """Compute the canonical assets/ slot for an output file."""
+    ext = src.suffix.lower()
+    bucket, sub = CAT_FOR_EXT.get(ext, ("by_category", "scene"))
+    out = ASSETS / bucket / sub
+    out.mkdir(parents=True, exist_ok=True)
+    return out / f"{asset_cid}{ext}"
+
+
+def stage_into_assets(src: Path, subject: str = "",
+                      provenance: str = "generated") -> tuple[Path, str]:
+    """Copy/move file to canonical asset slot + register; returns (dst, cid)."""
+    if not src.is_file():
+        return src, ""
+    cid = cid_of_file(src)
+    dst = canonical_path(src, cid)
+    if str(src.resolve()) != str(dst.resolve()):
+        if not dst.exists():
+            shutil.copy2(src, dst)
+    asset_register(dst, subject=subject, provenance=provenance)
+    return dst, cid
+
+
+def run_bin(name: str, *args: str, check: bool = False) -> subprocess.CompletedProcess:
+    """Shell to a sibling bin; return CompletedProcess."""
+    cmd = [str(BIN / name), *map(str, args)]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=900,
+                          check=check)
+
+
+# ── subcommand: scene (wraps scene_to_godot) ────────────────────────────
+def cmd_scene(args) -> dict:
+    sp = SCENES / f"{args.cid}.json"
+    if not sp.exists():
+        return {"ok": False, "error": f"scene not found: {sp}"}
+    # use scene_to_godot's own emit path then relocate
+    legacy_out = GODOT_LEGACY / f"{args.cid}.tscn"
+    GODOT_LEGACY.mkdir(parents=True, exist_ok=True)
+    r = run_bin("scene_to_godot", "--scene", args.cid)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    dst, cid = stage_into_assets(legacy_out, subject=f"scene_{args.cid}")
+    rcid = recipe_cid({"op": "scene", "scene_cid": args.cid})
+    atlas_log_emit("scene", path=str(dst), recipe=rcid,
+                   meta={"scene_cid": args.cid, "asset_cid": cid})
+    return {"ok": True, "subcmd": "scene", "scene_cid": args.cid,
+            "asset_cid": cid, "tscn_path": str(dst), "recipe_cid": rcid}
+
+
+# ── subcommand: gdscript (wraps gaea_npc) ───────────────────────────────
+def cmd_gdscript(args) -> dict:
+    if not args.brief:
+        return {"ok": False, "error": "--brief required"}
+    r = run_bin("gaea_npc", args.brief)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    try:
+        rec = json.loads(r.stdout)
+    except Exception:
+        rec = {"written": []}
+    staged = []
+    for p in rec.get("written") or []:
+        dst, cid = stage_into_assets(Path(p), subject=f"npc_{Path(p).stem}")
+        staged.append({"src": p, "dst": str(dst), "asset_cid": cid})
+    rcid = recipe_cid({"op": "gdscript", "brief": args.brief,
+                       "archetype": args.archetype or ""})
+    atlas_log_emit("gdscript", path=str(staged[0]["dst"]) if staged else None,
+                   recipe=rcid, meta={"brief": args.brief, "count": len(staged)})
+    return {"ok": True, "subcmd": "gdscript", "brief": args.brief,
+            "scripts": staged, "recipe_cid": rcid}
+
+
+# ── subcommand: export-tscn (wraps gaea_tscn) ───────────────────────────
+def cmd_export_tscn(args) -> dict:
+    if not args.brief:
+        return {"ok": False, "error": "--brief required"}
+    r = run_bin("gaea_tscn", args.brief)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    try:
+        rec = json.loads(r.stdout)
+    except Exception:
+        rec = {}
+    src = Path(rec.get("scene_path") or "")
+    dst, cid = (src, "")
+    if src.is_file():
+        dst, cid = stage_into_assets(src, subject=f"tscn_{args.brief}")
+    rcid = recipe_cid({"op": "export-tscn", "brief": args.brief})
+    atlas_log_emit("export-tscn", path=str(dst), recipe=rcid,
+                   meta={"brief": args.brief, "asset_cid": cid})
+    return {"ok": True, "subcmd": "export-tscn", "brief": args.brief,
+            "tscn_path": str(dst), "asset_cid": cid, "recipe_cid": rcid}
+
+
+# ── build-* wrappers (mobile/html5/desktop) via gaea_build ──────────────
+def _build(args, platform: str) -> dict:
+    if not args.brief:
+        return {"ok": False, "error": "--brief required"}
+    gb = detect_godot()
+    r = run_bin("gaea_build", args.brief, "--platform", platform)
+    try:
+        rec = json.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        rec = {}
+    artifact = Path(rec.get("artifact") or "")
+    dst, cid = (artifact, "")
+    if artifact.is_file():
+        dst, cid = stage_into_assets(artifact, subject=f"build_{platform}_{args.brief}")
+    rcid = recipe_cid({"op": f"build-{platform}", "brief": args.brief,
+                       "platform": platform})
+    atlas_log_emit(f"build-{platform}", path=str(dst), recipe=rcid,
+                   meta={"brief": args.brief, "platform": platform,
+                         "godot_present": bool(gb), "status": rec.get("status")})
+    out = {"ok": True, "subcmd": f"build-{platform}", "platform": platform,
+           "brief": args.brief, "asset_cid": cid, "artifact": str(dst),
+           "godot_present": bool(gb), "build_status": rec.get("status"),
+           "recipe_cid": rcid}
+    if not gb:
+        out["install_hint"] = install_hint()
+    return out
+
+
+def cmd_build_mobile(args):  return _build(args, "android")
+def cmd_build_html5(args):   return _build(args, "web")
+def cmd_build_desktop(args):
+    os_ = (args.os or "linux").lower()
+    if os_ not in ("linux", "win", "mac"):
+        return {"ok": False, "error": "--os must be linux|win|mac"}
+    return _build(args, os_)
+
+
+# ── subcommand: material (wraps gaea_material) ──────────────────────────
+def cmd_material(args) -> dict:
+    if not args.brief and not args.stack_cid:
+        return {"ok": False, "error": "--brief or --stack-cid required"}
+    cmd = ["gaea_material", args.brief or args.stack_cid]
+    if args.stack_cid:
+        cmd += ["--stack-cid", args.stack_cid]
+    r = run_bin(*cmd)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    try:
+        rec = json.loads(r.stdout)
+    except Exception:
+        rec = {"written": []}
+    staged = []
+    for p in rec.get("written") or []:
+        dst, cid = stage_into_assets(Path(p), subject=f"mat_{Path(p).stem}")
+        staged.append({"src": p, "dst": str(dst), "asset_cid": cid})
+    rcid = recipe_cid({"op": "material", "brief": args.brief,
+                       "stack_cid": args.stack_cid or ""})
+    atlas_log_emit("material",
+                   path=str(staged[0]["dst"]) if staged else None,
+                   recipe=rcid, meta={"count": len(staged)})
+    return {"ok": True, "subcmd": "material", "materials": staged,
+            "recipe_cid": rcid}
+
+
+# ── subcommand: live-link (JSON-RPC into running editor) ────────────────
+def cmd_live_link(args) -> dict:
+    """Live-link sends a JSON-RPC message to a running godot --editor on
+    the LSP port. We don't ship the godot_mcp.gd peer here; we provide the
+    client-side dispatcher per the spec §3 step 3.
+    """
+    import socket
+    port = int(args.port or LIVE_LINK_PORT)
+    method = args.method or "scene.list"
+    params_raw = args.params or "{}"
+    try:
+        params = json.loads(params_raw)
+    except Exception as e:
+        return {"ok": False, "error": f"--params not JSON: {e}"}
+    payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    body = json.dumps(payload).encode()
+    header = f"Content-Length: {len(body)}\r\n\r\n".encode()
+    msg = header + body
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(msg)
+            data = s.recv(65536).decode("utf-8", "replace")
+    except (ConnectionRefusedError, socket.timeout) as e:
+        return {"ok": False, "error": f"no godot editor at :{port} — {e}. "
+                "Start Godot with: godot --editor --lsp-port=6005"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    rcid = recipe_cid({"op": "live-link", "method": method, "params": params})
+    atlas_log_emit("live-link", recipe=rcid,
+                   meta={"port": port, "method": method})
+    return {"ok": True, "subcmd": "live-link", "port": port,
+            "method": method, "response": data, "recipe_cid": rcid}
+
+
+# ── subcommand: package-asset (zip godot_project/) ──────────────────────
+def cmd_package_asset(args) -> dict:
+    if not args.brief:
+        return {"ok": False, "error": "--brief required"}
+    proj = BUILDS / "godot" / args.brief / "godot_project"
+    if not proj.is_dir():
+        # Try to scaffold one first
+        r = run_bin("gaea_tscn", args.brief)
+        if r.returncode != 0 or not proj.is_dir():
+            return {"ok": False, "error": f"no godot_project at {proj} "
+                    "(run export-tscn first)"}
+    tmp_zip = BUILDS / "godot" / args.brief / f"{args.brief}.zip"
+    tmp_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, _, files in os.walk(proj):
+            for fn in files:
+                full = Path(root) / fn
+                zf.write(full, arcname=full.relative_to(proj.parent))
+    dst, cid = stage_into_assets(tmp_zip, subject=f"package_{args.brief}")
+    rcid = recipe_cid({"op": "package-asset", "brief": args.brief})
+    atlas_log_emit("package-asset", path=str(dst), recipe=rcid,
+                   meta={"brief": args.brief, "asset_cid": cid})
+    return {"ok": True, "subcmd": "package-asset", "brief": args.brief,
+            "zip_path": str(dst), "asset_cid": cid, "recipe_cid": rcid}
+
+
+# ── subcommand: import-mesh (Blender .glb -> .tscn) ─────────────────────
+def cmd_import_mesh(args) -> dict:
+    """Bridge: copy .glb to assets/by_model/blender/ and emit a minimal
+    .tscn referencing it via ext_resource. Godot 4 imports .glb natively.
+    """
+    src = Path(args.glb)
+    if not src.is_file():
+        return {"ok": False, "error": f"glb not found: {src}"}
+    # 1. stage the glb itself
+    glb_dst, glb_cid = stage_into_assets(src, subject=f"blender_glb_{src.stem}",
+                                         provenance="generated")
+    # but the spec wants .glb under by_model/blender — adjust if necessary
+    blender_slot = BY_MODEL / "blender"
+    blender_slot.mkdir(parents=True, exist_ok=True)
+    blender_dst = blender_slot / f"{glb_cid}.glb"
+    if not blender_dst.exists():
+        shutil.copy2(src, blender_dst)
+    asset_register(blender_dst, subject=f"blender_glb_{glb_cid}")
+    # 2. compose cross-engine recipe_cid
+    template_id = "godot_mesh_instance_v0"
+    rcid = recipe_cid({"op": "import-mesh", "glb_cid": glb_cid,
+                       "template": template_id})
+    # 3. emit the .tscn
+    tscn_body = (
+        "[gd_scene load_steps=2 format=3]\n"
+        "\n"
+        f"; GAEA · cross-engine bridge · glb_cid={glb_cid} · recipe_cid={rcid}\n"
+        "\n"
+        f'[ext_resource type="PackedScene" path="res://{blender_dst.name}" id="1_glb"]\n'
+        "\n"
+        '[node name="ImportedMesh" type="Node3D"]\n'
+        "\n"
+        '[node name="MeshInstance3D" type="MeshInstance3D" parent="."]\n'
+        'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)\n'
+    )
+    # asset_cid for the .tscn is determined by its content
+    tmp_tscn = ATLAS / "tmp" / f"import_{glb_cid}.tscn"
+    tmp_tscn.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tscn.write_text(tscn_body)
+    tscn_dst, tscn_cid = stage_into_assets(tmp_tscn,
+                                           subject=f"import_glb_{glb_cid}")
+    try:
+        tmp_tscn.unlink()
+    except Exception:
+        pass
+    atlas_log_emit("cross_engine_blender_to_godot", path=str(tscn_dst),
+                   workflow="blender_to_godot", recipe=rcid,
+                   meta={"glb_cid": glb_cid, "tscn_cid": tscn_cid,
+                         "glb_path": str(blender_dst)})
+    return {"ok": True, "subcmd": "import-mesh", "glb_cid": glb_cid,
+            "glb_path": str(blender_dst), "tscn_path": str(tscn_dst),
+            "tscn_cid": tscn_cid, "recipe_cid": rcid}
+
+
+# ── subcommand: list ────────────────────────────────────────────────────
+def cmd_list(args) -> dict:
+    out = []
+    for root in (BY_MODEL / "godot", GODOT_LEGACY, ATLAS / "blocks"):
+        if not root.exists():
+            continue
+        for p in root.rglob("*.tscn"):
+            out.append({"path": str(p), "size": p.stat().st_size,
+                        "name": p.name})
+    return {"ok": True, "subcmd": "list", "count": len(out), "tscns": out}
+
+
+# ── subcommand: doctor ──────────────────────────────────────────────────
+def cmd_doctor(args) -> dict:
+    gb = detect_godot()
+    rec = {"ok": True, "subcmd": "doctor", "godot_bin": gb,
+           "godot_present": bool(gb),
+           "atlas_root": str(ATLAS),
+           "session_cid": session_cid(),
+           "assets_root": str(ASSETS),
+           "by_model_godot": str(BY_MODEL / "godot"),
+           "live_link_port": LIVE_LINK_PORT}
+    if not gb:
+        rec["install_hint"] = install_hint()
+    return rec
+
+
+# ── argparse plumbing ───────────────────────────────────────────────────
+def _add_json(p):
+    p.add_argument("--json", action="store_true", dest="json_out",
+                   help="emit JSON result on stdout (default: pretty print)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="godot_dispatch",
+                                 description=__doc__.split("\n\n")[0])
+    _add_json(ap)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("scene", help="per-scene .tscn from scenes/<cid>.json")
+    p.add_argument("--cid", required=True)
+    _add_json(p); p.set_defaults(fn=cmd_scene)
+
+    p = sub.add_parser("gdscript", help="CharacterBody3D NPC stubs from brief")
+    p.add_argument("--brief", required=True)
+    p.add_argument("--archetype", default="")
+    _add_json(p); p.set_defaults(fn=cmd_gdscript)
+
+    p = sub.add_parser("export-tscn", help="full .tscn scaffold from brief")
+    p.add_argument("--brief", required=True)
+    _add_json(p); p.set_defaults(fn=cmd_export_tscn)
+
+    p = sub.add_parser("build-mobile", help="Android .apk")
+    p.add_argument("--brief", required=True)
+    _add_json(p); p.set_defaults(fn=cmd_build_mobile)
+
+    p = sub.add_parser("build-html5", help="HTML5/WASM")
+    p.add_argument("--brief", required=True)
+    _add_json(p); p.set_defaults(fn=cmd_build_html5)
+
+    p = sub.add_parser("build-desktop", help="Linux/Win/Mac binary")
+    p.add_argument("--brief", required=True)
+    p.add_argument("--os", choices=["linux", "win", "mac"], default="linux")
+    _add_json(p); p.set_defaults(fn=cmd_build_desktop)
+
+    p = sub.add_parser("live-link", help="JSON-RPC into running godot --editor")
+    p.add_argument("--port", type=int, default=LIVE_LINK_PORT)
+    p.add_argument("--method", default="scene.list")
+    p.add_argument("--params", default="{}")
+    _add_json(p); p.set_defaults(fn=cmd_live_link)
+
+    p = sub.add_parser("package-asset", help="zip godot_project -> assets/")
+    p.add_argument("--brief", required=True)
+    _add_json(p); p.set_defaults(fn=cmd_package_asset)
+
+    p = sub.add_parser("material", help="DAEDALUS shader_stack -> .tres")
+    p.add_argument("--brief", default="")
+    p.add_argument("--stack-cid", default="")
+    _add_json(p); p.set_defaults(fn=cmd_material)
+
+    p = sub.add_parser("import-mesh",
+                       help="Blender .glb -> minimal .tscn (cross-engine bridge)")
+    p.add_argument("--glb", required=True, help="path to .glb mesh")
+    _add_json(p); p.set_defaults(fn=cmd_import_mesh)
+
+    p = sub.add_parser("list", help="enumerate every .tscn known to ATLAS")
+    _add_json(p); p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("doctor", help="detect Godot binary; print install hint")
+    _add_json(p); p.set_defaults(fn=cmd_doctor)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        result = args.fn(args)
+    except Exception as e:
+        result = {"ok": False, "error": str(e), "subcmd": args.cmd}
+    result.setdefault("ts", now_iso())
+    result.setdefault("session_cid", session_cid())
+    log_jsonl(result)
+    if getattr(args, "json_out", False):
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

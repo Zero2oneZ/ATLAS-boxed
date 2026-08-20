@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# repo — ATLAS search/organize hub: on-disk repos + sandboxes + GitHub search + READMEs + HF Spaces.
+ATLAS=/data/Projects/ATLAS
+cmd="${1:-scan}"; arg="${2:-}"
+case "$cmd" in
+ scan)  # organize every on-disk git repo + sandbox → repos.json (pinned)
+   python3 - <<'PY'
+import json,os,subprocess,glob
+repos=[]
+for g in glob.glob("/data/Projects/*/.git"):
+    d=os.path.dirname(g)
+    rem=subprocess.run(["git","-C",d,"remote","get-url","origin"],capture_output=True,text=True).stdout.strip()
+    pin=subprocess.run(["git","-C",d,"rev-parse","--short","HEAD"],capture_output=True,text=True).stdout.strip()
+    n=os.path.basename(d); low=(n+" "+rem).lower()
+    kind=("hf-space" if "/spaces/" in rem else "hf-model" if "huggingface.co" in rem else
+          "mine" if ("zero2onez" in low or "tomlee" in low) else "3rd-party" if rem else "local")
+    repos.append({"name":n,"path":d,"remote":rem or "(local)","pin":pin,"kind":kind})
+for s in glob.glob("/data/Projects/**/sandbox",recursive=True)[:20]:
+    repos.append({"name":os.path.relpath(s,"/data/Projects"),"path":s,"remote":"(sandbox)","pin":"","kind":"sandbox"})
+os.makedirs(f"{os.environ['HOME']}/../../data/Projects/ATLAS/atoms",exist_ok=True) if False else os.makedirs("/data/Projects/ATLAS/atoms",exist_ok=True)
+json.dump({"count":len(repos),"repos":repos},open("/data/Projects/ATLAS/atoms/repos.json","w"),indent=1)
+by={}
+for x in repos: by[x["kind"]]=by.get(x["kind"],0)+1
+print(f"organized {len(repos)} repos+sandboxes → ATLAS/atoms/repos.json")
+for k,c in sorted(by.items(),key=lambda x:-x[1]): print(f"  {k:10} {c}")
+PY
+   ;;
+ mine)    echo "== your GitHub repos =="; gh repo list --limit 25 2>&1 | head -26 ;;
+ search)  echo "== github search: $arg =="; gh search repos "$arg" --limit 12 2>&1 | head -13 ;;
+ readme)
+   p=$(python3 -c "import json;d=json.load(open('$ATLAS/atoms/repos.json'));print(next((r['path'] for r in d['repos'] if r['name']=='$arg'),'$arg'))")
+   f=$(ls "$p"/README* "$p"/readme* 2>/dev/null | head -1)
+   [ -f "$f" ] && { echo "== $arg README =="; head -30 "$f"; } || echo "no README found for $arg" ;;
+ spaces)  echo "== HF Spaces: $arg =="
+   curl -s "https://huggingface.co/api/spaces?search=${arg}&limit=12&full=false" 2>/dev/null \
+     | python3 -c "import sys,json;d=json.load(sys.stdin);[print('  ',s['id'],'· sdk:',s.get('sdk','?'),'·',('🔥' if s.get('likes',0)>50 else '')) for s in d]" 2>/dev/null \
+     || echo "  (HF API unreachable from here)" ;;
+ *) echo "usage: repo {scan | mine | search <q> | readme <name> | spaces <q>}";;
+esac

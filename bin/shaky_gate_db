@@ -1,0 +1,168 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""shaky_gate_db — build a permission-gated test database.
+
+Creates a small SQLite database whose schema is considered sensitive.
+Tables are grouped into security tiers.  A caller must present a valid
+scope token to read the schema via /api/schema/recover.
+
+USAGE:
+  shaky_gate_db init                 # create stores/shaky_gate.sqlite
+  shaky_gate_db schema --token X     # dump schema if token is authorized
+  shaky_gate_db tokens               # list the valid test tokens
+  shaky_gate_db rotate               # regenerate tokens (destroys old)
+
+The database is intentionally "shaky": small, single-file, easy to inspect,
+and the gate is a simple HMAC compare.  It exists ONLY to exercise real
+HTTP 200/403 behavior and key derivation in a controlled way.
+"""
+from __future__ import annotations
+import argparse, hashlib, hmac, json, os, secrets, sqlite3, sys
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "shaky_gate.sqlite"
+TOKENS_PATH = ATLAS / "r0" / "shaky_gate_tokens.json"
+MASTER_SECRET = os.environ.get("SHAKY_MASTER_SECRET", "shaky-local-only-not-for-production")
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _derive_token(role: str, nonce: str = "") -> str:
+    """Deterministically derive a role token from the master secret + nonce."""
+    raw = hmac.new(MASTER_SECRET.encode(), f"{role}:{nonce}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"sg_{role}_{raw}"
+
+
+def _make_tokens() -> dict:
+    """Mint a fresh set of test tokens."""
+    return {
+        "admin": _derive_token("admin", secrets.token_hex(8)),
+        "customer": _derive_token("customer", secrets.token_hex(8)),
+        "ai": _derive_token("ai", secrets.token_hex(8)),
+        "public": _derive_token("public", secrets.token_hex(8)),
+    }
+
+
+def _load_tokens() -> dict:
+    if TOKENS_PATH.exists():
+        data = json.loads(TOKENS_PATH.read_text(encoding="utf-8"))
+        # support both flat {role: token} and wrapped {tokens:{role:token}} shapes
+        if isinstance(data, dict) and "tokens" in data:
+            return data["tokens"]
+        return data
+    tokens = _make_tokens()
+    TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TOKENS_PATH.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
+    return tokens
+
+
+def _role_for_token(token: str) -> str | None:
+    tokens = _load_tokens()
+    for role, tok in tokens.items():
+        if hmac.compare_digest(tok, token):
+            return role
+    return None
+
+
+def _scopes_for_role(role: str) -> list[str]:
+    return {
+        "admin": ["all"],
+        "customer": ["public", "customer"],
+        "ai": ["public", "ai"],
+        "public": ["public"],
+    }.get(role, [])
+
+
+def init_db(args=None):
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_cid TEXT PRIMARY KEY,
+            email TEXT,
+            tier TEXT,
+            created TEXT
+        );
+        CREATE TABLE IF NOT EXISTS secrets (
+            secret_cid TEXT PRIMARY KEY,
+            owner_cid TEXT,
+            ciphertext BLOB,
+            wrap_fingerprint TEXT
+        );
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT,
+            actor TEXT,
+            action TEXT,
+            detail TEXT
+        );
+        CREATE TABLE IF NOT EXISTS public_catalog (
+            item_cid TEXT PRIMARY KEY,
+            name TEXT,
+            price_cents INTEGER
+        );
+    """)
+    conn.commit()
+    conn.close()
+    _load_tokens()
+    return {"ok": True, "path": str(DB_PATH), "tokens_path": str(TOKENS_PATH)}
+
+
+def schema_for_role(role: str) -> dict:
+    """Return schema columns grouped by table; admin sees all, others see public + their tier."""
+    allowed = set(_scopes_for_role(role))
+    all_tables = {
+        "public_catalog": {"tier": "public", "columns": ["item_cid", "name", "price_cents"]},
+        "users": {"tier": "customer", "columns": ["user_cid", "email", "tier", "created"]},
+        "secrets": {"tier": "admin", "columns": ["secret_cid", "owner_cid", "ciphertext", "wrap_fingerprint"]},
+        "audit_log": {"tier": "ai", "columns": ["id", "ts", "actor", "action", "detail"]},
+    }
+    visible = {}
+    for name, meta in all_tables.items():
+        if "all" in allowed or meta["tier"] in allowed:
+            visible[name] = meta["columns"]
+    return {"role": role, "tables": visible, "ts": _now()}
+
+
+def cmd_schema(args):
+    role = _role_for_token(args.token)
+    if not role:
+        print(json.dumps({"ok": False, "error": "invalid or missing token", "status": 403}))
+        sys.exit(1)
+    out = schema_for_role(role)
+    out["ok"] = True
+    print(json.dumps(out, indent=2))
+
+
+def cmd_tokens(args=None):
+    tokens = _load_tokens()
+    return {"tokens": tokens, "roles": list(tokens.keys())}
+
+
+def cmd_rotate(args=None):
+    tokens = _make_tokens()
+    TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TOKENS_PATH.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
+    return {"ok": True, "rotated": True, "roles": list(tokens.keys())}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="shaky_gate_db — gated test database")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init", help="create the gated sqlite db and tokens").set_defaults(func=init_db)
+    p = sub.add_parser("schema", help="dump schema for a token")
+    p.add_argument("--token", required=True)
+    p.set_defaults(func=cmd_schema)
+    sub.add_parser("tokens", help="list current test tokens").set_defaults(func=cmd_tokens)
+    sub.add_parser("rotate", help="rotate test tokens").set_defaults(func=cmd_rotate)
+    args = parser.parse_args()
+    result = args.func(args)
+    if result is not None:
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

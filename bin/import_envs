@@ -1,0 +1,328 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/import_envs — consolidate ALL .env files across Tom's projects into
+ATLAS's encrypted secrets_store (accounts_v2.json · AES-256-GCM).
+
+Two-pass design per Tom 2026-06-22 ("grab all vars then a 2nd pass so it
+grabs all"):
+
+  PASS 1 · SCAN
+    Walk every source .env (default: known-projects list · override via --sources)
+    Parse line-by-line · handle KEY=VAL · KEY="VAL" · KEY='VAL' · KEY=multi-line
+    Build inventory: {var_name: [{source_path, value_len, source_mtime}]}
+    Write inventory to .cc/import_inventory.json (NO VALUES recorded)
+    Report: vars discovered · sources scanned · collisions detected
+
+  PASS 2 · GRAB
+    Re-walk the same sources (rule: PASS 1 may have skipped malformed lines;
+    PASS 2 uses a more permissive parser to recover them)
+    For each var:
+      - if collision (same name, multiple sources) → use the MOST RECENTLY
+        MODIFIED source's value (or with --namespace · tag by source prefix)
+      - call secret_set(tenant, name, value)
+      - record provenance: {source_path, mtime, imported_at}
+    Report: vars imported · vars skipped · failure reasons
+
+  REPORT-ONLY MODES
+    --dry-run        full simulation · prints what WOULD import · no writes
+    --names-only     prints just the var names (no values, no even-counts)
+
+  COLLISION POLICY
+    --namespace      prefix imported vars with the source-project tag
+                       e.g. TROLLZ_FOO_API_KEY  vs  MEDIALAB_FOO_API_KEY
+                       (recommended when consolidating · prevents silent overwrites)
+    default          last-modified .env wins · prior values overwritten · logged
+
+Usage:
+  bin/import_envs --dry-run                 # safe first look
+  bin/import_envs --namespace               # consolidate with provenance tags
+  bin/import_envs                           # collapse to canonical names (overwrites)
+  bin/import_envs --sources A.env B.env     # explicit source list
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+INVENTORY_PATH = ATLAS / ".cc/import_inventory.json"
+
+DEFAULT_SOURCES = [
+    "/home/tom/Projects/TrollzDotFun/.env",
+    "/data/Projects/gently/.env",
+    "/data/Projects/MediaLab/.env",
+    "/data/Projects/zero2onez/.env",
+    "/data/Projects/cc/.env",
+    "/data/Projects/ATLAS/.env",
+    "/data/Projects/lyv-realty-ai/.env",
+    "/data/Projects/trade-blob/.env",
+    "/data/Projects/GentlyOS-Rusted-Metal/.env",
+]
+
+# Provenance tag → namespace prefix (used with --namespace)
+SOURCE_TAGS = {
+    "TrollzDotFun":          "TROLLZ",
+    "gently":                "GENTLY",
+    "MediaLab":              "MEDIALAB",
+    "zero2onez":             "Z2O",
+    "cc":                    "CC",
+    "ATLAS":                 "ATLAS",
+    "lyv-realty-ai":         "LYV",
+    "trade-blob":            "TRADEBLOB",
+    "GentlyOS-Rusted-Metal": "ROOTED",
+}
+
+
+def source_tag(source_path: str) -> str:
+    parts = Path(source_path).parts
+    for p in reversed(parts):
+        if p in SOURCE_TAGS:
+            return SOURCE_TAGS[p]
+    return "UNK"
+
+
+# ─── env parser · pass-1 (strict) + pass-2 (permissive) ────────────
+
+
+PASS1_LINE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$')
+
+
+def parse_env_strict(text: str) -> dict[str, str]:
+    """PASS 1: strict KEY=VALUE per line, quotes stripped, comments dropped."""
+    out: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = PASS1_LINE.match(line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2)
+        # Strip trailing inline comment if value isn't quoted
+        if val and not (val.startswith('"') or val.startswith("'")):
+            hash_pos = val.find(" #")
+            if hash_pos != -1:
+                val = val[:hash_pos].strip()
+        # Strip surrounding quotes
+        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+
+def parse_env_permissive(text: str) -> dict[str, str]:
+    """PASS 2: handles multi-line values · escaped newlines · weird quoting.
+
+    Accepts:
+      KEY=value
+      KEY="multi
+      line value"
+      KEY='other quoting'
+      export KEY=value          (shell-style)
+      KEY=value\\n with escapes
+    """
+    out: dict[str, str] = {}
+    i = 0
+    lines = text.splitlines()
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):]
+        eq = stripped.find("=")
+        if eq <= 0:
+            continue
+        key = stripped[:eq].strip()
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key):
+            continue
+        val = stripped[eq+1:]
+        # Handle multi-line quoted values
+        if val.startswith('"') and not (val.endswith('"') and len(val) > 1):
+            buf = [val[1:]]
+            while i < len(lines):
+                buf.append(lines[i])
+                if lines[i].rstrip().endswith('"'):
+                    buf[-1] = lines[i].rstrip()[:-1]
+                    i += 1
+                    break
+                i += 1
+            val = "\n".join(buf)
+        elif val.startswith("'") and not (val.endswith("'") and len(val) > 1):
+            buf = [val[1:]]
+            while i < len(lines):
+                buf.append(lines[i])
+                if lines[i].rstrip().endswith("'"):
+                    buf[-1] = lines[i].rstrip()[:-1]
+                    i += 1
+                    break
+                i += 1
+            val = "\n".join(buf)
+        else:
+            # Strip inline comment for unquoted values
+            hash_pos = val.find(" #")
+            if hash_pos != -1:
+                val = val[:hash_pos]
+            val = val.strip()
+            if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                val = val[1:-1]
+        out[key] = val
+    return out
+
+
+# ─── pass-1 inventory build (no values logged) ─────────────────────
+
+
+def pass1_scan(sources: list[str]) -> dict:
+    inventory: dict = {"_pass": 1, "_generated_at": int(time.time()), "vars": {}, "sources": []}
+    for src in sources:
+        if not os.path.isfile(src):
+            inventory["sources"].append({"path": src, "exists": False})
+            continue
+        try:
+            text = Path(src).read_text(encoding="utf-8", errors="replace")
+            parsed = parse_env_strict(text)
+        except Exception as e:
+            inventory["sources"].append({"path": src, "exists": True, "parse_error": str(e)})
+            continue
+        mtime = int(os.path.getmtime(src))
+        inventory["sources"].append({
+            "path": src, "exists": True, "mtime": mtime,
+            "vars_found": len(parsed), "tag": source_tag(src),
+        })
+        for k, v in parsed.items():
+            inventory["vars"].setdefault(k, []).append({
+                "source": src, "mtime": mtime, "value_len": len(v),
+            })
+    return inventory
+
+
+# ─── pass-2: re-parse permissively + import to secrets_store ───────
+
+
+def pass2_commit(
+    sources: list[str],
+    tenant: str,
+    namespace: bool,
+    dry_run: bool,
+) -> dict:
+    sys.path.insert(0, str(ATLAS))
+    from secrets_store import secret_set, master_key_load_or_create
+    master_key_load_or_create()
+
+    # Re-scan permissively · take last-modified source wins
+    all_pairs: dict[str, tuple[str, str, int]] = {}  # name → (source, value, mtime)
+    for src in sources:
+        if not os.path.isfile(src):
+            continue
+        try:
+            text = Path(src).read_text(encoding="utf-8", errors="replace")
+            parsed = parse_env_permissive(text)
+        except Exception:
+            continue
+        mtime = int(os.path.getmtime(src))
+        for k, v in parsed.items():
+            if not v:  # skip empty values
+                continue
+            store_name = f"{source_tag(src)}_{k}" if namespace else k
+            existing = all_pairs.get(store_name)
+            if existing is None or mtime > existing[2]:
+                all_pairs[store_name] = (src, v, mtime)
+
+    # Commit
+    result: dict = {
+        "_pass": 2, "_tenant": tenant, "_namespace": namespace, "_dry_run": dry_run,
+        "imported": [], "skipped": [], "by_source": {},
+    }
+    for name, (src, val, mtime) in sorted(all_pairs.items()):
+        tag = source_tag(src)
+        result["by_source"].setdefault(tag, 0)
+        result["by_source"][tag] += 1
+        if dry_run:
+            result["imported"].append({"name": name, "source_tag": tag, "value_len": len(val)})
+            continue
+        try:
+            secret_set(name, val, tenant)
+            result["imported"].append({"name": name, "source_tag": tag, "value_len": len(val)})
+        except Exception as e:
+            result["skipped"].append({"name": name, "source_tag": tag, "reason": str(e)})
+    return result
+
+
+# ─── main ──────────────────────────────────────────────────────────
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Consolidate all .env files into ATLAS secrets_store.")
+    ap.add_argument("--sources", nargs="*", default=None,
+                    help="Source .env paths (default: built-in list of Tom's known projects)")
+    ap.add_argument("--tenant", default="main", help="secrets_store tenant (default: main)")
+    ap.add_argument("--namespace", action="store_true",
+                    help="Prefix var names with source-project tag to prevent collisions (recommended for first run)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Simulate only · print what WOULD import · no writes")
+    ap.add_argument("--names-only", action="store_true",
+                    help="Print only var names (no counts, no other metadata)")
+    ap.add_argument("--inventory-only", action="store_true",
+                    help="Just run pass-1 scan · write inventory · don't import")
+    args = ap.parse_args()
+
+    sources = args.sources or DEFAULT_SOURCES
+
+    print("═══ PASS 1 · SCAN ═══", file=sys.stderr)
+    inv = pass1_scan(sources)
+    INVENTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    INVENTORY_PATH.write_text(json.dumps(inv, indent=2, sort_keys=True))
+
+    sources_ok = sum(1 for s in inv["sources"] if s.get("exists"))
+    total_vars = len(inv["vars"])
+    collisions = sum(1 for occ in inv["vars"].values() if len(occ) > 1)
+    print(f"  sources scanned: {sources_ok}/{len(sources)}", file=sys.stderr)
+    print(f"  unique var names: {total_vars}", file=sys.stderr)
+    print(f"  collisions (same name in multiple .envs): {collisions}", file=sys.stderr)
+    print(f"  inventory written: {INVENTORY_PATH}", file=sys.stderr)
+
+    if args.inventory_only:
+        if args.names_only:
+            for name in sorted(inv["vars"].keys()):
+                print(name)
+        else:
+            for src in inv["sources"]:
+                if src.get("exists"):
+                    print(f"  {src['tag']:10s} {src['vars_found']:4d} vars  {src['path']}", file=sys.stderr)
+        return 0
+
+    print(file=sys.stderr)
+    print(f"═══ PASS 2 · GRAB (tenant={args.tenant} · namespace={args.namespace} · dry_run={args.dry_run}) ═══",
+          file=sys.stderr)
+    res = pass2_commit(sources, args.tenant, args.namespace, args.dry_run)
+    print(f"  imported: {len(res['imported'])}", file=sys.stderr)
+    print(f"  skipped:  {len(res['skipped'])}", file=sys.stderr)
+    print("  by source:", file=sys.stderr)
+    for tag, n in sorted(res["by_source"].items()):
+        print(f"    {tag:10s} {n}", file=sys.stderr)
+
+    if args.names_only:
+        for r in res["imported"]:
+            print(r["name"])
+    else:
+        print(json.dumps({
+            "imported_names": [r["name"] for r in res["imported"]],
+            "skipped":        res["skipped"],
+            "by_source":      res["by_source"],
+            "tenant":         args.tenant,
+            "namespace":      args.namespace,
+            "dry_run":        args.dry_run,
+        }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

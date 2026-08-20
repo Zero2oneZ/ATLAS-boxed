@@ -1,0 +1,957 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""route_api — Phase 5: the /route endpoint over the trick_router.
+
+  POST /route  {text, task_kind?}  ->  the token receipt (the product):
+    { lane, tier, answer, verified,
+      tokens_in_raw, tokens_in_routed, saved_input_pct,
+      program_compression_pct, est_cost_usd, est_saved_usd, note }
+
+Deterministic + cacheable by hash. Program lanes (PBB/CODEHASH) compute the
+answer locally and VERIFY it by execution — verified ships in the receipt, and
+the external-LLM cost is $0. RAW/MID resolve a model tier and, if the :3456
+router is serving, call it; otherwise the receipt returns headless with the
+routed prompt (answer=null, note explains).
+
+  route_api serve [--port 7100]
+  route_api once  '{"text": "...", "task_kind": null}'   # one-shot, no server
+"""
+from __future__ import annotations
+import sys, json, os, hashlib, argparse, importlib.util, urllib.request, urllib.error, threading
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+import http.server, socketserver
+
+ATLAS = Path("/data/Projects/ATLAS")
+TR = ATLAS/"bin/trick_router"
+# bin/trick_router has no .py extension → load it explicitly by source
+_loader = SourceFileLoader("trick_router", str(TR))
+_s = importlib.util.spec_from_loader("trick_router", _loader)
+tr = importlib.util.module_from_spec(_s); _loader.exec_module(tr)
+
+# The ATLAS ccr router base. Override with ATLAS_ROUTER_ENDPOINT when the ccr
+# runs somewhere other than :3456 (e.g. :3456 is held by claude-cloud-mcp).
+ROUTER_BASE = os.environ.get("ATLAS_ROUTER_ENDPOINT", "http://127.0.0.1:3456").rstrip("/")
+ROUTER_ENDPOINT = ROUTER_BASE + "/v1/chat/completions"
+
+def _router_apikey():
+    f = ATLAS/".env.router"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("ATLAS_ROUTER_APIKEY=") and "=" in line:
+                return line.split("=", 1)[1].strip()
+    return os.environ.get("ATLAS_ROUTER_APIKEY", "")
+ROUTER_APIKEY = _router_apikey()
+
+# rough public prices, USD per 1M tokens (input, output); local providers = free
+PRICES = {   # public list prices, USD / 1M tokens (input, output) — US frontiers + local
+    "anthropic/claude-sonnet-5":        (3.0, 15.0),
+    "anthropic/claude-sonnet-4-6":      (3.0, 15.0),    # resolved by model_routing_v0 defaults
+    "anthropic/claude-opus-4-8":        (15.0, 75.0),
+    "anthropic/claude-opus-4-7":        (15.0, 75.0),   # resolved by model_routing_v0 (was mispriced 5x)
+    "anthropic/claude-haiku-4-5-20251001": (1.0, 5.0),
+    "openai/gpt-4o":                    (2.5, 10.0),
+    "openai/gpt-4o-mini":               (0.15, 0.60),
+    "openai/gpt-4.1":                   (2.0, 8.0),
+    "openai/gpt-4.1-mini":              (0.40, 1.60),
+    "grok/grok-2":                      (2.0, 10.0),
+    "xai/grok-2":                       (2.0, 10.0),
+    "grok/grok-3":                      (3.0, 15.0),
+    "deepseek/deepseek-chat":           (0.27, 1.10),   # legacy/non-customer only
+    "deepseek/deepseek-reasoner":       (0.55, 2.19),
+}
+def price(provider, model):
+    if provider in ("ollama", "nano"): return (0.0, 0.0)   # local, free
+    key = f"{provider}/{model}"
+    if key in PRICES: return PRICES[key]
+    if provider == "anthropic": return (15.0, 75.0)         # unknown anthropic variant → opus-tier (never under-meter/under-reserve)
+    return (3.0, 15.0)                                       # other unknowns → sonnet-tier
+
+DEFAULT_TIER = ("anthropic", "claude-sonnet-5")   # the "what you'd pay raw" baseline
+EST_OUT = 256                                        # estimated answer tokens (metering)
+
+# ── budget guardrails — so a paid key CANNOT overspend ───────────────────────
+#   ROUTE_LOCAL_ONLY=1   → every paid tier downgrades to the free local model ($0, always)
+#   ROUTE_BUDGET_USD=X   → once cumulative spend hits $X, paid tiers downgrade to local
+LOCAL_ONLY = os.environ.get("ROUTE_LOCAL_ONLY", "").lower() in ("1", "true", "yes", "on")
+# ── novelty gate (spec §6b) — TRY-LOCAL-FIRST for the GUI's conversation surface ──
+#   ROUTE_TRY_LOCAL_FIRST=1 (default ON) → conversation mode consults the novelty
+#   gate BEFORE the frontier: a known composition (identity/structure/semantic) is
+#   served for $0 and the frontier stays asleep; only a genuinely NOVEL task falls
+#   through to the paid path. This does NOT blanket-remove the `and not conv` guards
+#   on the PBB/MID single-shot lanes (decision D6 — those change payloads and carry
+#   behavior risk); it adds a conservative, reversible replay/compose lane on top.
+#   Turn it OFF (=0) to restore the exact prior behavior (frontier on every turn).
+TRY_LOCAL_FIRST = os.environ.get("ROUTE_TRY_LOCAL_FIRST", "1").lower() in ("1", "true", "yes", "on")
+def _parse_budget() -> float:
+    raw = os.environ.get("ROUTE_BUDGET_USD")
+    if not raw: return 0.0                              # unset/empty = no cap
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"route_api: ROUTE_BUDGET_USD={raw!r} is not a number — ignoring (NO CAP). "
+              f"Set a numeric value like ROUTE_BUDGET_USD=25", file=sys.stderr)
+        return 0.0
+BUDGET_USD = _parse_budget()
+_BUDGET_LOCK = threading.Lock()
+_INFLIGHT = {"est": 0.0}                                        # reserved spend of in-flight paid calls
+# Running spend total: seeded ONCE from the ledger at first use, then incremented on
+# each receipt — the hot path never re-scans the whole ledger (perf), a single corrupt
+# line can't zero the total (per-line skip), and an unreadable ledger makes the guard
+# fail CLOSED (ledger_ok=False → downgrade to local rather than believe $0 was spent).
+_SPENT = {"usd": 0.0, "seeded": False, "ledger_ok": True}
+_SEED_LOCK = threading.Lock()
+
+def _seed_spent():
+    total, ok = 0.0, True
+    try:
+        with open(LEDGER) as f:
+            for line in f:
+                line = line.strip()
+                if not line: continue
+                try: total += json.loads(line).get("est_cost_usd") or 0
+                except Exception: continue             # skip a corrupt line — never zero the total
+    except FileNotFoundError:
+        ok = True                                      # no ledger yet = genuinely $0 spent
+    except Exception:
+        ok = False                                     # exists but unreadable → fail closed
+    _SPENT["usd"], _SPENT["ledger_ok"], _SPENT["seeded"] = total, ok, True
+
+def _ensure_seeded():
+    if _SPENT["seeded"]: return
+    with _SEED_LOCK:                                    # separate lock → never re-enters _BUDGET_LOCK
+        if not _SPENT["seeded"]: _seed_spent()
+
+def _spent_usd() -> float:
+    _ensure_seeded()
+    return _SPENT["usd"]
+
+def _account_spend(est_cost: float):
+    """Add a completed call's cost to the running total (in-memory, survives a ledger
+    write failure so the cap still tightens even if the file couldn't be appended)."""
+    if est_cost:
+        _ensure_seeded()
+        with _BUDGET_LOCK:
+            _SPENT["usd"] += est_cost
+
+def _budget_guard(provider, model, est_cost=0.0):
+    """Downgrade a paid tier to the free local model under local-only mode or once
+    the spend cap is reached. The check + reservation are atomic (lock + in-flight
+    counter) so concurrent near-cap requests can't all slip through. Returns
+    (provider, model, note, reserved) — reserved must be released after the call."""
+    if provider in ("ollama", "nano"):
+        return provider, model, "", 0.0                # already free
+    if LOCAL_ONLY:
+        lp, lm = tr.resolve_model("CHAT")
+        return lp, lm, f"local-only: {provider}/{model} downgraded to {lp}/{lm} ($0); ", 0.0
+    if BUDGET_USD:
+        _ensure_seeded()                               # outside _BUDGET_LOCK (uses _SEED_LOCK)
+        with _BUDGET_LOCK:                             # atomic: spent + in-flight vs cap, then reserve
+            if not _SPENT["ledger_ok"]:                # unreadable ledger → fail CLOSED
+                lp, lm = tr.resolve_model("CHAT")
+                return lp, lm, f"ledger unreadable — failing closed: {provider}/{model} downgraded to local; ", 0.0
+            if _SPENT["usd"] + _INFLIGHT["est"] >= BUDGET_USD:
+                lp, lm = tr.resolve_model("CHAT")
+                return lp, lm, f"budget ${BUDGET_USD:.2f} reached: {provider}/{model} downgraded to local; ", 0.0
+            _INFLIGHT["est"] += est_cost               # reserve this call's estimated cost
+            return provider, model, "", est_cost
+    return provider, model, "", 0.0
+
+def _budget_release(reserved: float):
+    if reserved:
+        with _BUDGET_LOCK:
+            _INFLIGHT["est"] = max(0.0, _INFLIGHT["est"] - reserved)
+
+def _try_router_call(task_kind, prompt, timeout=None, messages=None, params=None):
+    """Call the ATLAS ccr router with the CANONICAL format (matches bin/router
+    call): the router resolves the model itself from task_kind. Returns
+    (answer|None, source_note, usage). messages = full conversation to forward;
+    params = the customer's generation params (max_tokens/tools/… honored, not dropped)."""
+    if timeout is None: timeout = UPSTREAM_TIMEOUT
+    router_body = _apply_params({
+        "model": "router",
+        "messages": messages if messages else [{"role": "user", "content": prompt}],
+        "metadata": {"task_kind": task_kind},
+        "max_tokens": 512,
+        "stream": False,
+    }, params)
+    router_body["stream"] = False                          # we never proxy a live stream to the ccr (v1)
+    body = json.dumps(router_body).encode()
+    req = urllib.request.Request(ROUTER_ENDPOINT, data=body, headers={
+        "Content-Type": "application/json",
+        "X-Atlas-Task": task_kind,
+        "Authorization": f"Bearer {ROUTER_APIKEY}",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read())
+        u = d.get("usage", {}) or {}
+        usage = {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0)} if u else None
+        return d.get("choices", [{}])[0].get("message", {}).get("content"), f"live via ATLAS router ({ROUTER_BASE})", usage
+    except Exception as e:
+        ccr_note = (f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError)
+                    else type(e).__name__)
+        # graceful degradation: ccr not serving → call the resolved provider
+        # directly so the endpoint still returns a real answer (+ real usage).
+        ans, direct, usage = _direct_provider(task_kind, prompt, timeout, messages, params)
+        if ans is not None:
+            return ans, direct, usage
+        return None, f"ccr {ROUTER_BASE} ({ccr_note}) + {direct} — receipt headless", None
+
+_DS_KEY = None
+def _deepseek_key():
+    global _DS_KEY
+    if _DS_KEY is not None: return _DS_KEY
+    _DS_KEY = os.environ.get("INFERENCE_API_KEY", "")
+    if not _DS_KEY:
+        try:
+            import sys as _s; _s.path.insert(0, str(ATLAS)); import secrets_store as ss
+            _DS_KEY = ss.secret_get("DEEPSEEK_API_KEY") or ""
+        except Exception: _DS_KEY = ""
+    return _DS_KEY
+
+def _key(env_name, vault_name=None):
+    """Resolve one API key: env first, then the ATLAS vault. Never enumerates or
+    prints key material — only fetches the specific named key."""
+    k = os.environ.get(env_name, "")
+    if not k and vault_name:
+        try:
+            import sys as _s; _s.path.insert(0, str(ATLAS)); import secrets_store as ss
+            k = ss.secret_get(vault_name) or ""
+        except Exception: k = ""
+    return k
+
+def _anthropic_key():
+    """US frontier key for the sovereign hard lane. env first, then vault."""
+    return _key("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
+
+# OpenAI-compatible backends: base URL (env-overridable → lets a mock/proxy stand in)
+# + how to fetch the key. keyless=True means no auth header (local ollama).
+OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+OPENAI_BASE = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+XAI_BASE    = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/")
+# Upstream call timeout (seconds). 12s truncated normal long completions; a real
+# frontier answer can take minutes, so default generous. ROUTE_UPSTREAM_TIMEOUT overrides.
+UPSTREAM_TIMEOUT = int(os.environ.get("ROUTE_UPSTREAM_TIMEOUT", 600))
+
+# customer generation params we forward verbatim on the OpenAI-compatible path
+_GEN_PARAMS = ("max_tokens", "temperature", "top_p", "stop", "tools", "tool_choice",
+               "response_format", "presence_penalty", "frequency_penalty", "seed", "n")
+
+def _apply_params(body: dict, params: dict | None):
+    """Overlay the customer's generation params onto an OpenAI-shaped request body,
+    so max_tokens/temperature/stop/tools/... are honored instead of silently dropped."""
+    if params:
+        for k in _GEN_PARAMS:
+            if k in params and params[k] is not None:
+                body[k] = params[k]
+    return body
+
+def _oai_tools_to_anthropic(tools):
+    """Translate OpenAI function tools → Anthropic tool schema so tool-calling clients
+    (Cursor/Cline) still work when the hard lane resolves to Anthropic."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict): continue
+        if "input_schema" in t:                          # already anthropic-shaped
+            out.append(t); continue
+        fn = t.get("function") if t.get("type") == "function" else t
+        if not isinstance(fn, dict) or not fn.get("name"): continue
+        out.append({"name": fn["name"], "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}}})
+    return out
+
+def _oai_toolchoice_to_anthropic(tc):
+    if tc in (None, "auto", "none"): return None
+    if tc == "required": return {"type": "any"}
+    if isinstance(tc, dict) and tc.get("type") == "function":
+        return {"type": "tool", "name": tc.get("function", {}).get("name")}
+    return None
+
+def _oai_compat_target(provider):
+    """(url, key, keyless) for any OpenAI-compatible provider, else (None,None,None).
+    OpenAI + Grok(xAI) are the same wire shape ollama already uses live."""
+    if provider == "ollama":
+        return OLLAMA_BASE + "/v1/chat/completions", None, True
+    if provider == "openai":
+        return OPENAI_BASE + "/chat/completions", _key("OPENAI_API_KEY", "OPENAI_API_KEY"), False
+    if provider in ("grok", "xai"):
+        return XAI_BASE + "/chat/completions", (_key("XAI_API_KEY", "XAI_API_KEY")
+                                                or _key("GROK_API_KEY", "GROK_API_KEY")), False
+    if provider == "deepseek":
+        return "https://api.deepseek.com/chat/completions", _deepseek_key(), False   # legacy/non-customer
+    return None, None, None
+
+def _split_anthropic(messages):
+    """Anthropic wants system as a top-level field, not a message role, and a
+    user/assistant-only messages array. Returns (system_text|None, conv_messages)."""
+    sys_parts, conv = [], []
+    for m in messages:
+        content = m.get("content", "")
+        if isinstance(content, list):   # some clients send content as blocks
+            content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+        content = str(content)
+        if m.get("role") == "system":
+            sys_parts.append(content)
+        else:
+            conv.append({"role": m.get("role") if m.get("role") in ("user", "assistant") else "user",
+                         "content": content})
+    if not conv:                        # system-only → give Anthropic a user turn
+        conv = [{"role": "user", "content": "\n\n".join(sys_parts)}]; sys_parts = []
+    return ("\n\n".join(sys_parts) or None), conv
+
+def _direct_provider(task_kind, prompt, timeout, messages=None, params=None):
+    """Call the resolved provider directly. Sovereign paths: ollama (local, free),
+    anthropic (US frontier, BYOK). deepseek kept for legacy/non-customer use only.
+    Returns (answer|None, note, usage) where usage = {"in":int,"out":int} or None.
+    messages (optional) = the full OpenAI-shaped conversation to forward verbatim.
+    params (optional) = the customer's generation params (max_tokens/tools/temperature/…)."""
+    provider, model = tr.resolve_model(task_kind)
+    params = params or {}
+    # conversation mode: forward the whole messages array; else wrap the single prompt.
+    oai_messages = messages if messages else [{"role": "user", "content": prompt}]
+    # ── Anthropic Messages API (different shape: x-api-key + usage.input/output_tokens)
+    if provider == "anthropic":
+        key = _anthropic_key()
+        if not key: return None, "anthropic (US frontier) tier but no key", None
+        sys_text, conv = _split_anthropic(oai_messages)   # Anthropic: system is a top-level field
+        payload = {"model": model, "max_tokens": params.get("max_tokens") or 1024, "messages": conv}
+        if sys_text: payload["system"] = sys_text
+        for k in ("temperature", "top_p"):                # honor sampling params if the client set them
+            if params.get(k) is not None: payload[k] = params[k]
+        if params.get("stop") is not None:                # OpenAI 'stop' → Anthropic 'stop_sequences'
+            payload["stop_sequences"] = params["stop"] if isinstance(params["stop"], list) else [params["stop"]]
+        if params.get("tools"):                           # translate tool schema so tool-calling still works
+            payload["tools"] = _oai_tools_to_anthropic(params["tools"])
+            tc = _oai_toolchoice_to_anthropic(params.get("tool_choice"))
+            if tc: payload["tool_choice"] = tc
+        body = json.dumps(payload).encode()
+        hdr = {"Content-Type": "application/json", "x-api-key": key,
+               "anthropic-version": "2023-06-01"}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    "https://api.anthropic.com/v1/messages", data=body, headers=hdr), timeout=timeout) as r:
+                d = json.loads(r.read())
+            txt = "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
+            u = d.get("usage", {})
+            usage = {"in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0)}
+            return txt, f"live via anthropic/{model} direct", usage
+        except Exception as e:
+            code = getattr(e, "code", None)
+            return None, f"anthropic/{model} direct unreachable ({'HTTP '+str(code) if code else type(e).__name__})", None
+    # ── OpenAI-compatible shape (ollama local · openai · grok/xai · deepseek legacy)
+    url, key, keyless = _oai_compat_target(provider)
+    if url is None:
+        return None, f"resolved tier {provider}/{model} has no direct-call path", None
+    if not keyless and not key:
+        return None, f"{provider} tier but no key (set {provider.upper()}_API_KEY)", None
+    hdr = {"Content-Type": "application/json"}
+    if key: hdr["Authorization"] = f"Bearer {key}"
+    oai_body = _apply_params({"model": model, "messages": oai_messages, "stream": False,
+                              "max_tokens": 800}, params)   # customer params override the defaults
+    body = json.dumps(oai_body).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=hdr), timeout=timeout) as r:
+            d = json.loads(r.read())
+        u = d.get("usage", {}) or {}
+        usage = {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0)}
+        return d.get("choices", [{}])[0].get("message", {}).get("content"), f"live via {provider}/{model} direct", usage
+    except Exception as e:
+        return None, f"{provider}/{model} direct unreachable ({type(e).__name__})", None
+
+def route(text: str, task_kind: str | None = None, messages: list | None = None,
+          params: dict | None = None) -> dict:
+    # classify/route on the LAST user turn (the actual task); forward the WHOLE
+    # conversation to the provider. In conversation mode we never MID-compress or
+    # divert to the local PBB/CODEHASH executor — route the tier, keep the payload intact.
+    conv = bool(messages)
+    sig = tr.classify(text, task_kind)
+    lane = sig["lane"]; g = sig["gate"]
+    full_text = "\n".join(str(m.get("content", "")) for m in messages) if conv else text
+    tok_in_raw = tr.count_tokens(full_text)
+    rec = {
+        "lane": lane, "task_kind": sig["task_kind"], "conversation": conv,
+        "cache_key": hashlib.sha256(f"{lane}|{sig['task_kind']}|{full_text}".encode()).hexdigest()[:16],
+        "tokens_in_raw": tok_in_raw, "tokens_in_routed": tok_in_raw,
+        "saved_input_pct": 0.0, "program_compression_pct": None,
+        "external_llm": None, "tier": None, "answer": None, "verified": None,
+        "est_cost_usd": 0.0, "est_saved_usd": 0.0, "note": "",
+    }
+    # baseline: what raw text through the default frontier tier would cost
+    bin_, bout = price(*DEFAULT_TIER)
+    baseline_cost = (tok_in_raw*bin_ + EST_OUT*bout) / 1e6
+
+    # ── NOVELTY GATE (spec §6b) — reason ONLY on genuine novelty ──────────────
+    # The GUI's main surface is conversation mode, where the deterministic $0 lanes
+    # are gated OFF (`and not conv` below). Rather than blanket-remove those guards
+    # (behavior risk, D6), consult the novelty oracle FIRST when TRY-LOCAL-FIRST is
+    # on: a task the substrate has already reasoned (exact recipe_cid → structural
+    # shape → semantic proximity) is answered for $0; only a NOVEL task falls
+    # through to the paid frontier path untouched. Conservative (D7, $0 budget):
+    # prefer a slightly-worse $0 COMPOSE over a frontier call. Fully reversible —
+    # ROUTE_TRY_LOCAL_FIRST=0 restores the prior every-turn-frontier behavior.
+    if conv and TRY_LOCAL_FIRST:
+        try:
+            gd = tr.novelty_gate(text, context=None, scope="rlp-browser")
+        except Exception:
+            gd = None
+        if gd and gd.get("decision") in ("REPLAY", "COMPOSE") and gd.get("array"):
+            ans = gd["array"]
+            rec["answer"] = ans if isinstance(ans, str) else json.dumps(ans, default=str)
+            rec["answer_source"] = "novelty-gate/" + gd.get("signal", "")
+            rec["tier"] = f"novelty-gate ($0 {gd.get('signal','')} {gd.get('decision','')})"
+            rec["external_llm"] = False
+            rec["verified"] = None
+            rec["cached"] = gd.get("signal") == "identity"
+            rec["novelty"] = {k: gd.get(k) for k in ("decision", "signal", "score", "recipe_cid")}
+            if gd.get("recipe_cid"): rec["recipe_cid"] = gd["recipe_cid"]
+            rec["tokens_in_routed"] = tok_in_raw
+            rec["est_cost_usd"] = 0.0
+            rec["est_saved_usd"] = round(baseline_cost, 6)
+            rec["metering"] = "novelty-gate"
+            rec["note"] += (f"novelty gate {gd['decision']} ({gd.get('signal','')}"
+                            + (f" score={gd.get('score')}" if gd.get("score") is not None else "")
+                            + ") — $0, frontier asleep; ")
+            return rec
+        # NOVEL (or gate unavailable) → fall through to the normal path, unchanged.
+
+    if lane in ("PBB", "CODEHASH") and not conv:   # local compute only for single-shot tasks
+        try:
+            r = tr.dispatch(text, sig)          # emits program, compiles, executes, verifies (local)
+            rec["tier"] = "local 0.5B LoRA + deterministic executor"
+            rec["external_llm"] = False
+            rec["answer"] = r.get("store") if lane == "PBB" else r.get("emitted")
+            rec["verified"] = bool(r.get("verified")) if r.get("verified") is not None else r.get("compiled_ok")
+            rec["program_compression_pct"] = r.get("compression_pct")
+            rec["est_cost_usd"] = 0.0           # local model → no external spend
+            rec["est_saved_usd"] = round(baseline_cost, 6)
+            rec["note"] = "computed locally and verified by execution — no frontier call"
+            return rec
+        except Exception as e:
+            # local executor unavailable (e.g. torch/env) → degrade to a model route, don't 500
+            rec["note"] = f"local {lane} lane unavailable ({type(e).__name__}); routed to model; "
+            lane = "RAW"; rec["lane"] = "RAW"
+
+    if lane == "MID" and not conv:              # never MID-compress a real conversation/code
+        routed = tr.mid_compress(text)
+        tok_routed = tr.count_tokens(routed)
+        rec["tokens_in_routed"] = tok_routed
+        rec["saved_input_pct"] = round(100*(1 - tok_routed/max(1, tok_in_raw)), 1)
+        prompt = routed
+    else:  # RAW / CODEBOOK / any conversation → forward verbatim
+        prompt = text
+        if conv:
+            rec["note"] = "conversation forwarded verbatim (full messages, no compression); "
+        elif lane == "CODEBOOK":
+            rec["note"] = "codebook lane gated (needs per-customer table); "
+
+    provider, model = g.get("provider"), g.get("model")
+    _p0, _po = price(provider, model)                           # estimated cost, to reserve under the cap
+    est_cost = (tok_in_raw * _p0 + EST_OUT * _po) / 1e6
+    provider, model, gnote, reserved = _budget_guard(provider, model, est_cost)   # never overspend (atomic)
+    if gnote:
+        rec["note"] += gnote; rec["downgraded"] = True
+    rec["tier"] = {"provider": provider, "model": model, "task_kind": sig["task_kind"]}
+    rec["external_llm"] = True
+    pin, pout = price(provider, model)
+    # downgraded → make the ACTUAL call use the local tier too (CHAT resolves to ollama)
+    call_kind = "CHAT" if gnote else sig["task_kind"]
+    # ── CACHE + LABEL (the deterministic engine): recipe_cid → events.sqlite:recipes.
+    #    A hit returns the cached answer for $0 and pins it into the CCU unison graph;
+    #    a miss falls through, then writes + labels below. Keyed on provider/model + payload + params.
+    try:
+        import ai_cache as _aic
+    except Exception:
+        _aic = None
+    _rc = None
+    if _aic is not None:
+        try:
+            _rc = _aic._recipe_cid("route:%s/%s" % (provider, model),
+                                   [full_text if conv else prompt],
+                                   {"provider": provider, "model": model, "kind": call_kind, **(params or {})})
+            _hit = _aic._cache_get(_rc)
+        except Exception:
+            _rc = None; _hit = None
+        if _hit is not None:
+            _budget_release(reserved)                          # cache hit → no spend, free the reservation
+            rec["answer"] = _hit; rec["answer_source"] = "cache"; rec["cached"] = True
+            rec["recipe_cid"] = _rc; rec["note"] += "MEMORY HIT (recipe_cid cache); "
+            rec["est_cost_usd"] = 0.0; rec["est_saved_usd"] = round(baseline_cost, 6); rec["metering"] = "cache"
+            try: _aic._label(_aic._content_cid(_hit), "inference", _hit, "rlp-browser",
+                             "route " + sig["task_kind"], _rc, True, str(model))
+            except Exception: pass
+            return rec
+    try:
+        ans, note, usage = _try_router_call(call_kind, prompt, messages=messages, params=params)
+    finally:
+        _budget_release(reserved)                              # free the reservation once the call is done
+    rec["answer"] = ans
+    rec["answer_source"] = note
+    rec["note"] += note
+    if ans is None:
+        # no answer produced (backend unreachable) → nothing was spent and nothing saved.
+        rec["est_cost_usd"] = 0.0; rec["est_saved_usd"] = 0.0; rec["metering"] = "headless"
+    elif usage and (usage.get("in") or usage.get("out")):
+        # REAL receipt: price the provider's own reported token counts.
+        rec["actual_tokens"] = usage
+        rec["tokens_in_routed"] = usage["in"] or rec["tokens_in_routed"]
+        rec["est_cost_usd"] = round((usage["in"]*pin + usage["out"]*pout) / 1e6, 6)
+        # baseline priced at the SAME real token shape, sent raw to the default frontier
+        b_in, b_out = price(*DEFAULT_TIER)
+        real_baseline = ((usage["in"] or tok_in_raw)*b_in + (usage["out"] or EST_OUT)*b_out) / 1e6
+        rec["est_saved_usd"] = round(max(0.0, real_baseline - rec["est_cost_usd"]), 6)
+        rec["metering"] = "actual"
+    else:
+        rec["est_cost_usd"] = round((rec["tokens_in_routed"]*pin + EST_OUT*pout) / 1e6, 6)
+        rec["est_saved_usd"] = round(max(0.0, baseline_cost - rec["est_cost_usd"]), 6)
+        rec["metering"] = "estimate"
+    # ── CACHE WRITE + LABEL (miss path): persist the answer under recipe_cid + pin into the CCU graph
+    if _aic is not None and _rc and ans:
+        try:
+            _aic._cache_put(_rc, ans, "route:%s/%s" % (provider, model),
+                            {"provider": provider, "model": model, "kind": call_kind},
+                            call_kind, str(model), "route_api", 0)
+            _aic._label(_aic._content_cid(ans), "inference", ans, "rlp-browser",
+                        "route " + sig["task_kind"], _rc, False, str(model))
+            rec["recipe_cid"] = _rc
+        except Exception:
+            pass
+        # close the novelty-gate loop: a genuinely novel frontier answer, once
+        # produced, is written under the gate's PROVIDER-AGNOSTIC identity key so the
+        # next identical turn REPLAYs it for $0 (works even with the embedder down).
+        if conv and TRY_LOCAL_FIRST:
+            try:
+                gk = tr.novelty_identity_key(text)
+                if gk:
+                    _aic._cache_put(gk, ans, "novelty", {}, "novelty", str(model), "route_api", 0)
+            except Exception:
+                pass
+    return rec
+
+# ── ledger + OpenAI shaping (the receipt is the product) ─────────────────────
+import time
+LEDGER = Path(os.environ.get("ROUTE_LEDGER", ATLAS/"bench/route_ledger.jsonl"))
+_LEDGER_KEYS = ("lane","task_kind","tier","tokens_in_raw","tokens_in_routed","saved_input_pct",
+                "program_compression_pct","verified","est_cost_usd","est_saved_usd","cache_key")
+
+def log_receipt(rec, meta=None):
+    row = {"ts": round(time.time(), 3), **(meta or {}), **{k: rec.get(k) for k in _LEDGER_KEYS}}
+    try:
+        with open(LEDGER, "a") as f: f.write(json.dumps(row, default=str)+"\n")
+    except Exception as e:
+        print(f"route_api: ledger append failed ({type(e).__name__}) — spend still tracked in memory",
+              file=sys.stderr)
+    _account_spend(rec.get("est_cost_usd") or 0)   # running total tightens the cap even if the write failed
+    return row
+
+# ── project / prompt labeling + the free receipt label ───────────────────────
+# Every request is stamped with a human-readable project id and a monotonic
+# prompt number (per project). The label we hand back is carried as metadata /
+# response headers — NOT added to usage.completion_tokens — so it costs the user
+# zero frontier tokens: the proof-of-savings is on us.
+import re, threading
+SEQ_FILE = Path(os.environ.get("ROUTE_SEQ_FILE", ATLAS/"bench/project_seq.json"))
+_SEQ_LOCK = threading.Lock()
+
+def _project_id(raw: str) -> str:
+    """Header X-Nixstring-Project or body 'project' → short, stable, human id.
+    A path collapses to its leaf; empty → 'default'. Project-scopes the ledger
+    (and, later, the cache) so nothing bleeds across repos."""
+    raw = (raw or "").strip()
+    if not raw: return "default"
+    base = os.path.basename(raw.rstrip("/")) or raw
+    pid = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-").lower()[:40]
+    if not pid:   # e.g. a fully non-ASCII name → stable short hash so it stays distinct
+        return "p-" + hashlib.sha256(raw.encode()).hexdigest()[:10]
+    return pid
+
+def _next_seq(project_id: str) -> int:
+    """Monotonic per-project prompt counter (persists across restarts, thread-safe).
+    Atomic write (temp+os.replace) so a crash can never leave partial JSON; a corrupt
+    read is preserved aside rather than silently wiping every project's counter."""
+    with _SEQ_LOCK:
+        counters = {}
+        if SEQ_FILE.exists():
+            try:
+                counters = json.loads(SEQ_FILE.read_text() or "{}")
+                if not isinstance(counters, dict): counters = {}
+            except Exception:
+                try: SEQ_FILE.replace(SEQ_FILE.with_suffix(SEQ_FILE.suffix + ".corrupt"))
+                except Exception: pass
+                counters = {}
+        seq = int(counters.get(project_id, 0)) + 1
+        counters[project_id] = seq
+        try:
+            tmp = SEQ_FILE.with_suffix(SEQ_FILE.suffix + ".tmp")
+            tmp.write_text(json.dumps(counters)); os.replace(tmp, SEQ_FILE)
+        except Exception: pass
+        return seq
+
+def project_label(rec: dict, project_id: str, seq: int) -> str:
+    """The free label: project · prompt# · how it was answered · $ saved."""
+    if rec.get("cached"):
+        how = f"MEMORY HIT sim {rec.get('similarity')}"
+    elif rec.get("lane") in ("PBB", "CODEHASH"):
+        how = f"{rec['lane']} local·verified"
+    else:
+        t = rec.get("tier") or {}
+        how = (t.get("provider","?")+"/"+str(t.get("model","?"))) if isinstance(t, dict) else str(t)
+    return f"[nixstring · {project_id} · prompt#{seq} · {how} · saved ${rec.get('est_saved_usd',0)}]"
+
+def label_request(rec, headers=None, body=None):
+    """Resolve project+seq from a request, stamp the rec, and return the label.
+    headers = a mapping (case-insensitive get) or None; body = the JSON dict or None."""
+    raw = ""
+    if headers is not None:
+        raw = headers.get("X-Nixstring-Project") or headers.get("x-nixstring-project") or ""
+    if not raw and body: raw = body.get("project") or ""
+    pid = _project_id(raw); seq = _next_seq(pid)
+    rec["project_id"] = pid; rec["prompt_seq"] = seq
+    rec["label"] = project_label(rec, pid, seq)
+    return pid, seq, rec["label"]
+
+def _headless_answer(rec):
+    """The single source of the 'backend unreachable' placeholder — so the stream
+    and non-stream paths return byte-identical content for the same input."""
+    return (f"[route_api] routed to {rec.get('tier')} (lane {rec.get('lane')}) but the "
+            f"backend was not reachable — receipt attached, no live answer.")
+
+def openai_response(rec, model):
+    answer = rec.get("answer")
+    if answer is None:
+        answer = _headless_answer(rec)
+    if not isinstance(answer, str): answer = json.dumps(answer)
+    p_tok = rec.get("tokens_in_routed", 0); c_tok = tr.count_tokens(answer)
+    receipt = {k: rec.get(k) for k in
+               ("lane","task_kind","tier","tokens_in_raw","tokens_in_routed","saved_input_pct",
+                "verified","est_cost_usd","est_saved_usd","note")}
+    out = {
+        "id": "route-"+rec["cache_key"], "object": "chat.completion",
+        "created": int(time.time()), "model": model,
+        "choices": [{"index": 0, "message": {"role":"assistant","content":answer}, "finish_reason":"stop"}],
+        # usage counts the MODEL's tokens only — the label below is NOT included, so it is free.
+        "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok+c_tok},
+        "x_route_receipt": receipt,
+    }
+    if rec.get("label"):     # the free label — metadata, zero billed tokens ("on us")
+        receipt["project_id"] = rec.get("project_id"); receipt["prompt_seq"] = rec.get("prompt_seq")
+        receipt["label"] = rec["label"]
+        out["x_nixstring_label"] = rec["label"]
+    if rec.get("codedag"):   # CodeDAG context provenance (RAG @ commit)
+        receipt["codedag"] = rec["codedag"]
+    return out
+
+def ledger_stats():
+    rows = []
+    try: rows = [json.loads(l) for l in open(LEDGER)]
+    except Exception: pass
+    from collections import Counter
+    saved = sum(r.get("est_saved_usd") or 0 for r in rows)
+    cost  = sum(r.get("est_cost_usd") or 0 for r in rows)
+    baseline = saved + cost
+    by_project = {}
+    for r in rows:
+        pid = r.get("project_id") or "default"
+        p = by_project.setdefault(pid, {"requests": 0, "saved_usd": 0.0, "last_prompt": 0})
+        p["requests"] += 1
+        p["saved_usd"] = round(p["saved_usd"] + (r.get("est_saved_usd") or 0), 6)
+        p["last_prompt"] = max(p["last_prompt"], r.get("prompt_seq") or 0)
+    return {"requests": len(rows), "total_est_cost_usd": round(cost, 4),
+            "total_est_saved_usd": round(saved, 4), "baseline_usd": round(baseline, 4),
+            "saved_pct": round(100*saved/baseline, 1) if baseline else 0.0,
+            "by_lane": dict(Counter(r.get("lane") for r in rows)),
+            "by_project": by_project}
+
+def ledger_recent(n=25):
+    try: rows = [json.loads(l) for l in open(LEDGER)]
+    except Exception: rows = []
+    return rows[-n:][::-1]
+
+DASHBOARD = """<!doctype html><html><head><meta charset=utf8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Savings · route_api</title>
+<style>
+:root{--bg:#f4f6f7;--panel:#fff;--ink:#141a1d;--muted:#5a6a70;--line:#dde4e6;--accent:#0c7d84;--good:#1f8a4c;--mono:ui-monospace,Menlo,monospace;--sans:system-ui,-apple-system,sans-serif}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1416;--panel:#151d20;--ink:#e7edee;--muted:#8fa2a7;--line:#243033;--accent:#3fbfc6;--good:#4fd07f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans)}
+.wrap{max-width:820px;margin:0 auto;padding:32px 20px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 6px}
+h1{font-size:26px;margin:0 0 20px;letter-spacing:-.02em}
+.big{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;margin-bottom:16px}
+.saved{font-family:var(--mono);font-size:44px;font-weight:700;color:var(--good);font-variant-numeric:tabular-nums;line-height:1}
+.saved small{font-size:16px;color:var(--muted);font-weight:400}
+.row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+@media(max-width:560px){.row{grid-template-columns:1fr 1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+.card .n{font-family:var(--mono);font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.card .l{font-size:12px;color:var(--muted);margin-top:5px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-family:var(--mono);font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.lane{font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:20px;background:var(--line);color:var(--muted)}
+.foot{color:var(--muted);font-size:12px;margin-top:16px}
+</style></head><body><div class=wrap>
+<p class=eyebrow>route_api · live</p><h1>What we saved you</h1>
+<div class=big><div class=saved id=saved>$0.00 <small>estimated saved</small></div>
+<div class=l style="color:var(--muted);margin-top:8px;font-size:14px" id=pct></div></div>
+<div class=row>
+<div class=card><div class=n id=req>0</div><div class=l>requests routed</div></div>
+<div class=card><div class=n id=base>$0</div><div class=l>if sent raw to a frontier model</div></div>
+<div class=card><div class=n id=cost>$0</div><div class=l>what it actually cost</div></div>
+</div>
+<table><thead><tr><th>lane</th><th>tier</th><th>saved</th></tr></thead><tbody id=led></tbody></table>
+<p class=foot>Estimated on token counts × list prices. Local &amp; computed lanes cost $0. Auto-refreshes every 4s.</p>
+</div><script>
+async function tick(){
+ try{
+  const s=await (await fetch('/stats')).json();
+  document.getElementById('saved').innerHTML='$'+s.total_est_saved_usd.toFixed(4)+' <small>estimated saved</small>';
+  document.getElementById('pct').textContent=s.saved_pct+'% of the frontier baseline · lanes: '+JSON.stringify(s.by_lane);
+  document.getElementById('req').textContent=s.requests;
+  document.getElementById('base').textContent='$'+s.baseline_usd.toFixed(4);
+  document.getElementById('cost').textContent='$'+s.total_est_cost_usd.toFixed(4);
+  const l=await (await fetch('/ledger')).json();
+  document.getElementById('led').innerHTML=l.map(r=>{const t=r.tier;const tn=(typeof t==='string')?t:(t&&t.model)||'-';
+   return '<tr><td><span class=lane>'+r.lane+'</span></td><td>'+tn+'</td><td>$'+(r.est_saved_usd||0).toFixed(4)+'</td></tr>'}).join('');
+ }catch(e){}
+}
+tick();setInterval(tick,4000);
+</script></body></html>"""
+
+# ── HTTP ─────────────────────────────────────────────────────────────────────
+MAX_BODY = int(os.environ.get("ROUTE_MAX_BODY", 16 * 1024 * 1024))   # 16 MB request cap
+# Inbound auth: ROUTE_API_KEY (comma-separated allowed bearer tokens). EMPTY = auth OFF
+# — only safe on loopback. Gates every POST + the /stats and /ledger metadata endpoints.
+ROUTE_API_KEYS = {k.strip() for k in os.environ.get("ROUTE_API_KEY", "").split(",") if k.strip()}
+BIND_HOST = os.environ.get("ROUTE_BIND", "127.0.0.1")               # default loopback, NOT 0.0.0.0
+# Bounded concurrency: cap simultaneous in-flight requests so a burst against a slow
+# upstream can't exhaust threads/FDs and OOM the box; over the cap → 503 (shed, don't die).
+MAX_INFLIGHT = int(os.environ.get("ROUTE_MAX_INFLIGHT", 48))
+_INFLIGHT_SEM = threading.BoundedSemaphore(MAX_INFLIGHT)
+
+def _msg_text(content):
+    """Coerce an OpenAI message content (string, content-block list, or other)
+    into plain text, so a weird shape can never crash classification."""
+    if isinstance(content, str): return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content
+                        if isinstance(b, dict) and isinstance(b.get("text"), str))
+    if content is None: return ""
+    return str(content)
+
+def _normalize_messages(msgs):
+    """Clean an incoming messages array into [{role, content:str}], dropping non-dict
+    items and normalizing unknown roles to 'user'. Robust to any malformed shape."""
+    out = []
+    for m in msgs:
+        if not isinstance(m, dict): continue
+        role = m.get("role")
+        out.append({"role": role if role in ("system", "user", "assistant", "tool") else "user",
+                    "content": _msg_text(m.get("content"))})
+    return out
+
+def _last_user_text(norm):
+    return next((m["content"] for m in reversed(norm) if m["role"] == "user" and m["content"]), "")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 30                      # per-request socket timeout (slowloris / overstated CL)
+    def _send(self, code, obj, extra_headers=None):
+        b = json.dumps(obj, default=str).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, str(v))       # ASCII-safe label parts; the pretty label rides in JSON
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def _label_headers(self, rec):
+        return {"X-Nixstring-Project": rec.get("project_id"), "X-Nixstring-Prompt": rec.get("prompt_seq"),
+                "X-Nixstring-Saved-Usd": rec.get("est_saved_usd", 0),
+                "X-Nixstring-Cache": "hit" if rec.get("cached") else "miss"}
+
+    def _send_sse(self, rec, model):
+        """OpenAI-compatible streaming (text/event-stream). v1 = chunk-the-final:
+        route() already produced the full answer + the real-token receipt, so we
+        keep all metering/label intact and emit it as spec-correct chunks. Cursor
+        sees a streaming response; the free label rides in headers + the final chunk."""
+        answer = rec.get("answer")
+        if answer is None:
+            answer = _headless_answer(rec)
+        if not isinstance(answer, str): answer = json.dumps(answer)
+        cid = "route-" + rec["cache_key"]; created = int(time.time())
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")   # explicit: end-of-stream is the socket close
+        for k, v in self._label_headers(rec).items(): self.send_header(k, str(v))
+        self.end_headers()
+
+        def emit(obj):
+            self.wfile.write(("data: " + json.dumps(obj, default=str) + "\n\n").encode())
+            self.wfile.flush()
+
+        def frame(delta, finish=None, extra=None):
+            f = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            if extra: f.update(extra)
+            return f
+
+        try:
+            emit(frame({"role": "assistant"}))                     # opening chunk
+            for i in range(0, len(answer), 24):                    # content deltas (byte-exact when concatenated)
+                emit(frame({"content": answer[i:i+24]}))
+            p_tok = rec.get("tokens_in_routed", 0); c_tok = tr.count_tokens(answer)
+            receipt = {k: rec.get(k) for k in ("lane","task_kind","tier","est_cost_usd","est_saved_usd",
+                                               "project_id","prompt_seq","label")}
+            # final chunk carries finish + the free label/receipt/usage (unknown keys are ignored by clients)
+            emit(frame({}, finish="stop", extra={
+                "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok},
+                "x_nixstring_label": rec.get("label"), "x_route_receipt": receipt}))
+            self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass                                                    # client hung up mid-stream — fine
+        except Exception:
+            # headers + status already sent — we CANNOT send a fresh 500 (would write a
+            # second status line into the open socket). Best-effort close the stream instead.
+            try: self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+            except Exception: pass
+    def log_message(self, *a): pass
+    def _authed(self):
+        """True if the request carries a valid bearer token — or if auth is disabled
+        (no ROUTE_API_KEY set, loopback-only dev). Never leaks which keys exist."""
+        if not ROUTE_API_KEYS: return True
+        h = self.headers.get("Authorization", "")
+        tok = h[7:].strip() if h[:7].lower() == "bearer " else ""
+        return tok in ROUTE_API_KEYS
+    def _html(self, s):
+        b = s.encode(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        p = self.path.rstrip("/")
+        if p in ("", "/dashboard"):
+            self._html(DASHBOARD)
+        elif p == "/health":
+            self._send(200, {"ok": True, "service": "route_api",
+                             "endpoints": ["/ (dashboard)", "/v1/chat/completions (drop-in)", "/route", "/stats", "/ledger"]})
+        elif p == "/stats":
+            if not self._authed(): return self._bad("missing or invalid API key", code=401)
+            self._send(200, ledger_stats())
+        elif p == "/ledger":
+            if not self._authed(): return self._bad("missing or invalid API key", code=401)
+            self._send(200, ledger_recent())
+        else:
+            self._send(404, {"error": "GET / (dashboard) · /health · /stats · /ledger"})
+    def _bad(self, msg, code=400):
+        """OpenAI-style client error — 4xx with a structured body, never a leaked traceback."""
+        return self._send(code, {"error": {"message": msg, "type": "invalid_request_error"}})
+
+    def do_POST(self):
+        if not self._authed():
+            return self._bad("missing or invalid API key", code=401)
+        if not _INFLIGHT_SEM.acquire(blocking=False):   # bounded concurrency → shed, don't OOM
+            return self._send(503, {"error": {"message": "server at capacity — retry shortly",
+                                              "type": "overloaded_error"}}, {"Retry-After": "1"})
+        try:
+            return self._do_post()
+        finally:
+            _INFLIGHT_SEM.release()
+
+    def _do_post(self):
+        p = self.path.rstrip("/")
+        # ── body: bounded read + JSON parse, all client errors → 4xx (never 500) ──
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            return self._bad("invalid Content-Length header")
+        if n < 0: return self._bad("invalid Content-Length header")
+        if n > MAX_BODY: return self._bad("request body too large", code=413)
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception as e:
+            return self._bad(f"invalid JSON body: {type(e).__name__}")
+        if not isinstance(body, dict):
+            return self._bad("request body must be a JSON object")
+        tk = body.get("task_kind")
+        if tk is not None and not isinstance(tk, str):
+            return self._bad("'task_kind' must be a string")
+        try:
+            if p in ("/v1/chat/completions", "/chat/completions"):   # OpenAI drop-in
+                msgs = body.get("messages")
+                if not isinstance(msgs, list):
+                    return self._bad("'messages' must be a list")
+                norm = _normalize_messages(msgs)                     # robust to any shape
+                text = _last_user_text(norm)
+                if not text:
+                    return self._bad("no user message with text content in 'messages'")
+                # opt-in CodeDAG context: X-Nixstring-Context: <project> injects the
+                # relevant compressed subgraph as a system message. Lazy + defensive.
+                ctx_meta = None
+                ctx_proj = self.headers.get("X-Nixstring-Context")
+                if ctx_proj:
+                    try:
+                        import sys as _s; _s.path.insert(0, str(ATLAS))
+                        from codedag.context import context_system_message
+                        got = context_system_message(ctx_proj, text)
+                        if got:
+                            sysmsg, ctx_meta = got
+                            norm = [sysmsg] + norm
+                            # ESCALATION: real code work with retrieved context should not be
+                            # cheap-routed. Escalate to the capable tier unless trivially simple.
+                            if tk is None and tr.classify(text).get("task_kind") != "CHAT":
+                                tk = "THINK"
+                                ctx_meta = dict(ctx_meta, escalated="context→THINK")
+                    except Exception:
+                        ctx_meta = None
+                gen = {k: body[k] for k in _GEN_PARAMS if k in body}   # honor client max_tokens/tools/…
+                rec = route(text, tk, messages=norm, params=gen)     # forward the WHOLE conversation
+                if ctx_meta: rec["codedag"] = ctx_meta
+                pid, seq, _ = label_request(rec, self.headers, body)
+                log_receipt(rec, {"endpoint": "openai", "project_id": pid, "prompt_seq": seq})
+                # fail HONEST: a routed frontier call that produced no answer is an
+                # upstream failure → return an OpenAI-shaped 502, never a fake 200 the
+                # client can't distinguish from a real completion (it would inject garbage).
+                if rec.get("answer") is None and rec.get("external_llm"):
+                    return self._send(502, {"error": {"message": (rec.get("note") or "upstream unreachable").strip(),
+                                                      "type": "upstream_error"}}, self._label_headers(rec))
+                if body.get("stream"):
+                    return self._send_sse(rec, body.get("model", "route"))
+                return self._send(200, openai_response(rec, body.get("model", "route")),
+                                  self._label_headers(rec))
+            if p == "/route":                                        # native receipt
+                text = body.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    return self._bad("field 'text' (non-empty string) is required")
+                rec = route(text, tk)
+                pid, seq, _ = label_request(rec, self.headers, body)
+                log_receipt(rec, {"endpoint": "route", "project_id": pid, "prompt_seq": seq})
+                return self._send(200, rec, self._label_headers(rec))
+            return self._send(404, {"error": {"message": "unknown path — POST /v1/chat/completions or /route",
+                                               "type": "invalid_request_error"}})
+        except Exception as e:                                       # last-resort: a real server fault
+            return self._send(500, {"error": {"message": f"internal error: {type(e).__name__}",
+                                              "type": "server_error"}})
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128          # was the socketserver default of 5 → dropped ~24% under burst
+
+def main():
+    ap = argparse.ArgumentParser(prog="route_api")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=7100)
+    o = sub.add_parser("once"); o.add_argument("payload")
+    a = ap.parse_args()
+    if a.cmd == "once":
+        b = json.loads(a.payload); print(json.dumps(route(b.get("text",""), b.get("task_kind")), indent=2, default=str))
+    else:
+        _ensure_seeded()                                   # load the running spend total before serving
+        loopback = BIND_HOST in ("127.0.0.1", "localhost", "::1")
+        if not loopback and not ROUTE_API_KEYS:
+            print("route_api SECURITY WARNING: binding a NON-loopback address with NO ROUTE_API_KEY set — "
+                  "this is an OPEN PROXY to your API keys. Set ROUTE_API_KEY=<secret> or bind 127.0.0.1 "
+                  "and front it with Caddy auth.", file=sys.stderr, flush=True)
+        auth = "on" if ROUTE_API_KEYS else "OFF (loopback dev)"
+        cap = f"${BUDGET_USD:.2f}" if BUDGET_USD else ("local-only" if LOCAL_ONLY else "none")
+        print(f"route_api → http://{BIND_HOST}:{a.port}/  · auth {auth} · budget {cap} · "
+              f"max-inflight {MAX_INFLIGHT} · upstream-timeout {UPSTREAM_TIMEOUT}s", flush=True)
+        Server((BIND_HOST, a.port), Handler).serve_forever()
+
+if __name__ == "__main__": main()

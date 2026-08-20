@@ -1,0 +1,224 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""theme_cascade — theme keyword → environment_v0 seed Card + character default seeds.
+
+Reads passes/theme_seeds_v0.json. Each theme spawns an environment_v0 Card by
+default + suggested outfit/makeup/hair/tattoo seeds for any character set in
+that environment. Composes with horoscope priors + tap-quiz refinement +
+fictional_property overlay (per atlas-fictional-property-body-systems-proximity).
+
+Per Tom 2026-06-21: "people will give us theme and a story and that builds
+environment by default" — moxy_bar_punk seeds neon+spikes+plaid, casablanca_noir
+seeds smoke+trench+tommyguns.
+
+Subcommands:
+  list                        all available theme keys
+  show <theme>                full seed JSON
+  env <theme>                 just environment fields (lighting/palette/props/ambient/npcs)
+  outfit <theme>              just outfit/makeup/hair/tattoo seeds
+  ontology <theme>            just the ontology anchor (feeds character.ontology_vector)
+  compose <theme>             environment_v0 + character_seed JSON ready to merge
+  search <keyword>            themes matching vibe_keyword
+  serve [--port 9085]         HTTP /<theme> /list /search/<kw>
+"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+
+T_PATH = Path("/data/Projects/ATLAS/passes/theme_seeds_v0.json")
+
+_T = None
+def themes():
+    global _T
+    if _T is None:
+        _T = json.loads(T_PATH.read_text())
+    return _T
+
+
+def keys():
+    return [k for k in themes() if not k.startswith("_")]
+
+
+def get(name: str):
+    t = themes()
+    if name not in t or name.startswith("_"):
+        return None
+    return t[name]
+
+
+def cmd_list(args):
+    print(json.dumps({"count": len(keys()), "themes": keys()}, indent=2))
+
+
+def cmd_show(args):
+    rec = get(args.theme)
+    if not rec:
+        print(json.dumps({"theme": args.theme, "found": False, "known": keys()[:8]}, indent=2))
+        sys.exit(2)
+    print(json.dumps({"theme": args.theme, **rec}, indent=2))
+
+
+def cmd_env(args):
+    rec = get(args.theme)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    print(json.dumps({"theme": args.theme,
+                       "kind": rec["kind"],
+                       "lighting": rec["lighting"],
+                       "palette": rec["palette"],
+                       "props": rec["props"],
+                       "ambient": rec["ambient"],
+                       "npcs": rec["npcs"],
+                       "weather_default": rec["weather_default"],
+                       "time_of_day": rec["time_of_day"]}, indent=2))
+
+
+def cmd_outfit(args):
+    rec = get(args.theme)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    print(json.dumps({"theme": args.theme,
+                       "default_outfit_seeds": rec["default_outfit_seeds"],
+                       "default_makeup_seeds": rec["default_makeup_seeds"],
+                       "default_hair_seeds": rec["default_hair_seeds"],
+                       "default_tattoo_seeds": rec["default_tattoo_seeds"]}, indent=2))
+
+
+def cmd_ontology(args):
+    rec = get(args.theme)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    print(json.dumps({"theme": args.theme, "ontology_anchor": rec["ontology_anchor"],
+                       "vibe_keywords": rec["vibe_keywords"]}, indent=2))
+
+
+def cmd_compose(args):
+    """Emit two Cards: environment_v0 + character_seed (for the forge merge step)."""
+    rec = get(args.theme)
+    if not rec: print(json.dumps({"found": False})); sys.exit(2)
+    env_card = {
+        "_schema": "environment_v0",
+        "name": args.theme,
+        "kind": rec["kind"],
+        "lighting": rec["lighting"], "palette": rec["palette"], "props": rec["props"],
+        "ambient": rec["ambient"], "npcs": rec["npcs"],
+        "ontology_anchor": rec["ontology_anchor"],
+        "weather_default": rec["weather_default"], "time_of_day": rec["time_of_day"]
+    }
+    char_seed = {
+        "_schema": "character_seed_v0",
+        "from_theme": args.theme,
+        "outfit_seeds": rec["default_outfit_seeds"],
+        "makeup_seeds": rec["default_makeup_seeds"],
+        "hair_seeds": rec["default_hair_seeds"],
+        "tattoo_seeds": rec["default_tattoo_seeds"],
+        "ontology_seed": rec["ontology_anchor"],
+        "vibe_keywords": rec["vibe_keywords"],
+        "fictional_property_hint": rec.get("fictional_property_hint")
+    }
+    print(json.dumps({"environment_v0": env_card, "character_seed_v0": char_seed}, indent=2))
+
+
+def cmd_search(args):
+    kw = args.keyword.lower()
+    hits = []
+    for name, rec in themes().items():
+        if name.startswith("_"): continue
+        score = sum(1 for v in rec.get("vibe_keywords", []) if kw in v.lower())
+        if score > 0: hits.append({"theme": name, "score": score,
+                                    "vibe_keywords": rec["vibe_keywords"]})
+    hits.sort(key=lambda x: -x["score"])
+    print(json.dumps({"keyword": args.keyword, "hits": hits}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver, time
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": ["/list", "/<theme>",
+                            "/env/<theme>", "/outfit/<theme>", "/ontology/<theme>",
+                            "/compose/<theme>", "/search/<keyword>"]})
+                if parts[0] == "list":
+                    return self._json(200, {"count": len(keys()), "themes": keys()})
+                if parts[0] == "search" and len(parts) == 2:
+                    kw = parts[1].lower()
+                    hits = []
+                    for n, r in themes().items():
+                        if n.startswith("_"): continue
+                        score = sum(1 for v in r.get("vibe_keywords", []) if kw in v.lower())
+                        if score > 0: hits.append({"theme": n, "score": score})
+                    hits.sort(key=lambda x: -x["score"])
+                    return self._json(200, {"keyword": parts[1], "hits": hits})
+                if parts[0] in ("env","outfit","ontology","compose") and len(parts) == 2:
+                    rec = get(parts[1])
+                    if not rec: return self._json(404, {"found": False})
+                    if parts[0] == "env":
+                        return self._json(200, {"theme": parts[1], "kind": rec["kind"],
+                                "lighting": rec["lighting"], "palette": rec["palette"],
+                                "props": rec["props"], "ambient": rec["ambient"], "npcs": rec["npcs"]})
+                    if parts[0] == "outfit":
+                        return self._json(200, {"theme": parts[1],
+                                "outfit": rec["default_outfit_seeds"],
+                                "makeup": rec["default_makeup_seeds"],
+                                "hair": rec["default_hair_seeds"],
+                                "tattoos": rec["default_tattoo_seeds"]})
+                    if parts[0] == "ontology":
+                        return self._json(200, {"theme": parts[1],
+                                "ontology_anchor": rec["ontology_anchor"]})
+                    if parts[0] == "compose":
+                        env = {"_schema": "environment_v0", "name": parts[1],
+                                "kind": rec["kind"], "lighting": rec["lighting"],
+                                "palette": rec["palette"], "props": rec["props"],
+                                "ambient": rec["ambient"], "npcs": rec["npcs"]}
+                        cs = {"_schema": "character_seed_v0", "from_theme": parts[1],
+                                "outfit_seeds": rec["default_outfit_seeds"],
+                                "ontology_seed": rec["ontology_anchor"],
+                                "fictional_property_hint": rec.get("fictional_property_hint")}
+                        return self._json(200, {"environment_v0": env, "character_seed_v0": cs})
+                if len(parts) == 1:
+                    rec = get(parts[0])
+                    if not rec: return self._json(404, {"found": False, "known": keys()[:8]})
+                    return self._json(200, {"theme": parts[0], **rec})
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    themes()  # warm
+    print(f"🎭 theme_cascade serve · http://{args.host}:{args.port} · {len(keys())} themes")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list").set_defaults(func=cmd_list)
+    p = sub.add_parser("show"); p.add_argument("theme"); p.set_defaults(func=cmd_show)
+    p = sub.add_parser("env"); p.add_argument("theme"); p.set_defaults(func=cmd_env)
+    p = sub.add_parser("outfit"); p.add_argument("theme"); p.set_defaults(func=cmd_outfit)
+    p = sub.add_parser("ontology"); p.add_argument("theme"); p.set_defaults(func=cmd_ontology)
+    p = sub.add_parser("compose"); p.add_argument("theme"); p.set_defaults(func=cmd_compose)
+    p = sub.add_parser("search"); p.add_argument("keyword"); p.set_defaults(func=cmd_search)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9085); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

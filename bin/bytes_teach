@@ -1,0 +1,327 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bytes_teach — low-level AI coach for strings, bytes, hex, binary, and ops.
+
+Show what a string IS at every level of representation, perform an operation,
+show the diff, explain the math. Optional LLM coach for free-form questions.
+
+USAGE
+  bin/bytes_teach <string>
+  bin/bytes_teach <string> --op "<operation>"
+  bin/bytes_teach <string> --op "<operation>" --llm   # pipe to ollama for prose
+
+EXAMPLES
+  bin/bytes_teach "mat"
+  bin/bytes_teach "the mat sat" --op "change mat to cat"
+  bin/bytes_teach "Hello" --op "uppercase"
+  bin/bytes_teach "abc" --op "shift +3"
+  bin/bytes_teach "AB" --op "xor with 0x20" --llm
+
+WHAT IT SHOWS
+  INPUT      original · char list · hex · binary · ascii decimal · UTF-8 bytes
+  OPERATION  parsed intent · which bytes affected
+  OUTPUT     new string at every level
+  DIFF       per-changed-byte: dec/hex/binary delta · XOR pattern · bit positions
+  MATH       why: ASCII rules · charset position · bit-level explanation
+
+SUPPORTED OPS (deterministic · no LLM needed)
+  "change X to Y"          substring substitution
+  "replace X with Y"       same
+  "uppercase" / "lowercase" / "title"
+  "shift +N" / "shift -N"  Caesar (alpha only)
+  "rot13"
+  "xor with 0xNN"          byte-level XOR mask
+  "reverse"
+  "append X" / "prepend X"
+  "remove X"
+  anything else            falls through to --llm if enabled
+"""
+from __future__ import annotations
+import argparse, json, os, re, subprocess, sys
+
+# ── ANSI colors (degrade gracefully) ───────────────────────────────────────────
+ISATTY = sys.stdout.isatty()
+def C(code, s): return f"\033[{code}m{s}\033[0m" if ISATTY else str(s)
+CYAN    = lambda s: C("36", s)
+YELLOW  = lambda s: C("33", s)
+GREEN   = lambda s: C("32", s)
+RED     = lambda s: C("31", s)
+DIM     = lambda s: C("2",  s)
+BOLD    = lambda s: C("1",  s)
+
+# ── 1 · representations ────────────────────────────────────────────────────────
+def rep_chars(s: str) -> str:
+    return " ".join(f"[{c if c != ' ' else '·'}]" for c in s)
+
+def rep_hex(s: str) -> str:
+    return " ".join(f"{ord(c):02X}" for c in s)
+
+def rep_bin(s: str) -> str:
+    return " ".join(f"{ord(c):08b}" for c in s)
+
+def rep_ascii(s: str) -> str:
+    return " ".join(f"{ord(c):3d}" for c in s)
+
+def rep_utf8(s: str) -> str:
+    return " ".join(f"{b:02X}" for b in s.encode("utf-8"))
+
+def show_block(label: str, s: str, color=CYAN):
+    print(color(f"─── {label} ").ljust(80, "─"))
+    print(f"  {DIM('text:')}   {BOLD(repr(s))}")
+    print(f"  {DIM('chars:')}  {rep_chars(s)}")
+    print(f"  {DIM('hex:')}    {rep_hex(s)}")
+    print(f"  {DIM('bin:')}    {rep_bin(s)}")
+    print(f"  {DIM('ascii:')}  {rep_ascii(s)}")
+    if s.encode("utf-8") != s.encode("latin-1", errors="replace"):
+        print(f"  {DIM('utf-8:')}  {rep_utf8(s)}  {DIM('(multi-byte chars present)')}")
+
+# ── 2 · operation parser + applier ─────────────────────────────────────────────
+class Op:
+    __slots__ = ("kind", "args", "raw")
+    def __init__(self, kind, args, raw):
+        self.kind, self.args, self.raw = kind, args, raw
+
+def parse_op(op_str: str) -> Op:
+    s = op_str.strip()
+    sl = s.lower()
+    m = re.match(r"^(?:change|replace)\s+(.+?)\s+(?:to|with)\s+(.+)$", sl)
+    if m:
+        return Op("substitute", {"old": m[1].strip("'\" "), "new": m[2].strip("'\" ")}, s)
+    m = re.match(r"^shift\s*([+-]?\d+)$", sl)
+    if m:
+        return Op("shift", {"n": int(m[1])}, s)
+    if sl == "rot13":
+        return Op("shift", {"n": 13}, s)
+    if sl in ("uppercase", "upper"):
+        return Op("upper", {}, s)
+    if sl in ("lowercase", "lower"):
+        return Op("lower", {}, s)
+    if sl in ("title", "titlecase"):
+        return Op("title", {}, s)
+    m = re.match(r"^xor\s+(?:with\s+)?(0x[0-9a-fA-F]+|\d+)$", sl)
+    if m:
+        v = m[1]
+        n = int(v, 16) if v.startswith("0x") else int(v)
+        return Op("xor", {"mask": n}, s)
+    if sl == "reverse":
+        return Op("reverse", {}, s)
+    m = re.match(r"^(append|prepend)\s+(.+)$", sl)
+    if m:
+        return Op(m[1], {"what": m[2].strip("'\" ")}, s)
+    m = re.match(r"^remove\s+(.+)$", sl)
+    if m:
+        return Op("remove", {"what": m[1].strip("'\" ")}, s)
+    return Op("freeform", {}, s)
+
+def apply_op(s: str, op: Op):
+    """Return (new_string, parsed_description, can_apply)."""
+    k, a = op.kind, op.args
+    if k == "substitute":
+        if a["old"] not in s:
+            return s, f'substring "{a["old"]}" not found in input', False
+        new = s.replace(a["old"], a["new"], 1)
+        return new, f'substring substitution: "{a["old"]}" → "{a["new"]}"', True
+    if k == "shift":
+        def sh(c):
+            if c.isupper(): return chr((ord(c) - 65 + a["n"]) % 26 + 65)
+            if c.islower(): return chr((ord(c) - 97 + a["n"]) % 26 + 97)
+            return c
+        return "".join(sh(c) for c in s), f'Caesar shift by {a["n"]:+d} (alpha only)', True
+    if k == "upper":   return s.upper(), 'uppercase: each lowercase letter has bit 5 (0x20) cleared', True
+    if k == "lower":   return s.lower(), 'lowercase: each uppercase letter has bit 5 (0x20) set', True
+    if k == "title":   return s.title(), 'titlecase: leading char of each word uppercased', True
+    if k == "xor":
+        m = a["mask"]
+        return "".join(chr(ord(c) ^ m) for c in s), f'XOR every byte with 0x{m:02X} ({m})', True
+    if k == "reverse": return s[::-1], 'reverse byte order', True
+    if k == "append":  return s + a["what"], f'append {a["what"]!r}', True
+    if k == "prepend": return a["what"] + s, f'prepend {a["what"]!r}', True
+    if k == "remove":
+        if a["what"] not in s:
+            return s, f'substring {a["what"]!r} not found', False
+        return s.replace(a["what"], "", 1), f'remove first occurrence of {a["what"]!r}', True
+    return s, f'freeform operation: "{op.raw}" — deterministic apply not available · use --llm', False
+
+# ── 3 · diff explainer ─────────────────────────────────────────────────────────
+def explain_byte_diff(a: str, b: str):
+    """Yield per-position explanations for changed bytes."""
+    out = []
+    n = max(len(a), len(b))
+    for i in range(n):
+        ca = a[i] if i < len(a) else None
+        cb = b[i] if i < len(b) else None
+        if ca == cb:
+            continue
+        if ca is None:
+            out.append({"pos": i, "kind": "insert", "to": cb, "to_dec": ord(cb), "to_hex": f"0x{ord(cb):02X}"})
+            continue
+        if cb is None:
+            out.append({"pos": i, "kind": "delete", "from": ca, "from_dec": ord(ca), "from_hex": f"0x{ord(ca):02X}"})
+            continue
+        oa, ob = ord(ca), ord(cb)
+        xor = oa ^ ob
+        delta = ob - oa
+        flipped_bits = [bit for bit in range(8) if (xor >> bit) & 1]
+        out.append({
+            "pos": i, "kind": "change",
+            "from": ca, "from_dec": oa, "from_hex": f"0x{oa:02X}", "from_bin": f"{oa:08b}",
+            "to": cb, "to_dec": ob, "to_hex": f"0x{ob:02X}", "to_bin": f"{ob:08b}",
+            "xor": f"{xor:08b}", "xor_dec": xor, "xor_hex": f"0x{xor:02X}",
+            "delta": delta, "flipped_bits": flipped_bits,
+            "bit_weights": sum(1 << b for b in flipped_bits),
+        })
+    return out
+
+def show_diff(diffs):
+    if not diffs:
+        print(YELLOW("─── DIFF ").ljust(80, "─"))
+        print(f"  {DIM('(no byte changes · output identical to input)')}")
+        return
+    print(YELLOW("─── DIFF ").ljust(80, "─"))
+    for d in diffs:
+        if d["kind"] == "change":
+            print(f"  byte {d['pos']}:  {BOLD(repr(d['from']))} "
+                  f"({d['from_hex']}, {d['from_dec']}, {d['from_bin']}) "
+                  f"→ {BOLD(repr(d['to']))} ({d['to_hex']}, {d['to_dec']}, {d['to_bin']})")
+            sign = "+" if d['delta'] >= 0 else ""
+            print(f"           {DIM('delta:')}  {sign}{d['delta']} ({sign}0x{abs(d['delta']):02X})")
+            print(f"           {DIM('XOR:')}    {d['xor']} = {d['xor_hex']} = {d['xor_dec']}")
+            print(f"           {DIM('flipped bits:')} {d['flipped_bits']} {DIM('(positional values:')} "
+                  f"{', '.join(str(1 << b) for b in d['flipped_bits'])}{DIM(')')}")
+        elif d["kind"] == "insert":
+            print(f"  insert at {d['pos']}: {BOLD(repr(d['to']))} ({d['to_hex']}, {d['to_dec']})")
+        elif d["kind"] == "delete":
+            print(f"  delete at {d['pos']}: {BOLD(repr(d['from']))} ({d['from_hex']}, {d['from_dec']})")
+
+# ── 4 · math explainer (deterministic per-op) ──────────────────────────────────
+def explain_math(op: Op, before: str, after: str, diffs):
+    print(GREEN("─── MATH ").ljust(80, "─"))
+    if op.kind == "substitute":
+        print(f"  Substring substitute is a byte-region replacement.")
+        print(f"  Old run: {rep_hex(op.args['old'])}  ({len(op.args['old'])} bytes)")
+        print(f"  New run: {rep_hex(op.args['new'])}  ({len(op.args['new'])} bytes)")
+        per_byte = [d for d in diffs if d["kind"] == "change"]
+        if per_byte:
+            print(f"\n  Per-byte details:")
+            for d in per_byte:
+                print(f"    {repr(d['from'])} → {repr(d['to'])}: "
+                      f"alphabet positions {ord(d['from'].lower())-96 if d['from'].isalpha() else '?'}"
+                      f" → {ord(d['to'].lower())-96 if d['to'].isalpha() else '?'}; "
+                      f"diff {d['delta']:+d}")
+    elif op.kind == "shift":
+        n = op.args["n"]
+        print(f"  Caesar shift adds {n} mod 26 to each alphabetic byte's position.")
+        print(f"  In ASCII, uppercase A-Z is 65-90, lowercase a-z is 97-122.")
+        print(f"  So 'a'+1 = chr(97+1) = chr(98) = 'b'; with mod 26 wrap, 'z'+1 = 'a'.")
+        print(f"  Non-alpha bytes are untouched (their bytes don't change).")
+    elif op.kind in ("upper", "lower"):
+        target = "upper" if op.kind == "upper" else "lower"
+        print(f"  In ASCII, the difference between upper and lower case is BIT 5 (value 0x20 = 32).")
+        print(f"    'A' = 0x41 = 0100 0001       'a' = 0x61 = 0110 0001")
+        print(f"                  ↑ bit 5 OFF                  ↑ bit 5 ON")
+        print(f"  {target}case is a single XOR with 0x20 per alpha byte.")
+        print(f"  This is why ('a' XOR ' ') = 'A'  (space = 0x20).")
+    elif op.kind == "xor":
+        m = op.args["mask"]
+        print(f"  XOR with 0x{m:02X} flips every bit of each input byte where the mask has a 1.")
+        print(f"  Mask 0x{m:02X} = {m:08b}.  Wherever this has a 1, the input bit toggles.")
+        if m == 0x20:
+            print(f"  0x20 specifically is the upper/lower-case toggle in ASCII.")
+        elif m == 0xFF:
+            print(f"  0xFF inverts every bit (bitwise NOT) · a → ~a.")
+        elif m == 0x00:
+            print(f"  0x00 is the identity mask · input unchanged.")
+    elif op.kind == "reverse":
+        print(f"  Reverse swaps byte order: byte[i] ↔ byte[len-1-i].")
+        print(f"  This is a permutation, not a transformation — no individual byte changes value.")
+    elif op.kind in ("append", "prepend"):
+        side = "end" if op.kind == "append" else "start"
+        what = op.args["what"]
+        print(f"  Append/prepend concatenates {rep_hex(what)} ({len(what)} bytes) at the {side}.")
+        print(f"  No existing byte values change · pure length increase.")
+    elif op.kind == "remove":
+        print(f"  Remove deletes the byte range matching {op.args['what']!r}.")
+        print(f"  Trailing bytes shift left by {len(op.args['what'])} positions · their VALUES are unchanged.")
+    elif op.kind == "freeform":
+        print(f"  Freeform op · deterministic explainer not available.")
+        print(f"  Pass --llm to get prose coaching from a local model.")
+
+# ── 5 · LLM coach (ollama) ─────────────────────────────────────────────────────
+def llm_coach(before: str, after: str, op: Op, diffs, model: str = "qwen2.5:7b"):
+    payload = {
+        "model": model,
+        "stream": False,
+        "messages": [
+            {"role": "system", "content":
+             "You are a low-level CS teacher. Explain byte/bit math precisely · "
+             "no fluff · use ASCII tables and bit positions · be brief (≤200 words). "
+             "If the op cannot be expressed as a deterministic byte transform, say so."},
+            {"role": "user", "content":
+             f"INPUT:  {before!r}  (hex: {rep_hex(before)})\n"
+             f"OP:     {op.raw!r}\n"
+             f"OUTPUT: {after!r}  (hex: {rep_hex(after)})\n"
+             f"DIFF:   {json.dumps([{k:v for k,v in d.items() if k != 'kind'} for d in diffs], default=str)[:600]}\n"
+             "\nExplain in plain English what happened at the byte level, why "
+             "it works, and what general rule a programmer should remember."}
+        ]
+    }
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            "http://127.0.0.1:11434/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=45) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+        print(CYAN("─── LLM COACH ").ljust(80, "─") + f"  {DIM('model='+model)}")
+        text = resp.get("message", {}).get("content", "(no content)")
+        for line in text.strip().splitlines():
+            print(f"  {line}")
+    except Exception as e:
+        print(RED("─── LLM COACH ").ljust(80, "─"))
+        print(f"  {RED(f'unreachable: {type(e).__name__}: {e}')}")
+        print(f"  {DIM('start ollama? ')}  systemctl --user start ollama")
+        print(f"  {DIM('pull a model?')}  ollama pull qwen2.5:7b")
+
+# ── 6 · CLI ────────────────────────────────────────────────────────────────────
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="bytes_teach", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("text", help="input string")
+    p.add_argument("--op", help="operation to apply (see help)")
+    p.add_argument("--llm", action="store_true", help="get prose coaching from local ollama")
+    p.add_argument("--model", default="qwen2.5:7b", help="ollama model (default qwen2.5:7b)")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output instead of pretty")
+    args = p.parse_args(argv)
+
+    s = args.text
+    show_block("INPUT", s, color=CYAN)
+
+    if not args.op:
+        return
+
+    op = parse_op(args.op)
+    new, parsed_desc, applied = apply_op(s, op)
+
+    print(YELLOW("─── OPERATION ").ljust(80, "─"))
+    print(f"  {DIM('op:')}     {BOLD(repr(op.raw))}")
+    print(f"  {DIM('parsed:')} {parsed_desc}")
+    if not applied:
+        print(f"  {RED('not applied · op could not be resolved deterministically')}")
+
+    show_block("OUTPUT", new, color=GREEN)
+    diffs = explain_byte_diff(s, new)
+    show_diff(diffs)
+    explain_math(op, s, new, diffs)
+
+    if args.llm:
+        llm_coach(s, new, op, diffs, args.model)
+
+    if args.json:
+        print()
+        print(json.dumps({
+            "input": s, "op": op.raw, "parsed": parsed_desc, "applied": applied,
+            "output": new, "diff": diffs,
+        }, indent=2, default=str))
+
+if __name__ == "__main__":
+    main()

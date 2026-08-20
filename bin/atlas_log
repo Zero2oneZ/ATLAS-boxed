@@ -1,0 +1,362 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_log — universal event recorder for ATLAS observability.
+
+Every bin/ that produces an artifact or changes state SHOULD emit one event.
+Two sinks: append-only JSONL (source of truth) + sqlite index (queryable).
+
+USE AS A MODULE:
+    from atlas_log import log_event
+    log_event(bin='image_to_layers', kind='emit_artifact',
+              path='/data/Projects/ATLAS/artifacts/images/layers/<cid>/depth.png',
+              cid='<cid>', inputs=['/path/to/input.png'],
+              meta={'depth_model': 'depthpro'}, dt_ms=4200, bytes=1234567)
+
+OR AS A CLI:
+    atlas_log emit --bin X --kind emit_artifact --path P --cid C
+    atlas_log backfill loop.jsonl              # ingest historical JSONL
+    atlas_log backfill --all                   # ingest all known historical streams
+    atlas_log stats                            # counts per bin · per kind · per day
+    atlas_log init                             # create stores/events.sqlite + ledgers/ dirs
+
+Schema: passes/event_log_schema_v0.json
+Query side: bin/atlas_where
+"""
+from __future__ import annotations
+import argparse, datetime, json, os, sqlite3, sys, time
+from pathlib import Path
+
+os.environ.setdefault("ATLAS_SESSION_CID", os.environ.get("ATLAS_SESSION_CID", ""))
+
+ATLAS = Path("/data/Projects/ATLAS")
+LEDGERS = ATLAS / "ledgers"
+STORES = ATLAS / "stores"
+DB_PATH = STORES / "events.sqlite"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+VALID_KINDS = {
+    # legacy · pre-2026-07 event kinds
+    "emit_artifact", "read_artifact", "state_change", "service_start",
+    "service_stop", "error", "ledger_done", "ledger_claim",
+    "ledger_collision", "cascade_step", "chain_link",
+    # 2026-07-02 · nix daemon primitive verbs (bin/nix_supervisor)
+    "nix.mkdir", "nix.mv", "nix.rm", "nix.link", "nix.updated",
+    "nix.deploy_started", "nix.tool_added", "nix.flow_authored",
+    "nix.content_approved", "nix.sub_created", "nix.hash_changed",
+    "nix.new_from_launcher", "nix.primitives_seeded",
+    # 2026-07-02 · cascade primitive
+    "cascade.layer_added", "cascade.layer_edited",
+    "cascade.layer_draft", "cascade.layer_confirmed", "cascade.layer_locked",
+    "cascade.chat_attached",
+    # 2026-07-02 · CLAIM primitive
+    "claim.issued", "claim.revoked", "claim_denied",
+    # 2026-07-02 · integrations · deploy pipeline
+    "integration.installed", "integration.tested", "integration.removed",
+    "deploy.compiled", "deploy.published_slug", "deploy.published_domain",
+    # 2026-07-02 · proof-of-thought (branding_seo · scribe agents)
+    "proof_of_thought.minted",
+    # 2026-07-02 · scribe agent
+    "scribe.new_doc", "scribe.sources_indexed", "scribe.outline_drafted",
+    "scribe.section_drafted", "scribe.data_rendered", "scribe.compiled",
+    "scribe.docx_ready", "scribe.pptx_ready", "scribe.pdf_ready", "scribe.xlsx_ready",
+    "scribe.paid", "scribe.notified", "scribe.draft_added", "scribe.tagged",
+    "scribe.draft_deleted", "scribe.asset_rendered", "scribe.game_bundle_ready",
+    "scribe.tutor_checkpoint_passed", "scribe.proof_minted", "restraint_violation",
+    "game_asset.accepted",
+    # 2026-07-02 · branding_seo agent
+    "branding_seo.hunt_report", "branding_seo.domain_registered", "branding_seo.dns_live",
+    "branding_seo.video_rendered", "branding_seo.notified", "branding_seo.paid",
+    # 2026-07-02 · rail views (todo · messages · teams)
+    "todo.added", "todo.done", "todo.promoted",
+    "dm.sent", "dm.read",
+    "team.invited", "team.role_changed", "team.revoked",
+    # 2026-07-20 · codedag call-graph → event-log bridge (bin/codedag_lineage)
+    "code.ingested", "code.calls",
+    # 2026-07-25 · chat watchdog event kinds (bin/atlas_watchdog)
+    "chat.user_prompt", "chat.assistant_output", "chat.reasoning",
+    "chat.tool_result", "chat.watchdog.start", "chat.watchdog.stop",
+    "chat.reasoning.seed",
+    # 2026-07-25 · browser DOM memory loop (bin/browser_dom_memory)
+    "browser_dom_memory.start", "browser_dom_memory.step",
+    "browser_dom_memory.reason",
+    # 2026-07-25 · tri-loop hex mirror (bin/loop_hex_mirror)
+    "loop_hex_mirror.run", "loop_hex_mirror.dom",
+    "loop_hex_mirror.graph", "loop_hex_mirror.collect",
+    "loop_hex_mirror.converge", "loop_hex_mirror.converge_step",
+    # 2026-07-25 · color wheel word loop (bin/color_word_loop)
+    "color_word_loop.run", "color_word_loop.dom", "color_word_loop.bb",
+    "color_word_loop.dom_chunks", "color_word_loop.recovery",
+    # 2026-07-25 · browser DOM memory chunks
+    "browser_dom_memory.chunks",
+    # 2026-07-25 · shaky gated DB + API key derivation trial
+    "api_key_trial.run",
+    # 2026-07-25 · droplet proxy matrix endpoint launcher
+    "proxy_matrix.matrix", "proxy_matrix.launch", "proxy_matrix.proxy",
+    # 2026-07-25 · subnet_calc IP math + confusable IP check
+    "subnet_calc.subnet", "subnet_calc.spoof", "subnet_calc.start",
+    # 2026-07-25 · API endpoint secret schema (bin/endpoint_schema)
+    "endpoint_schema.list", "endpoint_schema.upsert", "endpoint_schema.check",
+    # 2026-07-25 · tenant sub-admin role registry (bin/tenant_subadmin)
+    "tenant_subadmin.grant", "tenant_subadmin.revoke", "tenant_subadmin.list",
+    "tenant_subadmin.check", "tenant_subadmin.update",
+    # 2026-07-25 · tenant app creation pipeline (bin/tenant_app)
+    "tenant_app.create", "tenant_app.list", "tenant_app.get", "tenant_app.update",
+    "tenant_app.capability.add", "tenant_app.status.change",
+    # 2026-07-25 · home seller shareable hub page
+    "home_seller.view",
+    # 2026-07-27 · FTROOP_PLAYGROUND secret guard
+    "secret_detected", "secret_tokenized", "secret_masked", "secret_detokenized",
+}
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _conn() -> sqlite3.Connection:
+    STORES.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=10)
+    _apply_schema(c, sections=["events"])
+    return c
+
+
+def _jsonl_path(bin_name: str, ts_iso: str) -> Path:
+    day = ts_iso[:10]
+    p = LEDGERS / "ops" / day
+    p.mkdir(parents=True, exist_ok=True)
+    return p / f"{bin_name}.jsonl"
+
+
+def log_event(*, bin: str, kind: str,
+              path: str | None = None, cid: str | None = None,
+              parent_cid: str | None = None, inputs: list | None = None,
+              meta: dict | None = None, dt_ms: int | None = None,
+              bytes: int | None = None, ok: bool = True,
+              session: str | None = None, agent: str | None = None,
+              plan_id: str | None = None, step_id: str | None = None,
+              chain_id: str | None = None, workflow: str | None = None,
+              recipe_cid: str | None = None, ts_iso: str | None = None) -> int:
+    if session is None:
+        session = os.environ.get("ATLAS_SESSION_CID")
+    """Emit one event. Returns events.id from sqlite."""
+    if kind not in VALID_KINDS:
+        raise ValueError(f"invalid kind: {kind!r} · valid: {sorted(VALID_KINDS)}")
+    ts_iso = ts_iso or _now()
+    inputs_json = json.dumps(inputs) if inputs else None
+    meta_json = json.dumps(meta) if meta else None
+
+    rec = {"ts_iso": ts_iso, "bin": bin, "kind": kind, "path": path, "cid": cid,
+           "parent_cid": parent_cid, "session": session, "agent": agent,
+           "inputs": inputs, "meta": meta, "dt_ms": dt_ms, "bytes": bytes, "ok": ok,
+           "plan_id": plan_id, "step_id": step_id, "chain_id": chain_id}
+
+    with _jsonl_path(bin, ts_iso).open("a", encoding="utf-8") as f:
+        f.write(json.dumps({k: v for k, v in rec.items() if v is not None},
+                           ensure_ascii=False) + "\n")
+
+    c = _conn()
+    cur = c.execute(
+        "INSERT INTO events (ts_iso, bin, kind, path, cid, parent_cid, session, agent, inputs_json, meta_json, dt_ms, bytes, ok, plan_id, step_id, chain_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (ts_iso, bin, kind, path, cid, parent_cid, session, agent,
+         inputs_json, meta_json, dt_ms, bytes, 1 if ok else 0,
+         plan_id, step_id, chain_id)
+    )
+    c.commit()
+    rowid = cur.lastrowid
+    c.close()
+
+    if kind == "emit_artifact" and path and workflow:
+        try:
+            import subprocess
+            cmd = ["/data/Projects/ATLAS/bin/asset", "register", path,
+                   "--workflow", workflow, "--bin", bin]
+            if cid: cmd += ["--cid", cid]
+            if recipe_cid: cmd += ["--recipe-cid", recipe_cid]
+            if plan_id: cmd += ["--plan", plan_id]
+            if chain_id: cmd += ["--chain", chain_id]
+            if parent_cid: cmd += ["--parent", parent_cid]
+            subprocess.run(cmd, capture_output=True, timeout=10)
+        except Exception: pass
+    return rowid
+
+
+def cmd_init(_):
+    LEDGERS.mkdir(exist_ok=True)
+    (LEDGERS / "ops").mkdir(exist_ok=True)
+    (LEDGERS / "inflow").mkdir(exist_ok=True)
+    (LEDGERS / "outflow").mkdir(exist_ok=True)
+    (LEDGERS / "chains").mkdir(exist_ok=True)
+    (LEDGERS / "chats").mkdir(exist_ok=True)
+    (LEDGERS / "billing").mkdir(exist_ok=True)
+    (LEDGERS / "cascade").mkdir(exist_ok=True)
+    STORES.mkdir(exist_ok=True)
+    _conn().close()
+    print(f"✓ ledgers/ tree + stores/events.sqlite ready")
+    print(f"  sqlite: {DB_PATH}")
+    print(f"  jsonl:  {LEDGERS}/ops/<YYYY-MM-DD>/<bin>.jsonl")
+
+
+def cmd_emit(args):
+    meta = json.loads(args.meta) if args.meta else None
+    inputs = args.input or None
+    rid = log_event(bin=args.bin, kind=args.kind, path=args.path, cid=args.cid,
+                    parent_cid=args.parent_cid, inputs=inputs, meta=meta,
+                    dt_ms=args.dt_ms, bytes=args.bytes, ok=not args.failed,
+                    session=args.session, agent=args.agent,
+                    plan_id=args.plan, step_id=args.step, chain_id=args.chain,
+                    workflow=args.workflow, recipe_cid=args.recipe_cid)
+    print(json.dumps({"id": rid, "ok": True}))
+
+
+def _backfill_one(src: Path, mapper) -> int:
+    n = 0
+    if not src.exists(): return 0
+    with src.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line: continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            try:
+                kwargs = mapper(row, src.name)
+            except Exception:
+                continue
+            if not kwargs: continue
+            try:
+                log_event(**kwargs)
+                n += 1
+            except Exception:
+                pass
+    return n
+
+
+def _map_loop(row, _):
+    op = (row.get("opcode") or "").lower()
+    kind = "ledger_done" if op in ("add", "edit", "done") else "cascade_step"
+    return {"bin": row.get("tool") or "loop", "kind": kind,
+            "path": row.get("target"), "cid": row.get("hash"),
+            "session": row.get("session"), "agent": row.get("function"),
+            "meta": {"opcode": row.get("opcode"), "what": row.get("what"),
+                     "folder": row.get("folder"), "point": row.get("point")},
+            "ts_iso": row.get("ts")}
+
+
+def _map_ledger(row, _):
+    kind_map = {"DONE": "ledger_done", "CLAIM": "ledger_claim",
+                "COLLISION": "ledger_collision"}
+    paths = row.get("paths") or []
+    p = paths[0] if paths else None
+    return {"bin": "atlas_ledger", "kind": kind_map.get(row.get("kind"), "state_change"),
+            "path": p, "cid": row.get("hash"),
+            "agent": row.get("agent"),
+            "meta": {"who": row.get("who"), "what": row.get("what"),
+                     "all_paths": paths if len(paths) > 1 else None},
+            "ts_iso": row.get("ts")}
+
+
+def _map_perbin_log(row, filename):
+    bin_name = filename.replace(".jsonl", "")
+    return {"bin": bin_name, "kind": "emit_artifact",
+            "path": row.get("path") or row.get("target") or row.get("out"),
+            "cid": row.get("cid") or row.get("hash"),
+            "meta": {k: v for k, v in row.items()
+                     if k not in ("ts", "path", "target", "out", "cid", "hash")},
+            "ts_iso": row.get("ts") or _now()}
+
+
+def _map_flow(direction):
+    def _m(row, filename):
+        return {"bin": f"{direction}_{filename.replace('.jsonl', '')}",
+                "kind": "state_change",
+                "path": row.get("path"),
+                "meta": {k: v for k, v in row.items() if k != "ts"},
+                "ts_iso": row.get("ts") or _now()}
+    return _m
+
+
+BACKFILL_SOURCES = [
+    (ATLAS / "loop.jsonl",            _map_loop),
+    (ATLAS / "LEDGER.jsonl",          _map_ledger),
+    (ATLAS / "billing_events.jsonl",  _map_flow("billing")),
+    (ATLAS / "cascade_signals.jsonl", _map_flow("cascade")),
+]
+
+
+def cmd_backfill(args):
+    if args.path == "--all" or args.all:
+        total = 0
+        for src, mapper in BACKFILL_SOURCES:
+            n = _backfill_one(src, mapper)
+            print(f"  {src.name}: {n}")
+            total += n
+        for log in (ATLAS / "logs").glob("*.jsonl"):
+            n = _backfill_one(log, _map_perbin_log)
+            print(f"  logs/{log.name}: {n}")
+            total += n
+        for log in (ATLAS / "inflow").glob("*.jsonl"):
+            n = _backfill_one(log, _map_flow("inflow"))
+            print(f"  inflow/{log.name}: {n}")
+            total += n
+        for log in (ATLAS / "outflow").glob("*.jsonl"):
+            n = _backfill_one(log, _map_flow("outflow"))
+            print(f"  outflow/{log.name}: {n}")
+            total += n
+        print(f"✓ backfilled {total} events total")
+    else:
+        src = Path(args.path)
+        if "loop" in src.name: mapper = _map_loop
+        elif "LEDGER" in src.name: mapper = _map_ledger
+        elif "inflow" in str(src): mapper = _map_flow("inflow")
+        elif "outflow" in str(src): mapper = _map_flow("outflow")
+        elif "billing" in src.name: mapper = _map_flow("billing")
+        elif "cascade" in src.name: mapper = _map_flow("cascade")
+        else: mapper = _map_perbin_log
+        n = _backfill_one(src, mapper)
+        print(f"✓ backfilled {n} from {src}")
+
+
+def cmd_stats(_):
+    c = _conn()
+    out = {
+        "total": c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+        "per_bin": dict(c.execute("SELECT bin, COUNT(*) FROM events GROUP BY bin ORDER BY 2 DESC LIMIT 30").fetchall()),
+        "per_kind": dict(c.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY 2 DESC").fetchall()),
+        "per_day": dict(c.execute("SELECT substr(ts_iso,1,10), COUNT(*) FROM events GROUP BY 1 ORDER BY 1 DESC LIMIT 14").fetchall()),
+        "distinct_paths": c.execute("SELECT COUNT(DISTINCT path) FROM events WHERE path IS NOT NULL").fetchone()[0],
+        "distinct_cids":  c.execute("SELECT COUNT(DISTINCT cid) FROM events WHERE cid IS NOT NULL").fetchone()[0],
+    }
+    c.close()
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init").set_defaults(func=cmd_init)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    p = sub.add_parser("emit")
+    p.add_argument("--bin", required=True)
+    p.add_argument("--kind", required=True, choices=sorted(VALID_KINDS))
+    p.add_argument("--path"); p.add_argument("--cid"); p.add_argument("--parent-cid")
+    p.add_argument("--input", action="append")
+    p.add_argument("--meta"); p.add_argument("--dt-ms", type=int); p.add_argument("--bytes", type=int)
+    p.add_argument("--session"); p.add_argument("--agent"); p.add_argument("--failed", action="store_true")
+    p.add_argument("--plan"); p.add_argument("--step"); p.add_argument("--chain")
+    p.add_argument("--workflow"); p.add_argument("--recipe-cid", dest="recipe_cid")
+    p.set_defaults(func=cmd_emit)
+    p = sub.add_parser("backfill")
+    p.add_argument("path", nargs="?", default="--all")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=cmd_backfill)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

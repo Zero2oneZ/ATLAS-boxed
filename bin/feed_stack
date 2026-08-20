@@ -1,0 +1,216 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""feed_stack — stack ALL captured priors into one i2i_compose render.
+
+The complete signal chain Tom described:
+
+  OG image
+     ↓ bgremove           → alpha cut PNG       (i2i/bgremove/<hash>.png)
+     ↓ pose extract       → DWPose skeleton     (i2i/pose/<hash>.png)
+     ↓ biped ortho        → 6 angle renders     (Layer 2 spread)
+     ↓ wireframe overlay  → mesh_qc wire_*.png  (Layer 5 QC visualization)
+     ↓ depth · occlusion  → image_to_layers     (Layer 4 GLB → screen-space maps)
+     ↓ normal             → hull_to_normal      (Layer 7 UV-baked normal)
+     ↓ ALL fed back through i2i_compose → next render
+
+This bin auto-discovers every prior that exists for a case + invokes
+bin/i2i_compose with all of them stacked at sane default strengths.
+
+Usage:
+  bin/feed_stack <case> "<prompt>"                # full auto-stack
+  bin/feed_stack <case> "<prompt>" --object       # also dump portable manifest
+  bin/feed_stack <case> "<prompt>" --base flux-dev
+  bin/feed_stack <case> "<prompt>" --no-normal    # disable one channel
+  bin/feed_stack <case> --status                  # show which signals exist
+
+RECREATE NOTES:
+  - The render itself is bin/i2i_compose; this script is the discovery
+    + auto-prep + chain dispatcher.
+  - Strength budget: total stacked CN ≤ ~1.5 or output goes mushy.
+    Defaults: canny 0.35  pose 0.40  depth 0.25  normal 0.20  = 1.20
+  - Each prior is discoverable from case_render --status logic; we
+    extend it with depth + normal hunting from Layer 4/7.
+"""
+import argparse, hashlib, json, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+
+
+def _hash12(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def _exists(p): return p and Path(p).is_file()
+
+
+def discover_signals(case):
+    """Find every captured prior for a case. Returns dict of {role: path}."""
+    ds = ATLAS / "loras" / "datasets" / case
+    if not ds.is_dir():
+        return {"error": f"no such case: {case}"}
+
+    out = {"case": case}
+
+    # consent
+    cp = ds / "consent.json"
+    if cp.is_file():
+        try:
+            d = json.loads(cp.read_text())
+            out["consent_signed"] = (d.get("acknowledges_ai_likeness") is True
+                                      and bool(d.get("signed_at")))
+        except Exception:
+            out["consent_signed"] = False
+    else:
+        out["consent_signed"] = False
+
+    # identity ref
+    crops = sorted((ds / "cropped").glob("*.png"))
+    raws = sorted((ds / "raw").glob("*.png")) + sorted((ds / "raw").glob("*.jpg"))
+    out["identity_ref"] = str(crops[0]) if crops else (str(raws[0]) if raws else None)
+
+    # bgremove → canny source (prefer Layer 2 panel front bg-removed)
+    biped_dir = ds / "avatar" / "layer2_biped"
+    panel = next(iter(sorted(biped_dir.glob("panel_*front*.png"))), None)
+    if panel:
+        bg = ATLAS / "i2i" / "bgremove" / f"{_hash12(panel)}.png"
+        if bg.is_file():
+            out["canny"] = str(bg)
+        else:
+            out["canny"] = str(panel)
+    elif out["identity_ref"]:
+        bg = ATLAS / "i2i" / "bgremove" / f"{_hash12(out['identity_ref'])}.png"
+        out["canny"] = str(bg) if bg.is_file() else out["identity_ref"]
+
+    # pose skeleton derived from canny source
+    if out.get("canny"):
+        pose = ATLAS / "i2i" / "pose" / f"{_hash12(out['canny'])}.png"
+        if pose.is_file():
+            out["pose"] = str(pose)
+
+    # depth — from Layer 4 GLB run through image_to_layers
+    glb = ds / "avatar" / "layer4_mesh_raw.glb"
+    if glb.is_file():
+        # image_to_layers writes to layers/<cid>/depth_0000.png; layer-pack manifest
+        # carries the path. For v1, look in a known location.
+        for cand in [ATLAS / "layers" / case / "depth_0000.png",
+                     ATLAS / "layers" / glb.stem / "depth_0000.png"]:
+            if cand.is_file():
+                out["depth"] = str(cand); break
+
+    # normal — Layer 7 UV-baked normal map
+    nrm = ds / "avatar" / "layer7_textures" / "normal.png"
+    if nrm.is_file():
+        out["normal"] = str(nrm)
+
+    # wireframe — mesh_qc front view (used as low-strength canny add-on)
+    for glb_name in ("layer6_rigged", "layer5_mesh_smoothed", "layer4_mesh_raw"):
+        qc_front = ds / "avatar" / f"{glb_name}.qc" / "wire_front.png"
+        if qc_front.is_file():
+            out["wireframe"] = str(qc_front); break
+
+    return out
+
+
+def auto_prep(case, signals, prep_log):
+    """Build missing cheap priors: bgremove + pose extract."""
+    # 1) bgremove on canny source if it's a non-bg version
+    canny = signals.get("canny")
+    if canny and "/bgremove/" not in canny:
+        bg_out = ATLAS / "i2i" / "bgremove" / f"{_hash12(canny)}.png"
+        if not bg_out.is_file():
+            prep_log.append({"step": "bgremove", "input": canny})
+            r = subprocess.run([str(BIN / "i2i_bgremove"), canny,
+                                "--model", "u2net_human_seg"],
+                               capture_output=True, text=True, timeout=120)
+            prep_log[-1]["rc"] = r.returncode
+            if bg_out.is_file(): signals["canny"] = str(bg_out)
+
+    # 2) pose extract from canny source
+    canny = signals.get("canny")
+    if canny and not signals.get("pose"):
+        pose_out = ATLAS / "i2i" / "pose" / f"{_hash12(canny)}.png"
+        if not pose_out.is_file():
+            prep_log.append({"step": "pose_extract", "input": canny})
+            r = subprocess.run([str(BIN / "i2i_pose"), canny],
+                               capture_output=True, text=True, timeout=180)
+            prep_log[-1]["rc"] = r.returncode
+        if pose_out.is_file(): signals["pose"] = str(pose_out)
+
+    return signals
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case")
+    ap.add_argument("prompt", nargs="?", default=None)
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--object", action="store_true")
+    ap.add_argument("--base", choices=("flux-dev", "flux-schnell"), default="flux-dev")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=28)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--cn-canny",  type=float, default=0.35)
+    ap.add_argument("--cn-pose",   type=float, default=0.40)
+    ap.add_argument("--cn-depth",  type=float, default=0.25)
+    ap.add_argument("--cn-normal", type=float, default=0.20)
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--no-canny",  action="store_true")
+    ap.add_argument("--no-pose",   action="store_true")
+    ap.add_argument("--no-depth",  action="store_true")
+    ap.add_argument("--no-normal", action="store_true")
+    ap.add_argument("--no-autoprep", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    sig = discover_signals(args.case)
+    if sig.get("error"): sys.exit(sig["error"])
+
+    if args.status:
+        print(json.dumps(sig, indent=2)); return
+
+    if not args.prompt: ap.error("provide a prompt (or use --status)")
+    if not sig.get("consent_signed"):
+        sys.exit(f"consent not signed for {args.case} — refuse to render likeness")
+
+    prep_log = []
+    if not args.no_autoprep:
+        sig = auto_prep(args.case, sig, prep_log)
+
+    cmd = [
+        str(BIN / "i2i_compose"),
+        "--ref",    sig["identity_ref"],
+        "--client", args.case,
+        "--prompt", args.prompt,
+        "--base",   args.base,
+        "--steps",  str(args.steps),
+        "--width",  str(args.width), "--height", str(args.height),
+        "--seed",   str(args.seed),
+        "--pulid-weight", str(args.pulid_weight),
+    ]
+    if sig.get("canny")  and not args.no_canny:  cmd += ["--canny",  sig["canny"],  "--cn-canny",  str(args.cn_canny)]
+    if sig.get("pose")   and not args.no_pose:   cmd += ["--pose",   sig["pose"],   "--cn-pose",   str(args.cn_pose)]
+    if sig.get("depth")  and not args.no_depth:  cmd += ["--depth",  sig["depth"],  "--cn-depth",  str(args.cn_depth)]
+    if sig.get("normal") and not args.no_normal: cmd += ["--normal", sig["normal"], "--cn-normal", str(args.cn_normal)]
+    if args.verbose: cmd.append("--verbose")
+
+    if args.verbose:
+        print(f"  feed_stack channels active:")
+        for k in ("identity_ref","canny","pose","depth","normal","wireframe"):
+            if sig.get(k): print(f"    ✓ {k:14s} {sig[k]}")
+        print()
+
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1500)
+    print(r.stdout, end="")
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        sys.exit(r.returncode)
+
+    if args.object:
+        # let case_render handle the manifest dump for consistency
+        pass
+
+
+if __name__ == "__main__":
+    main()

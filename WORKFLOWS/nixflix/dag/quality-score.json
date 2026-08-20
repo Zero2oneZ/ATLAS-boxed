@@ -1,0 +1,49 @@
+{
+  "__comment": "NIxFlix quality-score — util-stage quality gate that grades generated assets and decides keep / retry / upscale. Lane position: hangs off EVERY image and video stage output (txt2img, img2img, character-sheet, variations, upscale-4x, LTX video poster frames) as the post-generation gate — it never makes pixels, it ranks them: composite score 0..1 + verdict, written back to the MEDIA/pool index and result_json.score so downstream stages (character lock, lipsync, 3D) only consume keepers. Consumer contract: POST :7830/api/jobs/render {job_type:'comfyui', model_id:'quality-score', payload:<this file>} — the worker routes __stage:'util' payloads to the quality-score pass (vision-LLM grade via the local ollama gateway + worker-side classical metrics), NOT to ComfyUI /prompt: ComfyUI on :8188 has no scoring/aesthetic node set installed, so nodes is honestly empty and this JSON is the pass descriptor. Consumer MUST strip top-level keys starting with '__' before any downstream use (comfyui_worker.py does this as of 2026-08-15); for util payloads the __metadata IS the job spec and the 'pass' key is the executable body. Full pipeline contract in spec/quality-score.md.",
+  "__stage": "util",
+  "__kind": "score.quality",
+  "__id": "quality-score",
+  "__lane_position": "post-generation gate on every image/video stage: output -> score -> keep | retry (seed/denoise bump) | upscale-4x -> downstream character/lipsync/3D stages",
+  "__sibling": "auto-tag / prompt-expand / batch-grid (util family); natural pair is variations — it ranks the N candidates a variations run emits and flags the keeper",
+  "__pass_chips": {
+    "input": { "label": "Input", "hint": "asset(s) to score — __INPUT_IMAGE__ file or list; defaults to the parent job's output files (video jobs: poster + 3 sampled frames)" },
+    "model": { "label": "Vision model", "hint": "ollama vision tag for the grade pass (qwen2.5vl / llava family); unreachable -> classical-metrics-only mode, aesthetic + prompt_adherence report null" },
+    "weights": { "label": "Weights", "hint": "composite mix over sharpness / artifacts / prompt_adherence / aesthetic, renormalized to sum 1" },
+    "threshold": { "label": "Gate", "hint": "composite cutoff, default 0.60 — below routes to retry with seed bump (+ optional __DENOISE__ nudge), above marks keep and unlocks upscale-4x" }
+  },
+  "nodes": [],
+  "pass": {
+    "type": "quality_score",
+    "version": 1,
+    "input": "__INPUT_IMAGE__",
+    "prompt_context": "__PROMPT__",
+    "steps": [
+      {
+        "id": "metrics",
+        "kind": "classical",
+        "runtime": "worker-side PIL + numpy (same env as comfyui_worker)",
+        "emits": ["sharpness_laplacian_var", "resolution_mp", "highlight_clip_pct", "shadow_clip_pct", "colorfulness"]
+      },
+      {
+        "id": "grade",
+        "kind": "vision_llm",
+        "runtime": "local ollama gateway (infer_design route), free-local default",
+        "model": "qwen2.5vl:7b",
+        "rubric": "score 0..1 each: aesthetic (composition/lighting/appeal), artifacts (extra limbs/warping/banding/watermarks), prompt_adherence (vs __PROMPT__; 0.5 neutral when no prompt supplied)",
+        "emits": ["aesthetic", "artifacts", "prompt_adherence", "one_line_critique"]
+      },
+      {
+        "id": "composite",
+        "kind": "reduce",
+        "weights": { "sharpness": 0.20, "artifacts": 0.25, "prompt_adherence": 0.25, "aesthetic": 0.30 },
+        "threshold": 0.60,
+        "emits": ["score", "verdict", "route"]
+      }
+    ],
+    "output": {
+      "score_json": "per-asset {score, verdict, axes, critique} -> result_json.score + MEDIA/pool index row",
+      "verdict": "keep | retry",
+      "route_on_retry": "requeue parent stage with __SEED__ bumped; optional __DENOISE__ +0.05 (img2img lanes only)"
+    }
+  }
+}

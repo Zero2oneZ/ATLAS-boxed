@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# kvm-install — install Barrier (X11) OR Input-Leap (Wayland) for keyboard+mouse
+# share over direct Ethernet between two Linux/macOS machines.
+#
+# Auto-detects role + display server. Run on BOTH machines.
+#
+# USAGE:
+#   kvm-install --server                       # this machine holds the kb+mouse
+#   kvm-install --client --server-ip 192.168.2.1   # this machine receives input
+#   kvm-install --diag                         # just print what we'd do
+#   kvm-install --uninstall                    # remove
+#
+# Env defaults:
+#   SERVER_IP=192.168.2.1   CLIENT_IP=192.168.2.2   IFACE=eth0
+
+set -uo pipefail
+
+SERVER_IP="${SERVER_IP:-192.168.2.1}"
+CLIENT_IP="${CLIENT_IP:-192.168.2.2}"
+IFACE="${IFACE:-eth0}"
+ROLE=""
+DIAG=0
+UNINSTALL=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --server)     ROLE="server"; shift ;;
+        --client)     ROLE="client"; shift ;;
+        --server-ip)  SERVER_IP="$2"; shift 2 ;;
+        --client-ip)  CLIENT_IP="$2"; shift 2 ;;
+        --iface)      IFACE="$2"; shift 2 ;;
+        --diag)       DIAG=1; shift ;;
+        --uninstall)  UNINSTALL=1; shift ;;
+        -h|--help)    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)            echo "unknown arg: $1"; exit 2 ;;
+    esac
+done
+
+[ -z "$ROLE" ] && [ "$DIAG" = "0" ] && [ "$UNINSTALL" = "0" ] && {
+    echo "must pass --server OR --client (or --diag / --uninstall)"; exit 2;
+}
+
+# ── detect display server ────────────────────────────────────────────────────
+SESSION_TYPE="${XDG_SESSION_TYPE:-}"
+if [ -z "$SESSION_TYPE" ]; then
+    SESSION_TYPE=$(loginctl show-session "$(loginctl | awk 'NR==2{print $1}')" -p Type --value 2>/dev/null || echo "")
+fi
+[ -z "$SESSION_TYPE" ] && SESSION_TYPE="x11"   # safest fallback for older Linux
+
+# ── pick package (Barrier for X11 · Input-Leap for Wayland) ─────────────────
+if [ "$SESSION_TYPE" = "wayland" ]; then
+    PKG="input-leap"
+    BIN_SERVER="input-leaps"
+    BIN_CLIENT="input-leapc"
+    BIN_GUI="input-leap"
+else
+    PKG="barrier"
+    BIN_SERVER="barriers"
+    BIN_CLIENT="barrierc"
+    BIN_GUI="barrier"
+fi
+
+# ── detect package manager ──────────────────────────────────────────────────
+detect_pkgmgr() {
+    if command -v nix-env >/dev/null 2>&1 || [ -d /nix/store ]; then echo "nix"
+    elif command -v apt >/dev/null 2>&1;     then echo "apt"
+    elif command -v pacman >/dev/null 2>&1;  then echo "pacman"
+    elif command -v dnf >/dev/null 2>&1;     then echo "dnf"
+    elif command -v zypper >/dev/null 2>&1;  then echo "zypper"
+    elif command -v brew >/dev/null 2>&1;    then echo "brew"
+    else echo "unknown"; fi
+}
+PKGMGR=$(detect_pkgmgr)
+
+# ── diagnostics ──────────────────────────────────────────────────────────────
+print_diag() {
+    cat <<EOF
+═══ kvm-install · diagnostic ═══
+hostname:        $(hostname)
+session type:    $SESSION_TYPE
+selected pkg:    $PKG
+package mgr:     $PKGMGR
+iface:           $IFACE
+server ip:       $SERVER_IP
+client ip:       $CLIENT_IP
+role (will set): ${ROLE:-(not specified)}
+
+iface state:
+$(ip addr show "$IFACE" 2>/dev/null | grep -E 'state|inet ' | sed 's/^/  /' || echo "  (iface $IFACE not found)")
+EOF
+}
+
+[ "$DIAG" = "1" ] && { print_diag; exit 0; }
+
+# ── install package ──────────────────────────────────────────────────────────
+install_pkg() {
+    case "$PKGMGR" in
+        nix)
+            echo "→ nix-env -iA nixpkgs.$PKG"
+            nix-env -iA "nixpkgs.${PKG}" 2>&1 ;;
+        apt)
+            echo "→ sudo apt-get install -y $PKG"
+            sudo apt-get update && sudo apt-get install -y "$PKG" ;;
+        pacman)
+            echo "→ sudo pacman -S --noconfirm $PKG"
+            sudo pacman -S --noconfirm "$PKG" ;;
+        dnf)
+            echo "→ sudo dnf install -y $PKG"
+            sudo dnf install -y "$PKG" ;;
+        zypper)
+            echo "→ sudo zypper install -y $PKG"
+            sudo zypper install -y "$PKG" ;;
+        brew)
+            echo "→ brew install $PKG"
+            brew install "$PKG" ;;
+        *)
+            echo "✗ unknown package manager · install $PKG manually"
+            return 1 ;;
+    esac
+}
+
+# ── static IP setup hint ─────────────────────────────────────────────────────
+static_ip_hint() {
+    local my_ip="$1"
+    cat <<EOF
+
+────── static IP hint for direct Ethernet link ──────
+Make sure $IFACE has a static IP on this machine.
+
+Quick test (ephemeral · resets on reboot):
+  sudo ip addr add $my_ip/24 dev $IFACE
+  sudo ip link set $IFACE up
+
+Persistent (NixOS · pick your option):
+  networking.interfaces.$IFACE.ipv4.addresses = [
+    { address = "$my_ip"; prefixLength = 24; }
+  ];
+
+Persistent (Debian/Ubuntu netplan):
+  network:
+    ethernets:
+      $IFACE:
+        addresses: [$my_ip/24]
+EOF
+}
+
+# ── server config (Barrier .conf) ────────────────────────────────────────────
+write_server_config() {
+    local conf="$HOME/.config/${PKG}/${PKG}.conf"
+    mkdir -p "$(dirname "$conf")"
+    cat > "$conf" <<EOF
+section: screens
+    $(hostname):
+    lenovo-aio:
+end
+section: links
+    $(hostname):
+        right = lenovo-aio
+    lenovo-aio:
+        left = $(hostname)
+end
+section: aliases
+end
+section: options
+    heartbeat = 5000
+    relativeMouseMoves = false
+    screenSaverSync = true
+    win32KeepForeground = false
+    clipboardSharing = true
+end
+EOF
+    echo "→ wrote server config: $conf"
+}
+
+# ── uninstall path ───────────────────────────────────────────────────────────
+if [ "$UNINSTALL" = "1" ]; then
+    echo "→ stop service"
+    pkill -f "$BIN_SERVER" 2>/dev/null
+    pkill -f "$BIN_CLIENT" 2>/dev/null
+    case "$PKGMGR" in
+        apt)    sudo apt-get remove -y "$PKG" ;;
+        nix)    nix-env -e "$PKG" 2>/dev/null ;;
+        pacman) sudo pacman -R --noconfirm "$PKG" ;;
+        dnf)    sudo dnf remove -y "$PKG" ;;
+        brew)   brew uninstall "$PKG" ;;
+    esac
+    echo "✓ uninstalled"
+    exit 0
+fi
+
+# ── main ─────────────────────────────────────────────────────────────────────
+print_diag
+echo
+echo "→ installing $PKG via $PKGMGR..."
+install_pkg
+
+if [ "$ROLE" = "server" ]; then
+    static_ip_hint "$SERVER_IP"
+    write_server_config
+    echo
+    echo "────── start the SERVER (this machine) ──────"
+    echo "  GUI:   $BIN_GUI            (configure screens · drag layout · start)"
+    echo "  CLI:   $BIN_SERVER --no-restart --debug INFO --name $(hostname) -c ~/.config/${PKG}/${PKG}.conf"
+    echo
+    echo "client (Lenovo) connects to:  $SERVER_IP"
+elif [ "$ROLE" = "client" ]; then
+    static_ip_hint "$CLIENT_IP"
+    echo
+    echo "────── start the CLIENT (this machine · Lenovo AIO) ──────"
+    echo "  GUI:   $BIN_GUI            (pick Client · type server IP · connect)"
+    echo "  CLI:   $BIN_CLIENT --no-restart --debug INFO --name lenovo-aio $SERVER_IP:24800"
+    echo
+    echo "screen sits to the RIGHT of the server's screen by default (see server config)."
+fi
+
+cat <<EOF
+
+────── verify the link ──────
+on SERVER:  $BIN_SERVER ... &  → expect "client connected: lenovo-aio"
+on CLIENT:  $BIN_CLIENT $SERVER_IP:24800 → expect "connected to server"
+test:       move mouse off right edge of main monitor → should land on Lenovo
+fix tips:
+  - Wayland on Lenovo? Make sure you chose input-leap (Barrier won't grab pointer cleanly)
+  - Firewall: open TCP 24800 on the SERVER side
+  - Test ping: ping $SERVER_IP (from client) or ping $CLIENT_IP (from server)
+
+────── systemd autostart (server, optional) ──────
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/${PKG}-server.service <<UNIT
+[Unit]
+Description=$PKG KVM server
+After=graphical-session.target
+[Service]
+ExecStart=$BIN_SERVER --no-restart --name $(hostname) -c %h/.config/${PKG}/${PKG}.conf
+Restart=on-failure
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable --now ${PKG}-server
+EOF

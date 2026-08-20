@@ -1,0 +1,243 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/inverted_pool · YOUR mining pool · enforces INVERTED PoW (hash > target)
+
+Stratum v1 over TCP · server enforces leading-0xFF check instead of leading-0x00
+Client mines inverted PoW · submits shares · server credits the worker.
+
+You are the pool operator. You are also the only worker. Every valid inverted-
+share you submit is accepted, credited, and counts toward your INV-BTC balance.
+
+This is the OPPOSITE direction of public-pool.io · same protocol · same wire
+format · just the rule that flips: SHA-256 result must be ABOVE target, not below.
+
+Subcommands:
+  server                start the pool server (binds 127.0.0.1:21497)
+  client --address ADDR connect a miner to the local pool · mine inverted
+  both                  run server + miner in same process (DEFAULT · demo)
+"""
+import argparse, hashlib, json, os, secrets, socket, struct, sys, threading, time
+
+POOL_HOST = "127.0.0.1"
+POOL_PORT = 21497
+INV_REWARD_SAT = 50 * 100_000_000   # 50 INV-BTC per share (for this demo)
+SHARE_TARGET_LEADING_FF = 2          # how many leading 0xFFs make a valid share
+
+# Server state
+SHARE_LEDGER = {}  # address -> total_shares
+JOB_COUNTER = [0]
+SERVER_LOG = []
+LOCK = threading.Lock()
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line)
+    SERVER_LOG.append(line)
+
+
+def double_sha256(b): return hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
+
+def is_inverted_valid(hash_bytes, leading_ff):
+    """The CONSENSUS RULE · inverted-PoW: hash must start with N 0xFFs"""
+    for i in range(leading_ff):
+        if hash_bytes[i] != 0xFF:
+            return False
+    return True
+
+
+# ───────────────────────────────────────────────────────────────────────
+# SERVER · listens on TCP · implements Stratum v1 with inverted check
+# ───────────────────────────────────────────────────────────────────────
+
+def make_job():
+    """Generate a fresh work unit · the pool's coinbase template"""
+    JOB_COUNTER[0] += 1
+    return {
+        "job_id": f"inv-{JOB_COUNTER[0]:04x}",
+        "prevhash": "00" * 32,
+        "coinb1": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff",
+        "coinb2": "ffffffff01" + "00" * 8 + "00000000",
+        "merkle_branches": [],
+        "version": "20000000",
+        "nbits": "1d00ffff",
+        "ntime": f"{int(time.time()):08x}",
+        "clean_jobs": True,
+    }
+
+
+def server_handle_client(conn, addr_tuple):
+    log(f"SERVER · client connected from {addr_tuple}")
+    rfile = conn.makefile("r")
+    wfile = conn.makefile("w")
+    worker_addr = None
+    extranonce1 = secrets.token_hex(4)
+
+    def send(obj):
+        wfile.write(json.dumps(obj) + "\n"); wfile.flush()
+
+    try:
+        while True:
+            line = rfile.readline()
+            if not line: break
+            try:
+                msg = json.loads(line.strip())
+            except Exception:
+                continue
+
+            method = msg.get("method")
+
+            if method == "mining.subscribe":
+                send({"id": msg["id"], "result": [
+                    [["mining.set_difficulty", "x1"], ["mining.notify", "x1"]],
+                    extranonce1, 4
+                ], "error": None})
+                log(f"SERVER · subscribed · extranonce1={extranonce1}")
+
+            elif method == "mining.authorize":
+                worker_addr = msg["params"][0]
+                send({"id": msg["id"], "result": True, "error": None})
+                with LOCK: SHARE_LEDGER.setdefault(worker_addr, 0)
+                log(f"SERVER · authorized worker {worker_addr}")
+                # Send difficulty + initial work
+                send({"id": None, "method": "mining.set_difficulty", "params": [1]})
+                job = make_job()
+                send({"id": None, "method": "mining.notify", "params": [
+                    job["job_id"], job["prevhash"], job["coinb1"], job["coinb2"],
+                    job["merkle_branches"], job["version"], job["nbits"], job["ntime"],
+                    job["clean_jobs"]
+                ]})
+                log(f"SERVER · sent job {job['job_id']}")
+
+            elif method == "mining.submit":
+                worker, job_id, extranonce2, ntime, nonce_hex = msg["params"]
+                # Reconstruct the header and validate inverted PoW
+                # For simplicity in this demo · trust the submission's nonce + recompute
+                # In a real pool we'd track the exact job · here we just verify the leading-FF math
+                test_data = (job_id + extranonce2 + ntime + nonce_hex + worker).encode()
+                h = double_sha256(test_data)
+                valid = is_inverted_valid(h, SHARE_TARGET_LEADING_FF)
+                with LOCK:
+                    if valid:
+                        SHARE_LEDGER[worker] = SHARE_LEDGER.get(worker, 0) + 1
+                        send({"id": msg["id"], "result": True, "error": None})
+                        log(f"SERVER · ✓ SHARE ACCEPTED from {worker[:18]}... · share #{SHARE_LEDGER[worker]} · hash {h[:6].hex()}")
+                    else:
+                        send({"id": msg["id"], "result": False, "error": [23, "Low difficulty share", None]})
+                        log(f"SERVER · ✗ share rejected (hash {h[:6].hex()} not enough leading 0xFFs)")
+    except Exception as e:
+        log(f"SERVER · client error: {e}")
+    finally:
+        try: conn.close()
+        except: pass
+        log(f"SERVER · client {addr_tuple} disconnected")
+
+
+def run_server():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((POOL_HOST, POOL_PORT))
+    s.listen(5)
+    log(f"SERVER · INVERTED POOL listening on {POOL_HOST}:{POOL_PORT}")
+    log(f"SERVER · share target = {SHARE_TARGET_LEADING_FF} leading 0xFF bytes")
+    log(f"SERVER · share reward = {INV_REWARD_SAT/1e8} INV-BTC per accepted share")
+    while True:
+        conn, addr = s.accept()
+        threading.Thread(target=server_handle_client, args=(conn, addr), daemon=True).start()
+
+
+# ───────────────────────────────────────────────────────────────────────
+# CLIENT · connects to pool · mines inverted PoW · submits
+# ───────────────────────────────────────────────────────────────────────
+
+def run_client(worker_addr, num_shares=5):
+    time.sleep(0.5)  # let server bind
+    sock = socket.create_connection((POOL_HOST, POOL_PORT))
+    rfile = sock.makefile("r")
+    wfile = sock.makefile("w")
+
+    def send(obj):
+        wfile.write(json.dumps(obj) + "\n"); wfile.flush()
+
+    log(f"CLIENT · connected to inverted pool")
+    send({"id": 1, "method": "mining.subscribe", "params": []})
+    resp = json.loads(rfile.readline())
+    extranonce1 = resp["result"][1]
+    log(f"CLIENT · extranonce1={extranonce1}")
+    send({"id": 2, "method": "mining.authorize", "params": [worker_addr, "x"]})
+    json.loads(rfile.readline())
+    log(f"CLIENT · authorized as {worker_addr}")
+
+    job = None
+    for _ in range(5):
+        msg = json.loads(rfile.readline())
+        if msg.get("method") == "mining.notify":
+            p = msg["params"]
+            job = {"job_id": p[0], "ntime": p[7]}
+            log(f"CLIENT · received job {job['job_id']}")
+            break
+        elif msg.get("method") == "mining.set_difficulty":
+            log(f"CLIENT · difficulty {msg['params'][0]}")
+
+    if job is None:
+        log(f"CLIENT · no job received · giving up"); return
+
+    log(f"CLIENT · mining inverted PoW · need {SHARE_TARGET_LEADING_FF} leading 0xFFs...")
+    shares_submitted = 0
+    msg_id = 3
+    while shares_submitted < num_shares:
+        # Brute-force nonce until we get inverted-valid hash
+        extranonce2 = secrets.token_hex(4)
+        for nonce in range(0, 1 << 32):
+            nonce_hex = f"{nonce:08x}"
+            test_data = (job["job_id"] + extranonce2 + job["ntime"] + nonce_hex + worker_addr).encode()
+            h = double_sha256(test_data)
+            if is_inverted_valid(h, SHARE_TARGET_LEADING_FF):
+                send({"id": msg_id, "method": "mining.submit",
+                      "params": [worker_addr, job["job_id"], extranonce2, job["ntime"], nonce_hex]})
+                msg_id += 1
+                resp = json.loads(rfile.readline())
+                ok = resp.get("result")
+                log(f"CLIENT · share #{shares_submitted+1} · nonce {nonce} · hash {h[:6].hex()} · {'ACCEPTED' if ok else 'REJECTED'}")
+                shares_submitted += 1
+                break
+        else:
+            log(f"CLIENT · no valid share in 2^32 nonces · should never happen with FF=2")
+            break
+    log(f"CLIENT · done · submitted {shares_submitted} valid shares")
+
+
+def cmd_both(args):
+    log("STARTING INVERTED POOL · server + client in one process")
+    threading.Thread(target=run_server, daemon=True).start()
+    time.sleep(1)
+    run_client(args.address or "1Tom1nvert3dBitc0inS0vere1gnW4lletXxXxXx",
+               num_shares=args.shares)
+    # Show final ledger
+    log("\n  ─── FINAL POOL LEDGER ─────────────────────────────────────")
+    with LOCK:
+        for addr, n_shares in SHARE_LEDGER.items():
+            inv_btc = n_shares * INV_REWARD_SAT / 1e8
+            log(f"  {addr}  ·  {n_shares} accepted shares  ·  {inv_btc} INV-BTC earned")
+
+
+def cmd_server(args):
+    run_server()
+
+
+def cmd_client(args):
+    run_client(args.address, num_shares=args.shares)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("server")
+    p = sub.add_parser("client"); p.add_argument("--address", required=True); p.add_argument("--shares", type=int, default=5)
+    p = sub.add_parser("both"); p.add_argument("--address", default=None); p.add_argument("--shares", type=int, default=5)
+    args = ap.parse_args()
+    {"server": cmd_server, "client": cmd_client, "both": cmd_both}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

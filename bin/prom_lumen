@@ -1,0 +1,82 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prom_lumen — record a Lumen GI / reflections plan for an UE5 scene.
+
+Tweaks the DefaultEngine.ini emitted by prom_uproject to dial Lumen quality
+based on brief.aesthetic_tags ('photoreal' / 'cinematic' / 'AAA' → high) and
+target_platforms ('quest'/'android'/'web' → low; 'ps5'/'xb' → high).
+
+Usage:
+  bin/prom_lumen <brief_cid_or_path> [--hdri <path>] [--out <dir>]
+"""
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso)
+
+
+def quality(brief):
+    tags = set(brief.get("aesthetic_tags") or [])
+    plats = set(brief.get("target_platforms") or [])
+    if tags & {"photoreal", "cinematic", "AAA"}: return "high"
+    if plats & {"quest", "android", "ios", "web"}: return "low"
+    if plats & {"ps5", "xb", "linux", "win", "mac"}: return "medium"
+    return "medium"
+
+
+INI = {
+    "low": """[/Script/Engine.RendererSettings]
+r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=16
+r.Lumen.HardwareRayTracing=0
+r.Lumen.Reflections.HardwareRayTracing=0
+""",
+    "medium": """[/Script/Engine.RendererSettings]
+r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=64
+r.Lumen.HardwareRayTracing=1
+""",
+    "high": """[/Script/Engine.RendererSettings]
+r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=128
+r.Lumen.HardwareRayTracing=1
+r.Lumen.Reflections.HardwareRayTracing=1
+r.Lumen.TranslucencyVolume.GridPixelSize=8
+"""}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--hdri", default="")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "unreal" / brief["brief_cid"])
+    cfg_dir = out_dir / "uproject" / "Config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    q = quality(brief)
+    ini_path = cfg_dir / "Lumen.ini"
+    ini_path.write_text(INI[q])
+
+    record = {
+        "schema": "prom_lumen_v0",
+        "agent": "PROMETHEUS",
+        "brief_cid": brief["brief_cid"],
+        "quality": q,
+        "ini_path": str(ini_path),
+        "hdri_input": args.hdri or None,
+        "status": "scaffolded",
+        "created_at": now_iso(),
+    }
+    write_manifest(cfg_dir / "_lumen_plan.json", record)
+    emit_log("prom_lumen.jsonl", "scaffolded", **record)
+    atlas_log_emit("prom_lumen", "scaffolded", path=str(ini_path))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

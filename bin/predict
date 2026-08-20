@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""predict · the prediction engine CLI.
+Given (intent, asset_kind, input_fp) → pick workflow_cid + estimate mana/wall_ms
++ compute recipe_cid + cache-hit probability. Uses:
+  - recipes table (transposition cache — hit = 100% confidence)
+  - dag_predictions (seed table + learned rules)
+  - dag_runs medians (observed mana/wall_ms per workflow)
+
+Usage:
+    bin/predict --intent quality --asset-kind image --input-fp <hex> [--json]
+    bin/predict --observe --run-id <id> --actual-mana X --actual-ms N --output-cid CID [--success 1]
+"""
+import argparse, hashlib, json, os, sqlite3, statistics, sys, time
+
+DB = "/data/Projects/ATLAS/stores/bot_memory.sqlite"
+
+def _hash(s):
+    try:
+        import blake3
+        return blake3.blake3(s.encode() if isinstance(s,str) else s).hexdigest()[:32]
+    except Exception:
+        return hashlib.sha256(s.encode() if isinstance(s,str) else s).hexdigest()[:32]
+
+def _db():
+    c = sqlite3.connect(DB, isolation_level=None, timeout=8.0)
+    c.row_factory = sqlite3.Row
+    return c
+
+def predict(intent, asset_kind, input_fp=None):
+    """Return {workflow_cid, name, engine, gpu, mana_estimate, wall_ms_estimate,
+              recipe_cid, cache_hit_prob, backups[], confidence, source}."""
+    c = _db()
+    # 1. lookup prediction row
+    row = list(c.execute(
+        "SELECT * FROM dag_predictions WHERE intent=? AND asset_kind=? ORDER BY confidence DESC LIMIT 1",
+        (intent, asset_kind)))
+    if not row:
+        # fall back to any workflow with matching asset_kind
+        wf = list(c.execute("SELECT * FROM dag_workflows WHERE asset_kind=? LIMIT 1", (asset_kind,)))
+        if not wf:
+            c.close()
+            return {"error": f"no workflow for asset_kind={asset_kind}"}
+        wf = wf[0]
+        pick_cid = wf["workflow_cid"]
+        backups = []
+        confidence = 0.5
+        source = "fallback"
+    else:
+        r = row[0]
+        pick_cid = r["workflow_cid"]
+        try: backups = json.loads(r["backup_json"] or "[]")
+        except Exception: backups = []
+        confidence = r["confidence"]
+        source = r["source"]
+        wf = list(c.execute("SELECT * FROM dag_workflows WHERE workflow_cid=?", (pick_cid,)))[0]
+
+    # 2. compute recipe_cid if input_fp provided → cache check
+    recipe_cid = None
+    cache_hit_prob = 0.0
+    cached_output = None
+    if input_fp:
+        recipe_cid = _hash(f"{pick_cid}|{input_fp}")
+        cached = list(c.execute(
+            "SELECT output_cid, output_path, status, hit_count FROM recipes WHERE recipe_cid=?",
+            (recipe_cid,)))
+        if cached and cached[0]["status"] == "success":
+            cache_hit_prob = 1.0
+            cached_output = dict(cached[0])
+
+    # 3. estimate mana + wall_ms from dag_runs medians
+    runs = [dict(x) for x in c.execute(
+        "SELECT actual_mana, actual_ms FROM dag_runs WHERE workflow_cid=? AND status='finished' AND actual_mana IS NOT NULL",
+        (pick_cid,))]
+    mana_est = None
+    ms_est = None
+    if runs:
+        manas = [r["actual_mana"] for r in runs if r["actual_mana"] is not None]
+        mss   = [r["actual_ms"]   for r in runs if r["actual_ms"]   is not None]
+        if manas: mana_est = statistics.median(manas)
+        if mss:   ms_est   = int(statistics.median(mss))
+
+    # sensible fallbacks from workflow declaration
+    if mana_est is None:
+        # 1 mana = 60s. VRAM peak * complexity → rough guess.
+        vram = (wf["vram_peak_mb"] or 8000) / 1000.0
+        mana_est = round(vram * 0.15, 2)  # ~1.2-3.0 mana range
+    if ms_est is None:
+        ms_est = int(mana_est * 60000)
+
+    c.close()
+    return {
+        "workflow_cid": pick_cid,
+        "name": wf["name"],
+        "engine": wf["engine"],
+        "gpu": wf["gpu_slot"],
+        "asset_kind": wf["asset_kind"],
+        "intent": intent,
+        "mana_estimate": mana_est,
+        "wall_ms_estimate": ms_est,
+        "recipe_cid": recipe_cid,
+        "cache_hit_prob": cache_hit_prob,
+        "cached_output": cached_output,
+        "backups": backups,
+        "confidence": confidence,
+        "source": source,
+    }
+
+def observe(run_id, actual_mana, actual_ms, output_cid=None, success=True):
+    """Feedback hook — called after every dispatch.
+    Updates dag_runs row + upserts recipes + promotes learned predictions."""
+    c = _db()
+    now = time.time()
+    run = list(c.execute("SELECT * FROM dag_runs WHERE run_id=?", (run_id,)))
+    if not run:
+        c.close()
+        return {"error": f"no run {run_id}"}
+    r = dict(run[0])
+    c.execute("""UPDATE dag_runs SET actual_mana=?, actual_ms=?, output_cid=?, status=?, finished_at=?
+                 WHERE run_id=?""",
+              (actual_mana, actual_ms, output_cid, "finished" if success else "failed", now, run_id))
+    # upsert recipes row (transposition cache)
+    if success and output_cid:
+        exists = list(c.execute("SELECT hit_count FROM recipes WHERE recipe_cid=?", (r["recipe_cid"],)))
+        if exists:
+            c.execute("""UPDATE recipes SET output_cid=?, status='success', hit_count=hit_count+1,
+                                             mana_actual=?, wall_ms=?, last_hit=?
+                         WHERE recipe_cid=?""",
+                      (output_cid, actual_mana, actual_ms, now, r["recipe_cid"]))
+        else:
+            c.execute("""INSERT INTO recipes(recipe_cid,workflow_cid,output_cid,status,hit_count,mana_actual,wall_ms,first_seen,last_hit)
+                         VALUES(?,?,?,'success',1,?,?,?,?)""",
+                      (r["recipe_cid"], r["workflow_cid"], output_cid, actual_mana, actual_ms, now, now))
+    elif not success:
+        c.execute("""INSERT OR REPLACE INTO recipes(recipe_cid,workflow_cid,output_cid,status,hit_count,mana_actual,wall_ms,first_seen,last_hit)
+                     VALUES(?,?,NULL,'failure',
+                            COALESCE((SELECT hit_count FROM recipes WHERE recipe_cid=?),0),
+                            ?,?,COALESCE((SELECT first_seen FROM recipes WHERE recipe_cid=?),?),?)""",
+                  (r["recipe_cid"], r["workflow_cid"], r["recipe_cid"], actual_mana, actual_ms, r["recipe_cid"], now, now))
+
+    # convergence rule — 20× success for same intent/asset_kind/workflow → promote to learned
+    intent = r["intent"]; wf_cid = r["workflow_cid"]
+    wf = list(c.execute("SELECT asset_kind FROM dag_workflows WHERE workflow_cid=?", (wf_cid,)))
+    ak = wf[0]["asset_kind"] if wf else None
+    if intent and ak:
+        succ = list(c.execute(
+            "SELECT COUNT(*) AS n FROM dag_runs WHERE workflow_cid=? AND intent=? AND status='finished'",
+            (wf_cid, intent)))
+        fail = list(c.execute(
+            "SELECT COUNT(*) AS n FROM dag_runs WHERE workflow_cid=? AND intent=? AND status='failed'",
+            (wf_cid, intent)))
+        s = succ[0]["n"] if succ else 0
+        f = fail[0]["n"] if fail else 0
+        if s >= 20 and (s+f) > 0 and (s / (s+f)) >= 0.95:
+            pred_cid = _hash(f"{intent}|{ak}|learned")[:16]
+            c.execute("""INSERT OR REPLACE INTO dag_predictions(pred_cid,intent,asset_kind,input_signature,workflow_cid,backup_json,confidence,source,updated_at)
+                         VALUES(?,?,?,?,?,?,1.0,'learned',?)""",
+                      (pred_cid, intent, ak, None, wf_cid, "[]", now))
+    c.close()
+    return {"observed": run_id, "success": success, "recipe_cid": r["recipe_cid"]}
+
+def _cli():
+    p = argparse.ArgumentParser()
+    p.add_argument("--intent")
+    p.add_argument("--asset-kind")
+    p.add_argument("--input-fp", default=None)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--observe", action="store_true")
+    p.add_argument("--run-id")
+    p.add_argument("--actual-mana", type=float, default=0.0)
+    p.add_argument("--actual-ms", type=int, default=0)
+    p.add_argument("--output-cid", default=None)
+    p.add_argument("--success", type=int, default=1)
+    args = p.parse_args()
+    if args.observe:
+        r = observe(args.run_id, args.actual_mana, args.actual_ms, args.output_cid, bool(args.success))
+    else:
+        if not (args.intent and args.asset_kind):
+            print("usage: predict --intent X --asset-kind Y [--input-fp Z]", file=sys.stderr); sys.exit(2)
+        r = predict(args.intent, args.asset_kind, args.input_fp)
+    print(json.dumps(r, indent=2 if not args.json else None))
+
+if __name__ == "__main__": _cli()

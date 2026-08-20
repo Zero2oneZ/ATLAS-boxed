@@ -1,0 +1,368 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""reason_compiler — Claude seed → tiny-LLM inflation loop → .bb state machine → plan.md
+
+USAGE:
+  reason_compiler seed "<prompt>" [--model MODEL]    # one Claude call, capture CoT, emit seed packet
+  reason_compiler compile <seed_cid>                # run tiny-LLM inflation loop until convergence
+  reason_compiler status <seed_cid>               # show branches, active states, convergence map
+  reason_compiler converge <seed_cid>             # report which branches are locked/chaotic
+  reason_compiler emit <seed_cid> [--plan plan.md]  # produce plan.md from converged branches
+
+Env:
+  ANTHROPIC_API_KEY                 # for the expensive seed call
+  OLLAMA_HOST                       # default http://127.0.0.1:11434
+  ATLAS_REASON_MODEL                # default reason_inflater
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "reason_compiler.sqlite"
+REASON_DIR = ATLAS / "stores" / "reason"
+SCHEMA_FILE = ATLAS / "stores" / "schema_reason_compiler.sql"
+MODELFILE = ATLAS / "modelfiles" / "reason_inflater.modelfile"
+
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+REASON_MODEL = os.environ.get("ATLAS_REASON_MODEL", "reason_inflater")
+SEED_MODEL = os.environ.get("ATLAS_REASON_SEED_MODEL", "claude-opus-4-8")
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _blake3_b16(text: str | bytes) -> str:
+    data = text if isinstance(text, bytes) else text.encode("utf-8")
+    try:
+        import blake3 as b
+        return b.blake3(data).hexdigest()[:32]
+    except Exception:
+        return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    c.row_factory = sqlite3.Row
+    if SCHEMA_FILE.exists():
+        c.executescript(SCHEMA_FILE.read_text())
+    return c
+
+
+def _ollama_call(messages: list[dict], model: str = None, format=None, timeout: int = 120) -> dict:
+    payload = {"model": model or REASON_MODEL, "messages": messages, "stream": False,
+               "options": {"temperature": 0.3, "num_predict": 256}}
+    if format: payload["format"] = format
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(f"{OLLAMA_HOST}/api/chat", data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _ensure_reason_model():
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"{OLLAMA_HOST}/api/tags"), timeout=5)
+    except Exception:
+        return False
+    # create model from Modelfile JSON form
+    system = "You are a reasoning transformer. Rewrite text; do not judge or decide."
+    if MODELFILE.exists():
+        m = re.search(r'SYSTEM\s+"""(.*?)"""', MODELFILE.read_text(), re.DOTALL)
+        if m: system = m.group(1).strip()
+    data = json.dumps({"name": REASON_MODEL, "from": "qwen2.5:3b", "system": system, "stream": False}).encode()
+    req = urllib.request.Request(f"{OLLAMA_HOST}/api/create", data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=120).read()
+        return True
+    except Exception:
+        return False
+
+
+def _claude_seed(prompt: str) -> tuple[str, str]:
+    """Call Claude once, return (full_text, extracted_CoT_text)."""
+    if not ANTHROPIC_KEY:
+        # fallback: use local atlas_router to produce a numbered reasoning chain
+        system = "You are a reasoning seed generator. Given a task, produce exactly 5 numbered reasoning steps. No extra text."
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": f"Task: {prompt}"}]
+        r = _ollama_call(messages, model="atlas_router", timeout=120)
+        cot = (r.get("message") or {}).get("content", prompt).strip()
+        if not re.search(r'\d+[.)]', cot):
+            cot = prompt
+        return cot, cot
+    import urllib.request
+    data = json.dumps({
+        "model": SEED_MODEL,
+        "max_tokens": 4000,
+        "messages": [{"role": "user", "content": (
+            f"Think step by step about: {prompt}\n\n"
+            "Show your full chain of thought, then a final concise summary."
+        )}],
+        "thinking": {"type": "enabled", "budget_tokens": 2000}
+    }).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages",
+                                 data=data, headers={"Content-Type": "application/json",
+                                                     "x-api-key": ANTHROPIC_KEY,
+                                                     "anthropic-version": "2023-06-01"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            res = json.loads(r.read().decode())
+    except Exception as e:
+        return "", f"Claude error: {e}"
+    full_text = ""
+    cot_text = ""
+    for block in res.get("content", []):
+        if block.get("type") == "thinking":
+            cot_text += block.get("thinking", "") + "\n"
+        elif block.get("type") == "text":
+            full_text += block.get("text", "") + "\n"
+    if not cot_text:
+        cot_text = full_text
+    return full_text, cot_text
+
+
+def _split_steps(cot_text: str) -> list[str]:
+    """Split CoT into numbered/paragraph reasoning steps."""
+    # try numbered lines
+    numbered = re.findall(r'(?:^|\n)\s*(?:\d+[.)]|[-*])\s+([^\n]+)', cot_text)
+    if len(numbered) >= 3:
+        return numbered
+    # fallback: split on blank lines, filter short lines
+    paras = [p.strip() for p in re.split(r'\n\s*\n', cot_text) if len(p.strip()) > 40]
+    return paras[:12]
+
+
+def _transform(text: str, direction: str) -> str:
+    system = f"You are a reasoning transformer. Direction: {direction}. Rewrite the given reasoning statement. No extra text."
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": text}]
+    r = _ollama_call(messages)
+    return (r.get("message") or {}).get("content", text).strip()
+
+
+def _embedding(text: str) -> list[float]:
+    payload = {"model": "nomic-embed-text:latest", "prompt": text}
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(f"{OLLAMA_HOST}/api/embeddings", data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode()).get("embedding", [])
+    except Exception:
+        return []
+
+
+def cmd_seed(args):
+    prompt = " ".join(args.prompt)
+    full_text, cot_text = _claude_seed(prompt)
+    if not cot_text:
+        print(json.dumps({"ok": False, "error": "empty seed text"})); return
+    seed_cid = _blake3_b16(cot_text)
+    c = _conn()
+    c.execute("""INSERT OR REPLACE INTO seed_packets (seed_cid, prompt, cot_text, model, created_at)
+                 VALUES (?,?,?,?,?)""", (seed_cid, prompt, cot_text, SEED_MODEL, _iso()))
+    c.commit()
+    # split and store steps
+    steps = _split_steps(cot_text)
+    for i, step_text in enumerate(steps):
+        step_cid = _blake3_b16(step_text)
+        parent_cid = _blake3_b16(steps[i-1]) if i > 0 else None
+        emb = _embedding(step_text)
+        c.execute("""INSERT OR REPLACE INTO reasoning_steps
+          (step_cid, seed_cid, step_index, parent_cid, original_text, current_text,
+           embedding, active, loop_count, last_hash, changed_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+          (step_cid, seed_cid, i, parent_cid, step_text, step_text,
+           json.dumps(emb) if emb else None, 1, 0, None, _iso()))
+    c.commit(); c.close()
+    _write_xml(seed_cid)
+    print(json.dumps({"ok": True, "seed_cid": seed_cid, "steps": len(steps), "model": SEED_MODEL, "prompt": prompt}, indent=2))
+
+
+def _next_direction(loop_count: int, active: int) -> str:
+    if active != 1: return "lock"
+    # alternate inflate / question / deflate
+    dirs = ["inflate", "question", "inflate", "deflate", "question"]
+    return dirs[loop_count % len(dirs)]
+
+
+def cmd_compile(args):
+    seed_cid = args.seed_cid
+    c = _conn()
+    seed = c.execute("SELECT * FROM seed_packets WHERE seed_cid=?", (seed_cid,)).fetchone()
+    if not seed:
+        c.close(); print(json.dumps({"ok": False, "error": "seed not found"})); return
+    _ensure_reason_model()
+    max_loops = getattr(args, "max_loops", 200)
+    converge_threshold = getattr(args, "converge", 3)
+    chaos_threshold = getattr(args, "chaos", 10)
+    loop_n = 0
+    while loop_n < max_loops:
+        # fetch active steps
+        rows = c.execute("""SELECT * FROM reasoning_steps
+                          WHERE seed_cid=? AND active=1 AND loop_count <= ?
+                          ORDER BY step_index""", (seed_cid, chaos_threshold)).fetchall()
+        if not rows:
+            break
+        for row in rows:
+            direction = _next_direction(row["loop_count"], row["active"])
+            if direction == "lock":
+                c.execute("UPDATE reasoning_steps SET active=0, changed_at=? WHERE step_cid=?", (_iso(), row["step_cid"]))
+                continue
+            input_text = row["current_text"]
+            output_text = _transform(input_text, direction)
+            output_hash = _blake3_b16(output_text)
+            # convergence check: hash unchanged or oscillating for this step_index
+            last_hashes = [r["output_hash"] for r in c.execute(
+                """SELECT output_hash FROM compiler_loops
+                   WHERE seed_cid=? AND step_cid IN (
+                       SELECT step_cid FROM reasoning_steps WHERE seed_cid=? AND step_index=?
+                   ) ORDER BY ts_iso DESC LIMIT ?""",
+                (seed_cid, seed_cid, row["step_index"], converge_threshold)).fetchall()]
+            converged = (output_hash in last_hashes) or (len(set(last_hashes + [output_hash])) <= 2 and len(last_hashes) >= converge_threshold)
+            if converged:
+                active = 0
+            elif row["loop_count"] + 1 >= chaos_threshold:
+                active = -1
+            else:
+                active = 1
+            c.execute("""INSERT INTO compiler_loops
+              (loop_id, seed_cid, step_cid, input_text, output_text, direction,
+               input_hash, output_hash, converged, ts_iso)
+              VALUES (?,?,?,?,?,?,?,?,?,?)""",
+              (f"{seed_cid}:{loop_n}", seed_cid, row["step_cid"], input_text, output_text,
+               direction, row["step_cid"], output_hash, 1 if converged else 0, _iso()))
+            c.execute("""UPDATE reasoning_steps
+              SET current_text=?, step_cid=?, loop_count=loop_count+1,
+                  last_hash=?, active=?, changed_at=?
+              WHERE step_cid=?""",
+              (output_text, output_hash, row["step_cid"], active, _iso(), row["step_cid"]))
+            c.execute("""INSERT OR REPLACE INTO compiler_branches
+              (branch_id, seed_cid, step_cid, direction, next_step_cid, bb_state, created_at)
+              VALUES (?,?,?,?,?,?,?)""",
+              (f"{seed_cid}:{row['step_index']}:{row['loop_count']}", seed_cid, output_hash,
+               direction, None, json.dumps({"loop": loop_n, "active": active}), _iso()))
+            loop_n += 1
+            if loop_n >= max_loops: break
+        c.commit()
+    c.commit(); c.close()
+    _write_xml(seed_cid)
+    status = cmd_status(args, quiet=True)
+    print(json.dumps({"ok": True, "seed_cid": seed_cid, "loops": loop_n, **status}, indent=2))
+
+
+def cmd_status(args, quiet: bool = False):
+    seed_cid = args.seed_cid
+    c = _conn()
+    total = c.execute("SELECT COUNT(*) FROM reasoning_steps WHERE seed_cid=?", (seed_cid,)).fetchone()[0]
+    active = c.execute("SELECT COUNT(*) FROM reasoning_steps WHERE seed_cid=? AND active=1", (seed_cid,)).fetchone()[0]
+    locked = c.execute("SELECT COUNT(*) FROM reasoning_steps WHERE seed_cid=? AND active=0", (seed_cid,)).fetchone()[0]
+    chaotic = c.execute("SELECT COUNT(*) FROM reasoning_steps WHERE seed_cid=? AND active=-1", (seed_cid,)).fetchone()[0]
+    steps = c.execute("SELECT step_cid, step_index, active, loop_count, current_text FROM reasoning_steps WHERE seed_cid=? ORDER BY step_index",
+                      (seed_cid,)).fetchall()
+    c.close()
+    out = {"total_steps": total, "active": active, "locked": locked, "chaotic": chaotic,
+           "steps": [{"step_cid": r["step_cid"], "step_index": r["step_index"],
+                      "active": r["active"], "loop_count": r["loop_count"],
+                      "preview": r["current_text"][:120]} for r in steps]}
+    if not quiet:
+        print(json.dumps(out, indent=2))
+    return out
+
+
+def cmd_converge(args):
+    seed_cid = args.seed_cid
+    c = _conn()
+    rows = c.execute("SELECT step_cid, step_index, active, loop_count, current_text FROM reasoning_steps WHERE seed_cid=? ORDER BY step_index",
+                     (seed_cid,)).fetchall()
+    c.close()
+    print(json.dumps({"seed_cid": seed_cid, "branches": [
+        {"step_cid": r["step_cid"], "step_index": r["step_index"],
+         "state": "locked" if r["active"] == 0 else ("chaotic" if r["active"] == -1 else "active"),
+         "loops": r["loop_count"], "preview": r["current_text"][:120]} for r in rows]}, indent=2))
+
+
+def cmd_emit(args):
+    seed_cid = args.seed_cid
+    plan_path = Path(getattr(args, "plan", "plan.md"))
+    c = _conn()
+    seed = c.execute("SELECT prompt FROM seed_packets WHERE seed_cid=?", (seed_cid,)).fetchone()
+    rows = c.execute("""SELECT step_index, current_text FROM reasoning_steps
+                        WHERE seed_cid=? AND active IN (0, 1) ORDER BY step_index""",
+                     (seed_cid,)).fetchall()
+    c.close()
+    lines = [f"# Compiled plan from {seed_cid}", f"", f"Seed prompt: {seed['prompt'] if seed else 'unknown'}", ""]
+    for r in rows:
+        lines.append(f"## Step {r['step_index'] + 1}")
+        lines.append("")
+        lines.append(r["current_text"])
+        lines.append("")
+    body = "\n".join(lines)
+    plan_path.write_text(body, encoding="utf-8")
+    print(json.dumps({"ok": True, "seed_cid": seed_cid, "plan": str(plan_path), "bytes": len(body)}, indent=2))
+
+
+def _write_xml(seed_cid: str):
+    c = _conn()
+    seed = c.execute("SELECT * FROM seed_packets WHERE seed_cid=?", (seed_cid,)).fetchone()
+    steps = c.execute("SELECT * FROM reasoning_steps WHERE seed_cid=? ORDER BY step_index", (seed_cid,)).fetchall()
+    loops = c.execute("SELECT * FROM compiler_loops WHERE seed_cid=? ORDER BY ts_iso", (seed_cid,)).fetchall()
+    c.close()
+    REASON_DIR.mkdir(parents=True, exist_ok=True)
+    p = REASON_DIR / f"{seed_cid}.xml"
+    status = "converged" if all(r["active"] != 1 for r in steps) else "compiling"
+    lines = [f'<?xml version="1.0" encoding="UTF-8"?>', f'<reason:compiler xmlns:reason="https://nixstring/atlas/reason"',
+           f'               seed_cid="{seed_cid}"',
+           f'               prompt="{seed["prompt"]}"',
+           f'               status="{status}"',
+           f'               created="{seed["created_at"]}"',
+           f'               last_loop="{_iso()}">']
+    for s in steps:
+        state = "active" if s["active"] == 1 else ("locked" if s["active"] == 0 else "chaotic")
+        lines.append(f'  <reason:branch branch_id="{seed_cid}:{s["step_index"]}" step_cid="{s["step_cid"]}" active="{s["active"]}" state="{state}" loop_count="{s["loop_count"]}">')
+        # packets for this step
+        for loop in [l for l in loops if l["step_cid"] == s["step_cid"]]:
+            lines.append(f'    <reason:packet loop="{loop["loop_id"].split(":")[-1]}" direction="{loop["direction"]}" input_hash="{loop["input_hash"]}" output_hash="{loop["output_hash"]}" converged="{loop["converged"]}">')
+            lines.append(f'      <reason:input><![CDATA[{loop["input_text"]}]]></reason:input>')
+            lines.append(f'      <reason:output><![CDATA[{loop["output_text"]}]]></reason:output>')
+            lines.append(f'    </reason:packet>')
+        lines.append(f'    <reason:current><![CDATA[{s["current_text"]}]]></reason:current>')
+        lines.append(f'  </reason:branch>')
+    lines.append('</reason:compiler>')
+    p.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="reason_compiler — reasoning compiler")
+    sub = parser.add_subparsers(dest="cmd")
+    p_seed = sub.add_parser("seed", help="capture Claude CoT seed")
+    p_seed.add_argument("prompt", nargs="+")
+    p_seed.add_argument("--model", default=SEED_MODEL)
+    p_compile = sub.add_parser("compile", help="run tiny-LLM inflation loop")
+    p_compile.add_argument("seed_cid")
+    p_compile.add_argument("--max-loops", type=int, default=200)
+    p_compile.add_argument("--converge", type=int, default=3)
+    p_compile.add_argument("--chaos", type=int, default=10)
+    p_status = sub.add_parser("status", help="show branch states")
+    p_status.add_argument("seed_cid")
+    p_converge = sub.add_parser("converge", help="show converged/chaotic report")
+    p_converge.add_argument("seed_cid")
+    p_emit = sub.add_parser("emit", help="emit plan.md")
+    p_emit.add_argument("seed_cid")
+    p_emit.add_argument("--plan", default="plan.md")
+    args = parser.parse_args()
+
+    if args.cmd == "seed": cmd_seed(args)
+    elif args.cmd == "compile": cmd_compile(args)
+    elif args.cmd == "status": cmd_status(args)
+    elif args.cmd == "converge": cmd_converge(args)
+    elif args.cmd == "emit": cmd_emit(args)
+    else: parser.print_help()
+
+if __name__ == "__main__":
+    main()

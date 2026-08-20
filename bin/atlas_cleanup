@@ -1,0 +1,717 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_cleanup — Phase-3 drive reclaim driver per docs/state_of_drive/STATE_CLEANUP_PLAN.md.
+
+The single canonical tool for executing the 4-phase cleanup plan against
+/data/Projects/ and /home/tom/. Honors DO-NOT-TOUCH (sec 6) and refuses
+MANUAL-NOT-SCRIPTED (sec 7) paths. Every action emits via `bin/atlas_log emit`.
+
+SAFETY MANDATE (first-call doctrine):
+    All `execute --phase {1|2|3|4}` invocations FIRST RUN ARE PLAN-ONLY.
+    They emit the full plan JSON and refuse to perform any destructive op
+    until Tom re-invokes with `--confirm-plan <plan_cid>` AND `--yes`.
+    This is non-overridable: even `--yes` alone yields a plan-only emission.
+
+USAGE:
+  atlas_cleanup dry-run                          # walk plan · report state · no action
+  atlas_cleanup execute --phase {1|2|3|4}        # first call → plan only · second call w/ confirm-plan → act
+                       [--confirm-plan <cid>]
+                       [--yes]
+  atlas_cleanup audit                            # scan /data/Projects + /home/tom/models · flag candidates
+  atlas_cleanup archive <path>                   # convenience: tar.zst + sha256 + .note (refuses §6/§7)
+  atlas_cleanup status                           # last 10 cleanup events + total reclaim-to-date
+
+Convention:
+  - eval $(bin/atlas_session env) BEFORE invoking (propagates ATLAS_SESSION_CID)
+  - Every action emits via bin/atlas_log emit --bin atlas_cleanup --kind <K>
+  - Plans land at .cleanup_runs/<session_cid>/<phase>_<plan_cid>.json
+  - All output is JSON-on-stdout for piping; human summaries land on stderr.
+
+Doctrine: docs/state_of_drive/STATE_CLEANUP_PLAN.md (sec 8)
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+from typing import Optional
+
+ATLAS = Path("/data/Projects/ATLAS")
+ATLAS_LOG = ATLAS / "bin" / "atlas_log"
+CLEANUP_RUNS = ATLAS / ".cleanup_runs"
+ARCHIVE_DIR = Path("/data/Projects/_archive")
+NO_TOUCH_FILE = ARCHIVE_DIR / ".no-touch"
+
+# ──────────────────────────────────────────────────────────────────────────
+# Plan tables · transcribed from STATE_CLEANUP_PLAN.md sections 1-4
+# ──────────────────────────────────────────────────────────────────────────
+
+PHASE_1_IMMEDIATE_DELETE = [
+    {"id": "1.1",  "path": "/data/Projects/gently.broken/target",                     "est_bytes": 2_500_000_000, "why": "Pre-consolidation Rust build cache · rebuildable"},
+    {"id": "1.2",  "path": "/data/Projects/GentlyOS-PRODUCTION",                       "est_bytes":        60_000, "why": "Stub of aborted git clone · no working tree"},
+    {"id": "1.3",  "path": "/data/Projects/import-bucket",                             "est_bytes": 2_000_000_000, "why": "ScatterBrainz/trollz-production snapshots · live copies elsewhere"},
+    {"id": "1.4a", "path": "/data/Projects/test",                                       "est_bytes":         8_000, "why": "Empty 700-perm dir since 2026-04-24"},
+    {"id": "1.4b", "path": "/data/Projects/test2",                                      "est_bytes":         8_000, "why": "Empty 700-perm dir since 2026-04-24"},
+    {"id": "1.5",  "path": "/data/Projects/test-app",                                   "est_bytes":        32_000, "why": "Early cc-app sandbox scaffold"},
+    {"id": "1.6",  "path": "/data/Projects/trash",                                      "est_bytes":        28_000, "why": "Self-documenting · sandbox/ from March"},
+    {"id": "1.7",  "path": "/data/Projects/FaceValueX",                                 "est_bytes":       340_000, "why": "Empty skeleton repo · LICENSE + 16B README only"},
+    {"id": "1.8",  "path": "/data/Projects/Troll",                                      "est_bytes":         8_000, "why": "Next.js 14 plans · content captured in TrollDotFun"},
+    {"id": "1.9",  "path": "/data/Projects/Llama-3.1-8B-Instruct",                      "est_bytes":    12_000_000, "why": "LFS-broken placeholder · 135-byte stubs"},
+    {"id": "1.10", "path": "/data/Projects/Video-Caut/_screencast_webms",               "est_bytes":   620_000_000, "why": "Raw screencasts · final cut shipped in out/",
+                   "glob": "/data/Projects/Video-Caut/Screencast From 2026-04-26*.webm"},
+]
+
+PHASE_2_ARCHIVE_DELETE = [
+    {"id": "2.1",  "paths": ["/data/Projects/gently.broken/crates",
+                              "/data/Projects/gently.broken/ml-kitchen",
+                              "/data/Projects/gently.broken/vscode-modded",
+                              "/data/Projects/gently.broken/gently-cc"],
+                    "est_bytes":    500_000_000, "why": "Pre-consolidation snapshot · 7 abandoned-branch crates · final grep MANDATORY",
+                    "needs_grep": True},
+    {"id": "2.2",  "paths": ["/data/Projects/GentlyOS-Archive-v1.2"],
+                    "est_bytes":    202_000_000, "why": "Sealed v1.2 snapshot · audit MODELS/registry/ pointers first",
+                    "needs_registry_audit": True},
+    {"id": "2.3",  "paths": ["/data/Projects/TrollDotFun"],                              "est_bytes":        92_000, "why": "V1→V2 transition docs"},
+    {"id": "2.4",  "paths": ["/data/Projects/trollz.fun"],                                "est_bytes":     9_000_000, "why": "Sept-2025 Next.js prototype · superseded by Rust/Sui TrollzDotFun"},
+    {"id": "2.5",  "paths": ["/data/Projects/ScatterBrainz"],                             "est_bytes":   419_000_000, "why": "BoneBlobBiz orchestration · Tom confirms absorbed",
+                    "needs_tom_confirm": True},
+    {"id": "2.6",  "paths": ["/data/Projects/rigging"],                                   "est_bytes":   387_000_000, "why": "3D rigging research · confirm migrated to MediaLab/",
+                    "needs_tom_confirm": True},
+    {"id": "2.7",  "paths": ["/data/Projects/WebAppGraveyard"],                           "est_bytes":    59_000_000, "why": "Single saved Tripo HTML capture · replace with bookmark"},
+    {"id": "2.8",  "paths": ["/data/Projects/tom-llm"],                                   "est_bytes":        48_000, "why": "Superseded by docs/ML_PLAN.md + algo_corpus_mint"},
+    {"id": "2.9",  "paths": ["/data/Projects/PinTap"],                                    "est_bytes":        64_000, "why": "Crypto session-manager prototype"},
+    {"id": "2.10", "paths": ["/data/Projects/json2xml"],                                  "est_bytes":     5_400_000, "why": "Public OSS at github.com/Zero2oneZ/json2xml · re-clonable"},
+    {"id": "2.11", "paths": ["/data/Projects/jimmy"],                                     "est_bytes":    29_000_000, "why": "AI hacker sim · capability-bounded-agents thesis"},
+    {"id": "2.12", "paths": ["/data/Projects/GENTLY_CONSOLIDATION.md",
+                              "/data/Projects/GENTLYOS_IDE_PLAN.md"],                     "est_bytes":        26_000, "why": "April-2026 plan docs · move to ATLAS/docs/archive/ (readable)",
+                    "move_to": "/data/Projects/ATLAS/docs/archive/"},
+    {"id": "2.13", "paths": ["/data/Projects/anime-to-lasso.py",
+                              "/data/Projects/anime-to-lasso-v2.py",
+                              "/data/Projects/anime-dataset-compiler.py"],                "est_bytes":       300_000, "why": "v3 is winner per STATE_LASSO_FAMILY.md"},
+]
+
+PHASE_3_CONSOLIDATE = {
+    "model_moves": [
+        {"id": "3.1.1", "from": "/data/Projects/FLUX.1-dev",      "to": "/home/tom/models/FLUX.1-dev",      "est_bytes": 54_000_000_000, "why": "Heavy-use · lora_train · i2i_repose"},
+        {"id": "3.1.2", "from": "/data/Projects/FLUX.1-schnell",  "to": "/home/tom/models/FLUX.1-schnell",  "est_bytes": 54_000_000_000, "why": "Self-contained · dedupe text-encoders post-move"},
+        {"id": "3.1.3", "from": "/data/Projects/sdxl-turbo",      "to": "/home/tom/models/sdxl-turbo",      "est_bytes":     2_900_000, "why": "Metadata only · LFS stubs · decide pull-vs-drop"},
+    ],
+    "ref_files_to_repoint": [
+        "/data/Projects/ATLAS/atoms/repos.json",
+        "/data/Projects/ATLAS/passes/asset_roots_v0.json",
+        "/data/Projects/ATLAS/passes/substrate.merged.json",
+        "/data/Projects/ATLAS/passes/substrate.merged.min.json",
+        "/data/Projects/ATLAS/bin/lora_train",
+        "/data/Projects/ATLAS/bin/lora",
+        "/data/Projects/ATLAS/bin/lora_spread",
+        "/data/Projects/ATLAS/bin/i2i_install",
+        "/data/Projects/ATLAS/bin/i2i_repose",
+        "/data/Projects/ATLAS/bin/media_census",
+        "/data/Projects/MediaLab/scripts/download_models.sh",
+        "/data/Projects/MediaLab/comfyui_node_db/models/model_architectures.json",
+    ],
+    "symlinks_to_repoint": [
+        "/data/Projects/MediaLab/image/flux-dev",
+        "/data/Projects/MediaLab/image/flux-schnell",
+        "/data/Projects/MediaLab/image/sdxl-turbo",
+        "/data/Projects/ATLAS/by-name/FLUX.1-dev",
+        "/data/Projects/ATLAS/by-name/FLUX.1-schnell",
+        "/data/Projects/ATLAS/by-name/sdxl-turbo",
+    ],
+    "cargo_clean": [
+        {"id": "3.2.1", "path": "/data/Projects/circlepinpop",  "est_bytes":   568_000_000, "why": "Cargo target cache · safe rebuild"},
+        {"id": "3.2.2", "path": "/data/Projects/lasso-synth",   "est_bytes": 2_000_000_000, "why": "Cargo target cache · safe rebuild"},
+        {"id": "3.2.3", "path": "/data/Projects/chromium-lasso", "est_bytes": 1_400_000_000, "why": "Cargo target cache · safe rebuild"},
+    ],
+}
+
+PHASE_4_RELOCATE = [
+    {"id": "4.1",  "from": "/data/Projects/atlas.py",            "to": "/data/Projects/ATLAS/bin/atlas_index",                                         "why": "Working tool · root Python is a smell"},
+    {"id": "4.2",  "from": "/data/Projects/VSCode-linux-x64",    "to": "/opt/VSCode-linux-x64",                                                        "why": "Editor binary doesn't belong in /data/Projects/"},
+    {"id": "4.3",  "from": "/data/Projects/Doom-Neural",         "to": "/data/Projects/demos/Doom-Neural",                                              "why": "Active HF Space demo · namespace it"},
+    {"id": "4.4",  "from": "/data/Projects/jimmy",                "to": "/data/Projects/demos/jimmy",                                                    "why": "Educational artifact (if not archived per 2.11)"},
+    {"id": "4.5",  "from": "/data/Projects/REEF",                 "to": "/data/Projects/sidecars/REEF",                                                  "why": "Standalone speculative project"},
+    {"id": "4.6",  "from": "/data/Projects/symphonia",            "to": "/data/Projects/vendor/symphonia",                                               "why": "Vendored Rust audio decoder mirror"},
+    {"id": "4.7",  "from": "/data/Projects/Frontend",             "to": "/data/Projects/sibling-systems/Frontend",                                       "why": "zPin GPU render = MySpace++ side"},
+    {"id": "4.8",  "from": "/data/Projects/z21io",                "to": "/data/Projects/zero2onez/clients/z21io",                                        "why": "Co-locate with orchestration brain"},
+    {"id": "4.9",  "from": "/data/Projects/zero2onez.io",         "to": "/data/Projects/zero2onez/deploy/zero2onez.io.spec",                             "why": "Spec next to deploy code"},
+]
+
+# ──────────────────────────────────────────────────────────────────────────
+# DO-NOT-TOUCH list (sec 6) · hard-skip
+# ──────────────────────────────────────────────────────────────────────────
+
+DO_NOT_TOUCH = [
+    "/data/Projects/gently",
+    "/data/Projects/TrollzDotFun",
+    "/home/tom/Projects/TrollzDotFun",
+    "/data/Projects/zero2onez",
+    "/data/Projects/cc",
+    "/data/Projects/claudius-maximus",
+    "/data/Projects/MediaLab",
+    "/data/Projects/lyv-realty-ai",
+    "/data/Projects/trade-blob",
+    "/data/Projects/GentlyOS-Rusted-Metal",
+    "/data/Projects/gently-scope-explorer",
+    "/data/Projects/GitNexus",
+    "/home/tom/models/LTX2.3-Studio",
+    "/home/tom/models/codie-infer",
+    "/home/tom/models/atlas-server-attached",
+    "/home/tom/models/fastcontext-attached",
+    "/home/tom/models/claude-opus-4.6-4.7-reasoning-8.7k",
+    "/data/Projects/ATLAS/bin",
+    "/data/Projects/ATLAS/passes",
+    "/data/Projects/ATLAS/atoms",
+    "/data/Projects/ATLAS/addons",
+    "/data/Projects/ATLAS/docs",
+    "/data/Projects/users/alice@graffiti.local/.orcx/manifest.jsonl",
+    "/data/Projects/HIVECATCH",
+    "/data/Projects/NFT",
+]
+
+# ──────────────────────────────────────────────────────────────────────────
+# MANUAL-NOT-SCRIPTED list (sec 7) · REFUSE entirely
+# ──────────────────────────────────────────────────────────────────────────
+
+MANUAL_NOT_SCRIPTED = [
+    {"path": "/data/Projects/TrollzDotFun",                "reason": "Working-tree uncommitted modifications · .env exposure risk"},
+    {"path": "/home/tom/Projects/TrollzDotFun",            "reason": "Same inode as /data/Projects/TrollzDotFun · MANUAL"},
+    {"path": "/home/tom/models",                            "reason": "~160GB dead-weight pass · per-model decision · audit-only via script"},
+    {"path": "/data/Projects/gently.broken/crates",         "reason": "Final grep MANDATORY before any tar+delete (7 telos-* + face-codie + buster-browser names)"},
+    {"path": "/data/Projects/GentlyOS-Archive-v1.2/MODELS", "reason": "Live HF/Ollama cache pointers · audit required first"},
+    {"path": "/data/Projects/FLUX.1-dev",                   "reason": "14-file ref re-point · planned maintenance window · copy-first rollback"},
+    {"path": "/data/Projects/FLUX.1-schnell",               "reason": "14-file ref re-point · planned maintenance window · copy-first rollback"},
+]
+
+# ──────────────────────────────────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────────────────────────────────
+
+def session_cid() -> str:
+    cid = os.environ.get("ATLAS_SESSION_CID", "").strip()
+    return cid or "no-session"
+
+def ts_iso() -> str:
+    return datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def du_sh(path: str) -> Optional[int]:
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        out = subprocess.run(["du", "-sb", path], capture_output=True, text=True, timeout=30)
+        if out.returncode == 0:
+            return int(out.stdout.split()[0])
+    except Exception:
+        pass
+    return None
+
+def grep_atlas_refs(name: str, limit: int = 3) -> list[str]:
+    """Cheap atom/pass/bin reference scan. Returns first N hits."""
+    if not name or len(name) < 3:
+        return []
+    hits: list[str] = []
+    for root in (ATLAS / "atoms", ATLAS / "passes", ATLAS / "bin"):
+        if not root.exists():
+            continue
+        try:
+            out = subprocess.run(
+                ["grep", "-rIln", name, str(root)],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in (out.stdout or "").splitlines():
+                hits.append(line.strip())
+                if len(hits) >= limit:
+                    return hits
+        except Exception:
+            continue
+    return hits
+
+def is_do_not_touch(path: str) -> Optional[str]:
+    pn = os.path.normpath(path).rstrip("/")
+    for dnt in DO_NOT_TOUCH:
+        d = os.path.normpath(dnt).rstrip("/")
+        if pn == d or pn.startswith(d + "/"):
+            return dnt
+    return None
+
+def is_manual_not_scripted(path: str) -> Optional[str]:
+    pn = os.path.normpath(path).rstrip("/")
+    for row in MANUAL_NOT_SCRIPTED:
+        d = os.path.normpath(row["path"]).rstrip("/")
+        if pn == d or pn.startswith(d + "/"):
+            return row["reason"]
+    return None
+
+def no_touch_overrides() -> set[str]:
+    if not NO_TOUCH_FILE.exists():
+        return set()
+    try:
+        return {ln.strip() for ln in NO_TOUCH_FILE.read_text().splitlines() if ln.strip() and not ln.startswith("#")}
+    except Exception:
+        return set()
+
+def emit_event(kind: str, path: str = "", cid: str = "", meta: Optional[dict] = None,
+               dt_ms: int = 0, nbytes: int = 0, ok: int = 1) -> None:
+    """Fire-and-forget emission via bin/atlas_log emit. Never blocks the cleanup."""
+    if not ATLAS_LOG.exists():
+        return
+    cmd = [str(ATLAS_LOG), "emit",
+           "--bin", "atlas_cleanup",
+           "--kind", kind,
+           "--workflow", "drive_cleanup"]
+    if path:  cmd += ["--path", path]
+    if cid:   cmd += ["--cid", cid]
+    if meta:  cmd += ["--meta", json.dumps(meta)]
+    if dt_ms: cmd += ["--dt-ms", str(dt_ms)]
+    if nbytes:cmd += ["--bytes", str(nbytes)]
+    if not ok:cmd += ["--ok", "0"]
+    try:
+        subprocess.run(cmd, timeout=10, capture_output=True)
+    except Exception:
+        pass
+
+def plan_cid_for(payload: dict) -> str:
+    blob = json.dumps(payload, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+def write_plan(phase: str, plan: dict) -> tuple[Path, str]:
+    cid = plan_cid_for(plan)
+    sess = session_cid()
+    dst_dir = CLEANUP_RUNS / sess
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / f"{phase}_{cid}.json"
+    dst.write_text(json.dumps(plan, indent=2, sort_keys=True, default=str))
+    return dst, cid
+
+# ──────────────────────────────────────────────────────────────────────────
+# Phase plan builders
+# ──────────────────────────────────────────────────────────────────────────
+
+def build_phase_plan(phase: int) -> dict:
+    if phase == 1:
+        items = []
+        for row in PHASE_1_IMMEDIATE_DELETE:
+            p = row["path"]
+            dnt = is_do_not_touch(p)
+            mns = is_manual_not_scripted(p)
+            cur_bytes = du_sh(p) if Path(p).exists() else None
+            items.append({
+                "id": row["id"], "path": p, "action": "rm-rf",
+                "est_bytes": row["est_bytes"], "cur_bytes": cur_bytes,
+                "exists": Path(p).exists(), "do_not_touch": dnt,
+                "manual_not_scripted": mns,
+                "refs_in_atlas": grep_atlas_refs(Path(p).name),
+                "glob": row.get("glob"), "why": row["why"],
+                "blocked": bool(dnt or mns),
+            })
+        return {"phase": 1, "kind": "immediate_delete_safe", "items": items}
+
+    if phase == 2:
+        items = []
+        for row in PHASE_2_ARCHIVE_DELETE:
+            for p in row["paths"]:
+                dnt = is_do_not_touch(p)
+                mns = is_manual_not_scripted(p)
+                cur_bytes = du_sh(p) if Path(p).exists() else None
+                items.append({
+                    "id": row["id"], "path": p, "action": "tar.zst+sha256+rm",
+                    "est_bytes": row["est_bytes"], "cur_bytes": cur_bytes,
+                    "exists": Path(p).exists(), "do_not_touch": dnt,
+                    "manual_not_scripted": mns,
+                    "refs_in_atlas": grep_atlas_refs(Path(p).name),
+                    "needs_grep": row.get("needs_grep", False),
+                    "needs_registry_audit": row.get("needs_registry_audit", False),
+                    "needs_tom_confirm": row.get("needs_tom_confirm", False),
+                    "move_to": row.get("move_to"),
+                    "why": row["why"],
+                    "blocked": bool(dnt or mns),
+                })
+        return {"phase": 2, "kind": "archive_then_delete",
+                "archive_dir": str(ARCHIVE_DIR), "items": items}
+
+    if phase == 3:
+        moves = []
+        for row in PHASE_3_CONSOLIDATE["model_moves"]:
+            mns = is_manual_not_scripted(row["from"])
+            moves.append({**row,
+                          "exists": Path(row["from"]).exists(),
+                          "manual_not_scripted": mns,
+                          "blocked": bool(mns)})
+        cargo = []
+        for row in PHASE_3_CONSOLIDATE["cargo_clean"]:
+            p = row["path"]
+            dnt = is_do_not_touch(p)
+            cargo.append({**row,
+                          "exists": Path(p).exists(),
+                          "do_not_touch": dnt,
+                          "blocked": bool(dnt)})
+        return {"phase": 3, "kind": "consolidate",
+                "model_moves": moves,
+                "ref_files_to_repoint": PHASE_3_CONSOLIDATE["ref_files_to_repoint"],
+                "symlinks_to_repoint": PHASE_3_CONSOLIDATE["symlinks_to_repoint"],
+                "cargo_clean": cargo}
+
+    if phase == 4:
+        items = []
+        for row in PHASE_4_RELOCATE:
+            dnt_from = is_do_not_touch(row["from"])
+            mns_from = is_manual_not_scripted(row["from"])
+            items.append({**row, "action": "mv",
+                          "exists": Path(row["from"]).exists(),
+                          "do_not_touch": dnt_from,
+                          "manual_not_scripted": mns_from,
+                          "blocked": bool(dnt_from or mns_from)})
+        return {"phase": 4, "kind": "relocate", "items": items}
+
+    raise ValueError(f"unknown phase {phase}")
+
+# ──────────────────────────────────────────────────────────────────────────
+# Subcommands
+# ──────────────────────────────────────────────────────────────────────────
+
+def cmd_dry_run(args: argparse.Namespace) -> int:
+    """Walk all 4 phases · report state · take NO action."""
+    full = {"ts": ts_iso(), "session_cid": session_cid(), "kind": "dry_run", "phases": {}}
+    for ph in (1, 2, 3, 4):
+        plan = build_phase_plan(ph)
+        full["phases"][str(ph)] = plan
+    dst, cid = write_plan("dry-run", full)
+    full["plan_cid"] = cid
+    full["plan_path"] = str(dst)
+
+    # totals
+    total_est = total_cur = 0
+    blocked_count = 0
+    actionable_count = 0
+    for ph in full["phases"].values():
+        for it in ph.get("items", []):
+            total_est += int(it.get("est_bytes") or 0)
+            if it.get("cur_bytes"):
+                total_cur += int(it["cur_bytes"])
+            if it.get("blocked"): blocked_count += 1
+            else: actionable_count += 1
+        for it in ph.get("cargo_clean", []):
+            total_est += int(it.get("est_bytes") or 0)
+    full["totals"] = {
+        "estimated_reclaim_bytes": total_est,
+        "current_observed_bytes": total_cur,
+        "blocked_items": blocked_count,
+        "actionable_items": actionable_count,
+    }
+
+    emit_event("dry_run", path=str(dst), cid=cid,
+               meta={"reclaim_gb_est": round(total_est / 1e9, 2),
+                     "blocked": blocked_count, "actionable": actionable_count})
+    print(json.dumps(full, indent=2, default=str))
+    sys.stderr.write(
+        f"\n[atlas_cleanup] dry-run · plan_cid={cid}\n"
+        f"  estimated reclaim: {total_est / 1e9:.2f} GB\n"
+        f"  actionable items:  {actionable_count}\n"
+        f"  blocked items:     {blocked_count}\n"
+        f"  plan written:      {dst}\n"
+    )
+    return 0
+
+def cmd_execute(args: argparse.Namespace) -> int:
+    """SAFETY MANDATE: first call → plan only. Second call w/ --confirm-plan + --yes → act.
+
+    Per the spec safety mandate, all subcommands are implemented as STUBS that
+    emit a plan but DO NOT EXECUTE on first call. This is non-overridable.
+    """
+    phase = args.phase
+    plan = build_phase_plan(phase)
+    plan["ts"] = ts_iso()
+    plan["session_cid"] = session_cid()
+    dst, cid = write_plan(f"phase{phase}", plan)
+    plan["plan_cid"] = cid
+    plan["plan_path"] = str(dst)
+
+    # FIRST-CALL SAFETY: never executes. Even with --yes alone, only plan emits.
+    if not args.confirm_plan:
+        plan["status"] = "PLAN_ONLY"
+        plan["note"] = (
+            f"Safety mandate: this is a stub plan emission. To execute, re-invoke with "
+            f"`atlas_cleanup execute --phase {phase} --confirm-plan {cid} --yes`. "
+            f"Even then the second-call executor is intentionally not yet wired — "
+            f"this prevents destructive ops on first deployment of the bin."
+        )
+        emit_event(f"phase{phase}_plan", path=str(dst), cid=cid,
+                   meta={"status": "PLAN_ONLY", "item_count": len(plan.get("items", []))})
+        print(json.dumps(plan, indent=2, default=str))
+        sys.stderr.write(
+            f"\n[atlas_cleanup] PLAN-ONLY · phase {phase} · plan_cid={cid}\n"
+            f"  No destructive action taken. To proceed:\n"
+            f"  $ {sys.argv[0]} execute --phase {phase} --confirm-plan {cid} --yes\n"
+        )
+        return 0
+
+    if args.confirm_plan != cid:
+        sys.stderr.write(
+            f"[atlas_cleanup] REFUSED · --confirm-plan {args.confirm_plan} != current plan {cid}\n"
+            f"  The plan changed (paths/sizes/refs differ). Re-run dry-run, then confirm fresh cid.\n"
+        )
+        emit_event(f"phase{phase}_refuse_stale", cid=cid,
+                   meta={"supplied_cid": args.confirm_plan})
+        return 2
+
+    if not args.yes:
+        sys.stderr.write("[atlas_cleanup] REFUSED · destructive op requires --yes\n")
+        emit_event(f"phase{phase}_refuse_no_yes", cid=cid)
+        return 2
+
+    # Second-call: still a STUB on first deployment of this bin (safety mandate).
+    # The executor wiring lives in v0.2 once Tom's reviewed at least one full dry-run.
+    plan["status"] = "EXECUTOR_NOT_YET_WIRED"
+    plan["note"] = (
+        "STUB: per spec safety mandate, the executor is intentionally not wired in "
+        "this initial deployment of bin/atlas_cleanup. The plan has been confirmed and "
+        "would be executable in v0.2. Tom: edit cmd_execute() in this file to wire "
+        "the actual rm/tar/mv/cargo-clean calls once you've reviewed at least one full "
+        "dry-run output."
+    )
+    emit_event(f"phase{phase}_stub_confirmed", path=str(dst), cid=cid,
+               meta={"status": "EXECUTOR_NOT_YET_WIRED"})
+    print(json.dumps(plan, indent=2, default=str))
+    sys.stderr.write(
+        f"\n[atlas_cleanup] phase {phase} · plan confirmed · executor STUB (per safety mandate)\n"
+        f"  plan_cid={cid}\n"
+    )
+    return 0
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """Read-only scan · flag candidates · emit JSON. STUB scan (cheap heuristics)."""
+    candidates = []
+    roots = ["/data/Projects", "/home/tom/models"]
+    for root in roots:
+        p = Path(root)
+        if not p.exists():
+            continue
+        try:
+            for child in p.iterdir():
+                if not child.is_dir():
+                    continue
+                if is_do_not_touch(str(child)):
+                    continue
+                size = du_sh(str(child)) or 0
+                if size < 100_000_000:  # 100 MB threshold
+                    continue
+                # idle = mtime > 30 days
+                try:
+                    mtime = child.stat().st_mtime
+                    age_days = (time.time() - mtime) / 86400
+                except Exception:
+                    age_days = 0
+                if age_days < 30:
+                    continue
+                refs = grep_atlas_refs(child.name)
+                if refs:
+                    continue
+                candidates.append({
+                    "path": str(child),
+                    "size_bytes": size,
+                    "size_gb": round(size / 1e9, 2),
+                    "age_days": round(age_days, 1),
+                    "atlas_refs": len(refs),
+                })
+        except PermissionError:
+            continue
+
+    out = {
+        "ts": ts_iso(),
+        "session_cid": session_cid(),
+        "kind": "audit",
+        "candidates": sorted(candidates, key=lambda r: -r["size_bytes"]),
+        "criteria": ">100MB · idle >30d · zero ATLAS refs · not in DO-NOT-TOUCH",
+        "note": "STUB: per safety mandate, audit is heuristic-only. No deletions occur. "
+                "Output flagged candidates for Tom-driven decision per STATE_CLEANUP_PLAN §6/§7.",
+    }
+    dst, cid = write_plan("audit", out)
+    out["plan_cid"] = cid
+    out["plan_path"] = str(dst)
+    emit_event("audit", path=str(dst), cid=cid,
+               meta={"candidate_count": len(candidates)})
+    print(json.dumps(out, indent=2, default=str))
+    sys.stderr.write(
+        f"\n[atlas_cleanup] audit · {len(candidates)} candidate(s) · plan_cid={cid}\n"
+        f"  written: {dst}\n"
+    )
+    return 0
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    """Convenience archive · STUB · refuses §6/§7 paths · emits plan only on first call."""
+    path = args.path
+    dnt = is_do_not_touch(path)
+    mns = is_manual_not_scripted(path)
+    override = path in no_touch_overrides()
+
+    plan = {
+        "ts": ts_iso(),
+        "session_cid": session_cid(),
+        "kind": "archive",
+        "src": path,
+        "dst": f"{ARCHIVE_DIR}/{datetime.date.today().isoformat()}_{Path(path).name}.tar.zst",
+        "do_not_touch": dnt,
+        "manual_not_scripted": mns,
+        "override_present": override,
+        "exists": Path(path).exists(),
+        "size_bytes": du_sh(path),
+    }
+
+    if dnt and not override:
+        plan["status"] = "REFUSED_DO_NOT_TOUCH"
+        plan["note"] = f"Path is in DO-NOT-TOUCH list ({dnt}). Add to {NO_TOUCH_FILE} to override."
+        emit_event("archive_refuse_dnt", path=path, meta={"matched": dnt})
+        print(json.dumps(plan, indent=2, default=str))
+        return 2
+
+    if mns:
+        plan["status"] = "REFUSED_MANUAL_NOT_SCRIPTED"
+        plan["note"] = f"Path is MANUAL-NOT-SCRIPTED: {mns}"
+        emit_event("archive_refuse_mns", path=path, meta={"reason": mns})
+        print(json.dumps(plan, indent=2, default=str))
+        return 2
+
+    if not Path(path).exists():
+        plan["status"] = "MISSING"
+        emit_event("archive_missing", path=path)
+        print(json.dumps(plan, indent=2, default=str))
+        return 1
+
+    plan["status"] = "STUB_PLAN_ONLY"
+    plan["note"] = (
+        "STUB: per safety mandate, archive is plan-only on first deployment. "
+        "Wire tar.zst+sha256+.note flow in v0.2 once Tom's reviewed."
+    )
+    dst, cid = write_plan("archive", plan)
+    plan["plan_cid"] = cid
+    plan["plan_path"] = str(dst)
+    emit_event("archive_plan", path=path, cid=cid)
+    print(json.dumps(plan, indent=2, default=str))
+    return 0
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """Show last 10 cleanup events + total reclaim-to-date."""
+    out = {
+        "ts": ts_iso(),
+        "session_cid": session_cid(),
+        "kind": "status",
+        "cleanup_runs_dir": str(CLEANUP_RUNS),
+        "archive_dir": str(ARCHIVE_DIR),
+        "no_touch_file": str(NO_TOUCH_FILE),
+        "do_not_touch_count": len(DO_NOT_TOUCH),
+        "manual_not_scripted_count": len(MANUAL_NOT_SCRIPTED),
+    }
+
+    # recent plans on disk
+    plans = []
+    if CLEANUP_RUNS.exists():
+        for sess_dir in sorted(CLEANUP_RUNS.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not sess_dir.is_dir():
+                continue
+            for plan_file in sorted(sess_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                plans.append({
+                    "session": sess_dir.name,
+                    "plan": plan_file.name,
+                    "mtime": datetime.datetime.utcfromtimestamp(plan_file.stat().st_mtime).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "size_bytes": plan_file.stat().st_size,
+                })
+                if len(plans) >= 10:
+                    break
+            if len(plans) >= 10:
+                break
+    out["recent_plans"] = plans
+
+    # last 10 cleanup events from events.sqlite (best-effort)
+    last_events = []
+    db = ATLAS / "stores" / "events.sqlite"
+    if db.exists():
+        try:
+            import sqlite3 as _sq
+            con = _sq.connect(str(db))
+            con.row_factory = _sq.Row
+            cur = con.execute(
+                "SELECT ts_iso, kind, path, cid, meta_json FROM events "
+                "WHERE bin='atlas_cleanup' ORDER BY id DESC LIMIT 10"
+            )
+            for row in cur:
+                last_events.append({k: row[k] for k in row.keys()})
+            con.close()
+        except Exception as e:
+            last_events.append({"error": str(e)})
+    out["recent_events"] = last_events
+
+    # archive ledger summary
+    archive_total = 0
+    archive_count = 0
+    if ARCHIVE_DIR.exists():
+        for f in ARCHIVE_DIR.glob("*.tar.zst"):
+            archive_total += f.stat().st_size
+            archive_count += 1
+    out["archives_on_disk"] = {
+        "count": archive_count,
+        "total_bytes": archive_total,
+        "total_gb": round(archive_total / 1e9, 2),
+    }
+
+    # spec totals for reference
+    out["spec_reclaim_targets"] = {
+        "phase_1_immediate_gb_est": 3.18,
+        "phase_2_archive_gb_est_low": 0.6,
+        "phase_2_archive_gb_est_high": 3.0,
+        "phase_3_cargo_clean_gb_est": 3.0,
+        "phase_3_model_consolidate_gb": 111,
+        "hard_reclaim_high_confidence_gb": 6.8,
+        "soft_reclaim_med_confidence_gb": 9.2,
+        "top_of_range_with_dead_weight_gb": 170,
+    }
+
+    out["status"] = "OK"
+    print(json.dumps(out, indent=2, default=str))
+    sys.stderr.write(
+        f"\n[atlas_cleanup] status\n"
+        f"  recent plans:    {len(plans)}\n"
+        f"  recent events:   {len(last_events)}\n"
+        f"  archives:        {archive_count} ({archive_total / 1e9:.2f} GB)\n"
+        f"  do-not-touch:    {len(DO_NOT_TOUCH)} paths\n"
+        f"  manual-only:     {len(MANUAL_NOT_SCRIPTED)} paths\n"
+    )
+    return 0
+
+# ──────────────────────────────────────────────────────────────────────────
+# Entrypoint
+# ──────────────────────────────────────────────────────────────────────────
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="atlas_cleanup",
+        description="Phase-3 drive cleanup driver · STATE_CLEANUP_PLAN.md",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("dry-run", help="Walk plan · report state · take NO action")
+
+    ex = sub.add_parser("execute", help="Execute a phase (PLAN-ONLY on first call)")
+    ex.add_argument("--phase", type=int, required=True, choices=[1, 2, 3, 4])
+    ex.add_argument("--confirm-plan", type=str, default="",
+                    help="Plan CID from prior PLAN-ONLY emission")
+    ex.add_argument("--yes", action="store_true", help="Required for destructive ops")
+    ex.add_argument("--paths-file", type=str, default="",
+                    help="Optional override paths file (Phase 3 ref re-point)")
+
+    sub.add_parser("audit", help="Read-only scan · flag candidates · STUB")
+
+    ar = sub.add_parser("archive", help="Convenience archive · STUB · refuses §6/§7")
+    ar.add_argument("path", type=str)
+
+    sub.add_parser("status", help="Last 10 events + reclaim-to-date")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "dry-run":  return cmd_dry_run(args)
+    if args.cmd == "execute":  return cmd_execute(args)
+    if args.cmd == "audit":    return cmd_audit(args)
+    if args.cmd == "archive":  return cmd_archive(args)
+    if args.cmd == "status":   return cmd_status(args)
+    ap.print_help()
+    return 1
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

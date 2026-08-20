@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+"""nix_supervisor — background daemon that maintains .nix/<case_id>/ trees.
+
+Agent chain : CLAUDIOUS-MAXMIMUS › nix_supervisor
+Canonization: atlas-nix-canonization-2026-07-01
+
+A nix = an entire workspace/app/website. This daemon watches ATLAS events and
+compiles + distributes changes into a per-nix filesystem tree that the 6-section
+2nd-tier shelf reads.
+
+Filesystem shape per nix (recursive: sub-nixes nest under sub_nix/):
+  .nix/<case_id>/
+    manifest.json         name · slug · domain · sub_nix_ids · users · tools · flows
+    sub_nix/<child_id>/   (same shape · parent_case_id set)
+    chats/                transcripts belonging to this nix
+    tools/                promoted from chat
+    flows/                per-nix workflow manifests
+    users/                employees + clients + guests + ACL
+    content/              docs · images · uploads
+    deploy/site/          compiled slug-page output
+    deploy/admin/         compiled admin UI output
+    log/                  per-nix atlas_log tail
+    state.cid             blake3[:32] hash of the whole tree
+
+Usage:
+  bin/nix_supervisor sync                        reconcile disk tree from /api/cases/list once
+  bin/nix_supervisor watch                       run as daemon (tails atlas_log for nix.*)
+  bin/nix_supervisor status                      show per-nix state hashes
+  bin/nix_supervisor mkdir <case_id>             ensure a nix's dirs exist
+  bin/nix_supervisor manifest <case_id>          dump the nix's manifest.json
+  bin/nix_supervisor deploy <case_id>            run the deploy pipeline for this nix
+
+  # 4 verbs (claim-gated) · locked 2026-07-02
+  bin/nix_supervisor v-mkdir <path> [--subject S]           create dir/file · needs write
+  bin/nix_supervisor v-mv <src> <dst> [--subject S]         move · needs write on both
+  bin/nix_supervisor v-link <from> <to> <kind> [--subject S]  write a RELATION file
+  bin/nix_supervisor v-rm <path> [--hard] [--subject S]     soft delete to .archived/
+
+  # CLAIM primitive (atomic authority · locked 2026-07-02)
+  bin/nix_supervisor claim-issue <nix_id> <subject> <action> <resource_path> <scope> [--deny] [--expires-at TS]
+  bin/nix_supervisor claim-list [<nix_id>] [--subject S]
+  bin/nix_supervisor claim-check <subject> <action> <resource_path>
+  bin/nix_supervisor claim-revoke <nix_id> <claim_id>
+  bin/nix_supervisor whoami <subject> <resource_path>       show effective claims at a path
+
+Event dispatch (watch mode listens on atlas_log):
+  nix.tool_added        move into tools/  · promote to workspace toolbar
+  nix.flow_authored     validate via bin/frontend_guardian · drop into flows/
+  nix.content_approved  run compile step · update deploy/site/
+  nix.deploy_requested  push to slug OR custom domain via Caddy
+  nix.user_invited      mint role · wire ACL · send invite
+  nix.sub_created       mint sub-nix dir under sub_nix/
+  nix.hash_changed      append to log/ · emit nix.updated
+
+Systemd unit: ~/.config/systemd/user/atlas-nix-supervisor.service (companion file).
+"""
+from __future__ import annotations
+import contextlib, fcntl, functools, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+NIX_DIR = ROOT / ".nix"
+LOG_DIR = ROOT / ".runs" / "nix_supervisor"
+
+# auto-reexec under venv if needed (matches porkbun_hunt · scribe pattern)
+_VENV_PY = ROOT / ".venv" / "bin" / "python3"
+if _VENV_PY.exists() and sys.executable != str(_VENV_PY):
+    try: import urllib.request  # noqa: F401
+    except ImportError:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
+
+def _atlas_log_bin():
+    b = ROOT / "bin" / "atlas_log"
+    return str(b) if b.exists() else None
+
+def emit_atlas(kind: str, path: str, workflow: str = "nix_supervisor"):
+    """Best-effort emit to bin/atlas_log."""
+    b = _atlas_log_bin()
+    if not b: return
+    try:
+        subprocess.run([b, "emit", "--bin", "nix_supervisor",
+                        "--kind", kind, "--path", path, "--workflow", workflow],
+                       capture_output=True, timeout=5, check=False)
+    except Exception: pass
+
+# ── cases fetcher ──────────────────────────────────────────────────────────
+def fetch_cases(tenant="main"):
+    """Read cases from the ATLAS server. Falls back to disk scan if server down."""
+    import urllib.request, urllib.parse
+    url = f"http://127.0.0.1:7000/api/cases/list?tenant={urllib.parse.quote(tenant)}"
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer dev-localhost"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("ok") is not False:
+                data = body.get("data") or body
+                if isinstance(data, dict) and "cases" in data: return data["cases"]
+                if isinstance(data, list): return data
+            elif isinstance(body, list): return body
+    except Exception as e:
+        sys.stderr.write(f"nix_supervisor: /api/cases/list unreachable ({e}); scanning disk\n")
+    # disk fallback: any existing .nix/<id>/
+    if NIX_DIR.exists():
+        return [{"case_id": p.name, "id": p.name, "name": p.name}
+                for p in NIX_DIR.iterdir() if p.is_dir() and p.name != "log"]
+    return []
+
+# ── per-nix filesystem management ──────────────────────────────────────────
+# Universal nix template (2026-07-02): every nix instantiates this exact tree
+# at birth. Empty-but-shaped. Same shape at every zoom level.
+#
+# 8 primitives + 6 context/organization layers + legacy compatibility dirs.
+NIX_SUBDIRS = [
+    # ── 8 primitives (locked 2026-07-02) ───────────────────────────────
+    "nix",          # 1. NIX      · sub-nixes (each is a full recursive template)
+    "parties",      # 2. PARTY    · identities (users · bots · LLMs)
+    "blobs",        # 3. BLOB     · content-addressable files
+    "streams",      # 4. STREAM   · append-only event logs
+    "relations",    # 5. RELATION · typed edges between nodes
+    "agents",       # 6. AGENT    · runnable processes
+    "indexes",      # 7. INDEX    · queryable views
+    "claims",       # 8. CLAIM    · scoped access tokens (atomic authority)
+    # ── 6 context/organization layers ──────────────────────────────────
+    "traditional",  # user-arranged filetree · symlinks into primitives
+    "checkout",     # workflow state · cart · session · invoice
+    "ptc",          # per-tenant context · theme · hue · CODIE state
+    "mcp",          # MCP tools scoped to this nix
+    "context",      # CODIE-compressed context blocks · per-scope
+    "log",          # per-nix event log
+    # ── 3 build areas (2026-08-02 · every nix IS a build) ─────────────
+    "frontend",         # pages · components · style — what the user sees
+    "backend",          # tools · agents · flows — what computes
+    "data_processing",  # buckets · streams · blobs — what gets ingested/routed
+    # ── legacy compatibility (pre-canonization dirs · kept so old code works) ─
+    "sub_nix", "chats", "tools", "flows", "users", "content",
+    "deploy/site", "deploy/admin",
+]
+
+# ── CLAIM primitive (atomic authority) ─────────────────────────────────────
+DEFAULT_DENY = False   # True = default-deny (strict); False = default-allow (bootstrap phase)
+
+def _get_caller_subject(argv_subject: str | None) -> str:
+    """Resolve caller identity. GUI passes via subject arg; CLI defaults to unix user."""
+    if argv_subject: return argv_subject
+    try:
+        import pwd
+        return f"party:{pwd.getpwuid(os.getuid()).pw_name}"
+    except Exception:
+        return f"party:{os.environ.get('USER', 'unknown')}"
+
+def _scope_matches(scope: str, resource_path: str) -> bool:
+    """Return True if the CLAIM's scope pattern covers resource_path.
+    Handles both absolute resolved paths and ROOT-relative paths — claims
+    are stored with relative scopes (e.g. `.nix/<id>/**`) but checks may
+    pass absolute paths after Path.resolve(). Try both forms.
+    """
+    sc = str(scope).replace("\\", "/").rstrip("/")
+    rp_abs = str(Path(resource_path)).replace("\\", "/").rstrip("/")
+    # ROOT-relative form: strip ATLAS root prefix if present
+    root_str = str(ROOT).replace("\\", "/").rstrip("/")
+    rp_rel = rp_abs
+    if rp_abs.startswith(root_str + "/"):
+        rp_rel = rp_abs[len(root_str) + 1:]
+    for rp in (rp_abs, rp_rel):
+        if sc.endswith("/**"):
+            prefix = sc[:-3].rstrip("/")
+            if rp == prefix or rp.startswith(prefix + "/") or prefix == "":
+                return True
+        elif rp == sc:
+            return True
+    return False
+
+def _action_matches(claim_action: str, requested_action: str) -> bool:
+    if claim_action == "*": return True
+    if claim_action == "admin": return True  # admin grants everything
+    return claim_action == requested_action
+
+def _subject_matches(claim_subject: dict, subject_id: str) -> bool:
+    if not isinstance(claim_subject, dict): return False
+    cid = claim_subject.get("id")
+    if cid == subject_id: return True
+    if cid == "*": return True
+    if cid and cid.endswith(":*") and subject_id.startswith(cid[:-1]): return True
+    return False
+
+def _iter_claims_along_path(resource_path: Path):
+    """Walk from resource_path up to NIX_DIR collecting claims in each claims/ dir."""
+    p = Path(resource_path).resolve()
+    stop = NIX_DIR.resolve().parent
+    seen = set()
+    while p != p.parent and str(p) != str(stop):
+        cd = p / "claims" if p.is_dir() else p.parent / "claims"
+        if cd.exists() and cd.is_dir() and str(cd) not in seen:
+            seen.add(str(cd))
+            for f in sorted(cd.glob("*.json")):
+                if f.name == "index.json": continue
+                try: yield json.loads(f.read_text())
+                except Exception: pass
+        p = p.parent
+
+def check_claim(subject: str, action: str, resource_path: str | Path) -> tuple[bool, str]:
+    """Return (permitted, reason). Tree-climbing resolution:
+    most-specific scope wins · deny beats allow at same specificity."""
+    rp = str(Path(resource_path).resolve())
+    matches = []
+    for c in _iter_claims_along_path(Path(resource_path)):
+        if not _scope_matches(c.get("scope", ""), rp): continue
+        if not _action_matches(c.get("action", ""), action): continue
+        if not _subject_matches(c.get("subject") or {}, subject): continue
+        exp = c.get("expires_at")
+        if exp and exp < time.time(): continue
+        matches.append(c)
+    if not matches:
+        return (not DEFAULT_DENY, "no matching claim; default " + ("deny" if DEFAULT_DENY else "allow"))
+    # Sort by scope specificity: longest scope prefix wins (most specific first).
+    matches.sort(key=lambda c: -len(c.get("scope", "")))
+    best_scope = matches[0].get("scope", "")
+    same = [c for c in matches if c.get("scope", "") == best_scope]
+    if any(c.get("effect") == "deny" for c in same):
+        return (False, f"denied by claim at scope {best_scope}")
+    if any(c.get("effect") == "allow" for c in same):
+        return (True, f"allowed by claim at scope {best_scope}")
+    return (not DEFAULT_DENY, "matched claim with no effect; default fallback")
+
+def mint_claim_id(claim: dict) -> str:
+    key = json.dumps({k: claim.get(k) for k in
+                      ("subject", "action", "resource", "scope", "effect", "issued_at")},
+                     sort_keys=True)
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+def issue_claim(nix_case_id: str, subject: str, action: str,
+                resource_path: str, scope: str,
+                effect: str = "allow", issuer: str = "party:tom",
+                expires_at: int | None = None) -> str:
+    nix_path = ensure_nix_dir(nix_case_id)
+    now = int(time.time())
+    claim = {
+        "type": "claim",
+        "subject":    {"kind": "party", "id": subject},
+        "action":     action,
+        "resource":   {"kind": "path", "path": resource_path},
+        "scope":      scope,
+        "effect":     effect,
+        "conditions": {},
+        "issued_by":  issuer,
+        "issued_at":  now,
+        "expires_at": expires_at,
+        "signature":  None,   # phase 1: skip signing · harden later
+    }
+    cid = mint_claim_id(claim)
+    claim["id"] = cid
+    (nix_path / "claims" / f"{cid}.json").write_text(json.dumps(claim, indent=2))
+    _reindex_claims(nix_path)
+    emit_atlas("claim.issued", str(nix_path / "claims" / f"{cid}.json"))
+    return cid
+
+def _reindex_claims(nix_path: Path):
+    cd = nix_path / "claims"
+    cd.mkdir(parents=True, exist_ok=True)
+    idx = []
+    for f in sorted(cd.glob("*.json")):
+        if f.name == "index.json": continue
+        try:
+            c = json.loads(f.read_text())
+            idx.append({"id": c.get("id"), "subject": (c.get("subject") or {}).get("id"),
+                        "action": c.get("action"), "scope": c.get("scope"),
+                        "effect": c.get("effect"), "expires_at": c.get("expires_at")})
+        except Exception: pass
+    (cd / "index.json").write_text(json.dumps(idx, indent=2))
+
+# ── 4 verbs · claim-gated ──────────────────────────────────────────────────
+def _guard(subject: str, action: str, resource_path: str | Path) -> bool:
+    ok, reason = check_claim(subject, action, resource_path)
+    if not ok:
+        sys.stderr.write(f"claim_denied: {subject} → {action} → {resource_path}  ({reason})\n")
+        emit_atlas("claim_denied", str(resource_path))
+    return ok
+
+def verb_mkdir(path: str, subject: str) -> int:
+    p = (ROOT / path) if not Path(path).is_absolute() else Path(path)
+    if not _guard(subject, "write", p): return 3
+    p.mkdir(parents=True, exist_ok=True)
+    print(f"mkdir  {p}")
+    emit_atlas("nix.mkdir", str(p))
+    return 0
+
+def verb_mv(src: str, dst: str, subject: str) -> int:
+    s = (ROOT / src) if not Path(src).is_absolute() else Path(src)
+    d = (ROOT / dst) if not Path(dst).is_absolute() else Path(dst)
+    if not _guard(subject, "write", s): return 3
+    if not _guard(subject, "write", d): return 3
+    if not s.exists():
+        sys.stderr.write(f"mv: source {s} not found\n"); return 1
+    d.parent.mkdir(parents=True, exist_ok=True)
+    s.rename(d)
+    print(f"mv     {s} → {d}")
+    emit_atlas("nix.mv", str(d))
+    return 0
+
+def verb_link(from_path: str, to_path: str, kind: str, subject: str) -> int:
+    # A RELATION file bridges two nodes without moving either.
+    # Written into the closest ancestor nix's relations/ dir.
+    fp = (ROOT / from_path) if not Path(from_path).is_absolute() else Path(from_path)
+    tp = (ROOT / to_path)   if not Path(to_path).is_absolute()   else Path(to_path)
+    # Find the nearest nix ancestor (dir under NIX_DIR)
+    def _nearest_nix(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        while cur != cur.parent:
+            if cur.parent == NIX_DIR: return cur
+            cur = cur.parent
+        return None
+    host = _nearest_nix(fp) or _nearest_nix(tp) or NIX_DIR
+    if not _guard(subject, "write", host / "relations"): return 3
+    (host / "relations").mkdir(parents=True, exist_ok=True)
+    rel = {"type": "relation", "from": str(fp), "to": str(tp),
+           "kind": kind, "issued_by": subject, "issued_at": int(time.time())}
+    rid = hashlib.sha256(json.dumps(rel, sort_keys=True).encode()).hexdigest()[:16]
+    rel["id"] = rid
+    (host / "relations" / f"{rid}.json").write_text(json.dumps(rel, indent=2))
+    print(f"link   {fp} —[{kind}]→ {tp}  ({rid})")
+    emit_atlas("nix.link", str(host / "relations" / f"{rid}.json"))
+    return 0
+
+def verb_rm(path: str, subject: str, hard: bool = False) -> int:
+    p = (ROOT / path) if not Path(path).is_absolute() else Path(path)
+    if not _guard(subject, "write", p): return 3
+    if not p.exists():
+        sys.stderr.write(f"rm: {p} not found\n"); return 1
+    if hard:
+        if p.is_dir():
+            import shutil; shutil.rmtree(p)
+        else:
+            p.unlink()
+        print(f"rm     {p}  (hard)")
+    else:
+        # soft delete: mv into nearest ancestor's .archived/
+        cur = p.parent
+        arch = None
+        while cur != cur.parent:
+            if cur.parent == NIX_DIR:
+                arch = cur / ".archived"; break
+            cur = cur.parent
+        if arch is None:
+            arch = NIX_DIR / ".archived"
+        arch.mkdir(parents=True, exist_ok=True)
+        target = arch / f"{p.name}.{int(time.time())}"
+        p.rename(target)
+        print(f"rm     {p} → {target}  (soft · recoverable)")
+    emit_atlas("nix.rm", str(p))
+    return 0
+
+def ensure_nix_dir(case_id: str, parent_case_id: str | None = None) -> Path:
+    """Idempotently create .nix/<case_id>/ with all subdirs. Returns path."""
+    if parent_case_id:
+        base = NIX_DIR / parent_case_id / "sub_nix" / case_id
+    else:
+        base = NIX_DIR / case_id
+    base.mkdir(parents=True, exist_ok=True)
+    for sub in NIX_SUBDIRS:
+        (base / sub).mkdir(parents=True, exist_ok=True)
+    return base
+
+@contextlib.contextmanager
+def manifest_lock(nix_path: Path):
+    """Serialise read-modify-write on a case manifest.
+
+    Every cascade_* mutator does load → mutate → save, and bin/server.py spawns
+    a FRESH nix_supervisor subprocess per POST — so two edits arriving close
+    together (two tabs on one case, a double-click) each read the pre-edit
+    manifest and the second save silently discards the first. verify.py already
+    records this class of bug landing once: "step 28 erased step 40's anchors".
+
+    A threading lock cannot help here because the writers are separate
+    PROCESSES; this takes an OS lock on a sidecar file. The lock file is never
+    the manifest itself — locking a file you are about to replace via
+    os.replace() releases the lock with the old inode.
+    """
+    nix_path.mkdir(parents=True, exist_ok=True)
+    lf = nix_path / ".manifest.lock"
+    fh = open(lf, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def locked_on_case(fn):
+    """Serialise a manifest read-modify-write, keyed on the case id (first arg).
+
+    Applied rather than wrapping each body in a `with`, which would mean
+    re-indenting four whole functions for no behavioural gain.
+
+    NOTE: locks NIX_DIR/<case_id>. A nested (sub_nix) case lives at
+    NIX_DIR/<parent>/sub_nix/<child>, so this would take the wrong lock for one
+    — harmless today because nothing creates nested cases, but it must be
+    revisited the moment zNix nesting goes live.
+    """
+    @functools.wraps(fn)
+    def wrapped(nix_case_id, *a, **kw):
+        with manifest_lock(NIX_DIR / nix_case_id):
+            return fn(nix_case_id, *a, **kw)
+    return wrapped
+
+
+def load_manifest(nix_path: Path) -> dict:
+    """Read a case manifest.
+
+    A parse failure is NOT silently an empty case. Returning {} for corrupt
+    JSON makes a damaged case indistinguishable from a new one — the caller
+    then writes a fresh manifest over it and the cascade, name, users and
+    sub_nix_ids are gone for good. Corrupt files are moved aside so the damage
+    is visible and recoverable rather than overwritten.
+    """
+    p = nix_path / "manifest.json"
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text())
+    except Exception as e:
+        broken = nix_path / f"manifest.corrupt.{int(time.time())}.json"
+        try:
+            p.rename(broken)
+            sys.stderr.write(f"[nix] CORRUPT manifest at {p} → {broken}: {e}\n")
+        except Exception:
+            sys.stderr.write(f"[nix] CORRUPT manifest at {p} (could not move aside): {e}\n")
+        return {}
+
+def save_manifest(nix_path: Path, m: dict):
+    """Atomic write — tmp + os.replace, the same guarantee
+    BACKEND/logic/branch_ledger/scope_state._write already gives tab state
+    ("a half-written tab set is worse than none").
+
+    This wrote straight to the live file. Every cascade_add / set_data /
+    set_state / attach_chat goes through here, so a crash, OOM or restart
+    mid-write truncated the JSON — and load_manifest's `except: pass` then
+    reported the case as empty. A full case wipe that looked like a new project.
+    """
+    p = nix_path / "manifest.json"
+    # PID-unique temp name. A shared "manifest.json.tmp" is itself a race: two
+    # writers both create it, the first os.replace()s it away, and the second
+    # crashes with FileNotFoundError on a file it thought it owned. Observed
+    # directly while testing the lock. manifest_lock() prevents this for the
+    # cascade_* paths, but the temp name must not depend on that lock being held.
+    tmp = nix_path / f".manifest.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(m, indent=2, sort_keys=True))
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            try: tmp.unlink()          # replace failed — do not leave litter
+            except Exception: pass
+
+def compute_state_cid(nix_path: Path) -> str:
+    """Content hash of the manifest + user list + tools list + flows list."""
+    h = hashlib.sha256()  # blake3[:32] target per CLAUDE.md; sha256[:16] baseline
+    for p in sorted(nix_path.rglob("*")):
+        if p.is_file() and "state.cid" not in str(p) and "/log/" not in str(p):
+            try: h.update(p.read_bytes())
+            except Exception: pass
+    return h.hexdigest()[:16]
+
+def seed_manifest(case: dict, nix_path: Path):
+    """Idempotent manifest fill from a Case row. Also issues an admin CLAIM
+    to the case owner (or 'party:tom' as bootstrap fallback) so the tree is
+    ready for DEFAULT_DENY=True when we flip it. Reissue is idempotent —
+    identical claims yield the same claim id."""
+    m = load_manifest(nix_path)
+    cid = case.get("case_id") or case.get("id") or case.get("name")
+    m.setdefault("case_id", cid)
+    m.setdefault("name", case.get("label") or case.get("name") or cid)
+    m.setdefault("slug", case.get("slug"))
+    m.setdefault("domain", case.get("domain"))
+    m.setdefault("parent_case_id", case.get("parent_case_id"))
+    m.setdefault("sub_nix_ids", [])
+    m.setdefault("tools", [])
+    m.setdefault("flows", [])
+    m.setdefault("users", [])
+    m.setdefault("deploy", {"slug": case.get("slug"), "slug_live": False,
+                            "domain": case.get("domain"), "domain_live": False,
+                            "last_deploy_ts": None})
+    # Cascade primitive 2026-07-02: layered project config (see atlas-nix-primitives).
+    # Each entry = {id, layer_kind, layer_data, state, chat_stream_id,
+    # cascade_prompt_fragment, confirmed_by, confirmed_at, order}.
+    m.setdefault("cascade", [])
+    # nix_kind 2026-07-02: what kind of workspace this is · determines shelf view + template.
+    # project (default) · campaign · presentation · site · agent · custom.
+    m.setdefault("nix_kind", case.get("nix_kind") or "project")
+    # Integrations 2026-07-02: 3rd-party service configs (per-nix by default).
+    # See addons/integrations/<kind>.json for templates.
+    m.setdefault("integrations", {})
+    # Nix-canonization 2026-07-02: seed owner + admin claim so DEFAULT_DENY
+    # can be flipped safely. Owner defaults to case.owner then case.created_by
+    # then bootstrap fallback 'party:tom'. Party is also written into users[].
+    owner = (case.get("owner") or case.get("created_by") or "party:tom").strip()
+    if not owner.startswith("party:"): owner = f"party:{owner}"
+    m.setdefault("owner", owner)
+    if not any((u.get("id") == owner) if isinstance(u, dict) else (u == owner)
+               for u in m.get("users", [])):
+        m["users"].append({"id": owner, "role": "admin", "since": int(time.time())})
+    m["updated_at"] = int(time.time())
+    save_manifest(nix_path, m)
+    # 2026-07-02 · Seed 5 canonical project docs (idempotent — write only if missing).
+    # These become the ManagerBot's + scoped chats' preprompt corpus. PLAN.md +
+    # AGENTS.md + SKILL.md + TASK.md + ORC.md + HISTORY.md.
+    docs_dir = nix_path / "docs"
+    docs_dir.mkdir(exist_ok=True)
+    _NAME = m.get("name") or cid
+    _SEEDS = {
+        "PLAN.md":    f"# {_NAME} · PLAN\n\n_Roadmap. ManagerBot writes here; scoped chats read._\n\n## Now\n- (empty · seed via chat)\n\n## Next\n\n## Later\n",
+        "AGENTS.md":  f"# {_NAME} · AGENTS\n\n_Sub-agents declared for this project._\n\n| id | role | scope | tools |\n|----|------|-------|-------|\n| ManagerBot | orchestrator | all | tree.inject · docs.update |\n",
+        "SKILL.md":   f"# {_NAME} · SKILL\n\n_Tools + capabilities available under this branch._\n\n- tree.inject — add nodes to this project\n- docs.update — edit any of these 6 docs\n- chat.attach — start scoped chat at any node\n",
+        "TASK.md":    f"# {_NAME} · TASK\n\n_Queue. Injected tasks land here._\n\n## Open\n- (empty)\n\n## Doing\n\n## Done\n",
+        "ORC.md":     f"# {_NAME} · ORC\n\n_Orchestration plan · who does what when._\n\n- ManagerBot: watches this whole project, injects tasks as needed.\n",
+        "HISTORY.md": f"# {_NAME} · HISTORY\n\n_Append-only audit. Every tree.inject + confirm + lock lands here._\n\n- {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} · seed · docs scaffolded\n",
+    }
+    for fname, seed in _SEEDS.items():
+        p = docs_dir / fname
+        if not p.exists():
+            p.write_text(seed)
+    # Issue admin claim (idempotent — same key → same id → same file)
+    try:
+        issue_claim(cid, owner, "admin", str(nix_path),
+                    scope=f".nix/{cid}/**", effect="allow", issuer=owner)
+    except Exception as e:
+        sys.stderr.write(f"seed_manifest: failed to issue admin claim for {cid}: {e}\n")
+    state = compute_state_cid(nix_path)
+    (nix_path / "state.cid").write_text(state)
+    return m, state
+
+# ── event handlers ─────────────────────────────────────────────────────────
+def handle_event(evt: dict):
+    kind = evt.get("kind", "")
+    cid  = evt.get("case_id") or evt.get("nix_id")
+    if not cid: return
+    nix_path = ensure_nix_dir(cid, parent_case_id=evt.get("parent_case_id"))
+
+    if kind == "nix.tool_added":
+        # append to tools/ manifest + manifest.json.tools
+        tool = evt.get("tool") or {}
+        (nix_path / "tools" / f"{tool.get('id','tool')}.json").write_text(
+            json.dumps(tool, indent=2))
+        m = load_manifest(nix_path)
+        m.setdefault("tools", []).append(tool)
+        save_manifest(nix_path, m)
+
+    elif kind == "nix.flow_authored":
+        flow = evt.get("flow") or {}
+        (nix_path / "flows" / f"{flow.get('id','flow')}.json").write_text(
+            json.dumps(flow, indent=2))
+        m = load_manifest(nix_path); m.setdefault("flows", []).append(flow)
+        save_manifest(nix_path, m)
+
+    elif kind == "nix.content_approved":
+        # phase 1 stub: just log; deploy compile is future work
+        (nix_path / "log" / "content_approved.jsonl").open("a").write(
+            json.dumps({"ts": time.time(), **evt}) + "\n")
+
+    elif kind == "nix.deploy_requested":
+        # phase 1 stub: mark deploy target; actual Caddy config push is future
+        m = load_manifest(nix_path)
+        m.setdefault("deploy", {})["last_deploy_ts"] = int(time.time())
+        save_manifest(nix_path, m)
+        emit_atlas("nix.deploy_started", str(nix_path))
+
+    elif kind == "nix.user_invited":
+        user = evt.get("user") or {}
+        (nix_path / "users" / f"{user.get('id', user.get('email','user'))}.json").write_text(
+            json.dumps(user, indent=2))
+        m = load_manifest(nix_path); m.setdefault("users", []).append(user)
+        save_manifest(nix_path, m)
+
+    elif kind == "nix.sub_created":
+        parent_id = evt.get("parent_case_id") or cid
+        child_id  = evt.get("child_case_id")
+        if child_id and parent_id:
+            ensure_nix_dir(child_id, parent_case_id=parent_id)
+            parent = NIX_DIR / parent_id
+            m = load_manifest(parent)
+            m.setdefault("sub_nix_ids", [])
+            if child_id not in m["sub_nix_ids"]:
+                m["sub_nix_ids"].append(child_id)
+            save_manifest(parent, m)
+
+    else:
+        return
+    # append to per-nix log + recompute state.cid
+    (nix_path / "log" / "events.jsonl").open("a").write(
+        json.dumps({"ts": time.time(), **evt}) + "\n")
+    (nix_path / "state.cid").write_text(compute_state_cid(nix_path))
+    emit_atlas("nix.updated", str(nix_path))
+
+# ── subcommands ────────────────────────────────────────────────────────────
+def cmd_sync():
+    NIX_DIR.mkdir(parents=True, exist_ok=True)
+    cases = fetch_cases()
+    print(f"nix_supervisor: syncing {len(cases)} case(s)")
+    for c in cases:
+        cid = c.get("case_id") or c.get("id") or c.get("name")
+        if not cid: continue
+        nix_path = ensure_nix_dir(cid, parent_case_id=c.get("parent_case_id"))
+        m, state = seed_manifest(c, nix_path)
+        print(f"  ✓ {cid:32s} state {state}  ({nix_path})")
+    return 0
+
+def cmd_status():
+    if not NIX_DIR.exists(): print("(no nixes yet — run: bin/nix_supervisor sync)"); return 0
+    print(f"{'case_id':32s} {'state':<20s} {'sub':>3s} {'tools':>6s} {'users':>6s} deploy")
+    for p in sorted(NIX_DIR.iterdir()):
+        if not p.is_dir(): continue
+        m = load_manifest(p)
+        state = (p / "state.cid").read_text().strip() if (p / "state.cid").exists() else "-"
+        subs = len(m.get("sub_nix_ids") or [])
+        tls  = len(m.get("tools") or [])
+        usrs = len(m.get("users") or [])
+        dep = m.get("deploy") or {}
+        d_str = ""
+        if dep.get("slug"):   d_str += ("🟢 " if dep.get("slug_live") else "◌ ") + dep["slug"] + " "
+        if dep.get("domain"): d_str += ("🟢 " if dep.get("domain_live") else "◌ ") + dep["domain"]
+        print(f"{p.name:32s} {state:<20s} {subs:>3d} {tls:>6d} {usrs:>6d} {d_str}")
+    return 0
+
+def cmd_mkdir(cid: str):
+    p = ensure_nix_dir(cid)
+    print(f"created {p}")
+    return 0
+
+
+def cmd_sub(parent_id: str, child_id: str):
+    """Nest child under parent via the canonical nix.sub_created handling —
+    the same path the watch daemon takes, run on demand."""
+    parent = NIX_DIR / parent_id
+    if not parent.exists():
+        sys.stderr.write(f"no parent nix at {parent}\n"); return 1
+    handle_event({"kind": "nix.sub_created", "case_id": child_id,
+                  "parent_case_id": parent_id, "child_case_id": child_id})
+    print(f"{child_id} nested under {parent_id}")
+    return 0
+
+
+def cmd_rename(cid: str, name: str):
+    p = NIX_DIR / cid
+    if not p.exists():
+        sys.stderr.write(f"no nix at {p}\n"); return 1
+    m = load_manifest(p)
+    m["name"] = name
+    save_manifest(p, m)
+    print(f"{cid} renamed to {name}")
+    return 0
+
+def cmd_manifest(cid: str):
+    p = NIX_DIR / cid
+    if not p.exists(): print(f"no nix at {p}", file=sys.stderr); return 1
+    print(json.dumps(load_manifest(p), indent=2))
+    return 0
+
+def cmd_deploy(cid: str):
+    p = NIX_DIR / cid
+    if not p.exists(): print(f"no nix at {p}", file=sys.stderr); return 1
+    handle_event({"kind": "nix.deploy_requested", "case_id": cid})
+    print(f"deploy requested for {cid}")
+    return 0
+
+def cmd_watch():
+    """Long-running daemon. Tails atlas_log for nix.* events."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / "watch.log"
+    events_jsonl = ROOT / ".runs" / "atlas_log" / "events.jsonl"
+    sys.stderr.write(f"nix_supervisor: watching {events_jsonl}\n")
+    last_size = events_jsonl.stat().st_size if events_jsonl.exists() else 0
+    cmd_sync()  # initial reconciliation
+    while True:
+        try:
+            if events_jsonl.exists():
+                sz = events_jsonl.stat().st_size
+                if sz > last_size:
+                    with events_jsonl.open() as f:
+                        f.seek(last_size)
+                        for line in f:
+                            try:
+                                evt = json.loads(line)
+                                if isinstance(evt.get("kind"), str) and evt["kind"].startswith("nix."):
+                                    handle_event(evt)
+                            except Exception: pass
+                    last_size = sz
+        except Exception as e:
+            sys.stderr.write(f"nix_supervisor: watch tick err {e}\n")
+        time.sleep(2)
+
+# ── CASCADE primitive (2026-07-02) ─────────────────────────────────────────
+# A project's cascade is an ordered list of typed "layer" nodes on its manifest.
+# Each layer contributes a fragment to descendants' LLM system prompt when the
+# layer is `confirmed` or `locked`. Draft layers stay editable but don't cascade.
+#
+# 5 built-in layer_kinds — extensible via .nix/<id>/cascade/kinds/<name>.json
+# schema files (deferred to Phase 6).
+
+CASCADE_KINDS = {
+    "root":  ["name", "description"],
+    "goal":  ["text", "success_criteria"],
+    "plan":  ["title", "steps", "roadmap", "checkpoints"],
+    "scope": ["audiences"],
+    "kind":  ["tags"],
+    "custom": None,  # any shape · used for user-defined layer types
+}
+
+CASCADE_STATES = ("draft", "confirmed", "locked")
+
+# Phase 8 · 2026-07-02: per-kind capabilities — actions the AI can propose
+# and the user can invoke at each layer. Injected into the LLM system prompt
+# so proposals stay valid to the current layer's semantics.
+CASCADE_CAPABILITIES = {
+    "root":  ["confirm", "edit_description", "add_child_layer"],
+    "goal":  ["confirm", "edit_text", "add_success_criterion", "lock", "chat", "split_into_sub_goals"],
+    "plan":  ["confirm", "edit_title", "add_step", "add_checkpoint", "reorder_steps", "lock", "chat"],
+    "scope": ["confirm", "add_audience", "remove_audience", "lock", "chat"],
+    "kind":  ["confirm", "add_tag", "remove_tag", "lock", "chat"],
+    "custom":["confirm", "edit", "add_field", "lock", "chat"],
+}
+
+def _cascade_compose_fragment(kind: str, data: dict) -> str:
+    """Build the one-line system-prompt fragment for a layer of this kind."""
+    if kind == "root":
+        return f"Project name: {data.get('name','?')}. Purpose: {data.get('description','?')}."
+    if kind == "goal":
+        sc = data.get("success_criteria") or []
+        return f"Goal: {data.get('text','?')}." + (f" Success = {', '.join(sc)}." if sc else "")
+    if kind == "plan":
+        steps = data.get("steps") or []
+        cps = data.get("checkpoints") or []
+        s = f"Plan: {data.get('title','?')}."
+        if steps: s += f" Steps: {'; '.join(steps[:10])}."
+        if cps:   s += f" Checkpoints: {'; '.join(cps[:6])}."
+        return s
+    if kind == "scope":
+        aud = data.get("audiences") or []
+        return f"Audience: {', '.join(aud) if aud else '?'}."
+    if kind == "kind":
+        tags = data.get("tags") or []
+        return f"Kind: {', '.join(tags) if tags else '?'}."
+    # custom kinds render as k=v joined
+    if isinstance(data, dict):
+        return "; ".join(f"{k}={v}" for k, v in data.items())
+    return str(data)
+
+def cascade_list(nix_case_id: str) -> list:
+    """Return the layer list. Backfills `capabilities` on layers minted before
+    Phase 8 so the UI + LLM greeting always have an action set to work with."""
+    nix_path = NIX_DIR / nix_case_id
+    if not nix_path.exists(): return []
+    cascade = load_manifest(nix_path).get("cascade") or []
+    dirty = False
+    for layer in cascade:
+        if not layer.get("capabilities"):
+            layer["capabilities"] = list(
+                CASCADE_CAPABILITIES.get(layer.get("layer_kind","custom"),
+                                         CASCADE_CAPABILITIES["custom"]))
+            dirty = True
+    if dirty:
+        m = load_manifest(nix_path)
+        m["cascade"] = cascade
+        save_manifest(nix_path, m)
+    return cascade
+
+@locked_on_case
+def cascade_add(nix_case_id: str, layer_kind: str, layer_data: dict,
+                subject: str = "party:tom", parent_id: str | None = None,
+                state: str = "draft") -> str:
+    if layer_kind not in CASCADE_KINDS:
+        raise ValueError(f"unknown layer_kind: {layer_kind}")
+    if state not in CASCADE_STATES:
+        raise ValueError(f"unknown state: {state}")
+    nix_path = ensure_nix_dir(nix_case_id)
+    m = load_manifest(nix_path)
+    cascade = m.setdefault("cascade", [])
+    now = int(time.time())
+    lid = "layer_" + hashlib.sha256(
+        f"{nix_case_id}:{layer_kind}:{now}:{len(cascade)}".encode()
+    ).hexdigest()[:12]
+    frag = _cascade_compose_fragment(layer_kind, layer_data or {})
+    caps = CASCADE_CAPABILITIES.get(layer_kind, CASCADE_CAPABILITIES["custom"])
+    entry = {
+        "id": lid,
+        "layer_kind": layer_kind,
+        "layer_data": layer_data or {},
+        "state": state,
+        "chat_stream_id": None,
+        "cascade_prompt_fragment": frag,
+        "capabilities": list(caps),
+        "parent_id": parent_id,
+        "order": len(cascade),
+        "created_by": subject,
+        "created_at": now,
+        "confirmed_by": None,
+        "confirmed_at": None,
+    }
+    if state == "confirmed":
+        entry["confirmed_by"] = subject
+        entry["confirmed_at"] = now
+    cascade.append(entry)
+    save_manifest(nix_path, m)
+    emit_atlas("cascade.layer_added", str(nix_path / "manifest.json"))
+    return lid
+
+@locked_on_case
+def cascade_set_data(nix_case_id: str, layer_id: str, layer_data: dict,
+                     subject: str = "party:tom") -> bool:
+    nix_path = NIX_DIR / nix_case_id
+    m = load_manifest(nix_path)
+    cascade = m.get("cascade") or []
+    for i, layer in enumerate(cascade):
+        if layer.get("id") != layer_id: continue
+        if layer.get("state") == "locked": raise PermissionError("layer is locked")
+        # editing a confirmed layer downgrades it to draft
+        if layer.get("state") == "confirmed":
+            layer["state"] = "draft"
+            layer["confirmed_by"] = None
+            layer["confirmed_at"] = None
+        layer["layer_data"] = layer_data
+        layer["cascade_prompt_fragment"] = _cascade_compose_fragment(
+            layer.get("layer_kind", "custom"), layer_data)
+        cascade[i] = layer
+        m["cascade"] = cascade
+        save_manifest(nix_path, m)
+        emit_atlas("cascade.layer_edited", str(nix_path / "manifest.json"))
+        return True
+    return False
+
+@locked_on_case
+def cascade_set_state(nix_case_id: str, layer_id: str, new_state: str,
+                      subject: str = "party:tom") -> bool:
+    if new_state not in CASCADE_STATES:
+        raise ValueError(f"unknown state: {new_state}")
+    nix_path = NIX_DIR / nix_case_id
+    m = load_manifest(nix_path)
+    cascade = m.get("cascade") or []
+    for i, layer in enumerate(cascade):
+        if layer.get("id") != layer_id: continue
+        cur = layer.get("state")
+        # locked → draft only permitted for admin (checked elsewhere in v-* verbs)
+        layer["state"] = new_state
+        if new_state == "confirmed":
+            layer["confirmed_by"] = subject
+            layer["confirmed_at"] = int(time.time())
+        elif new_state == "draft":
+            layer["confirmed_by"] = None
+            layer["confirmed_at"] = None
+        cascade[i] = layer
+        m["cascade"] = cascade
+        save_manifest(nix_path, m)
+        emit_atlas(f"cascade.layer_{new_state}", str(nix_path / "manifest.json"))
+        return True
+    return False
+
+@locked_on_case
+def cascade_archive(nix_case_id: str, note: str = "", subject: str = "party:tom") -> dict:
+    """Retire a stalled chain and leave the case ready for a fresh one.
+
+    ARCHIVE, NOT DELETE. The chain moves to `cascade_archive[]` with a
+    timestamp and the reason, and `cascade` is emptied. A stalled chain is
+    still evidence of what was attempted — dropping it would make the case
+    look like the work never happened, and every chat that was attached to a
+    segment would point at a layer id that no longer exists anywhere.
+
+    Returns the archived entry so the caller can write it into chat history.
+    """
+    nix_path = NIX_DIR / nix_case_id
+    m = load_manifest(nix_path)
+    cascade = m.get("cascade") or []
+    if not cascade:
+        return {"ok": False, "error": "no chain to archive"}
+    entry = {
+        "archived_at": int(time.time()),
+        "archived_by": subject,
+        "note": note or "",
+        "layers": cascade,
+        "n": len(cascade),
+    }
+    m.setdefault("cascade_archive", []).append(entry)
+    m["cascade"] = []
+    save_manifest(nix_path, m)
+    emit_atlas("cascade.archived", str(nix_path / "manifest.json"))
+    return {"ok": True, "archived": entry["n"],
+            "labels": [(l.get("cascade_prompt_fragment") or l.get("id") or "?")
+                       for l in cascade],
+            "archived_at": entry["archived_at"]}
+
+
+@locked_on_case
+def cascade_attach_chat(nix_case_id: str, layer_id: str, stream_id: str) -> bool:
+    nix_path = NIX_DIR / nix_case_id
+    m = load_manifest(nix_path)
+    cascade = m.get("cascade") or []
+    for i, layer in enumerate(cascade):
+        if layer.get("id") != layer_id: continue
+        layer["chat_stream_id"] = stream_id
+        cascade[i] = layer
+        m["cascade"] = cascade
+        save_manifest(nix_path, m)
+        emit_atlas("cascade.chat_attached", str(nix_path / "manifest.json"))
+        return True
+    return False
+
+def cascade_compose_prompt(nix_case_id: str, at_layer_id: str | None = None) -> str:
+    """Compose the LLM system-prompt by walking the confirmed+locked ancestors.
+
+    NOTE (2026-08-01): this walks up to AND INCLUDING `at_layer_id`. The server
+    no longer uses it — /api/nix/<id>/cascade/{prompt,greet} now call
+    BACKEND/logic/branch_ledger/case_context.stage_split(), which is the
+    canonical walk and treats a stage as a SPLIT: strictly-before is UPSTREAM
+    (input), the layer itself is THIS STAGE, later ones are withheld.
+
+    The two disagree on whether `at` is part of its own context. That mattered:
+    cascade/greet fed this output as "ancestor_prompt" and then appended the
+    same layer again, double-counting it, and the session brief framed the same
+    id a third way. Kept as-is because it is a public CLI subcommand
+    (`nix_supervisor cascade-prompt`) with possible outside callers — but do NOT
+    build new prompt composition on it. Use stage_split.
+    """
+    nix_path = NIX_DIR / nix_case_id
+    if not nix_path.exists(): return ""
+    m = load_manifest(nix_path)
+    frags = []
+    for layer in (m.get("cascade") or []):
+        if layer.get("state") not in ("confirmed", "locked"): continue
+        f = layer.get("cascade_prompt_fragment") or ""
+        if f: frags.append(f)
+        if at_layer_id and layer.get("id") == at_layer_id: break
+    return "\n".join(frags)
+
+# ── CLAIM subcommand helpers ───────────────────────────────────────────────
+def _pop_flag(argv: list[str], name: str, has_value: bool = False):
+    if name not in argv: return None if has_value else False
+    i = argv.index(name); argv.pop(i)
+    if has_value: return argv.pop(i) if i < len(argv) else None
+    return True
+
+def cmd_claim_issue(argv):
+    expires = _pop_flag(argv, "--expires-at", has_value=True)
+    deny    = _pop_flag(argv, "--deny", has_value=False)
+    if len(argv) < 5:
+        sys.stderr.write("claim-issue needs: <nix_id> <subject> <action> <resource_path> <scope>\n"); return 1
+    nix_id, subj, action, res, scope = argv[:5]
+    cid = issue_claim(nix_id, subj, action, res, scope,
+                      effect=("deny" if deny else "allow"),
+                      expires_at=int(expires) if expires else None)
+    print(f"claim issued: {cid}  {subj} → {action} → {scope}  effect={'deny' if deny else 'allow'}")
+    return 0
+
+def cmd_claim_list(argv):
+    subj_filter = _pop_flag(argv, "--subject", has_value=True)
+    scope = [NIX_DIR / argv[0]] if argv else [p for p in NIX_DIR.iterdir() if p.is_dir()]
+    print(f"{'nix':30s} {'id':16s} {'subject':32s} {'action':10s} {'effect':6s} scope")
+    for nix_path in scope:
+        idx = nix_path / "claims" / "index.json"
+        if not idx.exists(): continue
+        try: rows = json.loads(idx.read_text())
+        except Exception: continue
+        for r in rows:
+            if subj_filter and r.get("subject") != subj_filter: continue
+            print(f"{nix_path.name:30s} {r.get('id',''):16s} {r.get('subject',''):32s} "
+                  f"{r.get('action',''):10s} {r.get('effect',''):6s} {r.get('scope','')}")
+    return 0
+
+def cmd_claim_check(argv):
+    if len(argv) < 3:
+        sys.stderr.write("claim-check needs: <subject> <action> <resource_path>\n"); return 1
+    subj, action, res = argv[0], argv[1], argv[2]
+    ok, reason = check_claim(subj, action, res)
+    verdict = "ALLOW" if ok else "DENY"
+    print(f"{verdict}  {subj} → {action} → {res}\n  ({reason})")
+    return 0 if ok else 4
+
+def cmd_claim_revoke(argv):
+    if len(argv) < 2:
+        sys.stderr.write("claim-revoke needs: <nix_id> <claim_id>\n"); return 1
+    nix_id, cid = argv[:2]
+    f = NIX_DIR / nix_id / "claims" / f"{cid}.json"
+    if not f.exists(): sys.stderr.write(f"no claim at {f}\n"); return 1
+    (NIX_DIR / nix_id / "claims" / ".archived").mkdir(parents=True, exist_ok=True)
+    tgt = NIX_DIR / nix_id / "claims" / ".archived" / f"{cid}.{int(time.time())}.json"
+    f.rename(tgt)
+    _reindex_claims(NIX_DIR / nix_id)
+    emit_atlas("claim.revoked", str(tgt))
+    print(f"revoked {cid} → {tgt}")
+    return 0
+
+def cmd_whoami(argv):
+    if len(argv) < 2:
+        sys.stderr.write("whoami needs: <subject> <resource_path>\n"); return 1
+    subj, res = argv[0], argv[1]
+    print(f"caller: {subj}")
+    print(f"at    : {res}")
+    print(f"effective claims along the scope tree:")
+    seen_ids = set()
+    for c in _iter_claims_along_path(Path(res)):
+        if c.get("id") in seen_ids: continue
+        seen_ids.add(c.get("id"))
+        s = c.get("subject") or {}
+        if not _subject_matches(s, subj): continue
+        if not _scope_matches(c.get("scope", ""), str(Path(res).resolve())): continue
+        print(f"  · {c.get('effect','?'):6s} {c.get('action',''):10s}  scope={c.get('scope','')}  id={c.get('id')}")
+    for act in ("read", "write", "invoke", "admin"):
+        ok, _ = check_claim(subj, act, res)
+        print(f"  net · {act:10s} → {'ALLOW' if ok else 'DENY'}")
+    return 0
+
+# ── main ───────────────────────────────────────────────────────────────────
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stderr.write(__doc__); return 0
+    cmd = argv[0]; rest = argv[1:]
+    if cmd == "sync":     return cmd_sync()
+    if cmd == "status":   return cmd_status()
+    if cmd == "watch":    return cmd_watch()
+    if cmd == "mkdir":    return cmd_mkdir(rest[0]) if rest else 1
+    if cmd == "manifest": return cmd_manifest(rest[0]) if rest else 1
+    if cmd == "deploy":   return cmd_deploy(rest[0]) if rest else 1
+    # sub: nest a child nix under a parent — the canonical path through
+    # nix.sub_created (child gets its dir, parent's manifest records it in
+    # sub_nix_ids). rename: set the manifest display name.
+    if cmd == "sub":      return cmd_sub(rest[0], rest[1]) if len(rest) >= 2 else 1
+    if cmd == "rename":   return cmd_rename(rest[0], " ".join(rest[1:])) if len(rest) >= 2 else 1
+    # 4 verbs (claim-gated)
+    if cmd == "v-mkdir":
+        subj = _pop_flag(rest, "--subject", has_value=True) or _get_caller_subject(None)
+        return verb_mkdir(rest[0], subj) if rest else 1
+    if cmd == "v-mv":
+        subj = _pop_flag(rest, "--subject", has_value=True) or _get_caller_subject(None)
+        return verb_mv(rest[0], rest[1], subj) if len(rest) >= 2 else 1
+    if cmd == "v-link":
+        subj = _pop_flag(rest, "--subject", has_value=True) or _get_caller_subject(None)
+        return verb_link(rest[0], rest[1], rest[2], subj) if len(rest) >= 3 else 1
+    if cmd == "v-rm":
+        subj = _pop_flag(rest, "--subject", has_value=True) or _get_caller_subject(None)
+        hard = _pop_flag(rest, "--hard", has_value=False)
+        return verb_rm(rest[0], subj, hard=hard) if rest else 1
+    # CASCADE subcommands
+    if cmd == "cascade-list":
+        if not rest: sys.stderr.write("need <nix_id>\n"); return 1
+        out = cascade_list(rest[0])
+        print(json.dumps(out, indent=2))
+        return 0
+    if cmd == "cascade-add":
+        # cascade-add <nix_id> <layer_kind> <json_data> [--state confirmed]
+        if len(rest) < 3: sys.stderr.write("need <nix_id> <layer_kind> <json_data>\n"); return 1
+        state = _pop_flag(rest, "--state", has_value=True) or "draft"
+        subj  = _pop_flag(rest, "--subject", has_value=True) or _get_caller_subject(None)
+        try: data = json.loads(rest[2])
+        except Exception as e: sys.stderr.write(f"bad JSON: {e}\n"); return 1
+        try:
+            lid = cascade_add(rest[0], rest[1], data, subject=subj, state=state)
+            print(lid); return 0
+        except Exception as e: sys.stderr.write(f"cascade-add: {e}\n"); return 1
+    if cmd == "cascade-set-data":
+        if len(rest) < 3: sys.stderr.write("need <nix_id> <layer_id> <json_data>\n"); return 1
+        try: data = json.loads(rest[2])
+        except Exception as e: sys.stderr.write(f"bad JSON: {e}\n"); return 1
+        try: return 0 if cascade_set_data(rest[0], rest[1], data) else 1
+        except Exception as e: sys.stderr.write(f"cascade-set-data: {e}\n"); return 1
+    if cmd == "cascade-set-state":
+        if len(rest) < 3: sys.stderr.write("need <nix_id> <layer_id> <state>\n"); return 1
+        try: return 0 if cascade_set_state(rest[0], rest[1], rest[2]) else 1
+        except Exception as e: sys.stderr.write(f"cascade-set-state: {e}\n"); return 1
+    if cmd == "cascade-attach-chat":
+        if len(rest) < 3: sys.stderr.write("need <nix_id> <layer_id> <stream_id>\n"); return 1
+        return 0 if cascade_attach_chat(rest[0], rest[1], rest[2]) else 1
+    if cmd == "cascade-archive":
+        if not rest: sys.stderr.write("need <nix_id> [note]\n"); return 1
+        r = cascade_archive(rest[0], " ".join(rest[1:]) if len(rest) > 1 else "")
+        print(json.dumps(r))
+        return 0 if r.get("ok") else 1
+    if cmd == "cascade-prompt":
+        if not rest: sys.stderr.write("need <nix_id> [<layer_id>]\n"); return 1
+        p = cascade_compose_prompt(rest[0], rest[1] if len(rest) > 1 else None)
+        print(p); return 0
+    # CLAIM subcommands
+    if cmd == "claim-issue":  return cmd_claim_issue(rest)
+    if cmd == "claim-list":   return cmd_claim_list(rest)
+    if cmd == "claim-check":  return cmd_claim_check(rest)
+    if cmd == "claim-revoke": return cmd_claim_revoke(rest)
+    if cmd == "whoami":       return cmd_whoami(rest)
+    sys.stderr.write(f"unknown command: {cmd}\n"); return 1
+
+if __name__ == "__main__":
+    try: sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt: sys.stderr.write("\ninterrupted\n"); sys.exit(130)

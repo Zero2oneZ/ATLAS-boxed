@@ -1,0 +1,239 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""field_avatar — one-shot pipeline: text → field_coord → FLUX prompt → image → (optional) ltx video → bundle.
+
+Demonstrates hash-based app injection through the substrate:
+  1. text input → bin/place_in_field place → field_coord (the quintuple)
+  2. coord → bin/place_in_field prompt → FLUX-ready prompt + negative
+  3. submit FLUX-schnell workflow to ComfyUI :8188
+  4. fetch the resulting PNG → previews/avatar_<hash>.png
+  5. (optional --video) run bin/ltx_video with start frame + motion prompt
+  6. (optional --bundle) wrap as /bundles/<cid>/play.html
+
+Each step's hash composes with the next via the same BLAKE3 content-address — the
+avatar is now a content-addressed app you can retrieve / compose / animate.
+
+USAGE:
+  bin/field_avatar "leo warrior bronze weathered humanoid"
+  bin/field_avatar "scorpio character at the moxy bar punk" --style cinematic --video
+  bin/field_avatar "..." --at-time 2026-11-07 --width 832 --height 1216 --steps 4 --bundle
+"""
+import argparse, hashlib, importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.request, urllib.error, uuid
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"; PREVIEWS.mkdir(exist_ok=True)
+BUNDLES  = ATLAS / "bundles"
+COMFY    = os.environ.get("COMFY", "http://localhost:8188")
+CLIENT_ID = str(uuid.uuid4())
+
+
+def _load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+
+PIF = _load("place_in_field", ATLAS / "bin" / "place_in_field")
+
+
+def workflow_flux_schnell(prompt: str, negative: str, *, seed: int, steps: int,
+                          width: int, height: int) -> dict:
+    """Mirror of bin/scene_to_image's FLUX-schnell workflow (4-step euler simple)."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": width, "height": height, "batch_size": 1}},
+        "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+        "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "9": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["1", 0]}},
+        "10": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
+            "sigmas": ["9", 0], "latent_image": ["5", 0]}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveImage", "inputs": {
+            "images": ["11", 0], "filename_prefix": "atlas_avatar"}},
+    }
+
+
+def submit_workflow(wf: dict) -> str:
+    payload = {"prompt": wf, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                  data=json.dumps(payload).encode(),
+                                  headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())["prompt_id"]
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:1500]
+        raise RuntimeError(f"ComfyUI /prompt {e.code}: {body}") from e
+
+
+def poll_history(prompt_id: str, timeout: int = 180) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+                h = json.loads(r.read().decode())
+            if prompt_id in h:
+                return h[prompt_id]
+        except (urllib.error.URLError, json.JSONDecodeError):
+            pass
+        time.sleep(1.0)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename: str, subfolder: str = "") -> bytes:
+    qs = f"?filename={urllib.request.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("text", nargs="+", help="avatar description")
+    ap.add_argument("--at-time", help="YYYY-MM-DD or ISO (default: now) · drives the temporal clock")
+    ap.add_argument("--style", default="cinematic", help="photoreal | painterly | cinematic | game_asset | anime")
+    ap.add_argument("--seed", type=int, default=0, help="0 = derive from chain hash · deterministic per (chain, time)")
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--width", type=int, default=832)
+    ap.add_argument("--height", type=int, default=1216)
+    ap.add_argument("--video", action="store_true", help="chain through bin/ltx_video on the rendered PNG")
+    ap.add_argument("--video-duration", type=float, default=3.0)
+    ap.add_argument("--bundle", action="store_true", help="package as /bundles/<cid>/play.html")
+    ap.add_argument("--dry", action="store_true", help="resolve coord+prompt only · skip render")
+    args = ap.parse_args()
+
+    text = " ".join(args.text)
+    when = PIF._parse_at_time(args.at_time)
+
+    # 1. Field placement
+    coord = PIF.place(text=text, at_time=when)
+    # 2. FLUX prompt
+    prompt_pkg = PIF.field_to_prompt(coord, when, style=args.style)
+    chain_hash = hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+    seed = args.seed or int(chain_hash[:8], 16) % (2**31)
+
+    manifest = {
+        "chain_hash":      chain_hash,
+        "torus_id":        coord["foam_coord"]["torus_id"],
+        "at_time":         when.isoformat(),
+        "bundle_pulls":    coord.get("bundle_pulls"),
+        "tree_path":       coord.get("tree_path"),
+        "zodiac":          coord.get("zodiac"),
+        "color":           coord.get("color"),
+        "weathering":      coord.get("weathering"),
+        "lifecycle":       coord.get("lifecycle"),
+        "decay_t":         coord.get("time_decay_t"),
+        "foam":            coord.get("foam_coord"),
+        "prompt":          prompt_pkg["prompt"],
+        "negative_prompt": prompt_pkg["negative_prompt"],
+        "style":           args.style,
+        "seed":            seed,
+    }
+
+    print("┌─ FIELD AVATAR pipeline ─────────────────────────────────────────")
+    print(f"│ input:        {text}")
+    print(f"│ chain_hash:   {chain_hash}")
+    print(f"│ torus_id:     {coord['foam_coord']['torus_id']}")
+    print(f"│ θ/φ:          ({coord['foam_coord']['theta']:.3f}, {coord['foam_coord']['phi']:.3f})")
+    print(f"│ bundles:      {coord.get('bundle_pulls')}")
+    print(f"│ tree_path:    {coord['tree_path'] and (str(coord['tree_path']['number']) + ' / ' + coord['tree_path']['hebrew'] + ' / ' + coord['tree_path']['tarot'])}")
+    print(f"│ zodiac:       {coord.get('zodiac', {}).get('western_sun')} (strength {coord.get('zodiac', {}).get('temporal', {}).get('composite')})")
+    print(f"│ color:        L={coord['color']['L']} C={coord['color']['C']} H={coord['color']['H']} ({coord['color']['source']})")
+    print(f"│ seed:         {seed}")
+    print(f"├─ FLUX prompt ───────────────────────────────────────────────────")
+    print(f"│ {prompt_pkg['prompt'][:300]}{'...' if len(prompt_pkg['prompt']) > 300 else ''}")
+    print(f"│ neg: {prompt_pkg['negative_prompt']}")
+    print("└─────────────────────────────────────────────────────────────────")
+
+    if args.dry:
+        print(json.dumps(manifest, indent=2))
+        return 0
+
+    # 3. Submit to ComfyUI
+    wf = workflow_flux_schnell(prompt_pkg["prompt"], prompt_pkg["negative_prompt"],
+                               seed=seed, steps=args.steps,
+                               width=args.width, height=args.height)
+    print(f"\n▶ submitting FLUX-schnell to {COMFY} · steps={args.steps} · {args.width}×{args.height}")
+    t0 = time.time()
+    try:
+        prompt_id = submit_workflow(wf)
+        print(f"  prompt_id: {prompt_id}")
+        hist = poll_history(prompt_id, timeout=180)
+    except Exception as e:
+        print(f"  ✗ FLUX submission failed: {e}")
+        return 2
+    dt = time.time() - t0
+
+    # 4. Extract output
+    outputs = hist.get("outputs", {})
+    images = []
+    for node_id, n in outputs.items():
+        for im in n.get("images", []):
+            images.append(im)
+    if not images:
+        print("  ✗ no output images in history")
+        return 2
+    im = images[0]
+    img_bytes = fetch_image(im["filename"], im.get("subfolder", ""))
+    out_png = PREVIEWS / f"avatar_{chain_hash}.png"
+    out_png.write_bytes(img_bytes)
+    manifest["png_path"]    = str(out_png)
+    manifest["png_bytes"]   = len(img_bytes)
+    manifest["render_ms"]   = int(dt * 1000)
+    print(f"  ✓ PNG: {out_png} ({len(img_bytes)//1024} KB · {dt:.1f}s)")
+
+    # 5. Optional video
+    if args.video:
+        out_mp4 = ATLAS / "videos" / f"avatar_{chain_hash}.mp4"
+        out_mp4.parent.mkdir(exist_ok=True)
+        motion_prompt = "smooth gentle motion, cinematic camera drift, alive"
+        print(f"\n▶ ltx_video · {args.video_duration}s · GPU 1")
+        t0 = time.time()
+        cmd = ["bin/ltx_video", "--image", str(out_png),
+               "--prompt", motion_prompt, "--duration", str(args.video_duration),
+               "--out", str(out_mp4)]
+        r = subprocess.run(cmd, cwd=str(ATLAS), capture_output=True, text=True, timeout=600)
+        if r.returncode == 0 and out_mp4.exists():
+            manifest["mp4_path"] = str(out_mp4)
+            manifest["mp4_bytes"] = out_mp4.stat().st_size
+            manifest["video_ms"] = int((time.time() - t0) * 1000)
+            print(f"  ✓ MP4: {out_mp4} ({out_mp4.stat().st_size//1024} KB · {time.time()-t0:.1f}s)")
+        else:
+            print(f"  ✗ ltx_video failed (rc={r.returncode}): {r.stderr[-400:]}")
+
+    # 6. Optional bundle
+    if args.bundle and manifest.get("png_path"):
+        BUNDLES.mkdir(exist_ok=True)
+        bdir = BUNDLES / chain_hash
+        bdir.mkdir(exist_ok=True)
+        (bdir / "avatar.png").write_bytes(img_bytes)
+        if manifest.get("mp4_path"):
+            (bdir / "avatar.mp4").write_bytes(Path(manifest["mp4_path"]).read_bytes())
+        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        html = f"""<!doctype html><meta charset=utf-8><title>field-avatar {chain_hash}</title>
+<style>body{{background:#0a0a0a;color:#eee;font-family:monospace;margin:0;padding:20px;display:grid;gap:16px;grid-template-columns:1fr 1fr;}} img,video{{max-width:100%;border:1px solid #333;}} pre{{white-space:pre-wrap;font-size:12px;background:#111;padding:12px;border-radius:6px;}}</style>
+<h1>field-avatar · {chain_hash}</h1>
+<div><img src='avatar.png' alt='avatar'>
+{('<video controls autoplay loop src=avatar.mp4></video>' if manifest.get('mp4_path') else '')}</div>
+<pre>{json.dumps(manifest, indent=2)}</pre>"""
+        (bdir / "play.html").write_text(html)
+        manifest["bundle_path"] = str(bdir)
+        print(f"\n  ✓ bundle: file://{bdir}/play.html")
+        print(f"           open in browser to see image + manifest{'  + mp4' if manifest.get('mp4_path') else ''}")
+
+    print("\n" + json.dumps({k: v for k, v in manifest.items() if k not in ("prompt","negative_prompt")}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

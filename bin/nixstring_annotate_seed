@@ -1,0 +1,209 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""nixstring_annotate_seed — drop sample annotation lock-in data.
+
+Companion: BACKEND/logic/nixi_annotate/annotate_store.py
+DB:        stores/nixi_annotate.sqlite
+
+USAGE:
+  nixstring_annotate seed    # idempotent — drop 3 sigs + 3 annots + 2 PDF fields + 9 DCC claims
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS / "BACKEND/logic"))
+from nixi_annotate import annotate_store as a  # noqa: E402
+
+DCC = ATLAS / "bin" / "dcc"
+SAMPLES = [
+    {
+        "url": "https://nixstring.com/intake",
+        "selector": "#submit-btn",
+        "ocr_text": "Submit Application",
+        "bbox": {"x": 412, "y": 738, "w": 156, "h": 44},
+        "src_hash_payload": "nixstring intake form · submit",
+        "doc_id": "doc-thomas-001",
+        "line_no": 42,
+        "what": "submit button → intake pipeline",
+        "why": "ATLAS/CLAUDE.md §DOGFOOD MODEL — intake forms route here",
+    },
+    {
+        "url": "https://lennoxrisk.com/quote/auto",
+        "selector": "form#auto-quote button[type=submit]",
+        "ocr_text": "Get My Auto Quote",
+        "bbox": {"x": 720, "y": 612, "w": 240, "h": 56},
+        "src_hash_payload": "lennox risk auto quote page",
+        "doc_id": "doc-thomas-002",
+        "line_no": 18,
+        "what": "EZLynx carrier panel submit",
+        "why": "Lennox hub intake → EZLynx routing",
+    },
+    {
+        "url": "https://homerender3d.com/property/1234",
+        "selector": ".archviz-canvas canvas",
+        "ocr_text": "Walkthrough Canvas",
+        "bbox": {"x": 100, "y": 100, "w": 800, "h": 600},
+        "src_hash_payload": "homerender3d property view",
+        "doc_id": "doc-thomas-003",
+        "line_no": 7,
+        "what": "WebGL canvas — ComfyUI → render_frames.py → recipe_id",
+        "why": "MEGA-PLAN archviz §CRITICAL PATH",
+    },
+]
+
+PDF_SAMPLES = [
+    {
+        "pdf_path": "/data/atlas-corpus/generated/insurance-dec-page.pdf",
+        "page": 1,
+        "field_name": "policy_number",
+        "field_value": "DEC-MA-2026-001284",
+        "bbox": {"x": 412, "y": 96, "w": 156, "h": 24},
+    },
+    {
+        "pdf_path": "/data/atlas-corpus/generated/insurance-dec-page.pdf",
+        "page": 1,
+        "field_name": "effective_date",
+        "field_value": "2026-08-01",
+        "bbox": {"x": 412, "y": 144, "w": 156, "h": 24},
+    },
+]
+
+
+def _register_agent() -> None:
+    """Register this CLI as a DCC agent (idempotent UPSERT)."""
+    env = {**os.environ, "DCC_AGENT": "nixstring_annotate_seed"}
+    subprocess.run(
+        [str(DCC), "register", "nixstring_annotate_seed", "system",
+         "bin/nixstring_annotate_seed — nixi_annotate sample data seeder"],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+
+
+def _emit_claim(kind: str, scope: str, body: dict) -> bool:
+    env = {**os.environ, "DCC_AGENT": "nixstring_annotate_seed"}
+    r = subprocess.run(
+        [str(DCC), "claim", kind, scope, json.dumps(body)],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    return r.returncode == 0
+
+
+def cmd_seed(_args: argparse.Namespace) -> int:
+    a.init_schema()
+    _register_agent()
+
+    # 1) Sign 3 pages
+    sig_ids = []
+    for s in SAMPLES:
+        vh = a.compute_visual_hash(s["ocr_text"], s["bbox"])
+        sh = a.compute_src_hash(s["src_hash_payload"])
+        sid = a.upsert_signature({
+            "url": s["url"],
+            "selector": s["selector"],
+            "ocr_text": s["ocr_text"],
+            "bbox": s["bbox"],
+            "visual_hash": vh,
+            "src_hash": sh,
+        })
+        sig_ids.append(sid)
+        body = {
+            "url": s["url"],
+            "selector": s["selector"],
+            "visual_hash": vh,
+            "who": "bin/nixstring_annotate_seed",
+            "what": f"page signature for {s['selector']} on {s['url']}",
+            "why": "MEGA-PLAN nixi_annotate §A.3 sample",
+            "where_loc": s["url"],
+            "when_iso": a._now(),
+        }
+        _emit_claim("page_signature", f"page_sig/{vh[:12]}", body)
+
+    # 2) Attach 3 notes
+    for s, sid in zip(SAMPLES, sig_ids):
+        block_id = a.make_block_id(s["url"], s["selector"], s["line_no"])
+        a.upsert_annotation({
+            "doc_id": s["doc_id"],
+            "block_id": block_id,
+            "target_url": s["url"],
+            "target_signature_id": sid,
+            "who": "tom@zero2onez",
+            "what": s["what"],
+            "why": s["why"],
+            "where_loc": f"{s['doc_id']}#L{s['line_no']}",
+            "when_iso": a._now(),
+            "kind": "annotation",
+            "state": "IS__",
+            "confidence": 0.95,
+        })
+        body = {
+            "doc_id": s["doc_id"],
+            "block_id": block_id,
+            "target_url": s["url"],
+            "signature_id": sid,
+            "who": "tom@zero2onez",
+            "what": s["what"],
+            "why": s["why"],
+            "where_loc": f"{s['doc_id']}#L{s['line_no']}",
+            "when_iso": a._now(),
+        }
+        _emit_claim("annotation", f"annotation/{block_id}", body)
+
+    # 3) PDF form-line extracts
+    for p in PDF_SAMPLES:
+        a.insert_pdf_extract({
+            "pdf_path": p["pdf_path"],
+            "page": p["page"],
+            "field_name": p["field_name"],
+            "field_value": p["field_value"],
+            "bbox": p["bbox"],
+            "source": "pymupdf",
+        })
+        body = {
+            "pdf_path": p["pdf_path"],
+            "field_name": p["field_name"],
+            "field_value": p["field_value"],
+            "who": "bin/nixstring_annotate_seed",
+            "what": f"PDF form field '{p['field_name']}' extracted",
+            "why": "MEGA-PLAN nixi_annotate §A.3 sample",
+            "where_loc": f"{p['pdf_path']}#p{p['page']}",
+            "when_iso": a._now(),
+        }
+        _emit_claim("pdf_form_extracted", f"pdf/{p['pdf_path']}#{p['field_name']}", body)
+
+    # 4) one master claim
+    body = {
+        "source": "nixi_annotate seed",
+        "signatures": len(sig_ids),
+        "annotations": len(SAMPLES),
+        "pdf_extracts": len(PDF_SAMPLES),
+        "who": "bin/nixstring_annotate_seed",
+        "what": "nixi_annotate master seed",
+        "why": "MEGA-PLAN nixi_annotate §A.3 master",
+        "where_loc": "stores/nixi_annotate.sqlite",
+        "when_iso": a._now(),
+    }
+    _emit_claim("annotation", "nixi_annotate/all", body)
+
+    s = a.stats()
+    print(f"seeded: {s}", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="nixi_annotate seeder")
+    sub = ap.add_subparsers(dest="cmd", required=False)
+    sub.add_parser("seed", help="drop sample sigs + annots + pdf fields").set_defaults(func=cmd_seed)
+    args = ap.parse_args()
+    return cmd_seed(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

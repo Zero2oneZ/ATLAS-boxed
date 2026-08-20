@@ -1,0 +1,82 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""workflow_suggest — list pre-baked chains; suggest next steps from current state.
+
+Reads atoms/workflow_chains.json (canonical) + passes/workflow_registry_v0.json
+(atomic tools + their consumes/produces) and answers two questions:
+
+  1. What chains exist? → `bin/workflow_suggest --list`
+  2. Given the last produced file kind, what should I do next? →
+     `bin/workflow_suggest --suggest <kind>` (kinds: photo / alpha_cut /
+     skeleton / reclothed / reposed)
+
+Output is JSON by default — apps/i2i_studio's Workflows tab consumes it.
+
+RECREATE NOTES:
+  - workflow_chains.json is the SOURCE OF TRUTH for chains. Edit there.
+  - The "DAG" is implicit: each chain.steps is a sequence with explicit
+    `from` / `and` / `out` slots that encode the data flow. Multi-input
+    chains list each input in the top-level `inputs` array.
+  - When adding a new atomic tool, register it in passes/workflow_registry_v0.json
+    AND add at least one chain in workflow_chains.json that uses it,
+    so the suggester picks it up.
+"""
+import argparse, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CHAINS_P = ATLAS / "atoms" / "workflow_chains.json"
+REGISTRY_P = ATLAS / "passes" / "workflow_registry_v0.json"
+
+
+def _load():
+    if not CHAINS_P.exists(): sys.exit(f"missing {CHAINS_P}")
+    return json.loads(CHAINS_P.read_text())
+
+
+def _list(d):
+    return [
+        {"id": c["id"], "name": c["name"], "tagline": c["tagline"],
+         "tags": c.get("tags", []),
+         "inputs": [i["name"] for i in c.get("inputs", [])],
+         "params": [p["name"] for p in c.get("params", [])],
+         "steps": [s["tool"] for s in c.get("steps", [])]}
+        for c in d.get("chains", [])
+    ]
+
+
+def _suggest(d, kind):
+    rules = d.get("suggestions", {}).get("rules", [])
+    by_id = {c["id"]: c for c in d.get("chains", [])}
+    for r in rules:
+        if r.get("when_last_kind") == kind:
+            return [{"id": cid, "name": by_id[cid]["name"],
+                     "tagline": by_id[cid]["tagline"]}
+                    for cid in r.get("suggest", []) if cid in by_id]
+    return []
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--list", action="store_true",
+                   help="dump all chains as JSON")
+    g.add_argument("--suggest", metavar="LAST_KIND",
+                   help="kinds: photo|alpha_cut|skeleton|reclothed|reposed")
+    g.add_argument("--chain", metavar="ID",
+                   help="dump one full chain definition (for executor)")
+    args = ap.parse_args()
+
+    d = _load()
+    if args.list:
+        print(json.dumps(_list(d), indent=2)); return
+    if args.suggest:
+        print(json.dumps(_suggest(d, args.suggest), indent=2)); return
+    if args.chain:
+        for c in d.get("chains", []):
+            if c["id"] == args.chain:
+                print(json.dumps(c, indent=2)); return
+        sys.exit(f"no chain: {args.chain}")
+
+
+if __name__ == "__main__":
+    main()

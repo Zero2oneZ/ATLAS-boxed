@@ -1,0 +1,259 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""workflow_dag — query/execute the DAG synthesized in passes/workflow_dag_v0.jsonl.
+
+Per memory `substrate-merge-the-whole`:
+  - substrate.merged.json holds the STATIC lookup tables (43 passes content-addressed)
+  - workflow_dag_v0.jsonl holds the DYNAMIC EXECUTION GRAPH (50 steps + 10 branches + 8 flows)
+
+This bin answers four questions from a single JSONL+merged-JSON read:
+  1. Given a TARGET artifact, what's the path to produce it?
+  2. Given an INPUT kind, what outputs can it become?
+  3. What are the user-choice BRANCH POINTS?
+  4. What's the RUNTIME / GPU cost per flow?
+
+USAGE:
+  bin/workflow_dag list-steps                              # all 50 steps
+  bin/workflow_dag list-flows                              # all 8 named flows
+  bin/workflow_dag list-branches                           # all 10 user-choice gates
+  bin/workflow_dag domains                                 # 14 domain buckets
+  bin/workflow_dag plan --target rigged_glb                # what steps to produce a rigged GLB
+  bin/workflow_dag plan --target avatar.mp4                # produce an animated avatar
+  bin/workflow_dag from --input image --case marissa       # what outputs are reachable
+  bin/workflow_dag flow FLOW_avatar_3d_rigged              # show one flow's full path
+  bin/workflow_dag step S028_biped_rig                     # one step's record
+  bin/workflow_dag cost --flow FLOW_avatar_3d_rigged       # runtime/GPU budget
+  bin/workflow_dag async --flow X --case Y                 # kick off via bin/pipeline + bin/plan (DAG executor)
+"""
+import argparse, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DAG_PATH       = ATLAS / "passes" / "workflow_dag_v0.jsonl"
+SUBSTRATE_PATH = ATLAS / "passes" / "substrate.merged.json"
+
+
+def load_dag() -> dict:
+    """Parse the JSONL into {steps:{}, flows:{}, branches:{}, domains:{}, header:{}}."""
+    out = {"steps": {}, "flows": {}, "branches": {}, "domains": {}, "headers": []}
+    for line in DAG_PATH.read_text().splitlines():
+        line = line.strip()
+        if not line: continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError as e:
+            sys.stderr.write(f"  ✗ skip bad line: {e}\n"); continue
+        k = r.get("_kind")
+        if k == "step":
+            out["steps"][r["step_id"]] = r
+        elif k == "flow":
+            out["flows"][r["name"]] = r
+        elif k == "branch":
+            out["branches"][r["name"]] = r
+        elif k == "domain":
+            out["domains"][r["name"]] = r
+        elif k == "header":
+            out["headers"].append(r)
+    return out
+
+
+def fmt_step(s: dict, *, indent: str = "") -> str:
+    gpu  = " (GPU)" if s.get("gpu") else ""
+    rt   = f"{s.get('runtime_s', 0):>5}s"
+    return (f"{indent}{s['step_id']:<26s} {s['bin']:<40s} {s['kind']:<22s} "
+            f"{rt}{gpu}  [{s['status']}]")
+
+
+def list_steps(dag: dict, *, domain: str | None = None):
+    rows = sorted(dag["steps"].values(), key=lambda r: (r.get("domain", ""), r["step_id"]))
+    if domain:
+        rows = [r for r in rows if r.get("domain") == domain]
+    cur = None
+    for r in rows:
+        if r.get("domain") != cur:
+            cur = r.get("domain")
+            print(f"\n── {cur} ──")
+        print(fmt_step(r, indent="  "))
+
+
+def list_flows(dag: dict):
+    for name, f in sorted(dag["flows"].items()):
+        rt = f.get("runtime_s", 0)
+        print(f"  {name:<30s} {rt:>5}s   {f.get('_desc', '')}")
+        print(f"    {' → '.join(f.get('steps', []))}")
+        print(f"    ends_in: {f.get('ends_in')}")
+
+
+def list_branches(dag: dict):
+    print(f"  10 user-choice branch points · gates the workflow path:\n")
+    for name, b in sorted(dag["branches"].items()):
+        choices = " | ".join(b.get("choices", []))
+        print(f"  {name:<24s} @ {b.get('at_step'):<30s}  → {choices}")
+        if b.get("_note"): print(f"    note: {b['_note']}")
+        print()
+
+
+def domains_summary(dag: dict):
+    counts = {}
+    for s in dag["steps"].values():
+        d = s.get("domain", "?")
+        counts.setdefault(d, []).append(s["step_id"])
+    for d, info in sorted(dag["domains"].items()):
+        n = len(counts.get(d, []))
+        print(f"  {d:<12s} ({n:>2}): {info.get('description', '')}")
+
+
+def plan_for_target(dag: dict, target: str):
+    """Find the flow whose ends_in matches target, OR the step whose output matches."""
+    target_lower = target.lower()
+    # Try flow match first
+    matching_flows = []
+    for name, f in dag["flows"].items():
+        end = (f.get("ends_in") or "").lower()
+        if target_lower in end or end in target_lower or name.lower().endswith(target_lower):
+            matching_flows.append((name, f))
+    # Try step match
+    matching_steps = []
+    for sid, s in dag["steps"].items():
+        for o in s.get("outputs", []):
+            if target_lower in o.lower():
+                matching_steps.append((sid, s)); break
+
+    if matching_flows:
+        print(f"\n  ↪ FLOWS matching '{target}':")
+        for name, f in matching_flows:
+            print(f"\n  ── {name} ──   runtime ~{f.get('runtime_s', 0)}s")
+            print(f"     {f.get('_desc')}")
+            print(f"     ends_in: {f.get('ends_in')}")
+            print(f"     steps:")
+            for sid in f.get("steps", []):
+                step = dag["steps"].get(sid, {})
+                if step: print(fmt_step(step, indent="       "))
+                else:    print(f"       (composite: {sid})")
+    elif matching_steps:
+        print(f"\n  ↪ STEPS that produce '{target}':")
+        for sid, s in matching_steps:
+            print(fmt_step(s, indent="  "))
+            print(f"    inputs:    {s.get('inputs')}")
+            print(f"    prereq:    {s.get('prereq')}")
+            print(f"    branches:  {s.get('branches_at')}")
+    else:
+        print(f"  no flow or step matches '{target}'")
+        print(f"  try one of: " + ", ".join(sorted(dag["flows"].keys())[:5]) + " ...")
+
+
+def from_input(dag: dict, kind: str, case: str | None):
+    """Show outputs reachable from a given input kind."""
+    print(f"\n  Outputs reachable from input='{kind}'" + (f" (case={case})" if case else ""))
+    starts = [s for s in dag["steps"].values()
+              if not s.get("prereq") and any(kind.lower() in i.lower() for i in s.get("inputs", []))]
+    if not starts:
+        print(f"  no entry-point step takes '{kind}' as input")
+        return
+    print(f"\n  entry points ({len(starts)}):")
+    for s in starts: print(fmt_step(s, indent="  "))
+    print(f"\n  flows starting with one of these:")
+    for name, f in dag["flows"].items():
+        if not f.get("steps"): continue
+        if f["steps"][0] in [s["step_id"] for s in starts]:
+            print(f"  → {name:<30s} ends_in: {f.get('ends_in')}   ~{f.get('runtime_s', 0)}s")
+
+
+def show_flow(dag: dict, name: str):
+    f = dag["flows"].get(name)
+    if not f:
+        print(f"  no such flow: {name}"); return
+    print(f"\n  ── {name} ──")
+    print(f"  desc:      {f.get('_desc')}")
+    print(f"  runtime:   {f.get('runtime_s')}s")
+    print(f"  ends_in:   {f.get('ends_in')}")
+    print(f"  steps      ({len(f.get('steps', []))}):")
+    total_rt, gpu_steps = 0, 0
+    for sid in f.get("steps", []):
+        step = dag["steps"].get(sid)
+        if step:
+            print(fmt_step(step, indent="    "))
+            total_rt += step.get("runtime_s", 0)
+            if step.get("gpu"): gpu_steps += 1
+        else:
+            print(f"    (composite or aggregate: {sid})")
+    print(f"\n  sum of step runtimes: ~{total_rt}s · GPU steps: {gpu_steps}")
+
+
+def cost(dag: dict, flow_name: str):
+    f = dag["flows"].get(flow_name)
+    if not f:
+        print(f"  no such flow: {flow_name}"); return
+    rt_sum, rt_max, gpu_count = 0, 0, 0
+    cpu_count = 0
+    for sid in f.get("steps", []):
+        s = dag["steps"].get(sid, {})
+        rt = s.get("runtime_s", 0)
+        rt_sum += rt; rt_max = max(rt_max, rt)
+        if s.get("gpu"): gpu_count += 1
+        else:            cpu_count += 1
+    print(f"\n  ── cost · {flow_name} ──")
+    print(f"  declared runtime:   {f.get('runtime_s', 0)}s")
+    print(f"  sum step runtimes:  {rt_sum}s")
+    print(f"  longest step:       {rt_max}s")
+    print(f"  GPU steps:          {gpu_count}")
+    print(f"  CPU-only steps:     {cpu_count}")
+    print(f"  parallelism hint:   {'serial (GPU-bound)' if gpu_count > cpu_count else 'mixed · CPU steps can run async'}")
+
+
+def step_record(dag: dict, sid: str):
+    s = dag["steps"].get(sid)
+    if not s: print(f"  no such step: {sid}"); return
+    print(json.dumps(s, indent=2))
+
+
+def kick_async(dag: dict, flow_name: str, case: str | None):
+    """Emit a plan that bin/pipeline can execute."""
+    f = dag["flows"].get(flow_name)
+    if not f: print(f"  no such flow: {flow_name}"); return
+    print(f"\n  ↪ async execution plan for {flow_name}")
+    print(f"  case:    {case or '(none)'}")
+    print(f"  steps:   {len(f.get('steps', []))}")
+    print(f"\n  one-shot launch (manual):")
+    for sid in f.get("steps", []):
+        step = dag["steps"].get(sid, {})
+        bin_  = step.get("bin", sid)
+        print(f"    bin/atlas_log emit --bin {bin_.split()[0]} --kind step_enter --meta '{{\"flow\":\"{flow_name}\",\"step\":\"{sid}\"}}'")
+        print(f"    {bin_}     # produces: {step.get('outputs')}")
+    print(f"\n  OR use bin/pipeline to walk the DAG with retry/cache hits:")
+    print(f"    bin/pipeline new --flow {flow_name}" + (f" --case {case}" if case else ""))
+    print(f"    bin/pipeline status <run_id>")
+    print(f"    bin/pipeline next   <run_id>")
+    print(f"\n  (bin/pipeline reads workflow_dag_v0.jsonl · honors recipe_cid cache · emits cascade_step events)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list-steps").add_argument("--domain")
+    sub.add_parser("list-flows")
+    sub.add_parser("list-branches")
+    sub.add_parser("domains")
+    p_pl = sub.add_parser("plan"); p_pl.add_argument("--target", required=True)
+    p_fr = sub.add_parser("from"); p_fr.add_argument("--input", required=True); p_fr.add_argument("--case")
+    p_fl = sub.add_parser("flow"); p_fl.add_argument("name")
+    p_st = sub.add_parser("step"); p_st.add_argument("step_id")
+    p_co = sub.add_parser("cost"); p_co.add_argument("--flow", required=True)
+    p_as = sub.add_parser("async"); p_as.add_argument("--flow", required=True); p_as.add_argument("--case")
+    args = ap.parse_args()
+    dag = load_dag()
+
+    if args.cmd == "list-steps":    list_steps(dag, domain=args.domain)
+    elif args.cmd == "list-flows":   list_flows(dag)
+    elif args.cmd == "list-branches":list_branches(dag)
+    elif args.cmd == "domains":      domains_summary(dag)
+    elif args.cmd == "plan":         plan_for_target(dag, args.target)
+    elif args.cmd == "from":         from_input(dag, args.input, args.case)
+    elif args.cmd == "flow":         show_flow(dag, args.name)
+    elif args.cmd == "step":         step_record(dag, args.step_id)
+    elif args.cmd == "cost":         cost(dag, args.flow)
+    elif args.cmd == "async":        kick_async(dag, args.flow, args.case)
+
+
+if __name__ == "__main__":
+    main()

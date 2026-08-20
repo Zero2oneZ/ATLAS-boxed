@@ -1,0 +1,132 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_triangle — the MASTER as a 3-vertex triangle (polygonal routing · ID · addressing).
+
+The master isn't one machine — it's a triangle of three nodes: (1) LOCAL (z21, the GPU brain),
+(2) DROPLET (the public edge/relay), (3) the first CHILD CLIENT device that attaches. Each is a
+node (atlas_node manifest); the three form a complete graph (triangle = polygon on 3), each vertex
+addressable from the other two. Swarms of further nodes route THROUGH the triangle; the CCU pins
+are the graph chains. Extends to a polygon as more master-tier nodes join.
+
+  atlas_triangle init                       establish the 3 vertices + the polygonal edges → nodes.sqlite + CCU
+  atlas_triangle show                       the topology + routing/addressing table
+  atlas_triangle attach <id> --addr A ...   attach the first-child client as vertex 3 (a containerized node)
+  atlas_triangle route <task-kind>          pick the vertex for a task (role + capability + reachability)
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+DB = ATLAS / "stores" / "nodes.sqlite"
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _run(c, t=6):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=t).stdout
+    except Exception: return ""
+
+def _local():
+    out = _run([str(ATLAS / ".venv" / "bin" / "python"), str(ATLAS / "bin" / "atlas_node"), "manifest"], t=15)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"node_id": "node_local", "host": "z21", "ips": {"lan": [], "tailscale": []}, "capabilities": ["engine"]}
+
+def _droplet_addr():
+    env = ATLAS / ".env"; host = None
+    try:
+        for ln in env.read_text().splitlines():
+            if ln.startswith("DROPLET_HOST"): host = ln.split("=",1)[1].strip().strip('"').strip("'")
+    except Exception: pass
+    ts = ""
+    for ln in _run(["tailscale","status"]).splitlines():
+        if "droplet" in ln.lower():
+            ts = ln.split()[0]; break
+    return {"lan": "", "tailscale": ts or "100.109.182.58", "public": "159.89.181.146", "host": host or "root@159.89.181.146"}
+
+def db():
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS triangle(role TEXT PRIMARY KEY, node_id TEXT, name TEXT,
+        addr_lan TEXT, addr_tailscale TEXT, addr_public TEXT, caps TEXT, role_desc TEXT,
+        status TEXT, ts TEXT);
+      CREATE TABLE IF NOT EXISTS tri_edges(a TEXT, b TEXT, rel TEXT, via TEXT, UNIQUE(a,b));
+    """); c.commit(); return c
+
+VERTICES = {
+    "local":   "GPU brain — 2×3090 · heavy inference/train · the r0/r1 engine + vault",
+    "droplet": "public edge/relay — TLS · addressing · the always-on coordinator/router",
+    "client":  "first-child attachment — the user's containerized sandboxed Claude-session node",
+}
+
+def _pin(a, b):
+    try:
+        import atlaslib
+        atlaslib.register_root(f"tri:{a}-{b}", "route", f"master triangle edge {a}↔{b}",
+                               scope="rlp-cloud", label=f"triangle · {a}↔{b}",
+                               rel="reasons_from", to_kind="route")
+    except Exception: pass
+
+def init():
+    c = db(); m = _local(); d = _droplet_addr()
+    c.execute("INSERT OR REPLACE INTO triangle VALUES ('local',?,?,?,?,?,?,?,?,?)",
+              (m["node_id"], m["host"], ",".join(m["ips"]["lan"]), ",".join(m["ips"]["tailscale"]), "",
+               ",".join(m["capabilities"]), VERTICES["local"], "up", _now()))
+    c.execute("INSERT OR REPLACE INTO triangle VALUES ('droplet',?,?,?,?,?,?,?,?,?)",
+              ("node_droplet_1", "droplet-1", d["lan"], d["tailscale"], d["public"],
+               "engine,relay,edge", VERTICES["droplet"], "reachable" if d["tailscale"] else "unknown", _now()))
+    # reserve the client vertex until the first child attaches
+    if not c.execute("SELECT 1 FROM triangle WHERE role='client'").fetchone():
+        c.execute("INSERT OR REPLACE INTO triangle VALUES ('client',?,?,?,?,?,?,?,?,?)",
+                  ("(unassigned)", "first-child", "", "", "", "", VERTICES["client"], "awaiting-attach", _now()))
+    # the polygonal edges (complete graph on the 3 vertices)
+    for a, b in (("local","droplet"), ("droplet","client"), ("client","local")):
+        c.execute("INSERT OR IGNORE INTO tri_edges VALUES (?,?,?,?)", (a, b, "peer", "tailscale/https"))
+        _pin(a, b)
+    c.commit(); c.close(); return show(quiet=True)
+
+def attach(cid, addr=None, tailscale=None, caps=None):
+    c = db()
+    c.execute("UPDATE triangle SET node_id=?, name=?, addr_lan=?, addr_tailscale=?, caps=?, status='up', ts=? WHERE role='client'",
+              (cid, cid, addr or "", tailscale or "", caps or "engine,inference", _now()))
+    c.commit(); c.close(); _pin("client","local"); _pin("droplet","client")
+    return {"attached": cid, "role": "client", "vertex": 3, "note": "first-child node — containerized sandboxed Claude session"}
+
+def route(kind):
+    c = db(); rows = {r[0]: r for r in c.execute("SELECT role,node_id,caps,status,addr_tailscale,addr_public FROM triangle")}
+    # role affinity: heavy GPU→local · public/relay/addressing→droplet · user-facing session→client
+    pref = {"train":"local","lora":"local","comfyui":"local","inference":"local","multi_gpu":"local",
+            "relay":"droplet","edge":"droplet","route":"droplet","address":"droplet","public":"droplet",
+            "session":"client","chat":"client","ui":"client"}.get(kind, "local")
+    v = rows.get(pref) or rows.get("local")
+    if v and v[3] not in ("up","reachable"):     # fall back to a live vertex
+        v = next((rows[r] for r in ("local","droplet","client") if rows.get(r) and rows[r][3] in ("up","reachable")), v)
+    c.close()
+    return {"task_kind": kind, "→ vertex": v[0] if v else None, "node": v[1] if v else None,
+            "addr": (v[4] or v[5]) if v else None, "caps": v[2] if v else None}
+
+def show(quiet=False):
+    c = db(); tri = list(c.execute("SELECT role,node_id,name,addr_tailscale,addr_public,caps,role_desc,status FROM triangle ORDER BY CASE role WHEN 'local' THEN 0 WHEN 'droplet' THEN 1 ELSE 2 END"))
+    edges = list(c.execute("SELECT a,b,rel,via FROM tri_edges")); c.close()
+    out = {"master": "triangle (polygonal · 3 vertices)", "vertices": [], "edges": []}
+    for r in tri:
+        out["vertices"].append({"role": r[0], "node": r[1], "name": r[2], "tailscale": r[3],
+                                "public": r[4], "caps": r[5], "does": r[6], "status": r[7]})
+    for e in edges: out["edges"].append(f"{e[0]} ↔ {e[1]} · {e[3]}")
+    if not quiet: print(json.dumps(out, indent=2))
+    return out
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_triangle")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init"); sub.add_parser("show")
+    at = sub.add_parser("attach"); at.add_argument("cid"); at.add_argument("--addr"); at.add_argument("--tailscale"); at.add_argument("--caps")
+    rt = sub.add_parser("route"); rt.add_argument("kind")
+    a = ap.parse_args()
+    if a.cmd == "init": print(json.dumps(init(), indent=2))
+    elif a.cmd == "show": show()
+    elif a.cmd == "attach": print(json.dumps(attach(a.cid, a.addr, a.tailscale, a.caps), indent=2))
+    elif a.cmd == "route": print(json.dumps(route(a.kind), indent=2))
+
+if __name__ == "__main__":
+    main()

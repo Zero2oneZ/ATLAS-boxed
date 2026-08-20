@@ -1,0 +1,265 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""preplan — the PRE-PLAN loop for a new project-chat (chats ARE projects).
+
+When a project-chat is created, the user gives a GOAL + what they NEED. This runs a
+MULTI-PASS FREE-LOCAL process ($0, qwen2.5:3b via route_api CHAT) that GENERALIZES the
+goal and pre-preps the chatbot BEFORE the first turn:
+
+  pass 1 — a crisp PROBLEM statement + 2-4 SUCCESS CRITERIA
+  pass 2 — 3-5 CLARIFYING QUESTIONS the AIA should ask first (remove ambiguity)
+  pass 3 — a prebuilt NODE GRAPH (nodes + why) + suggested WORKFLOWS
+
+Records (recallable history): a plan via `bin/plan new preplan` + CCU pins
+(preplan · preplan_question · preplan_node · preplan_workflow) via atlaslib.register_root;
+writes r0/preplan/<scope>.json (the chatbot's system-prompt seed).
+
+  preplan run --scope rlp-x --goal "..." [--needs "..."] [--json]
+  preplan show --scope rlp-x
+"""
+from __future__ import annotations
+import argparse, json, os, re, subprocess, sys, datetime
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+PRE = ATLAS / "r0" / "preplan"
+sys.path.insert(0, str(BIN))
+try:
+    import atlaslib
+except Exception:
+    atlaslib = None
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _local(prompt, timeout=120):
+    """One FREE local inference turn via route_api (ROUTE_LOCAL_ONLY=1 → qwen2.5:3b, $0)."""
+    e = dict(os.environ); e["ROUTE_LOCAL_ONLY"] = "1"
+    try:
+        r = subprocess.run([str(BIN / "route_api"), "once",
+                            json.dumps({"text": prompt, "task_kind": "CHAT"})],
+                           capture_output=True, text=True, timeout=timeout, env=e)
+        d = json.loads(r.stdout.strip())
+        return (d.get("answer") or "").strip(), float(d.get("est_cost_usd") or 0.0)
+    except Exception:
+        return "", 0.0
+
+
+def _items(text, section=None):
+    """Numbered/bulleted lines → list. If section given, only lines after that header."""
+    lines = text.splitlines()
+    if section:
+        keep, on = [], False
+        for ln in lines:
+            if re.match(rf"^\s*{section}\s*:?\s*$", ln, re.I) or re.match(rf"^\s*{section}\s*:", ln, re.I):
+                on = True
+                tail = re.sub(rf"^\s*{section}\s*:", "", ln, flags=re.I).strip()
+                if tail:
+                    keep.append(tail)
+                continue
+            if on and re.match(r"^\s*[A-Z][A-Z ]{2,}:\s*$", ln):  # next ALLCAPS header ends section
+                break
+            if on:
+                keep.append(ln)
+        lines = keep
+    out = []
+    for ln in lines:
+        s = ln.strip()
+        m = re.match(r"^(?:\d+[.)]\s*|[-*•]\s*)(.+)$", s)
+        if m and m.group(1).strip():
+            out.append(m.group(1).strip())
+    return out
+
+
+def _first(text, key):
+    m = re.search(rf"{key}\s*:\s*(.+)", text, re.I)
+    return m.group(1).strip() if m else ""
+
+
+def _split(s):
+    """'Title — why' → (title, reason). Handles em/en/hyphen dashes."""
+    parts = re.split(r"\s+[—–-]\s+", s, maxsplit=1)
+    return (parts[0].strip(), parts[1].strip() if len(parts) > 1 else "")
+
+
+# status vocabulary for the willow-tree roadmap:
+#   green  = specification is clear / question answered → ready to build
+#   yellow = needs a human-in-the-loop answer (an open spec question) before building
+#   red    = a branch / decision whose steps are still left behind (not yet specified)
+_CASE_CARD = None
+def _stamp_gui(gnodes):
+    """Stamp each node with its card + category from case_card_v0 (deterministic, $0).
+    The AIA may override per-node via node.case_use (resolved GUI-side). The GUI never hand-codes a card."""
+    global _CASE_CARD
+    if _CASE_CARD is None:
+        try:
+            import json as _j, pathlib as _p
+            _CASE_CARD = _j.loads((_p.Path(__file__).resolve().parent.parent / "passes" / "case_card_v0.json").read_text())
+        except Exception:
+            _CASE_CARD = {"by_kind": {}, "default": {"category": "surface", "card": "compact"}}
+    bk = _CASE_CARD.get("by_kind", {}); dflt = _CASE_CARD.get("default", {"category": "surface", "card": "compact"})
+    for n in gnodes:
+        m = bk.get(n.get("kind"), dflt)
+        n.setdefault("category", m.get("category", "surface"))
+        n.setdefault("card", m.get("card", "compact"))
+    return gnodes
+
+
+def _assemble(problem, criteria, questions, nodes, workflows):
+    """Deterministically compose the ordered spec questionnaire + the build node graph.
+    Order == build order (the reasoning the user asked for); colors == readiness state."""
+    spec_q = [{"id": f"q{i+1}", "order": i + 1, "question": q, "reason": "",
+               "answered": False, "answer": ""} for i, q in enumerate(questions)]
+    root = {"id": "n0", "order": 0, "title": (problem[:70] or "Goal"), "description": problem,
+            "reason": "the fixed goal — root of the build roadmap", "spec_question_id": None,
+            "status": "green", "checkpoint": "goal fixed", "depends_on": [], "kind": "root"}
+    gnodes = [root]
+    prev = "n0"
+    for i, nd in enumerate(nodes):
+        title, reason = _split(nd)
+        qid = f"q{i+1}" if i < len(spec_q) else None
+        nid = f"n{i+1}"
+        gnodes.append({"id": nid, "order": i + 1, "title": title, "description": nd,
+                       "reason": reason or "required to build the goal", "spec_question_id": qid,
+                       "status": ("yellow" if qid else "green"),
+                       "checkpoint": (criteria[i] if i < len(criteria) else f"verify: {title}"),
+                       "depends_on": [prev], "kind": "node"})
+        if qid:
+            spec_q[i]["reason"] = f"pins the specification for “{title}”"
+        prev = nid
+    base = len(nodes)
+    for j, wf in enumerate(workflows):
+        title, reason = _split(wf)
+        gnodes.append({"id": f"w{j+1}", "order": base + 1 + j, "title": title, "description": wf,
+                       "reason": reason or "automation branch — steps not yet specified",
+                       "spec_question_id": None, "status": "red",
+                       "checkpoint": f"define steps for {title}", "depends_on": [prev], "kind": "workflow"})
+    for q in spec_q:
+        if not q["reason"]:
+            q["reason"] = "clarifies scope before build"
+    _stamp_gui(gnodes)
+    return spec_q, {"root": "n0", "nodes": gnodes}
+
+
+def _pin(key, kind, text, scope, dims):
+    if not atlaslib:
+        return None
+    try:
+        return atlaslib.register_root(key, kind, text, dims=dims, scope=scope, label=(text or "")[:40])
+    except Exception:
+        return None
+
+
+def run(scope, goal, needs="", quiet=False):
+    slug = scope.replace("rlp-", "")
+    say = (lambda *a: None) if quiet else (lambda *a: print(*a, file=sys.stderr))
+    cost = 0.0
+
+    # pass 1 — generalize → problem + success criteria
+    p1 = (f"You are a project pre-planner. A user is starting a new project.\n"
+          f"GOAL: {goal}\nWHAT THEY NEED: {needs or '(not specified)'}\n\n"
+          f"Restate this crisply. Output EXACTLY this format, nothing else:\n"
+          f"PROBLEM: <one clear sentence>\nCRITERIA:\n1. <success criterion>\n2. <success criterion>")
+    say("· pass 1 · generalize goal")
+    t1, c = _local(p1); cost += c
+    problem = _first(t1, "PROBLEM") or goal.strip()
+    criteria = _items(t1, "CRITERIA")
+
+    # pass 2 — clarifying questions the AIA asks first
+    p2 = (f"PROBLEM: {problem}\n\nList 3-5 CLARIFYING QUESTIONS the assistant should ask "
+          f"the user before starting, to remove ambiguity and scope the work. "
+          f"Numbered list only, one question per line.")
+    say("· pass 2 · clarifying questions")
+    t2, c = _local(p2); cost += c
+    questions = _items(t2)[:5]
+
+    # pass 3 — prebuilt node graph + workflows
+    p3 = (f"PROBLEM: {problem}\nCRITERIA: {'; '.join(criteria) or goal}\n\n"
+          f"Propose a small STARTING node graph and workflows for this project. "
+          f"Output EXACTLY this format, nothing else:\n"
+          f"NODES:\n1. <node name> — <why it exists>\n2. <node name> — <why>\n"
+          f"WORKFLOWS:\n1. <workflow name> — <what it automates>\n2. <workflow name> — <what>")
+    say("· pass 3 · node graph + workflows")
+    t3, c = _local(p3); cost += c
+    nodes = _items(t3, "NODES")[:8]
+    workflows = _items(t3, "WORKFLOWS")[:6]
+
+    # a short, clear, recognizable project NAME the AIA deems nice (the init-time display name)
+    say("· name · project display name")
+    tn, c = _local(f"Give a short, clear, memorable project NAME (2-4 words, Title Case, no quotes, "
+                   f"no trailing punctuation) for this goal:\n{goal}\nReply with ONLY the name.")
+    cost += c
+    display_name = ""
+    if tn:
+        display_name = re.sub(r'^["“\']+|["”\'.]+$', "", tn.splitlines()[0].strip()).strip()
+        if len(display_name) > 42 or len(display_name.split()) > 6:
+            display_name = ""  # model rambled → fall back downstream
+
+    # assemble the ordered spec questionnaire + the colored build roadmap (willow tree)
+    spec_questions, graph = _assemble(problem, criteria, questions, nodes, workflows)
+
+    # a system-prompt seed for the chatbot's first turn
+    seed = ("You are the project assistant for \"" + (goal.strip()[:120]) + "\".\n"
+            "PROBLEM: " + problem + "\n"
+            + ("SUCCESS CRITERIA: " + "; ".join(criteria) + "\n" if criteria else "")
+            + "Open by asking the ordered spec questions to fix the goal, then build the node graph.")
+
+    result = {"scope": scope, "goal": goal, "needs": needs, "problem": problem, "display_name": display_name,
+              "criteria": criteria, "questions": questions, "nodes": nodes, "workflows": workflows,
+              "spec_questions": spec_questions, "graph": graph, "system_prompt": seed,
+              "status_legend": {"green": "spec clear / answered → buildable",
+                                "yellow": "needs a human answer (open spec question)",
+                                "red": "branch — steps left behind / not yet specified"},
+              "cost_usd": round(cost, 6), "created": _now()}
+
+    # record: plan spine (best-effort) + CCU pins (recallable history)
+    plan_id = None
+    try:
+        pr = subprocess.run([str(BIN / "plan"), "new", "preplan", "--title", ("preplan: " + problem)[:80]],
+                            capture_output=True, text=True, timeout=15)
+        m = re.search(r'"(?:plan_id|id|cid)":\s*"([^"]+)"', pr.stdout)
+        plan_id = m.group(1) if m else None
+    except Exception:
+        pass
+    result["plan_id"] = plan_id
+
+    root = _pin(f"preplan:{slug}", "preplan", problem, scope,
+                {"case_use": "project_start", "goal": goal[:200], "plan_id": plan_id})
+    for i, q in enumerate(questions):
+        _pin(f"preplan:{slug}:q{i}", "preplan_question", q, scope, {"case_use": "clarify", "idx": i})
+    for i, n in enumerate(nodes):
+        _pin(f"preplan:{slug}:n{i}", "preplan_node", n, scope, {"case_use": "node_graph", "idx": i})
+    for i, w in enumerate(workflows):
+        _pin(f"preplan:{slug}:w{i}", "preplan_workflow", w, scope, {"case_use": "workflow", "idx": i})
+    result["root_pin"] = root
+
+    PRE.mkdir(parents=True, exist_ok=True)
+    (PRE / f"{scope}.json").write_text(json.dumps(result, indent=1))
+    say(f"· done · ${cost:.4f} · {len(questions)}q {len(nodes)}n {len(workflows)}w")
+    return result
+
+
+def show(scope):
+    f = PRE / f"{scope}.json"
+    if not f.exists():
+        return {"error": "no preplan for " + scope}
+    return json.loads(f.read_text())
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="preplan")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--scope", required=True); r.add_argument("--goal", required=True)
+    r.add_argument("--needs", default=""); r.add_argument("--json", action="store_true")
+    s = sub.add_parser("show"); s.add_argument("--scope", required=True)
+    a = ap.parse_args()
+    if a.cmd == "show":
+        print(json.dumps(show(a.scope), indent=1)); return
+    print(json.dumps(run(a.scope, a.goal, a.needs, quiet=a.json), indent=1))
+
+
+if __name__ == "__main__":
+    main()

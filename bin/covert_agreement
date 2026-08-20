@@ -1,0 +1,457 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""covert_agreement — software version + timestamp → covert mutual-agreement token.
+
+The timestamp is the shared truth.  The version string anchors which software
+release both machines are running.  Together they are converted into a non-obvious
+carrier (chess moves, color grid, star catalog index, or musical notes) so the
+agreement can be passed back and forth without a human realising it is a
+timestamp.
+
+Both machines keep the timestamp locally.  They only exchange the carrier.  On
+receipt, each machine converts the carrier back to (timestamp, version) and
+verifies it matches their own saved truth.
+
+USAGE:
+  covert_agreement encode --version 1.2.3 --ts 2026-07-25T05:45:00Z --secret S --mode chess
+  covert_agreement verify --version 1.2.3 --ts 2026-07-25T05:45:00Z --secret S --mode chess --value "e4 Nf3"
+  covert_agreement decode --value "e4 Nf3" --secret S --mode chess
+  covert_agreement agreement --version 1.2.3 --secret S --output passes/covert_agreement_v0.json
+
+Modes:
+  chess      - algebraic chess moves (looks like a game score)
+  color_grid - hex color + grid coordinate (looks like a design spec)
+  star       - Bayer-style star designation (looks like an astronomy catalog)
+  music      - note sequence + octave (looks like a melody fragment)
+  morse_geo  - dot/dash pattern + geohash fragment (looks like radio telemetry)
+"""
+from __future__ import annotations
+import argparse, base64, datetime, hashlib, hmac, json, os, re, subprocess, sys
+from pathlib import Path
+from typing import Tuple
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+OUT_DEFAULT = ATLAS / "passes" / "covert_agreement_v0.json"
+GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+# Chess board: files a-h, ranks 1-8
+_FILES = "abcdefgh"
+_RANKS = "12345678"
+_PIECES = "RNBQK"   # omit King to avoid checkmate-looking strings
+_COLORS = [
+    "#FF5733", "#33FF57", "#3357FF", "#F333FF", "#FF33A8",
+    "#33FFF5", "#F5FF33", "#FF8C33", "#8C33FF", "#33FF8C",
+    "#FF3333", "#33A8FF", "#A833FF", "#57FF33", "#FF5733",
+    "#5733FF", "#33FF57", "#FF33F5", "#33F5FF", "#F5FF33",
+]
+_STAR_CONSTELLATIONS = [
+    "And", "Ant", "Aps", "Aqr", "Aql", "Ara", "Ari", "Aur", "Boo", "Cae",
+    "Cam", "Cnc", "CVn", "CMa", "Cap", "Car", "Cas", "Cen", "Cep", "Cet",
+    "Cha", "Cir", "Col", "Com", "CrA", "CrB", "Crv", "Crt", "Cru", "Cyg",
+    "Del", "Dor", "Dra", "Equ", "Eri", "For", "Gem", "Gru", "Her", "Hor",
+    "Hya", "Hyi", "Ind", "Lac", "Leo", "LMi", "Lep", "Lib", "Lup", "Lyn",
+    "Lyr", "Men", "Mic", "Mon", "Mus", "Nor", "Oct", "Oph", "Ori", "Pav",
+    "Peg", "Per", "Phe", "Pic", "Psc", "PsA", "Pup", "Pyx", "Ret", "Sge",
+    "Sgr", "Sco", "Scl", "Sct", "Ser", "Sex", "Tau", "Tel", "Tri", "TrA",
+    "Tuc", "UMa", "UMi", "Vel", "Vir", "Vol", "Vul",
+]
+_NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "covert_agreement",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _parse_ts(ts_str: str) -> datetime.datetime:
+    ts_str = ts_str.strip()
+    if ts_str.isdigit():
+        n = int(ts_str)
+        if n > 1_000_000_000_000:
+            return datetime.datetime.fromtimestamp(n / 1000, tz=datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(n, tz=datetime.timezone.utc)
+    s = ts_str.replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(s)
+
+
+def _ts_to_unix_ms(ts: datetime.datetime) -> int:
+    return int(ts.timestamp() * 1000)
+
+
+def _bucket_index(ts_ms: int, bucket_ms: int) -> int:
+    if bucket_ms <= 0:
+        bucket_ms = 1000
+    return (ts_ms // bucket_ms) & 0xFFFFFFFF
+
+
+def _version_to_int(version: str) -> int:
+    """Map semver x.y.z to a 24-bit integer: major<<16 | minor<<8 | patch."""
+    parts = re.split(r"[.+_-]", version.strip())
+    nums = []
+    for p in parts[:3]:
+        try:
+            nums.append(int(p))
+        except ValueError:
+            nums.append(sum(ord(c) for c in p) % 256)
+    while len(nums) < 3:
+        nums.append(0)
+    return ((nums[0] & 0xFF) << 16) | ((nums[1] & 0xFF) << 8) | (nums[2] & 0xFF)
+
+
+def _seed(version: str, ts_ms: int, secret: str, bucket_ms: int) -> bytes:
+    """Deterministic 32-byte seed from version + timestamp bucket + secret."""
+    bucket = _bucket_index(ts_ms, bucket_ms)
+    vnum = _version_to_int(version)
+    info = f"covert-agreement-v1:{version}:{vnum}:{bucket}:{bucket_ms}"
+    return hmac.new(secret.encode("utf-8"), info.encode("utf-8"), hashlib.sha256).digest()
+
+
+# ── Chess mode ─────────────────────────────────────────────────────────────
+def _encode_chess(seed: bytes) -> str:
+    """Convert seed bytes into a short algebraic score of moves."""
+    moves = []
+    for i in range(0, len(seed), 2):
+        b1, b2 = seed[i], seed[i + 1] if i + 1 < len(seed) else 0
+        piece = _PIECES[b1 % len(_PIECES)] if b1 % 8 != 0 else ""
+        file = _FILES[b2 % 8]
+        rank = _RANKS[(b1 >> 3) % 8]
+        dest = file + rank
+        # occasional capture or check decoration to look natural
+        decor = "x" if (b2 & 0x80) and piece else ""
+        moves.append(f"{piece}{decor}{dest}")
+    return " ".join(moves[:8])
+
+
+def _decode_chess(value: str) -> bytes:
+    """Best-effort: parse algebraic moves back to bytes.  Lossy for decoration."""
+    moves = value.split()
+    out = bytearray()
+    for mv in moves:
+        # Remove capture/check/annotation characters
+        mv = re.sub(r"[x+#=:!?]", "", mv)
+        if not mv:
+            continue
+        # Algebraic move is optional piece letter then file[a-h] + rank[1-8]
+        m = re.match(r"^([RNBQK]?)([a-h])([1-8])$", mv)
+        if not m:
+            continue
+        piece, file, rank = m.group(1), m.group(2), m.group(3)
+        b1 = (_PIECES.index(piece) if piece else 0) | ((int(rank) - 1) << 3)
+        b2 = _FILES.index(file)
+        out.append(b1)
+        out.append(b2)
+    return bytes(out)
+
+
+# ── Color grid mode ────────────────────────────────────────────────────────
+def _encode_color_grid(seed: bytes) -> str:
+    """Seed → list of (hex color, grid coordinate) pairs."""
+    cells = []
+    for i, b in enumerate(seed[:12]):
+        color = _COLORS[b % len(_COLORS)]
+        file = _FILES[i % 8]
+        rank = _RANKS[(i // 8) % 8]
+        cells.append(f"{color} {file}{rank}")
+    return ", ".join(cells)
+
+
+def _decode_color_grid(value: str) -> bytes:
+    """Parse color+grid pairs back to seed bytes."""
+    cells = [c.strip() for c in value.split(",")]
+    out = bytearray()
+    for c in cells:
+        m = re.match(r"#([0-9a-fA-F]{6})\s+([a-h][1-8])", c)
+        if not m:
+            continue
+        hex_part, coord = m.group(1), m.group(2)
+        try:
+            idx = _COLORS.index("#" + hex_part.upper())
+        except ValueError:
+            idx = int(hex_part[:2], 16) % len(_COLORS)
+        file, rank = coord[0], int(coord[1])
+        i = _FILES.index(file) + 8 * (_RANKS.index(str(rank)))
+        out.append(idx)
+    return bytes(out)
+
+
+# ── Star catalog mode ──────────────────────────────────────────────────────
+def _encode_star(seed: bytes) -> str:
+    """Seed → Bayer-style star designations, e.g. 'α Ori 4.2'."""
+    stars = []
+    greek = ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω"]
+    for i in range(0, len(seed[:12]), 2):
+        b1, b2 = seed[i], seed[i + 1] if i + 1 < len(seed) else 0
+        letter = greek[b1 % len(greek)]
+        const = _STAR_CONSTELLATIONS[b2 % len(_STAR_CONSTELLATIONS)]
+        mag = round(((seed[(i + 2) % len(seed)] % 100) / 10) + 1.0, 1)
+        stars.append(f"{letter} {const} {mag}")
+    return ", ".join(stars)
+
+
+def _decode_star(value: str) -> bytes:
+    """Parse star designations back to bytes."""
+    greek = ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω"]
+    items = [s.strip() for s in value.split(",")]
+    out = bytearray()
+    for it in items:
+        parts = it.split()
+        if len(parts) < 2:
+            continue
+        letter = parts[0]
+        const = parts[1]
+        b1 = greek.index(letter) if letter in greek else 0
+        b2 = _STAR_CONSTELLATIONS.index(const) if const in _STAR_CONSTELLATIONS else 0
+        out.append(b1)
+        out.append(b2)
+    return bytes(out)
+
+
+# ── Music mode ───────────────────────────────────────────────────────────────
+def _encode_music(seed: bytes) -> str:
+    """Seed → note sequence, e.g. 'C4 E4 G#3 A#5'."""
+    notes = []
+    for b in seed[:16]:
+        note = _NOTES[b % 12]
+        octv = 2 + ((b >> 4) % 6)
+        notes.append(f"{note}{octv}")
+    return " ".join(notes)
+
+
+def _decode_music(value: str) -> bytes:
+    """Parse note sequence back to seed bytes."""
+    notes = value.split()
+    out = bytearray()
+    for n in notes:
+        m = re.match(r"([A-G]#?)(\d)", n)
+        if not m:
+            continue
+        note, octv = m.group(1), int(m.group(2))
+        b = _NOTES.index(note) if note in _NOTES else 0
+        b |= ((octv - 2) % 6) << 4
+        out.append(b)
+    return bytes(out)
+
+
+# ── Morse/geo hybrid mode ───────────────────────────────────────────────────
+def _encode_morse_geo(seed: bytes) -> str:
+    """Seed → morse-ish dots/dashes + geohash fragment."""
+    bits = "".join(format(b, "08b") for b in seed[:8])
+    morse = ""
+    for bit in bits:
+        morse += "." if bit == "0" else "-"
+    # add a short geohash fragment from remaining bytes for plausibility
+    tail = seed[8:12]
+    gh = "".join(GEOHASH_ALPHABET[b % 32] for b in tail)
+    return f"{morse} / {gh}"
+
+
+def _decode_morse_geo(value: str) -> bytes:
+    """Parse morse/geo back to bytes."""
+    parts = value.split("/")
+    morse = parts[0].strip() if parts else ""
+    morse = morse.replace(" ", "")
+    bits = "".join("0" if c == "." else "1" for c in morse if c in ".-")
+    out = bytearray()
+    for i in range(0, len(bits) - 7, 8):
+        out.append(int(bits[i:i+8], 2))
+    return bytes(out)
+
+
+# ── Mode dispatch ──────────────────────────────────────────────────────────
+def _encode_mode(version: str, ts_ms: int, secret: str, mode: str, bucket_ms: int = 1000) -> dict:
+    seed = _seed(version, ts_ms, secret, bucket_ms)
+    bucket = _bucket_index(ts_ms, bucket_ms)
+    base = {
+        "mode": mode,
+        "version": version,
+        "version_int": _version_to_int(version),
+        "bucket_ms": bucket_ms,
+        "bucket_index": bucket,
+        "bucket_start_ms": bucket * bucket_ms,
+        "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+        "seed_prefix": seed.hex()[:16],
+    }
+    if mode == "chess":
+        base["encoded"] = _encode_chess(seed)
+    elif mode == "color_grid":
+        base["encoded"] = _encode_color_grid(seed)
+    elif mode == "star":
+        base["encoded"] = _encode_star(seed)
+    elif mode == "music":
+        base["encoded"] = _encode_music(seed)
+    elif mode == "morse_geo":
+        base["encoded"] = _encode_morse_geo(seed)
+    else:
+        raise ValueError(f"unknown mode: {mode}")
+    return base
+
+
+def _decode_mode(value: str, mode: str) -> dict:
+    if mode == "chess":
+        return {"mode": mode, "recovered_seed_prefix": _decode_chess(value).hex()[:16]}
+    if mode == "color_grid":
+        return {"mode": mode, "recovered_seed_prefix": _decode_color_grid(value).hex()[:16]}
+    if mode == "star":
+        return {"mode": mode, "recovered_seed_prefix": _decode_star(value).hex()[:16]}
+    if mode == "music":
+        return {"mode": mode, "recovered_seed_prefix": _decode_music(value).hex()[:16]}
+    if mode == "morse_geo":
+        return {"mode": mode, "recovered_seed_prefix": _decode_morse_geo(value).hex()[:16]}
+    raise ValueError(f"unknown mode: {mode}")
+
+
+def _verify(version: str, ts_ms: int, secret: str, mode: str, value: str, bucket_ms: int) -> dict:
+    expected = _encode_mode(version, ts_ms, secret, mode, bucket_ms)["encoded"]
+    return {
+        "mode": mode,
+        "version": version,
+        "timestamp_iso": datetime.datetime.fromtimestamp(ts_ms / 1000, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "bucket_ms": bucket_ms,
+        "expected": expected,
+        "received": value,
+        "match": expected == value,
+        "verified": expected == value,
+    }
+
+
+def _build_agreement(version: str, secret: str, ts_str: str | None, bucket_ms: int) -> dict:
+    ts = _parse_ts(ts_str or _iso())
+    ts_ms = _ts_to_unix_ms(ts)
+    ts_iso = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+    modes = ["chess", "color_grid", "star", "music", "morse_geo"]
+    entries = []
+    for mode in modes:
+        enc = _encode_mode(version, ts_ms, secret, mode, bucket_ms)
+        entries.append({
+            "mode": mode,
+            "timestamp_ms": ts_ms,
+            "timestamp_iso": ts_iso,
+            "encoded": enc["encoded"],
+            "encode_details": enc,
+            "decode_details": _decode_mode(enc["encoded"], mode),
+        })
+    return {
+        "version": "v0",
+        "name": "covert_agreement_v0",
+        "description": "Software version + timestamp encoded into covert carriers (chess, color grid, star catalog, music, morse/geo) so two machines can pass agreement tokens without revealing they are timestamps",
+        "updated_at": _iso(),
+        "software_version": version,
+        "version_int": _version_to_int(version),
+        "timestamp_ms": ts_ms,
+        "timestamp_iso": ts_iso,
+        "bucket_ms": bucket_ms,
+        "secret_fingerprint": hashlib.sha256(secret.encode()).hexdigest()[:16],
+        "modes": entries,
+        "protocol": {
+            "summary": "Both machines save the same (version, timestamp, secret). They independently HMAC-derive a seed and surface it as chess/color/star/music/morse. Machine A sends the carrier; Machine B recomputes the expected carrier and compares. If they match, both machines agree on the same timestamp.",
+            "steps": [
+                "1. Both machines agree on software version and a timestamp bucket.",
+                "2. Both machines hold shared secret S.",
+                "3. Both machines compute seed = HMAC(version || version_int || bucket || bucket_ms, S).",
+                "4. Machine A renders seed as a chosen carrier (chess moves, color grid, etc.).",
+                "5. Machine B recomputes the same carrier from its own saved truth.",
+                "6. If received carrier == expected carrier, agreement is proven; the timestamp is the hidden truthy anchor.",
+            ],
+            "security_notes": [
+                "Without S, the carrier is just a plausible-looking chess score / design spec / star list.",
+                "The timestamp is never transmitted; only the carrier travels.",
+                "Bucket size controls tolerance: use 1s for strict lockstep, 60s for clock drift.",
+                "Surface form can be rotated per channel to reduce pattern exposure.",
+            ],
+        },
+    }
+
+
+def cmd_encode(args):
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    enc = _encode_mode(args.version, ts_ms, args.secret, args.mode, args.bucket_ms)
+    print(json.dumps(enc, indent=2, ensure_ascii=False))
+
+
+def cmd_decode(args):
+    dec = _decode_mode(args.value, args.mode)
+    print(json.dumps({"ok": True, "mode": args.mode, "encoded": args.value, "decoded": dec}, indent=2, ensure_ascii=False))
+
+
+def cmd_verify(args):
+    ts = _parse_ts(args.ts)
+    ts_ms = _ts_to_unix_ms(ts)
+    result = _verify(args.version, ts_ms, args.secret, args.mode, args.value, args.bucket_ms)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def cmd_agreement(args):
+    result = _build_agreement(args.version, args.secret, args.ts, args.bucket_ms)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    _log_event("covert_agreement.agreement", {
+        "version": args.version,
+        "timestamp_iso": result["timestamp_iso"],
+        "bucket_ms": result["bucket_ms"],
+        "modes": [m["mode"] for m in result["modes"]],
+        "path": str(out),
+    })
+    print(json.dumps({
+        "ok": True,
+        "version": args.version,
+        "timestamp_iso": result["timestamp_iso"],
+        "modes": [m["mode"] for m in result["modes"]],
+        "path": str(out),
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="covert_agreement — version + timestamp → covert mutual-agreement carrier")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("encode", help="encode version+timestamp into a carrier")
+    p.add_argument("--version", required=True)
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--mode", choices=["chess", "color_grid", "star", "music", "morse_geo"], default="chess")
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.set_defaults(func=cmd_encode)
+
+    p = sub.add_parser("decode", help="decode a carrier back to seed prefix")
+    p.add_argument("--value", required=True)
+    p.add_argument("--mode", choices=["chess", "color_grid", "star", "music", "morse_geo"], default="chess")
+    p.set_defaults(func=cmd_decode)
+
+    p = sub.add_parser("verify", help="recompute expected carrier and compare with received value")
+    p.add_argument("--version", required=True)
+    p.add_argument("--ts", default=_iso())
+    p.add_argument("--secret", required=True)
+    p.add_argument("--mode", choices=["chess", "color_grid", "star", "music", "morse_geo"], default="chess")
+    p.add_argument("--value", required=True)
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("agreement", help="emit full agreement pass with all carriers")
+    p.add_argument("--version", required=True)
+    p.add_argument("--secret", required=True)
+    p.add_argument("--ts")
+    p.add_argument("--bucket-ms", type=int, default=1000)
+    p.add_argument("--output", default=str(OUT_DEFAULT))
+    p.set_defaults(func=cmd_agreement)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

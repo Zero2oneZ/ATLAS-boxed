@@ -1,0 +1,193 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""notify — cross-terminal notifications · live session pings.
+
+Tom locked NON-NEGOTIABLE 2026-06-21: "add notifications to other terminals
+in session". When session A produces an artifact, session B (live · in
+same project · subscribed to the kind) gets notified.
+
+USAGE:
+  notify send <to_session> <kind> [--payload JSON] [--from <session>]
+  notify list [--to <session>] [--unread] [--limit N]
+  notify watch [--session <cid>]            # blocks · polls every 2s
+  notify subscribe --kind <K> [--filter JSON]
+  notify unsubscribe --kind <K>
+  notify mark-read <id>
+  notify broadcast --kind <K> [--project P] [--payload JSON]
+  notify stats                              # per-kind · per-session counts
+
+Schema: stores/events.sqlite notifications + notif_subscriptions
+Doctrine: docs/ATLAS_OS_DOCTRINE_2026-06-21.md Part 3
+"""
+from __future__ import annotations
+import argparse, datetime, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+# The unsubscribed_at column migration (Phase B) is folded into apply_schema's
+# event-section ALTER TABLE migration block.
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    # Phase E: idx_sub_live now lives in master.sql (events section) · safety-net dropped
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def send(*, to_session: str, kind: str, from_session: str | None = None,
+         payload: dict | None = None, meta: dict | None = None) -> int:
+    if from_session is None: from_session = os.environ.get("ATLAS_SESSION_CID")
+    c = _conn()
+    cur = c.execute("INSERT INTO notifications (ts_iso, from_session, to_session, kind, payload_json, meta_json) VALUES (?,?,?,?,?,?)",
+                    (_iso(), from_session, to_session, kind,
+                     json.dumps(payload) if payload else None,
+                     json.dumps(meta) if meta else None))
+    rid = cur.lastrowid
+    c.commit(); c.close()
+    return rid
+
+
+def cmd_send(args):
+    payload = json.loads(args.payload) if args.payload else None
+    rid = send(to_session=args.to_session, kind=args.kind,
+               from_session=args.from_session, payload=payload)
+    print(json.dumps({"id": rid, "to": args.to_session, "kind": args.kind}, indent=2))
+
+
+def cmd_list(args):
+    target = args.to or os.environ.get("ATLAS_SESSION_CID")
+    c = _conn()
+    q = "SELECT * FROM notifications WHERE 1=1"
+    vals = []
+    if target and not args.all:
+        q += " AND (to_session = ? OR to_session IS NULL)"; vals.append(target)
+    if args.unread:
+        q += " AND read_at IS NULL"
+    if args.kind:
+        q += " AND kind = ?"; vals.append(args.kind)
+    q += " ORDER BY id DESC LIMIT ?"; vals.append(args.limit)
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    print(json.dumps({"count": len(rows), "notifications": rows}, indent=2, default=str))
+
+
+def cmd_watch(args):
+    sid = args.session or os.environ.get("ATLAS_SESSION_CID")
+    if not sid: sys.stderr.write("no session given and $ATLAS_SESSION_CID unset\n"); sys.exit(2)
+    seen_max = 0
+    print(f"🔔 notify watch · session {sid} · polling every 2s · ctrl-c to stop\n")
+    try:
+        while True:
+            c = _conn()
+            rows = [dict(r) for r in c.execute(
+                "SELECT id, ts_iso, from_session, kind, payload_json FROM notifications WHERE (to_session = ? OR to_session IS NULL) AND id > ? ORDER BY id ASC LIMIT 50",
+                (sid, seen_max)).fetchall()]
+            c.close()
+            for r in rows:
+                ts = (r.get("ts_iso") or "")[11:19]
+                p = r.get("payload_json") or "{}"
+                print(f"[{ts}] from={r.get('from_session','?')[:8]} kind={r['kind']} · {p[:200]}")
+                seen_max = max(seen_max, r["id"])
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+def cmd_subscribe(args):
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    if not sid: sys.stderr.write("$ATLAS_SESSION_CID unset\n"); sys.exit(2)
+    c = _conn()
+    # Re-subscribe revives a previously-unsubscribed row (NULLs unsubscribed_at)
+    c.execute("INSERT OR REPLACE INTO notif_subscriptions (session_cid, kind, filter_json, subscribed_at, unsubscribed_at) VALUES (?,?,?,?,NULL)",
+              (sid, args.kind, args.filter, _iso()))
+    c.commit(); c.close()
+    print(json.dumps({"session": sid, "kind": args.kind, "subscribed": True}, indent=2))
+
+
+def cmd_unsubscribe(args):
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    if not sid: sys.stderr.write("$ATLAS_SESSION_CID unset\n"); sys.exit(2)
+    c = _conn()
+    # Append-only: mark unsubscribed instead of deleting · preserves audit trail
+    c.execute("UPDATE notif_subscriptions SET unsubscribed_at=? WHERE session_cid=? AND kind=? AND unsubscribed_at IS NULL", (_iso(), sid, args.kind))
+    c.commit(); c.close()
+    print(json.dumps({"session": sid, "kind": args.kind, "unsubscribed": True}, indent=2))
+
+
+def cmd_mark_read(args):
+    c = _conn()
+    c.execute("UPDATE notifications SET read_at=? WHERE id=?", (_iso(), args.id))
+    c.commit(); c.close()
+    print(json.dumps({"id": args.id, "marked_read": True}, indent=2))
+
+
+def cmd_broadcast(args):
+    """Send to every LIVE session (optionally filtered by project)."""
+    c = _conn()
+    q = "SELECT session_cid FROM sessions WHERE status='live'"
+    vals = []
+    if args.project:
+        q += " AND project=?"; vals.append(args.project)
+    targets = [r[0] for r in c.execute(q, vals).fetchall()]
+    c.close()
+    payload = json.loads(args.payload) if args.payload else None
+    n = 0
+    for t in targets:
+        send(to_session=t, kind=args.kind, payload=payload)
+        n += 1
+    print(json.dumps({"broadcast_to": targets, "count": n, "kind": args.kind}, indent=2))
+
+
+def cmd_stats(_):
+    c = _conn()
+    out = {
+        "total":      c.execute("SELECT COUNT(*) FROM notifications").fetchone()[0],
+        "unread":     c.execute("SELECT COUNT(*) FROM notifications WHERE read_at IS NULL").fetchone()[0],
+        "per_kind":   dict(c.execute("SELECT kind, COUNT(*) FROM notifications GROUP BY kind ORDER BY 2 DESC LIMIT 20").fetchall()),
+        "per_from":   dict(c.execute("SELECT COALESCE(from_session, '_none'), COUNT(*) FROM notifications GROUP BY from_session ORDER BY 2 DESC LIMIT 10").fetchall()),
+        "per_to":     dict(c.execute("SELECT COALESCE(to_session, '_broadcast'), COUNT(*) FROM notifications GROUP BY to_session ORDER BY 2 DESC LIMIT 10").fetchall()),
+        "subscriptions":      c.execute("SELECT COUNT(*) FROM notif_subscriptions WHERE unsubscribed_at IS NULL").fetchone()[0],
+        "subscriptions_ever": c.execute("SELECT COUNT(*) FROM notif_subscriptions").fetchone()[0],
+        "sub_by_kind":        dict(c.execute("SELECT kind, COUNT(*) FROM notif_subscriptions WHERE unsubscribed_at IS NULL GROUP BY kind ORDER BY 2 DESC").fetchall()),
+    }
+    c.close()
+    print(json.dumps(out, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("send"); p.add_argument("to_session"); p.add_argument("kind")
+    p.add_argument("--payload"); p.add_argument("--from", dest="from_session")
+    p.set_defaults(func=cmd_send)
+    p = sub.add_parser("list"); p.add_argument("--to"); p.add_argument("--unread", action="store_true")
+    p.add_argument("--kind", help="filter by notification kind (e.g. cleanly_deprecation)")
+    p.add_argument("--all", action="store_true", help="ignore --to / $ATLAS_SESSION_CID gate")
+    p.add_argument("--limit", type=int, default=20); p.set_defaults(func=cmd_list)
+    p = sub.add_parser("watch"); p.add_argument("--session"); p.set_defaults(func=cmd_watch)
+    p = sub.add_parser("subscribe"); p.add_argument("--kind", required=True); p.add_argument("--filter")
+    p.set_defaults(func=cmd_subscribe)
+    p = sub.add_parser("unsubscribe"); p.add_argument("--kind", required=True); p.set_defaults(func=cmd_unsubscribe)
+    p = sub.add_parser("mark-read"); p.add_argument("id", type=int); p.set_defaults(func=cmd_mark_read)
+    p = sub.add_parser("broadcast"); p.add_argument("--kind", required=True); p.add_argument("--project")
+    p.add_argument("--payload"); p.set_defaults(func=cmd_broadcast)
+    sub.add_parser("stats").set_defaults(func=cmd_stats)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

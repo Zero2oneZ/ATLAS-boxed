@@ -1,0 +1,291 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora_spread — Stage 3: render the final modeling spread using a trained LoRA.
+
+Inputs:
+  - trained LoRA at loras/<client>/<client>_v<N>.safetensors  (Stage 2 output)
+  - spread recipe YAML  (list of looks: scene/pose/wardrobe/lighting/camera/variants)
+  - FLUX.1-dev UNET loaded in ComfyUI :8188
+
+Output:
+  spreads/<client>/<ts>/look_NN/v_NN.png
+  spreads/<client>/<ts>/contact_sheet.html
+  spreads/<client>/<ts>/spread_manifest.json
+
+Usage:
+  bin/lora_spread --client <id>                         # default editorial recipe
+  bin/lora_spread --client <id> --recipe <path.yaml>
+  bin/lora_spread --client <id> --variants 4 --strength 0.85
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Stage 3 of the pipeline (master doc at loras/CLAUDE.md).
+  - workflow_flux_dev_lora returns a ComfyUI graph:
+      UNETLoader(flux-dev) → LoraLoaderModelOnly(<client>_v*.safetensors @ 0.85)
+      → CLIPTextEncode → FluxGuidance(3.5) → BasicGuider → KSamplerSelect(euler)
+      → BasicScheduler(simple, 28 steps) → SamplerCustomAdvanced → VAEDecode
+      → SaveImage
+    FLUX-dev needs FluxGuidance (CFG≠1) UNLIKE schnell (CFG=0); don't drop it.
+  - DEFAULT_RECIPE is fallback; override with --recipe loras/_templates/recipes/*.yaml.
+    Recipe schema: { title, notes, looks: [{id, scene, pose, wardrobe}] }.
+  - LoRA file resolution: _resolve_lora walks loras/<client>/<client>_v*.safetensors
+    and picks the newest. _ensure_lora_in_comfy symlinks it into comfy/models/loras/
+    if not already there (ComfyUI's LoraLoader looks for files by basename under
+    that dir).
+  - Output paths: spreads/<client>/<ts>/look_NN_<id>/v_NN.png with manifest +
+    contact_sheet.html. ts = current UTC stamp.
+  - Same `_log` JSONL pattern as bin/scene_to_image so the render audit pipeline
+    can compose with these outputs.
+"""
+import argparse, json, os, sys, time, urllib.request, urllib.parse, uuid
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+COMFY = os.environ.get("COMFY", "http://localhost:8188")
+LOG_P = ATLAS / "logs" / "lora_spread.jsonl"
+CLIENT_ID = str(uuid.uuid4())
+COMFY_UNET = Path("/home/tom/models/LTX2.3-Studio/comfyui/models/unet")
+COMFY_LORAS = Path("/home/tom/models/LTX2.3-Studio/comfyui/models/loras")
+
+DEFAULT_RECIPE = {
+    "title": "editorial spread v1",
+    "looks": [
+        {"id": "studio_headshot",   "scene": "white seamless backdrop, beauty headshot, soft key + fill",
+                                    "pose": "head and shoulders, neutral expression",
+                                    "wardrobe": "simple black tank top"},
+        {"id": "studio_three_q",    "scene": "dove grey paper backdrop, fashion editorial",
+                                    "pose": "three-quarter, hand near hip, eyes on camera",
+                                    "wardrobe": "tailored white blouse, gold hoop earrings"},
+        {"id": "studio_full",       "scene": "warm beige cyclorama studio, lookbook lighting",
+                                    "pose": "full body, weight on one leg, hands relaxed",
+                                    "wardrobe": "fitted denim and white tee, sneakers"},
+        {"id": "street_golden",     "scene": "city sidewalk at golden hour, shallow depth of field",
+                                    "pose": "walking toward camera, candid motion blur",
+                                    "wardrobe": "trench coat over white tee, jeans, boots"},
+        {"id": "rooftop_blue",      "scene": "rooftop at blue hour, soft city bokeh",
+                                    "pose": "leaning on railing, looking past camera",
+                                    "wardrobe": "black silk slip dress, delicate gold chain"},
+        {"id": "loft_interior",     "scene": "minimalist white loft, large window daylight",
+                                    "pose": "seated on chair, ankles crossed",
+                                    "wardrobe": "cream knit sweater, light wash jeans"},
+    ],
+}
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _resolve_lora(client, version):
+    out_dir = ATLAS / "loras" / client
+    if version:
+        cand = out_dir / f"{client}_{version}.safetensors"
+        if cand.exists(): return cand
+    # newest matching <client>_v*.safetensors
+    cands = sorted(out_dir.glob(f"{client}_v*.safetensors"))
+    if not cands:
+        sys.exit(f"no LoRA found under {out_dir} — run bin/lora_train first")
+    return cands[-1]
+
+
+def _ensure_lora_in_comfy(lora_path):
+    """ComfyUI's LoraLoader looks under models/loras. Symlink/copy if needed."""
+    COMFY_LORAS.mkdir(parents=True, exist_ok=True)
+    dest = COMFY_LORAS / lora_path.name
+    if dest.exists() or dest.is_symlink():
+        return lora_path.name
+    try:
+        dest.symlink_to(lora_path.resolve())
+    except Exception:
+        import shutil; shutil.copy2(lora_path, dest)
+    return lora_path.name
+
+
+def workflow_flux_dev_lora(prompt, lora_name, lora_strength=0.85,
+                           seed=42, steps=28, width=896, height=1152, guidance=3.5):
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-dev/flux1-dev.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": lora_name, "strength_model": float(lora_strength)}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "6": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["5", 0], "guidance": float(guidance)}},
+        "7": {"class_type": "BasicGuider", "inputs": {"model": ["4", 0], "conditioning": ["6", 0]}},
+        "8": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "11": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["4", 0]}},
+        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["9", 0], "guider": ["7", 0], "sampler": ["10", 0],
+            "sigmas": ["11", 0], "latent_image": ["8", 0]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
+        "14": {"class_type": "SaveImage", "inputs": {
+            "images": ["13", 0], "filename_prefix": "atlas_spread"}},
+    }
+
+
+def submit(workflow):
+    payload = {"prompt": workflow, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def poll_history(prompt_id, timeout=600):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        if prompt_id in h:
+            return h[prompt_id]
+        time.sleep(1.5)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename, subfolder=""):
+    qs = f"?filename={urllib.parse.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--client", required=True)
+    ap.add_argument("--lora-version", default=None,
+                    help="e.g. v1; default = newest <client>_v*.safetensors")
+    ap.add_argument("--recipe", help="YAML/JSON spread recipe; default = built-in editorial")
+    ap.add_argument("--variants", type=int, default=4, help="seeds per look")
+    ap.add_argument("--strength", type=float, default=0.85)
+    ap.add_argument("--steps", type=int, default=28)
+    ap.add_argument("--guidance", type=float, default=3.5)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    ds = ATLAS / "loras" / "datasets" / args.client
+    consent_p = ds / "consent.json"
+    if not consent_p.exists():
+        sys.exit(f"missing consent.json at {consent_p}")
+    try:
+        cdata = json.loads(consent_p.read_text())
+    except Exception as e:
+        sys.exit(f"consent.json not valid JSON: {e}")
+    if cdata.get("acknowledges_ai_likeness") is not True:
+        sys.exit(f"consent.json: acknowledges_ai_likeness != true — refusing to render likeness")
+    if not cdata.get("signed_at"):
+        sys.exit(f"consent.json: signed_at is empty — required field")
+
+    flux_dev = COMFY_UNET / "flux-dev" / "flux1-dev.safetensors"
+    if not flux_dev.exists():
+        print(f"  ✗ FLUX.1-dev missing at {flux_dev}", file=sys.stderr)
+        print(f"\nrun:  bin/lora install   # for FLUX.1-dev download", file=sys.stderr)
+        sys.exit(2)
+
+    lora_path = _resolve_lora(args.client, args.lora_version)
+    lora_name = _ensure_lora_in_comfy(lora_path)
+    manifest = json.loads((ds / "manifest.json").read_text())
+    trigger = manifest.get("trigger", f"{args.client}_woman")
+
+    recipe = DEFAULT_RECIPE
+    if args.recipe:
+        rp = Path(args.recipe)
+        text = rp.read_text()
+        try:
+            recipe = json.loads(text)
+        except Exception:
+            import yaml; recipe = yaml.safe_load(text)
+
+    ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    out_root = ATLAS / "spreads" / args.client / ts
+    out_root.mkdir(parents=True, exist_ok=True)
+    print(f"  client:   {args.client}   trigger: {trigger}")
+    print(f"  lora:     {lora_path.name}  @ strength {args.strength}")
+    print(f"  looks:    {len(recipe['looks'])}   variants/look: {args.variants}")
+    print(f"  → {out_root}")
+
+    manifest_rows = []
+    for li, look in enumerate(recipe["looks"]):
+        look_dir = out_root / f"look_{li+1:02d}_{look.get('id','x')}"
+        look_dir.mkdir(parents=True, exist_ok=True)
+        for vi in range(args.variants):
+            seed = args.seed + li * 1000 + vi
+            prompt = (f"{trigger}, {look['scene']}, {look['pose']}, "
+                      f"wearing {look['wardrobe']}, photorealistic, sharp focus, "
+                      f"professional fashion photography, high detail.")
+            if args.dry:
+                print(f"  [dry] {look_dir.name}/v_{vi+1:02d}  seed={seed}  "
+                      f"{prompt[:80]}...")
+                continue
+            wf = workflow_flux_dev_lora(prompt, lora_name,
+                                        lora_strength=args.strength,
+                                        seed=seed, steps=args.steps,
+                                        width=args.width, height=args.height,
+                                        guidance=args.guidance)
+            t0 = time.time()
+            try:
+                r = submit(wf); pid = r["prompt_id"]
+                h = poll_history(pid)
+            except Exception as e:
+                print(f"  ✗ {look_dir.name}/v_{vi+1:02d}  {e}", file=sys.stderr)
+                continue
+            info = None
+            for _, out in (h.get("outputs") or {}).items():
+                if "images" in out and out["images"]:
+                    info = out["images"][0]; break
+            if not info:
+                print(f"  ✗ {look_dir.name}/v_{vi+1:02d}  no image", file=sys.stderr); continue
+            img_bytes = fetch_image(info["filename"], info.get("subfolder", ""))
+            out_p = look_dir / f"v_{vi+1:02d}.png"
+            out_p.write_bytes(img_bytes)
+            dt = time.time() - t0
+            print(f"  ✓ {look_dir.name}/v_{vi+1:02d}   {dt:.1f}s")
+            manifest_rows.append({
+                "look_id": look.get("id"), "look_index": li + 1, "variant": vi + 1,
+                "seed": seed, "elapsed_s": round(dt, 2),
+                "file": str(out_p.relative_to(out_root)),
+                "prompt": prompt,
+            })
+            _log("spread_frame", client=args.client, look=look.get("id"),
+                 variant=vi + 1, seed=seed, elapsed_s=round(dt, 2))
+
+    # spread manifest + contact sheet
+    if manifest_rows:
+        (out_root / "spread_manifest.json").write_text(json.dumps({
+            "client": args.client, "ts": ts, "trigger": trigger,
+            "lora": lora_path.name, "lora_strength": args.strength,
+            "steps": args.steps, "guidance": args.guidance,
+            "size": [args.width, args.height],
+            "recipe_title": recipe.get("title", ""),
+            "frames": manifest_rows,
+        }, indent=2))
+        rows = "\n".join(
+            f'<figure><img src="{e["file"]}"><figcaption>{e["look_id"]} v{e["variant"]:02d} · seed {e["seed"]}</figcaption></figure>'
+            for e in manifest_rows)
+        (out_root / "contact_sheet.html").write_text(
+            f"<!doctype html><meta charset=utf-8><title>{args.client} spread {ts}</title>"
+            f"<style>body{{font:14px sans-serif;background:#111;color:#ddd;margin:0;padding:20px}}"
+            f"main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}}"
+            f"figure{{margin:0}}img{{width:100%;border-radius:8px}}figcaption{{padding:6px 2px;font-size:12px;color:#aaa}}</style>"
+            f"<h1>{args.client} · {recipe.get('title','spread')} · {ts}</h1><main>{rows}</main>")
+        print(f"\n  → {out_root}/contact_sheet.html")
+    elif not args.dry:
+        print("  (no frames produced)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

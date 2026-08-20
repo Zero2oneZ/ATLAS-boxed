@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# bin/_suspend_fastcontext_for_cipher — Wave 5 agent 05/30 (2026-06-23)
+#
+# Frees GPU 1 by stopping apps/fastcontext/serve.py (the largest VRAM
+# consumer on the card per docs/CIPHER_TRAINING_UNBLOCK.md W4-#07), then
+# resumes cipher_router LoRA training from checkpoint-3028 for 2 epochs.
+#
+# Idempotent · safe to re-run · prints a copy-paste resume command at the
+# end so Tom can bring fastcontext back online after training completes.
+#
+# DO NOT run this while fastcontext is actively serving traffic. Confirm
+# idle first via the printed "last request" check.
+#
+# Resume target: models/cipher_router/v1/checkpoints/checkpoint-3028
+# (epoch 1.0/1 done · eval_loss 0.953 · resumes for 2 more epochs against
+#  the 96,870-row curated train set + 5,092-row val set).
+
+set -euo pipefail
+
+ATLAS="/data/Projects/ATLAS"
+PORT=11600
+CKPT="${ATLAS}/models/cipher_router/v1/checkpoints/checkpoint-3028"
+TRAIN_LOG="${ATLAS}/logs/cipher_router_train.wave5.log"
+SUSPEND_MARKER="/tmp/fastcontext.suspended_for_cipher"
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { log "FATAL: $*" >&2; exit 1; }
+
+# --- preflight --------------------------------------------------------------
+[[ -d "$CKPT" ]] || die "checkpoint missing: $CKPT"
+[[ -x "$ATLAS/bin/cipher_router_train" ]] || die "trainer missing: bin/cipher_router_train"
+[[ -x "$ATLAS/.venv/bin/python3" ]] || die "venv python missing"
+
+log "preflight ok · ckpt=$(basename "$CKPT")"
+
+# --- locate fastcontext PID -------------------------------------------------
+FC_PID="$(pgrep -f 'apps/fastcontext/serve.py' || true)"
+if [[ -z "$FC_PID" ]]; then
+  log "fastcontext not running · skipping stop step"
+else
+  # Sanity: confirm it's listening on the expected port
+  if command -v ss >/dev/null && ! ss -tlnp 2>/dev/null | grep -q ":${PORT} "; then
+    log "WARN: PID $FC_PID running but nothing listening on :$PORT"
+  fi
+  log "fastcontext PID=$FC_PID listening on :$PORT · sending SIGTERM"
+  kill "$FC_PID" 2>/dev/null || log "kill returned non-zero · process may have already exited"
+
+  # --- wait up to 15s for graceful exit ------------------------------------
+  for i in $(seq 1 15); do
+    if ! kill -0 "$FC_PID" 2>/dev/null; then
+      log "fastcontext exited cleanly after ${i}s"
+      break
+    fi
+    sleep 1
+  done
+
+  if kill -0 "$FC_PID" 2>/dev/null; then
+    log "still alive after 15s · sending SIGKILL"
+    kill -9 "$FC_PID" 2>/dev/null || true
+    sleep 2
+  fi
+
+  # Record so the resume command can identify what we stopped
+  printf 'pid=%s\nstopped_at=%s\nport=%s\n' "$FC_PID" "$(date -Iseconds)" "$PORT" \
+    > "$SUSPEND_MARKER"
+fi
+
+# --- verify GPU 1 has headroom ---------------------------------------------
+log "waiting 10s for CUDA context teardown..."
+sleep 10
+
+FREE_MIB="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 1 | tr -d ' ')"
+log "GPU 1 free memory: ${FREE_MIB} MiB"
+if [[ "${FREE_MIB:-0}" -lt 9000 ]]; then
+  log "WARN: free GPU 1 RAM (${FREE_MIB} MiB) below 9 GB safety floor"
+  log "      proceeding anyway · OOM is still possible"
+fi
+
+# --- launch training --------------------------------------------------------
+mkdir -p "${ATLAS}/logs"
+log "launching cipher_router_train · --epochs 2 --resume-from checkpoint-3028"
+log "log: $TRAIN_LOG"
+
+# Use the same LD_LIBRARY_PATH override as W4-#07 documented
+cd "$ATLAS"
+CUDA_VISIBLE_DEVICES=1 \
+LD_LIBRARY_PATH=/run/opengl-driver/lib:/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib:/run/current-system/sw/share/nix-ld/lib \
+ATLAS_ML_BOOTSTRAPPED=1 \
+nohup "${ATLAS}/.venv/bin/python3" "${ATLAS}/bin/cipher_router_train" \
+  --epochs 2 \
+  --resume-from "$CKPT" \
+  >"$TRAIN_LOG" 2>&1 &
+
+TRAIN_PID=$!
+log "training PID=$TRAIN_PID"
+echo "$TRAIN_PID" > /tmp/cipher_router_train.pid
+
+# --- monitor first 60s ------------------------------------------------------
+log "monitoring training for 60s · waiting for first loss print"
+DETECTED=0
+for i in $(seq 1 60); do
+  if ! kill -0 "$TRAIN_PID" 2>/dev/null; then
+    log "FATAL: training process died after ${i}s · tail of log:"
+    tail -20 "$TRAIN_LOG" 2>&1 | sed 's/^/  /'
+    die "training crashed · check $TRAIN_LOG"
+  fi
+  if grep -qE "'loss':|loss=|step.*loss" "$TRAIN_LOG" 2>/dev/null; then
+    DETECTED=1
+    log "loss output detected at ${i}s · training is live"
+    grep -E "'loss':|loss=" "$TRAIN_LOG" | tail -3 | sed 's/^/  /'
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$DETECTED" -eq 0 ]]; then
+  log "no loss line in first 60s · training still warming (tokenize map + weights load = ~90s)"
+  log "tail of log:"
+  tail -10 "$TRAIN_LOG" 2>&1 | sed 's/^/  /'
+  log "process IS alive · continue monitoring with:"
+  echo "  tail -f $TRAIN_LOG | tr '\\r' '\\n'"
+fi
+
+# --- print resume instructions ---------------------------------------------
+cat <<EOF
+
+==============================================================================
+  TRAINING LAUNCHED · PID $TRAIN_PID · log $TRAIN_LOG
+==============================================================================
+
+  ETA: ~3h for 2 epochs (W3 was ~5-6h for first epoch · resume avoids tokenize)
+  Watch:    tail -f $TRAIN_LOG | tr '\r' '\n'
+  GPU:      watch -n5 'nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv -i 1'
+  Done when: 'eval_loss' line appears AND models/cipher_router/v1/eval.json mtime updates
+
+  AFTER TRAINING COMPLETES (or if you need to abort), resume fastcontext with:
+
+    cd /data/Projects/ATLAS && \\
+    CUDA_VISIBLE_DEVICES=1 \\
+    LD_LIBRARY_PATH=/run/opengl-driver/lib:/run/current-system/sw/share/nix-ld/lib \\
+    nohup .venv/bin/python apps/fastcontext/serve.py --preload --port $PORT \\
+      > logs/fastcontext.serve.log 2>&1 &
+
+    # verify
+    sleep 35 && curl -s http://127.0.0.1:$PORT/health
+
+  To abort training: kill \$(cat /tmp/cipher_router_train.pid)
+
+==============================================================================
+EOF

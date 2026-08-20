@@ -1,0 +1,49 @@
+{
+  "__comment": "NIxFlix auto-tag — util pass: vision-LLM tagging + captioning over MEDIA/pool assets (images; video via poster + 3 sampled frames). Lane position: ingest + post-generation metadata spine — tags are what make the pool searchable and let downstream stage pickers filter (orthogonal to the idea→image→character→lipsync→3D/video lane). Consumer contract: POST :7830/api/jobs/render {job_type:'comfyui', model_id:'auto-tag', payload:<this file>} — the worker sees __stage:'util' and routes to the tagging pass (the `pass` key below is the executable body), NEVER to ComfyUI /prompt; nodes:[] is empty on purpose. comfyui_worker strips top-level __ keys before any ComfyUI submit (patched 2026-08-15) — a util payload must be routed BEFORE that strip-and-post path or :8188 400s on the unknown keys. dag_runner.run() strips __ keys itself before POSTing to the pool, so jobs submitted through dag_runner must be routed by model_id / payload.pass instead of __stage. NOT a pixel graph: no FLUX/LTX checkpoint is loaded, so it is safe to co-schedule with any render job. Models verified live 2026-08-18 against :11434/api/tags: qwen2.5vl:3b and qwen3-vl:2b installed (qwen2.5vl:7b is the upgrade pull — NOT present today).",
+  "__stage": "util",
+  "__kind": "util.auto_tag",
+  "__id": "auto-tag",
+  "__lane_position": "util — runs at MEDIA/pool ingest and on every image/video stage output; tags feed pool search, clustering, and downstream stage pickers",
+  "__sibling": "quality-score — the other post-generation util gate: score decides keep/retry, auto-tag decides find/route; both use the same local vision gateway and never touch pixel models",
+  "__pass_chips": {
+    "pass.input": "which assets get tagged — one path, a list, or 'pool_untagged' sweep mode",
+    "pass.steps[1].model": "vision tagger — qwen2.5vl:3b installed (default); qwen3-vl:2b = ultralight; qwen2.5vl:7b = upgrade pull",
+    "pass.steps[2].max_tags": "tag budget per asset (12 default)",
+    "pass.steps[2].vocabulary": "free | controlled — controlled snaps tags to the lexicon buckets (subject/setting/mood/style/technical)",
+    "pass.steps[3].writeback": "persist tags+caption to MEDIA/pool index.db (on) vs dry-run result_json only"
+  },
+  "nodes": [],
+  "pass": {
+    "engine": "ollama vision tag via the infer_design gateway (free-local default) + worker-side resolve/normalize/persist",
+    "input": "__INPUT_IMAGE__",
+    "steps": [
+      {
+        "id": "resolve",
+        "run": "worker",
+        "what": "Resolve __INPUT_IMAGE__ / input_assets to local paths (MEDIA/generated/… paths, /generated/… URLs, absolute paths, or 'pool_untagged' sweep). Video input → ffmpeg poster + 3 sampled frames, tags unioned across frames. A missing file skips that asset; the job continues."
+      },
+      {
+        "id": "describe",
+        "run": "ollama",
+        "model": "qwen2.5vl:3b",
+        "prompt": "Return ONLY compact JSON: {\"caption\": one sentence, \"tags\": up to 12 lowercase tags, \"subjects\": [], \"setting\": \"\", \"mood\": \"\", \"style\": \"\"}. Tag what is visible: subjects, clothing, setting, lighting, composition, style, color grade. No identity guesses; no brand names unless clearly legible.",
+        "prompt_note": "The worker re-renders the '12' budget from steps[2].max_tags when the chip changes it. __PROMPT__ (the generation prompt, when the asset came from a render) is prepended as context — tags may explain the prompt but must describe the image.",
+        "returns": "{caption, tags[], subjects[], setting, mood, style}"
+      },
+      {
+        "id": "normalize",
+        "run": "worker",
+        "what": "Lowercase, strip punctuation, dedupe, drop stopwords, snap to lexicon buckets when vocabulary=controlled, cap at max_tags.",
+        "max_tags": 12,
+        "vocabulary": "free",
+        "lexicon_buckets": ["subject", "setting", "mood", "style", "technical"]
+      },
+      {
+        "id": "persist",
+        "run": "worker",
+        "writeback": true,
+        "what": "Write caption + tags to the asset in MEDIA/pool index.db — CREATE TABLE IF NOT EXISTS asset_tags(asset_id TEXT, tag TEXT, source TEXT, created_at REAL) and INSERT OR IGNORE per (asset_id, tag, source) so re-tagging is idempotent. The pool index has no tables as of 2026-08-18, so this pass creates the table on first write. result_json.tags is emitted regardless of writeback."
+      }
+    ]
+  }
+}

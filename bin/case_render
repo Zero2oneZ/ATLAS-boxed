@@ -1,0 +1,282 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""case_render — 1-shot render for a case using every cached prior.
+
+THIS is the "send it off as an object" entry point. Given a case + a
+prompt, this script:
+
+  1. Discovers what priors the case has cached (identity ref, bg-removed
+     panel, extracted pose skeleton, depth map if a Layer 4 GLB exists).
+  2. Builds the multi-ControlNet stack via bin/i2i_compose.
+  3. Renders the final image + writes a JSON manifest naming every input
+     hash so the render is fully reproducible from the manifest alone.
+
+The CORE that's "kept" across renders:
+  consent.json          ethical gate
+  attributes.json       identity bag → prompt clause
+  cropped/ (or raw/)    face reference for PuLID
+  avatar/layer2_biped/  ortho panels (canny + pose sources)
+  (optional) avatar/layer4_mesh_raw.glb → depth pass via image_to_layers
+
+If a layer is missing, this script can auto-build it (use --auto-prep).
+
+Usage:
+  bin/case_render <case> "<prompt>"                       # 1-shot · auto-discovers
+  bin/case_render <case> "<prompt>" --auto-prep           # bgremove + pose-extract if missing
+  bin/case_render <case> "<prompt>" --output <path>
+  bin/case_render <case> "<prompt>" --base flux-schnell   # fast variant
+  bin/case_render <case> "<prompt>" --dry                 # show discovered priors only
+
+  bin/case_render <case> --status                         # what priors are cached
+  bin/case_render <case> --object                         # also write .case_object/manifest.json
+
+RECREATE NOTES:
+  - The compose chain is bin/i2i_compose, which already stacks PuLID +
+    canny + pose + (depth) using FLUX Union ControlNet. This script is
+    the discovery + chain-runner wrapper.
+  - Manifest schema: case_id, prompt, attribute_clause, channels, seeds,
+    input_hashes, output_path, ts. Drop into the case's `renders/` dir.
+  - The discovered priors are the "most-built template": each subsequent
+    render reuses them without re-extracting.
+"""
+import argparse, hashlib, json, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _sha16(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for c in iter(lambda: f.read(1 << 20), b""): h.update(c)
+        return h.hexdigest()[:16]
+    except Exception: return None
+
+
+def _hash12(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def discover(case: str) -> dict:
+    """Find every cached prior for a case. Return a dict of {role: path}."""
+    ds = ATLAS / "loras" / "datasets" / case
+    if not ds.is_dir():
+        return {"error": f"no such case: {ds}"}
+
+    out = {"case": case, "dataset_root": str(ds)}
+
+    # consent (gate)
+    cp = ds / "consent.json"
+    if cp.is_file():
+        try:
+            cd = json.loads(cp.read_text())
+            out["consent_signed"] = bool(cd.get("acknowledges_ai_likeness")
+                                          and cd.get("signed_at"))
+        except Exception:
+            out["consent_signed"] = False
+    else:
+        out["consent_signed"] = False
+
+    # attributes
+    ap = ds / "attributes.json"
+    if ap.is_file():
+        out["attributes_path"] = str(ap)
+
+    # identity ref — prefer the cleanest source
+    candidates = (
+        sorted((ds / "cropped").glob("*.png"))
+        + sorted((ds / "raw").glob("*.png"))
+        + sorted((ds / "raw").glob("*.jpg"))
+    )
+    if candidates:
+        out["identity_ref"] = str(candidates[0])
+
+    # Layer 2 ortho panels (bg-removed if available)
+    biped = ds / "avatar" / "layer2_biped"
+    if biped.is_dir():
+        panels = sorted(biped.glob("panel_*.png"))
+        if panels:
+            out["layer2_panel_front"] = str(panels[0])
+            # bg-removed equivalent is at i2i/bgremove/<sha12 of source>.png
+            bg = ATLAS / "i2i" / "bgremove" / f"{_hash12(panels[0])}.png"
+            if bg.is_file():
+                out["layer2_panel_front_bg"] = str(bg)
+
+    # explicit zeroshot Layer 2 renders (look_*_L2_*.png)
+    zs = ds / "zeroshot"
+    if zs.is_dir():
+        l2 = sorted(zs.glob("look_*_L2_front.png"))
+        if l2: out["zeroshot_l2_front"] = str(l2[0])
+
+    # pose skeleton — extracted from the canny source if present
+    canny_src = (out.get("layer2_panel_front_bg")
+                 or out.get("layer2_panel_front")
+                 or out.get("identity_ref"))
+    if canny_src:
+        pose_path = ATLAS / "i2i" / "pose" / f"{_hash12(canny_src)}.png"
+        if pose_path.is_file():
+            out["pose_skeleton"] = str(pose_path)
+
+    # depth — needs Layer 4 GLB + image_to_layers run
+    avatar_dir = ds / "avatar"
+    glb = avatar_dir / "layer4_mesh_raw.glb"
+    if glb.is_file():
+        out["layer4_glb"] = str(glb)
+        # image_to_layers writes to layers/<cid>/depth_0000.png — TBD wire-up
+
+    # trained LoRA (if exists)
+    lora_dir = ATLAS / "loras" / case
+    if lora_dir.is_dir():
+        sts = sorted(lora_dir.glob(f"{case}_v*.safetensors"))
+        if sts: out["trained_lora"] = str(sts[-1])
+
+    return out
+
+
+def auto_prep(case: str, prep_log: list) -> dict:
+    """If priors are missing, build them: bgremove + pose extract.
+    Returns updated discovery dict + appends to prep_log."""
+    d = discover(case)
+    if d.get("error"): return d
+
+    # 1) bgremove on the identity_ref (or panel) if not done
+    canny_src = d.get("layer2_panel_front") or d.get("identity_ref")
+    if canny_src and not d.get("layer2_panel_front_bg"):
+        bg_out = ATLAS / "i2i" / "bgremove" / f"{_hash12(canny_src)}.png"
+        if not bg_out.is_file():
+            prep_log.append({"step": "bgremove", "input": canny_src})
+            r = subprocess.run([str(BIN / "i2i_bgremove"), canny_src,
+                                "--model", "u2net_human_seg"],
+                               capture_output=True, text=True, timeout=120)
+            prep_log[-1]["rc"] = r.returncode
+            prep_log[-1]["out"] = str(bg_out) if bg_out.is_file() else None
+
+    # 2) pose extract from the bg-removed image
+    d = discover(case)
+    canny_src = d.get("layer2_panel_front_bg") or canny_src
+    if canny_src and not d.get("pose_skeleton"):
+        pose_out = ATLAS / "i2i" / "pose" / f"{_hash12(canny_src)}.png"
+        if not pose_out.is_file():
+            prep_log.append({"step": "pose_extract", "input": canny_src})
+            r = subprocess.run([str(BIN / "i2i_pose"), canny_src],
+                               capture_output=True, text=True, timeout=180)
+            prep_log[-1]["rc"] = r.returncode
+            prep_log[-1]["out"] = str(pose_out) if pose_out.is_file() else None
+
+    return discover(case)
+
+
+def write_object_manifest(case: str, render_path: str, priors: dict,
+                          prompt: str, channels: dict, seed: int) -> Path:
+    """Write the .case_object/manifest.json so this render is reproducible."""
+    obj_dir = ATLAS / "loras" / "datasets" / case / "renders"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(render_path).stem
+    mp = obj_dir / f"{name}.manifest.json"
+    manifest = {
+        "_schema": "case_render_object_v0",
+        "case": case,
+        "ts": _now(),
+        "render": {"path": str(render_path), "sha256_16": _sha16(render_path)},
+        "prompt": prompt,
+        "seed": seed,
+        "channels": channels,
+        "priors": {k: {"path": v, "sha256_16": _sha16(v)}
+                   for k, v in priors.items()
+                   if isinstance(v, str) and Path(v).is_file()},
+        "attributes_path": priors.get("attributes_path"),
+    }
+    mp.write_text(json.dumps(manifest, indent=2))
+    return mp
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case")
+    ap.add_argument("prompt", nargs="?", default=None)
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--auto-prep", action="store_true",
+                    help="bgremove + pose-extract if missing")
+    ap.add_argument("--dry", action="store_true",
+                    help="show discovered priors + planned compose call, don't render")
+    ap.add_argument("--object", action="store_true",
+                    help="write a .case_object/manifest.json sibling to the render")
+    ap.add_argument("--output", help="explicit output PNG path")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--steps", type=int, default=28)
+    ap.add_argument("--width", type=int, default=896)
+    ap.add_argument("--height", type=int, default=1152)
+    ap.add_argument("--base", choices=("flux-schnell", "flux-dev"),
+                    default="flux-dev")
+    ap.add_argument("--pulid-weight", type=float, default=0.85)
+    ap.add_argument("--cn-canny", type=float, default=0.40)
+    ap.add_argument("--cn-pose",  type=float, default=0.55)
+    ap.add_argument("--cn-depth", type=float, default=0.50)
+    args = ap.parse_args()
+
+    if args.status:
+        d = discover(args.case)
+        print(json.dumps(d, indent=2)); return
+
+    if not args.prompt:
+        ap.error("provide a prompt (or use --status)")
+
+    prep_log = []
+    priors = auto_prep(args.case, prep_log) if args.auto_prep else discover(args.case)
+    if priors.get("error"): sys.exit(priors["error"])
+    if not priors.get("consent_signed"):
+        sys.exit(f"consent not signed for {args.case} — refuse to render likeness")
+
+    ref   = priors.get("identity_ref")
+    canny = priors.get("layer2_panel_front_bg") or priors.get("layer2_panel_front")
+    pose  = priors.get("pose_skeleton")
+    if not ref: sys.exit("no identity ref found (need cropped/ or raw/ image)")
+
+    channels_used = {"ref": True, "canny": bool(canny), "pose": bool(pose), "depth": False}
+
+    if args.dry:
+        print(json.dumps({"discovered": priors, "prep_log": prep_log,
+                          "channels": channels_used, "prompt": args.prompt}, indent=2))
+        return
+
+    out_path = (Path(args.output) if args.output else
+                ATLAS / "i2i" / "compose" /
+                f"case_{args.case}_{_hash12(ref)}_{args.seed}.png")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [str(BIN / "i2i_compose"),
+           "--ref", ref,
+           "--client", args.case,
+           "--prompt", args.prompt,
+           "--out", str(out_path),
+           "--seed", str(args.seed),
+           "--steps", str(args.steps),
+           "--width", str(args.width), "--height", str(args.height),
+           "--base", args.base,
+           "--pulid-weight", str(args.pulid_weight),
+           "--verbose"]
+    if canny:
+        cmd += ["--canny", canny, "--cn-canny", str(args.cn_canny)]
+    if pose:
+        cmd += ["--pose",  pose,  "--cn-pose",  str(args.cn_pose)]
+
+    print(f"  ▶ {' '.join(cmd[:6])} ...")
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1500)
+    dt = round(time.time() - t0, 1)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + "\n" + r.stderr)
+        sys.exit(f"  ✗ compose failed (rc={r.returncode})  {dt}s")
+    print(r.stdout.strip())
+    print(f"  ✓ rendered in {dt}s")
+
+    if args.object:
+        mp = write_object_manifest(args.case, str(out_path), priors,
+                                    args.prompt, channels_used, args.seed)
+        print(f"  → object manifest: {mp}")
+
+
+if __name__ == "__main__":
+    main()

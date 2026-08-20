@@ -1,0 +1,158 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""i2i_eval — qwen3-vl quality score for a before/after i2i pair.
+
+Asks the vision LLM to rate four axes 0-10:
+  - identity_preservation   (is it still the same person?)
+  - structural_fidelity     (pose / body shape lock — for repose/reclothe)
+  - prompt_adherence        (does the new image match the intended change?)
+  - aesthetic_quality       (lighting, focus, composition)
+
+Writes a JSON score + an HTML side-by-side report.
+
+Usage:
+  bin/i2i_eval --before <orig.png> --after <result.png> --intent "..."
+  bin/i2i_eval --pair <orig> <result>           # short form
+  bin/i2i_eval --batch <dir>                    # autopair *_<seed>.png with their source
+
+RECREATE NOTES:
+  - Backend = ollama /api/generate, model from $ATLAS_VL_MODEL (default
+    qwen3-vl:32b). Same wiring as bin/render_audit + bin/lora_curate.
+  - format=json, temperature=0 for stable scoring. Composite weight
+    formula: id_pres*1.5 + struct*1.0 + prompt*1.0 + aesthetic*0.8.
+"""
+import argparse, base64, hashlib, json, os, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+OUT_D = ATLAS / "i2i" / "eval"
+LOG_P = ATLAS / "logs" / "i2i_eval.jsonl"
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+VL_MODEL = os.environ.get("ATLAS_VL_MODEL", "qwen3-vl:32b")
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception:
+        pass
+
+
+def _b64(p): return base64.b64encode(Path(p).read_bytes()).decode()
+
+
+def score_pair(before_path, after_path, intent):
+    prompt = (
+        "You are scoring an image-to-image transformation. The FIRST image is the "
+        "ORIGINAL, the SECOND is the GENERATED result. Reply with strict JSON only:\n"
+        '{"identity_preservation": <0-10>, "structural_fidelity": <0-10>, '
+        '"prompt_adherence": <0-10>, "aesthetic_quality": <0-10>, '
+        '"notes": "<one short sentence>"}\n\n'
+        f"Intent of the transformation: {intent}"
+    )
+    payload = {
+        "model": VL_MODEL,
+        "prompt": prompt,
+        "images": [_b64(before_path), _b64(after_path)],
+        "stream": False, "format": "json",
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        OLLAMA + "/api/generate",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as r:
+        body = json.loads(r.read().decode())
+    txt = body.get("response", "{}")
+    try:
+        sc = json.loads(txt)
+    except Exception:
+        sc = {"identity_preservation": 0, "structural_fidelity": 0,
+              "prompt_adherence": 0, "aesthetic_quality": 0,
+              "notes": f"parse-fail: {txt[:120]}"}
+    sc["composite"] = (
+        float(sc.get("identity_preservation", 0)) * 1.5
+        + float(sc.get("structural_fidelity", 0))
+        + float(sc.get("prompt_adherence", 0))
+        + float(sc.get("aesthetic_quality", 0)) * 0.8
+    )
+    return sc
+
+
+def write_report(rows, out_p):
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps({
+        "vl_model": VL_MODEL, "ts": _now(), "rows": rows,
+    }, indent=2))
+    html_rows = "\n".join(
+        f'''<div class="row">
+            <div class="img"><img src="file://{r["before"]}"><figcaption>before</figcaption></div>
+            <div class="img"><img src="file://{r["after"]}"><figcaption>after</figcaption></div>
+            <div class="scores"><h3>intent</h3><p>{r["intent"]}</p>
+              <table>
+                <tr><th>identity</th>      <td>{r["scores"].get("identity_preservation","?")}</td></tr>
+                <tr><th>structural</th>    <td>{r["scores"].get("structural_fidelity","?")}</td></tr>
+                <tr><th>prompt</th>        <td>{r["scores"].get("prompt_adherence","?")}</td></tr>
+                <tr><th>aesthetic</th>     <td>{r["scores"].get("aesthetic_quality","?")}</td></tr>
+                <tr><th><b>composite</b></th> <td><b>{r["scores"]["composite"]:.1f}</b></td></tr>
+              </table>
+              <p class="notes">{r["scores"].get("notes","")}</p>
+            </div>
+          </div>'''
+        for r in rows)
+    out_p.with_suffix(".html").write_text(
+        "<!doctype html><meta charset=utf-8><title>i2i eval</title>"
+        "<style>body{font:14px sans-serif;background:#111;color:#ddd;margin:0;padding:20px}"
+        ".row{display:grid;grid-template-columns:1fr 1fr 320px;gap:14px;"
+        "margin-bottom:24px;padding:12px;background:#1a1a1a;border-radius:8px}"
+        ".img img{width:100%;border-radius:6px} figcaption{color:#888;font-size:12px}"
+        "table{width:100%;border-collapse:collapse} th{text-align:left;padding:4px 2px}"
+        "td{text-align:right;padding:4px 2px} .notes{color:#aaa;font-size:12px}</style>"
+        f"<h1>i2i eval · {VL_MODEL}</h1>{html_rows}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--before", help="original image")
+    ap.add_argument("--after", help="transformed image")
+    ap.add_argument("--pair", nargs=2, metavar=("BEFORE", "AFTER"))
+    ap.add_argument("--intent", default="image-to-image transformation")
+    ap.add_argument("--out", help="output JSON path (HTML alongside)")
+    args = ap.parse_args()
+
+    if args.pair:
+        before, after = args.pair
+    elif args.before and args.after:
+        before, after = args.before, args.after
+    else:
+        ap.error("provide --pair BEFORE AFTER  or  --before X --after Y")
+
+    if not Path(before).exists(): sys.exit(f"no such file: {before}")
+    if not Path(after).exists():  sys.exit(f"no such file: {after}")
+
+    print(f"  scoring  {Path(before).name}  vs  {Path(after).name}  …")
+    sc = score_pair(before, after, args.intent)
+    row = {"before": str(Path(before).resolve()),
+           "after":  str(Path(after).resolve()),
+           "intent": args.intent, "scores": sc}
+
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    out_p = Path(args.out) if args.out else (
+        OUT_D / f"{hashlib.sha256((before+after).encode()).hexdigest()[:12]}.json")
+    write_report([row], out_p)
+    print(f"  ✓ identity {sc.get('identity_preservation','?')}  "
+          f"structural {sc.get('structural_fidelity','?')}  "
+          f"prompt {sc.get('prompt_adherence','?')}  "
+          f"aesthetic {sc.get('aesthetic_quality','?')}  "
+          f"composite {sc['composite']:.1f}")
+    print(f"  → {out_p}")
+    print(f"  → {out_p.with_suffix('.html')}")
+    _log("i2i_eval", before=str(before), after=str(after), scores=sc)
+
+
+if __name__ == "__main__":
+    main()

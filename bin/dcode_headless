@@ -1,0 +1,562 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/dcode_headless — M3.C universal expert.
+
+Drives any dcode.fr page headless via Playwright. Used by CIPHER_SUPERMODEL
+(/api/cipher/solve mode=auto|encrypt|decrypt) as the long-tail fallback for
+the ~1,234 dCode tools we have not natively reimplemented.
+
+Spec: docs/CIPHER_SUPERMODEL.md §3.
+
+URL allowlist: https://www.dcode.fr/* ONLY (hard-coded · spec §9 S2).
+
+Three subcommands:
+
+    bin/dcode_headless drive <slug> --input <text> [--param k=v ...] [--op decrypt|encrypt]
+    bin/dcode_headless registry --refresh [--slug <s>]   # probe live DOM, write dom_selectors.json
+    bin/dcode_headless registry --slug <s>               # show per-slug schema
+    bin/dcode_headless cache --stats | --clear
+
+Cache: .dcode_headless/cache/<sig>.json keyed by blake3(slug||canon(text)||canon(params))[:16].
+Persistent Chromium profile: .dcode_headless/chromium_profile/
+Logs: .dcode_headless/logs/<YYYY-MM-DD>.jsonl (append-only)
+
+Install (one-time):
+    /data/Projects/ATLAS/.venv/bin/pip install playwright
+    /data/Projects/ATLAS/.venv/bin/playwright install chromium
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = ATLAS / ".dcode_headless"
+CACHE_DIR = ROOT / "cache"
+PROFILE_DIR = ROOT / "chromium_profile"
+LOGS_DIR = ROOT / "logs"
+DCODE_TOOLS_DIR = ATLAS / "passes" / "dcode_tools"
+
+URL_PREFIX = "https://www.dcode.fr/"
+USER_AGENT = "ATLAS-CIPHER/1.0 (+https://atlas.local; supermodel-M3.C)"
+RATE_LIMIT_SECONDS_PER_SLUG = 2.0
+PAGE_TIMEOUT_MS = 30_000
+
+# Seed registry · 10 v0 slugs from spec §8 · selectors are best-guess defaults
+# that `registry --refresh` will verify + correct against the live DOM.
+SEED_REGISTRY: dict[str, dict[str, Any]] = {
+    "longest-word-solver": {
+        "url": "https://www.dcode.fr/longest-word-solver",
+        "input_selector": "textarea, input[type=text]",
+        "params": [],
+        "submit_selector": "button[type=submit], input[type=submit]",
+        "output_selector": "textarea[readonly], pre.result, div.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result, div.result",
+    },
+    "rot13": {
+        "url": "https://www.dcode.fr/rot-13-cipher",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "vigenere-cipher": {
+        "url": "https://www.dcode.fr/vigenere-cipher",
+        "input_selector": "textarea",
+        "params": [
+            {"name": "key", "selector": "input[name*=key i], input#param_key", "type": "text"},
+        ],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "base64": {
+        "url": "https://www.dcode.fr/base-64-coding",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "sha256": {
+        "url": "https://www.dcode.fr/sha256-hash",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "morse-code": {
+        "url": "https://www.dcode.fr/morse-code",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "anagram-finder": {
+        "url": "https://www.dcode.fr/anagram-generator",
+        "input_selector": "textarea, input[type=text]",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result, div.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result, div.result",
+    },
+    "sudoku-solver": {
+        "url": "https://www.dcode.fr/sudoku-solver",
+        "input_selector": "textarea, input[name*=grid i]",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "hex-to-ascii": {
+        "url": "https://www.dcode.fr/hexadecimal-system",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+    "binary-to-ascii": {
+        "url": "https://www.dcode.fr/ascii-code",
+        "input_selector": "textarea",
+        "params": [],
+        "submit_selector": "button[type=submit]",
+        "output_selector": "textarea[readonly], pre.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result",
+    },
+}
+
+
+_RATE_STATE: dict[str, float] = {}
+
+
+def _ensure_dirs() -> None:
+    for d in (ROOT, CACHE_DIR, PROFILE_DIR, LOGS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _try_blake3():
+    try:
+        from blake3 import blake3 as _b3
+        return _b3
+    except ImportError:
+        return None
+
+
+def _hash16(data: bytes) -> str:
+    b3 = _try_blake3()
+    if b3 is not None:
+        return b3(data).hexdigest()[:16]
+    # bridge per CLAUDE.md hash convention: sha256[:16] is a valid stand-in
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _canon(obj: Any) -> str:
+    if obj is None:
+        return ""
+    if isinstance(obj, (dict, list)):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return str(obj)
+
+
+def _sig(slug: str, text: str, params: dict[str, Any], op: str) -> str:
+    payload = "\x1f".join([slug, op, _canon(text), _canon(params)]).encode("utf-8")
+    return _hash16(payload)
+
+
+def _slug_dir(slug: str) -> Path | None:
+    """Find the per-slug dir under passes/dcode_tools/. Returns None if not scaffolded."""
+    if not DCODE_TOOLS_DIR.exists():
+        return None
+    matches = list(DCODE_TOOLS_DIR.rglob(slug))
+    matches = [m for m in matches if m.is_dir()]
+    return matches[0] if matches else None
+
+
+def _load_registry_entry(slug: str) -> dict[str, Any]:
+    """Override > scraped > seed > heuristic."""
+    sd = _slug_dir(slug)
+    if sd is not None:
+        for fname in ("dom_selectors.override.json", "dom_selectors.json"):
+            p = sd / fname
+            if p.exists():
+                try:
+                    rec = json.loads(p.read_text())
+                    rec["_source"] = fname
+                    return rec
+                except (json.JSONDecodeError, OSError):
+                    pass
+    if slug in SEED_REGISTRY:
+        rec = dict(SEED_REGISTRY[slug])
+        rec["slug"] = slug
+        rec["_source"] = "seed"
+        return rec
+    return {
+        "slug": slug,
+        "url": f"https://www.dcode.fr/{slug}",
+        "input_selector": "textarea, input[type=text]",
+        "params": [],
+        "submit_selector": "button[type=submit], input[type=submit]",
+        "output_selector": "textarea[readonly], pre.result, div.result",
+        "wait_for": "textarea[readonly]:not(:empty), pre.result, div.result",
+        "_source": "heuristic",
+    }
+
+
+def _check_url(url: str) -> None:
+    if not url.startswith(URL_PREFIX):
+        raise ValueError(
+            f"URL '{url}' violates allowlist · only {URL_PREFIX}* is permitted (spec §9 S2)"
+        )
+
+
+def _rate_limit(slug: str) -> None:
+    now = time.time()
+    last = _RATE_STATE.get(slug, 0.0)
+    wait = RATE_LIMIT_SECONDS_PER_SLUG - (now - last)
+    if wait > 0:
+        time.sleep(wait)
+    _RATE_STATE[slug] = time.time()
+
+
+def _log(rec: dict[str, Any]) -> None:
+    _ensure_dirs()
+    now = dt.datetime.now(dt.timezone.utc)
+    fp = LOGS_DIR / f"{now.strftime('%Y-%m-%d')}.jsonl"
+    rec = dict(rec)
+    rec.setdefault("ts", now.isoformat().replace("+00:00", "Z"))
+    with fp.open("a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _cache_path(sig: str) -> Path:
+    return CACHE_DIR / f"{sig}.json"
+
+
+def _cache_read(sig: str) -> dict[str, Any] | None:
+    p = _cache_path(sig)
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _cache_write(sig: str, rec: dict[str, Any]) -> None:
+    _ensure_dirs()
+    _cache_path(sig).write_text(json.dumps(rec, ensure_ascii=False, indent=2))
+
+
+def _try_playwright():
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+        return sync_playwright
+    except ImportError:
+        return None
+
+
+def _drive_with_playwright(entry: dict[str, Any], text: str, params: dict[str, Any]) -> dict[str, Any]:
+    sync_playwright = _try_playwright()
+    if sync_playwright is None:
+        return {
+            "ok": False,
+            "error": "playwright not installed",
+            "install_hint": (
+                f"{ATLAS}/.venv/bin/pip install playwright && "
+                f"{ATLAS}/.venv/bin/playwright install chromium"
+            ),
+            "path": "dcode_headless_blocked",
+        }
+
+    url = entry["url"]
+    _check_url(url)
+    t0 = time.time()
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            str(PROFILE_DIR),
+            headless=True,
+            user_agent=USER_AGENT,
+        )
+        try:
+            page = ctx.new_page()
+            page.set_default_timeout(PAGE_TIMEOUT_MS)
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_selector(entry["input_selector"], state="visible")
+            page.fill(entry["input_selector"], text)
+            for spec in entry.get("params", []):
+                name = spec["name"]
+                if name not in params:
+                    continue
+                sel = spec["selector"]
+                val = params[name]
+                kind = spec.get("type", "text")
+                if kind == "select":
+                    page.select_option(sel, str(val))
+                elif kind == "checkbox":
+                    if val:
+                        page.check(sel)
+                    else:
+                        page.uncheck(sel)
+                else:
+                    page.fill(sel, str(val))
+            page.click(entry["submit_selector"])
+            wait_for = entry.get("wait_for") or entry["output_selector"]
+            try:
+                page.wait_for_selector(wait_for, state="attached", timeout=PAGE_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 — Playwright TimeoutError surfaces here
+                pass
+            # extract output
+            out_locator = page.locator(entry["output_selector"]).first
+            output = ""
+            try:
+                output = out_locator.input_value(timeout=2_000)
+            except Exception:  # noqa: BLE001
+                try:
+                    output = out_locator.text_content(timeout=2_000) or ""
+                except Exception:  # noqa: BLE001
+                    output = ""
+            output = output.strip()
+            html = page.content()
+            return {
+                "ok": bool(output),
+                "output": output,
+                "raw_html_sha": hashlib.sha256(html.encode("utf-8")).hexdigest()[:16],
+                "ms": int((time.time() - t0) * 1000),
+                "url": url,
+                "selectors_used": {
+                    "input": entry["input_selector"],
+                    "submit": entry["submit_selector"],
+                    "output": entry["output_selector"],
+                },
+                "path": "dcode_headless",
+            }
+        finally:
+            try:
+                ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def cmd_drive(args: argparse.Namespace) -> int:
+    _ensure_dirs()
+    slug = args.slug
+    text = args.input
+    params = dict(_parse_kv(args.param or []))
+    op = args.op
+    entry = _load_registry_entry(slug)
+    sig = _sig(slug, text, params, op)
+    cached = _cache_read(sig)
+    if cached and not args.no_cache:
+        cached = dict(cached)
+        cached["path"] = "dcode_headless_cache"
+        cached["sig"] = sig
+        print(json.dumps(cached, ensure_ascii=False, indent=2))
+        return 0
+    _rate_limit(slug)
+    result = _drive_with_playwright(entry, text, params)
+    result["sig"] = sig
+    result["slug"] = slug
+    result["op"] = op
+    result["registry_source"] = entry.get("_source", "?")
+    if result.get("ok"):
+        _cache_write(sig, result)
+    _log({"event": "drive", **result})
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 2
+
+
+def cmd_registry(args: argparse.Namespace) -> int:
+    _ensure_dirs()
+    if args.refresh:
+        return _registry_refresh(args.slug)
+    if args.slug:
+        rec = _load_registry_entry(args.slug)
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+    print(json.dumps(sorted(SEED_REGISTRY.keys()), indent=2))
+    return 0
+
+
+def _registry_refresh(slug: str | None) -> int:
+    """Visit live page · snapshot DOM · infer selectors · write dom_selectors.json."""
+    sync_playwright = _try_playwright()
+    if sync_playwright is None:
+        print("playwright not installed · see header for install hint", file=sys.stderr)
+        return 1
+    slugs: Iterable[str]
+    if slug:
+        slugs = [slug]
+    else:
+        slugs = sorted(SEED_REGISTRY.keys())
+    written = 0
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            str(PROFILE_DIR),
+            headless=True,
+            user_agent=USER_AGENT,
+        )
+        try:
+            for s in slugs:
+                entry = _load_registry_entry(s)
+                url = entry["url"]
+                try:
+                    _check_url(url)
+                    _rate_limit(s)
+                    page = ctx.new_page()
+                    page.set_default_timeout(PAGE_TIMEOUT_MS)
+                    page.goto(url, wait_until="domcontentloaded")
+                    inferred = _infer_selectors(page)
+                    page.close()
+                    rec = {
+                        "slug": s,
+                        "url": url,
+                        "verified_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+                        **inferred,
+                    }
+                    sd = _slug_dir(s)
+                    if sd is None:
+                        sd = DCODE_TOOLS_DIR / "_unscaffolded" / s
+                        sd.mkdir(parents=True, exist_ok=True)
+                    (sd / "dom_selectors.json").write_text(
+                        json.dumps(rec, ensure_ascii=False, indent=2)
+                    )
+                    print(f"verified {s} -> {sd / 'dom_selectors.json'}", file=sys.stderr)
+                    written += 1
+                except Exception as e:  # noqa: BLE001
+                    print(f"skip {s}: {e!r}", file=sys.stderr)
+        finally:
+            try:
+                ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+    print(json.dumps({"refreshed": written}, indent=2))
+    return 0
+
+
+def _infer_selectors(page) -> dict[str, Any]:
+    """Best-effort DOM inference on a loaded dCode page."""
+    js = r"""() => {
+        const visible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+        };
+        const sel = (el) => {
+            if (!el) return null;
+            if (el.id) return '#' + CSS.escape(el.id);
+            const tag = el.tagName.toLowerCase();
+            const name = el.getAttribute('name');
+            if (name) return `${tag}[name="${name}"]`;
+            const classes = (el.className || '').split(/\s+/).filter(Boolean).slice(0,2);
+            return tag + (classes.length ? '.' + classes.map(c => CSS.escape(c)).join('.') : '');
+        };
+        const forms = Array.from(document.querySelectorAll('form'));
+        let root = forms.find(f => visible(f)) || document.body;
+        const inputs = Array.from(root.querySelectorAll('textarea, input[type=text], input[type=search]'))
+            .filter(visible);
+        const submits = Array.from(root.querySelectorAll('button[type=submit], input[type=submit], button'))
+            .filter(visible);
+        const outputs = Array.from(document.querySelectorAll('textarea[readonly], pre, div.result, code.result'))
+            .filter(visible);
+        const selects = Array.from(root.querySelectorAll('select')).filter(visible);
+        return {
+            input_selector:  inputs[0]  ? sel(inputs[0])  : null,
+            submit_selector: submits[0] ? sel(submits[0]) : null,
+            output_selector: outputs[0] ? sel(outputs[0]) : null,
+            params: selects.map(s => ({
+                name: s.getAttribute('name') || s.id || 'param',
+                selector: sel(s),
+                type: 'select',
+                options: Array.from(s.options).map(o => o.value),
+            })),
+        };
+    }"""
+    try:
+        result = page.evaluate(js)
+    except Exception:  # noqa: BLE001
+        result = {}
+    return {
+        "input_selector": result.get("input_selector") or "textarea",
+        "submit_selector": result.get("submit_selector") or "button[type=submit]",
+        "output_selector": result.get("output_selector") or "textarea[readonly], pre.result",
+        "wait_for": (result.get("output_selector") or "textarea[readonly], pre.result") + ":not(:empty)",
+        "params": result.get("params") or [],
+    }
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    _ensure_dirs()
+    if args.clear:
+        n = 0
+        for p in CACHE_DIR.glob("*.json"):
+            p.unlink()
+            n += 1
+        print(json.dumps({"cleared": n}, indent=2))
+        return 0
+    entries = list(CACHE_DIR.glob("*.json"))
+    by_slug: dict[str, int] = {}
+    total_bytes = 0
+    for p in entries:
+        total_bytes += p.stat().st_size
+        try:
+            rec = json.loads(p.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        slug = rec.get("slug", "?")
+        by_slug[slug] = by_slug.get(slug, 0) + 1
+    print(json.dumps({
+        "entries": len(entries),
+        "bytes":   total_bytes,
+        "by_slug": dict(sorted(by_slug.items(), key=lambda kv: -kv[1])),
+    }, indent=2))
+    return 0
+
+
+def _parse_kv(items: list[str]) -> Iterable[tuple[str, str]]:
+    for it in items:
+        if "=" not in it:
+            raise SystemExit(f"--param '{it}' must be key=value")
+        k, v = it.split("=", 1)
+        yield k.strip(), v
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dcode_headless", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pd = sub.add_parser("drive", help="puppet a dCode page · solve one input")
+    pd.add_argument("slug", help="dCode tool slug · e.g. longest-word-solver, rot13, vigenere-cipher")
+    pd.add_argument("--input", required=True, help="the text to feed the tool")
+    pd.add_argument("--param", action="append", default=[], help="param key=value · repeatable")
+    pd.add_argument("--op", default="auto", choices=["auto", "encrypt", "decrypt", "solve"])
+    pd.add_argument("--no-cache", action="store_true")
+    pd.set_defaults(func=cmd_drive)
+
+    pr = sub.add_parser("registry", help="show or refresh per-slug DOM schema")
+    pr.add_argument("--slug")
+    pr.add_argument("--refresh", action="store_true")
+    pr.set_defaults(func=cmd_registry)
+
+    pc = sub.add_parser("cache", help="cache stats / clear")
+    pc.add_argument("--stats", action="store_true")
+    pc.add_argument("--clear", action="store_true")
+    pc.set_defaults(func=cmd_cache)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

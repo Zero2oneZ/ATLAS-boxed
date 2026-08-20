@@ -1,0 +1,88 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""sensor_stream — subscribe to a registered sensor, append rows to a stream JSONL.
+
+Looks up the sensor in passes/sensors_product_v0.json, opens a JSONL log
+at sensor_streams/<stream_cid>.jsonl, and either:
+  • spawns the vendor bridge (when wired)  OR
+  • prints the connection plan + writes a 'needs_bridge' manifest
+
+Each appended row is a ContributionStream candidate — when the BLE/BLE-bridge
+is live, those rows will mint zNiXz to the sensor host per the ledger rules.
+
+Usage:
+  bin/sensor_stream <sensor_id>  [--operator-wallet …] [--seconds N] [--dry]
+  bin/sensor_stream --list
+"""
+import argparse, json, random, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, SENSOR_STREAMS, cid_from, write_manifest,
+                         emit_log, atlas_log_emit, now_iso, load_pass)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("sensor_id", nargs="?")
+    ap.add_argument("--operator-wallet", default="")
+    ap.add_argument("--seconds", type=int, default=10)
+    ap.add_argument("--simulate", action="store_true",
+                    help="emit fake rows for the duration (smoke test)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    sp = load_pass("sensors_product")
+    if not sp: sys.exit("✗ passes/sensors_product_v0.json missing")
+
+    if args.list:
+        for s in sp.get("sensors", []):
+            print(f"  {s['id']:25s}  cat={s['category']:13s} modality={s['modality'][:50]}")
+        return
+
+    if not args.sensor_id: ap.error("provide sensor_id or --list")
+    match = next((s for s in sp.get("sensors", []) if s["id"] == args.sensor_id), None)
+    if not match: sys.exit(f"✗ unknown sensor: {args.sensor_id}")
+
+    stream_cid = cid_from(f"{args.sensor_id}|{args.operator_wallet}|{int(time.time())}", 12)
+    manifest = {
+        "schema": "sensor_stream_v0",
+        "stream_cid": stream_cid,
+        "sensor_id": args.sensor_id,
+        "category": match["category"],
+        "modality": match["modality"],
+        "transport": match["transport"],
+        "bridge_path": match["bridge_path"],
+        "sample_rate_hz": match["sample_rate_hz"],
+        "contrib_kind": match["contrib_kind"],
+        "operator_wallet": args.operator_wallet,
+        "status": "needs_bridge",
+        "started_at": now_iso(),
+    }
+    SENSOR_STREAMS.mkdir(parents=True, exist_ok=True)
+    log_p = SENSOR_STREAMS / f"{stream_cid}.jsonl"
+    write_manifest(log_p.with_suffix(".manifest.json"), manifest)
+
+    if args.dry:
+        print(json.dumps(manifest, indent=2)); return
+
+    if args.simulate:
+        manifest["status"] = "simulated"
+        rate = max(0.1, float(match["sample_rate_hz"]))
+        period = 1.0 / rate
+        t_end = time.time() + args.seconds
+        with open(log_p, "a") as f:
+            while time.time() < t_end:
+                row = {"ts": now_iso(), "stream_cid": stream_cid,
+                       "sensor_id": args.sensor_id, "value": round(random.uniform(0, 1), 4)}
+                f.write(json.dumps(row) + "\n")
+                time.sleep(period)
+        write_manifest(log_p.with_suffix(".manifest.json"), manifest)
+
+    emit_log("sensor_stream.jsonl", "session", **{k: manifest[k] for k in
+             ("stream_cid","sensor_id","operator_wallet","status")})
+    atlas_log_emit("sensor_stream", manifest["status"], path=str(log_p), cid_=stream_cid)
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()

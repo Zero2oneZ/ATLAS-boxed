@@ -1,0 +1,269 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""api_key_trial — serious adversarial test of the shaky gated API surface.
+
+Exercises:
+  1. Mint a primary API key "from nothing" via /api/key/from-nothing.
+  2. Derive a scoped secondary key from that primary via HKDF-SHA256.
+  3. Try /api/schema/recover with:
+       - no token (403)
+       - a garbage token (403)
+       - a valid role token (200, schema visible)
+       - the derived key is NOT a shaky token, so it stays 403 (by design)
+  4. Re-derive the same secondary key deterministically and assert equality.
+  5. Emit a JSON/SVG report and log the trial.
+
+This proves the gate is real, the derivation is deterministic, and a derived
+key does NOT magically inherit permissions from its parent unless explicitly
+entitled.
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, hmac, json, os, subprocess, sys, urllib.request
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+BASE = os.environ.get("ATLAS_HOME_URL", "http://127.0.0.1:7900")
+REPORT_JSON = ATLAS / "r0" / "api_key_trial_report.json"
+REPORT_SVG = ATLAS / "r0" / "api_key_trial_report.svg"
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _log_event(meta: dict):
+    try:
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "api_key_trial",
+             "--kind", "api_key_trial.run",
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", json.dumps(meta, default=str)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _post(path: str, body: dict, timeout: int = 10) -> tuple[int, dict]:
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"{BASE}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8"))
+        except Exception:
+            return e.code, {"ok": False, "error": str(e)}
+    except Exception as e:
+        return 0, {"ok": False, "error": str(e)}
+
+
+def _get(path: str, timeout: int = 10) -> tuple[int, str]:
+    try:
+        with urllib.request.urlopen(f"{BASE}{path}", timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8")
+    except Exception as e:
+        return 0, str(e)
+
+
+def _derive_local(primary: str, scope: str) -> str:
+    """Local reproduction of /api/key/derive so we can verify determinism."""
+    prk = hmac.new(b"", primary.encode("utf-8"), hashlib.sha256).digest()
+    info = scope.encode("utf-8") + b"\x01"
+    derived = hmac.new(prk, info, hashlib.sha256).hexdigest()[:32]
+    return "ak_" + scope + "_" + derived
+
+
+def run_trial(base: str = BASE) -> dict:
+    global BASE
+    BASE = base
+    steps = []
+    ok_total = True
+
+    # 1. key from nothing (must POST)
+    status, key_a = _post("/api/key/from-nothing", {})
+    step1_ok = status == 200 and key_a.get("ok")
+    primary = key_a.get("primary_key", "") if step1_ok else ""
+    steps.append({
+        "name": "key_from_nothing_POST",
+        "status": status,
+        "ok": step1_ok,
+        "detail": {"primary_prefix": primary[:8] + "…"} if primary else {"error": key_a.get("error")},
+    })
+
+    # 1b. GET should return the home HTML page, not JSON
+    status_get, body_get = _get("/api/key/from-nothing")
+    steps.append({
+        "name": "key_from_nothing_GET",
+        "status": status_get,
+        "ok": status_get == 200 and body_get.startswith("<!doctype"),
+        "detail": {"content_type": "html"},
+    })
+
+    # 2. derive secondary key B from primary A
+    scope = "schema_reader"
+    status, key_b = _post("/api/key/derive", {"primary_key": primary, "scope": scope})
+    step2_ok = status == 200 and key_b.get("ok")
+    derived_remote = key_b.get("derived_key", "") if step2_ok else ""
+    derived_local = _derive_local(primary, scope) if primary else ""
+    determinism_ok = step2_ok and derived_remote == derived_local
+    steps.append({
+        "name": "key_derive_hkdf",
+        "status": status,
+        "ok": step2_ok,
+        "determinism_ok": determinism_ok,
+        "detail": {
+            "scope": scope,
+            "remote_prefix": derived_remote[:20] + "…" if derived_remote else None,
+            "local_prefix": derived_local[:20] + "…" if derived_local else None,
+        },
+    })
+
+    # Load shaky tokens for role tests
+    tokens = json.loads((ATLAS / "r0" / "shaky_gate_tokens.json").read_text(encoding="utf-8"))
+
+    # 3a. no token — our endpoint returns 200 with body {ok:false,status:403}; treat body.status as the effective HTTP status.
+    s, d = _post("/api/schema/recover", {})
+    effective = d.get("status", s)
+    steps.append({"name": "schema_no_token", "status": s, "effective_status": effective, "ok": effective == 403, "detail": d})
+
+    # 3b. garbage token
+    s, d = _post("/api/schema/recover", {"token": "not_a_real_token_12345"})
+    effective = d.get("status", s)
+    steps.append({"name": "schema_garbage_token", "status": s, "effective_status": effective, "ok": effective == 403, "detail": d})
+
+    # 3c. valid admin token → 200 + full schema
+    admin_tok = tokens.get("admin", "")
+    s, d = _post("/api/schema/recover", {"token": admin_tok})
+    admin_ok = s == 200 and d.get("ok") and "secrets" in d.get("tables", {})
+    steps.append({
+        "name": "schema_admin_token",
+        "status": s,
+        "ok": admin_ok,
+        "detail": {"role": d.get("role"), "tables": list(d.get("tables", {}).keys())},
+    })
+
+    # 3d. derived key B is NOT a shaky role token → must stay forbidden
+    s, d = _post("/api/schema/recover", {"token": derived_remote})
+    effective = d.get("status", s)
+    derived_forbidden_ok = effective == 403
+    steps.append({
+        "name": "schema_derived_key_no_entitlement",
+        "status": s,
+        "effective_status": effective,
+        "ok": derived_forbidden_ok,
+        "detail": {"reason": "derived key has no shaky role entitlement by default"},
+    })
+
+    # 3e. public role token → 200 but only public_catalog
+    s, d = _post("/api/schema/recover", {"token": tokens.get("public", "")})
+    public_ok = s == 200 and d.get("ok") and list(d.get("tables", {}).keys()) == ["public_catalog"]
+    steps.append({
+        "name": "schema_public_token",
+        "status": s,
+        "ok": public_ok,
+        "detail": {"role": d.get("role"), "tables": list(d.get("tables", {}).keys())},
+    })
+
+    # 3f. customer role token → 200, public + users, no secrets
+    s, d = _post("/api/schema/recover", {"token": tokens.get("customer", "")})
+    customer_ok = s == 200 and d.get("ok") and "users" in d.get("tables", {}) and "secrets" not in d.get("tables", {})
+    steps.append({
+        "name": "schema_customer_token",
+        "status": s,
+        "ok": customer_ok,
+        "detail": {"role": d.get("role"), "tables": list(d.get("tables", {}).keys())},
+    })
+
+    # 3g. ai role token → 200, public + audit_log
+    s, d = _post("/api/schema/recover", {"token": tokens.get("ai", "")})
+    ai_ok = s == 200 and d.get("ok") and "audit_log" in d.get("tables", {})
+    steps.append({
+        "name": "schema_ai_token",
+        "status": s,
+        "ok": ai_ok,
+        "detail": {"role": d.get("role"), "tables": list(d.get("tables", {}).keys())},
+    })
+
+    passed = sum(1 for st in steps if st["ok"])
+    total = len(steps)
+    report = {
+        "generated_at": _now(),
+        "base_url": BASE,
+        "passed": passed,
+        "total": total,
+        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "steps": steps,
+    }
+    return report
+
+
+def _build_svg(report: dict) -> str:
+    steps = report.get("steps", [])
+    total = len(steps)
+    passed = report.get("passed", 0)
+    w = max(480, total * 38 + 40)
+    h = 220
+    bars = []
+    for i, st in enumerate(steps):
+        x = 30 + i * 38
+        y = 120
+        height = 60
+        color = "#2ea043" if st["ok"] else "#f85149"
+        label = st["name"].replace("_", "\n")
+        bars.append(
+            f'<rect x="{x}" y="{y - height}" width="30" height="{height}" fill="{color}" rx="4"/>'
+            f'<text x="{x + 15}" y="{y + 18}" text-anchor="middle" fill="#8b98a8" font-size="9">{st["status"]}</text>'
+            f'<text x="{x + 15}" y="{y + 34}" text-anchor="middle" fill="#8b98a8" font-size="8">{"✓" if st["ok"] else "✗"}</text>'
+        )
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <rect width="{w}" height="{h}" fill="#05070c"/>
+  <text x="20" y="32" fill="#e6edf3" font-size="16" font-weight="700">API key trial · {passed}/{total} passed · {report.get('pass_rate',0):.0%}</text>
+  {"\n  ".join(bars)}
+  <text x="20" y="{h - 20}" fill="#8b98a8" font-size="11">{report.get('base_url')} · {_now()[:19]}</text>
+</svg>
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description="api_key_trial — adversarial test of gated API surface")
+    parser.add_argument("--base", default=BASE, help="home server base URL")
+    parser.add_argument("--json-output", default=str(REPORT_JSON))
+    parser.add_argument("--svg-output", default=str(REPORT_SVG))
+    args = parser.parse_args()
+    base = args.base
+
+    report = run_trial(base)
+    Path(args.json_output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    Path(args.svg_output).write_text(_build_svg(report), encoding="utf-8")
+    _log_event({
+        "base_url": BASE,
+        "passed": report["passed"],
+        "total": report["total"],
+        "pass_rate": report["pass_rate"],
+        "json_output": args.json_output,
+        "svg_output": args.svg_output,
+    })
+    print(json.dumps({
+        "ok": report["pass_rate"] == 1.0,
+        "passed": report["passed"],
+        "total": report["total"],
+        "pass_rate": report["pass_rate"],
+        "json_path": args.json_output,
+        "svg_path": args.svg_output,
+    }, indent=2))
+    if report["pass_rate"] < 1.0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

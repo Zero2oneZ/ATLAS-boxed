@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""cellbehavior — compute behavior tuple for an atomic cell.
+
+The "object = 1" pattern: every cell starts from a class default (behaviors_v0.json),
+then adjective + pose + depth_band modifiers (behavior_modifiers_v0.json) tweak it.
+No LLM. Pure lookup + delta-sum + clamp.
+
+USAGE:
+  cellbehavior --class creature_large --adj fat,lazy --pose perched --band foreground
+  cellbehavior --json '{"class":"creature_large","adjectives":["fat","lazy"],"pose":"perched","depth_band":"midground"}'
+  cellbehavior --scene /data/Projects/ATLAS/scenes/<cid>.json     # walk every entity
+  cellbehavior --session "<prompt>"                                # via cascade session
+
+The output is one JSON object per entity (or one object total in --json/--class mode):
+{
+  "speed": 0.1, "strength": 1.0, "aggression": 0.2, "restivity": 0.7,
+  "agency": 0.4, "mobility": 0.0,
+  "lifecycle": "adult",
+  "jurisdiction": ["bridge","tower"],
+  "godot_node": "CharacterBody3D",
+  "rig": "quadruped_large",
+  "pose_set": ["idle","stomp","charge","roar","sleep"],
+  "_provenance": {"class_default":"creature_large","adjectives":["fat","lazy"],"pose":"perched"}
+}
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BEHAVIORS  = ATLAS / "passes/behaviors_v0.json"
+MODIFIERS  = ATLAS / "passes/behavior_modifiers_v0.json"
+NUMERIC_AXES = ("speed","strength","aggression","restivity","agency","mobility")
+
+def _load(p):
+    return json.loads(Path(p).read_text())
+
+def _clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+def compute(cls, adjectives=None, pose=None, depth_band=None,
+            behaviors=None, modifiers=None):
+    """Apply class default + adjective + pose + depth_band modifiers.
+
+    Returns the resolved behavior dict + provenance.
+    Modifier rules:
+      - numeric deltas SUM across modifiers; result clamped to [0,1]
+      - `lifecycle` is an explicit override (last modifier wins)
+      - `jurisdiction_add` appends to jurisdiction list (deduped)
+      - other keys: explicit wins, last-modifier-wins
+    """
+    behaviors = behaviors or _load(BEHAVIORS)
+    modifiers = modifiers or _load(MODIFIERS)
+    base = behaviors.get(cls) or behaviors["_default"]
+    out = json.loads(json.dumps(base))  # deepcopy
+    out.setdefault("jurisdiction", [])
+
+    deltas_log = []
+
+    def apply(mod, source):
+        if not isinstance(mod, dict):
+            return
+        deltas_log.append({"source": source, "deltas": mod})
+        for k, v in mod.items():
+            if k in NUMERIC_AXES:
+                out[k] = _clamp((out.get(k, 0.0) or 0.0) + v)
+            elif k == "jurisdiction_add":
+                cur = list(out.get("jurisdiction") or [])
+                for j in (v or []):
+                    if j not in cur:
+                        cur.append(j)
+                out["jurisdiction"] = cur
+            elif k == "render_priority":
+                # transient context field — pass through but don't clamp to [0,1]
+                out["render_priority"] = v
+            else:
+                # discrete fields (lifecycle, etc.) — explicit override
+                out[k] = v
+
+    adj_mods = modifiers.get("adjectives") or {}
+    for a in (adjectives or []):
+        m = adj_mods.get(a) or adj_mods.get(a.lower())
+        if m: apply(m, f"adj:{a}")
+
+    if pose:
+        m = (modifiers.get("poses") or {}).get(pose) or (modifiers.get("poses") or {}).get(pose.lower())
+        if m: apply(m, f"pose:{pose}")
+
+    if depth_band:
+        m = (modifiers.get("depth_band_context") or {}).get(depth_band)
+        if m: apply(m, f"band:{depth_band}")
+
+    out["_provenance"] = {
+        "class_default": cls,
+        "adjectives": list(adjectives or []),
+        "pose": pose,
+        "depth_band": depth_band,
+        "modifiers_applied": deltas_log,
+    }
+    return out
+
+def _load_session(prompt):
+    p = ATLAS / "cascade_sessions" / f"{hashlib.sha256(prompt.encode()).hexdigest()[:16]}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+def _scene_from_session(state):
+    s2 = state.get("stage2") or {}
+    cid = s2.get("cid")
+    if not cid: return None
+    p = ATLAS / "scenes" / f"{cid}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--class", dest="cls", help="noun class (creature_large, humanoid, ...)")
+    ap.add_argument("--adj", help="comma-separated adjectives")
+    ap.add_argument("--pose")
+    ap.add_argument("--band", help="depth_band: foreground|midground|background")
+    ap.add_argument("--json", help="inline JSON entity dict")
+    ap.add_argument("--scene", help="path to scene_merged_v0 JSON (walks .entities)")
+    ap.add_argument("--session", help="cascade prompt to load → stage2 scene")
+    args = ap.parse_args()
+
+    behaviors = _load(BEHAVIORS)
+    modifiers = _load(MODIFIERS)
+
+    entities_in = []
+    if args.session:
+        st = _load_session(args.session)
+        if not st: sys.exit(f"no cascade session for prompt: {args.session!r}")
+        scene = _scene_from_session(st)
+        if not scene: sys.exit("session has no stage 2 scene yet")
+        entities_in = scene.get("entities") or []
+    elif args.scene:
+        scene = json.loads(Path(args.scene).read_text())
+        entities_in = scene.get("entities") or []
+    elif args.json:
+        entities_in = [json.loads(args.json)]
+    elif args.cls:
+        entities_in = [{
+            "name": "_inline",
+            "class": args.cls,
+            "adjectives": (args.adj or "").split(",") if args.adj else [],
+            "pose": args.pose,
+            "depth_band": args.band,
+        }]
+    else:
+        ap.error("provide --class OR --json OR --scene OR --session")
+
+    out = []
+    for e in entities_in:
+        b = compute(
+            cls=e.get("class") or "_default",
+            adjectives=e.get("adjectives") or [],
+            pose=e.get("pose"),
+            depth_band=e.get("depth_band"),
+            behaviors=behaviors, modifiers=modifiers,
+        )
+        b["name"] = e.get("name", "_inline")
+        out.append(b)
+
+    if len(out) == 1 and (args.cls or args.json):
+        print(json.dumps(out[0], indent=2))
+    else:
+        print(json.dumps(out, indent=2))
+
+if __name__ == "__main__":
+    main()

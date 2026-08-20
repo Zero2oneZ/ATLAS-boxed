@@ -1,0 +1,964 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""loop_hex_mirror — tri-loop hex/bitwise DOM diff analyzer.
+
+USAGE:
+  loop_hex_mirror collect --session CID --loops events,dom,reason
+  loop_hex_mirror hexify --input /tmp/loop_data.json
+  loop_hex_mirror flip --input /tmp/loop_data.json
+  loop_hex_mirror diff --input /tmp/loop_data.json
+  loop_hex_mirror dom --input /tmp/loop_data.json --output passes/LOOP_HEX_MIRROR.svg
+  loop_hex_mirror graph --input /tmp/loop_data.json --output docs/LOOP_HEX_MIRROR_GRAPH.svg
+  loop_hex_mirror run --session CID --loops events,dom,reason
+
+Env:
+  ATLAS                default /data/Projects/ATLAS
+  ATLAS_SESSION_CID    current session id
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, itertools, json, os, re, sqlite3, struct, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+DOM_DIR = ATLAS / "stores" / "browser_dom_memory"
+REASON_DB = ATLAS / "stores" / "reason_compiler.sqlite"
+REASON_DIR = ATLAS / "stores" / "reason"
+
+BLOCK_BITS = 256
+BLOCK_CHARS = BLOCK_BITS // 4  # 64 hex chars per block
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        mjson = json.dumps(meta, default=str)
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "loop_hex_mirror",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", mjson],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def _sha16(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _sha64(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:64]
+
+
+def _bits_to_hex(bits_text: str, length: int = BLOCK_CHARS) -> str:
+    """Convert a string of '0'/'1' space-separated bits to hex, trimmed to length."""
+    bits = "".join(ch for ch in bits_text if ch in "01")
+    if not bits:
+        return "0" * length
+    hex_out = "".join(format(int(bits[i:i+4], 2), "x") for i in range(0, len(bits), 4))
+    return (hex_out + "0" * length)[:length]
+
+
+def _text_to_hex(text: str, length: int = BLOCK_CHARS) -> str:
+    """Hex-encode printable text bytes; trimmed/padded to length."""
+    data = text.encode("utf-8", errors="ignore")
+    hex_out = data.hex()
+    return (hex_out + "0" * length)[:length]
+
+
+def _collect_events(session_cid: str, limit: int = 64) -> list[str]:
+    if not DB_PATH.exists():
+        return []
+    try:
+        c = sqlite3.connect(str(DB_PATH))
+        c.row_factory = sqlite3.Row
+        rows = c.execute(
+            "SELECT bin, kind, meta_json FROM events WHERE session=? ORDER BY id DESC LIMIT ?",
+            (session_cid, limit)
+        ).fetchall()
+        c.close()
+        return [_sha16(f"{r['bin']}|{r['kind']}|{r['meta_json'] or ''}") for r in rows]
+    except Exception:
+        return []
+
+
+def _collect_dom(session_cid: str) -> list[str]:
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        import struct
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            tokens = cell.get("tokens", [])
+            # pack first 8 tokens as uint32 little-endian -> 32 bytes -> hex
+            payload = b"".join(struct.pack("<I", t) for t in tokens[:8]) if tokens else b""
+            out.append(payload.hex()[:64] if payload else "0" * 64)
+        return out
+    except Exception:
+        return []
+
+
+def _collect_reason(session_cid: str) -> list[str]:
+    if not REASON_DB.exists():
+        return []
+    try:
+        c = sqlite3.connect(str(REASON_DB))
+        c.row_factory = sqlite3.Row
+        # collect reasoning_steps for seed packets whose prompt contains session_cid or any seed
+        rows = c.execute(
+            """SELECT s.step_cid, s.current_text
+               FROM reasoning_steps s
+               JOIN seed_packets p ON s.seed_cid = p.seed_cid
+               ORDER BY p.created_at DESC, s.step_index ASC LIMIT ?""",
+            (64,)
+        ).fetchall()
+        c.close()
+        return [_sha16(r["current_text"]) for r in rows]
+    except Exception:
+        return []
+
+
+def _collect_capture_from_dom_memory(session_cid: str) -> list[str]:
+    """Read capture cells (headers+cookies) from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") == "capture.headers_cookies":
+                out.append(_sha16(cell.get("dom_text", "")))
+        return out
+    except Exception:
+        return []
+
+
+def _collect_dom_full(session_cid: str) -> list[str]:
+    """Read full DOM cells (snapshot.full) from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") in ("snapshot.full", "full"):
+                text = cell.get("dom_text", "")
+                if text.startswith("DOM:"):
+                    text = text.split("\n\nCOLORS:")[0].replace("DOM:\n", "", 1)
+                out.append(_sha16(text))
+        return out
+    except Exception:
+        return []
+
+
+def _collect_rgbs(session_cid: str) -> list[str]:
+    """Read RGB hex cells from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") == "rgbs":
+                out.append(_sha64(cell.get("dom_text", "")))
+        return out
+    except Exception:
+        return []
+
+
+def _collect_server_colors(session_cid: str) -> list[str]:
+    """Read server-colors cells from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") == "server_colors":
+                out.append(_sha64(cell.get("dom_text", "")))
+        return out
+    except Exception:
+        return []
+
+
+def _collect_binary(session_cid: str) -> list[str]:
+    """Read binary derivative cells from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") == "binary":
+                text = cell.get("dom_text", "")
+                out.append(_bits_to_hex(text))
+        return out
+    except Exception:
+        return []
+
+
+def _collect_ascii(session_cid: str) -> list[str]:
+    """Read ASCII derivative cells from browser_dom_memory store."""
+    p = DOM_DIR / f"{session_cid}.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = []
+        for cell in data.get("cells", []):
+            if cell.get("action") == "ascii":
+                text = cell.get("dom_text", "")
+                out.append(_text_to_hex(text))
+        return out
+    except Exception:
+        return []
+
+
+KNOWN_LOOPS = {"events", "dom", "reason", "capture", "dom_full", "rgbs", "server_colors", "binary", "ascii"}
+
+
+def _collect(session_cid: str, loops: list[str]) -> dict:
+    data = {"session": session_cid, "collected_at": _iso()}
+    dispatch = {
+        "events": _collect_events,
+        "dom": _collect_dom,
+        "reason": _collect_reason,
+        "capture": _collect_capture_from_dom_memory,
+        "dom_full": _collect_dom_full,
+        "rgbs": _collect_rgbs,
+        "server_colors": _collect_server_colors,
+        "binary": _collect_binary,
+        "ascii": _collect_ascii,
+    }
+    for name in loops:
+        data[name] = dispatch.get(name, lambda _: [])(session_cid)
+    return data
+
+
+def _normalize_blocks(values: list[str], block_chars: int = BLOCK_CHARS) -> list[str]:
+    """Concatenate values, pad/truncate to a multiple of block_chars."""
+    concat = "".join(values)
+    if not concat:
+        concat = "0"
+    # pad with zeros to block boundary
+    pad_len = (block_chars - len(concat) % block_chars) % block_chars
+    concat += "0" * pad_len
+    return [concat[i:i + block_chars] for i in range(0, len(concat), block_chars)]
+
+
+def _hexify(data: dict) -> dict:
+    out = {"session": data.get("session"), "collected_at": data.get("collected_at"), "hexified_at": _iso()}
+    for key in data:
+        if key in ("session", "collected_at"):
+            continue
+        out[key] = _normalize_blocks(data[key])
+    return out
+
+
+def _reverse_mirror(hex_str: str) -> str:
+    """Reverse the hex string and flip each nibble (F - nibble)."""
+    flipped = "".join(format(0xF - int(ch, 16), "x") for ch in hex_str)
+    return flipped[::-1]
+
+
+def _xor_hex(a: str, b: str) -> str:
+    """Bitwise XOR of two equal-length hex strings."""
+    return "".join(format(int(ac, 16) ^ int(bc, 16), "x") for ac, bc in zip(a, b))
+
+
+def _rotate_left(hex_str: str, n: int = 1) -> str:
+    n %= len(hex_str)
+    return hex_str[n:] + hex_str[:n]
+
+
+def _rotate_right(hex_str: str, n: int = 1) -> str:
+    n %= len(hex_str)
+    return hex_str[-n:] + hex_str[:-n]
+
+
+def _nibble_swap(hex_str: str) -> str:
+    """Swap high and low nibbles of each byte."""
+    return "".join(ch + prev for prev, ch in zip(hex_str[0::2], hex_str[1::2]))
+
+
+def _byte_swap(hex_str: str) -> str:
+    """Reverse byte order (each byte = two hex chars)."""
+    bytes_list = [hex_str[i:i+2] for i in range(0, len(hex_str), 2)]
+    return "".join(reversed(bytes_list))
+
+
+def _apply_op(op: str, hex_str: str) -> str:
+    if op == "reverse_mirror":
+        return _reverse_mirror(hex_str)
+    if op == "rotate_left":
+        return _rotate_left(hex_str)
+    if op == "rotate_right":
+        return _rotate_right(hex_str)
+    if op == "nibble_swap":
+        return _nibble_swap(hex_str)
+    if op == "byte_swap":
+        return _byte_swap(hex_str)
+    if op == "identity":
+        return hex_str
+    raise ValueError(f"unknown op: {op}")
+
+
+def _inverse_op(op: str) -> str:
+    if op in ("reverse_mirror", "nibble_swap", "byte_swap", "identity"):
+        return op
+    if op == "rotate_left":
+        return "rotate_right"
+    if op == "rotate_right":
+        return "rotate_left"
+    raise ValueError(f"unknown op: {op}")
+
+
+OPCODES = ["reverse_mirror", "rotate_left", "rotate_right", "nibble_swap", "byte_swap", "identity"]
+
+
+def _pad_or_truncate(s: str, length: int) -> str:
+    if len(s) >= length:
+        return s[:length]
+    return s + "0" * (length - len(s))
+
+
+def _analyze(hex_data: dict, loop_order: list[str] = None,
+             op_A: str = "reverse_mirror", op_B: str = "identity", op_C: str = "identity",
+             rot_A: int = 0, rot_B: int = 0, rot_C: int = 0) -> dict:
+    order = loop_order or ["events", "capture", "reason"]
+    blocks = [_pad_or_truncate((hex_data.get(k) or ["0" * BLOCK_CHARS])[0], BLOCK_CHARS) for k in order]
+    A, B, C = blocks[0], blocks[1], blocks[2]
+
+    a_rot = _rotate_left(A, rot_A)
+    b_rot = _rotate_left(B, rot_B)
+    c_rot = _rotate_left(C, rot_C)
+
+    a_prime = _apply_op(op_A, a_rot)
+    b_prime = _apply_op(op_B, b_rot)
+    c_prime = _apply_op(op_C, c_rot)
+    flip = _xor_hex(a_prime, b_prime)
+    leftover = _xor_hex(flip, c_prime)
+
+    ones = sum(int(ch, 16).bit_count() for ch in leftover)
+    truth_score = round(ones / (BLOCK_CHARS * 4), 4)
+    convergence = round(1.0 - truth_score, 4)
+
+    # backtrack: measure how close the leftover is to each original loop
+    def _truth_of(hex_str: str) -> float:
+        ones = sum(int(ch, 16).bit_count() for ch in hex_str)
+        return round(ones / (BLOCK_CHARS * 4), 4)
+
+    backtrack_A = _truth_of(_xor_hex(leftover, A))
+    backtrack_B = _truth_of(_xor_hex(leftover, B))
+    backtrack_C = _truth_of(_xor_hex(leftover, C))
+    backtrack = round((backtrack_A + backtrack_B + backtrack_C) / 3.0, 4)
+
+    return {
+        "A": A, "B": B, "C": C,
+        "loop_A": order[0], "loop_B": order[1], "loop_C": order[2],
+        "op_A": op_A, "op_B": op_B, "op_C": op_C,
+        "rot_A": rot_A, "rot_B": rot_B, "rot_C": rot_C,
+        "a_prime": a_prime, "b_prime": b_prime, "c_prime": c_prime,
+        "flip": flip,
+        "leftover": leftover,
+        "truth_score": truth_score,
+        "convergence": convergence,
+        "backtrack_A": backtrack_A,
+        "backtrack_B": backtrack_B,
+        "backtrack_C": backtrack_C,
+        "backtrack": backtrack,
+        "analyzed_at": _iso(),
+    }
+
+
+def _build_bb(hex_data: dict, analysis: dict) -> str:
+    return f"""# loop_hex_mirror.bb — tri-loop diff kernel
+let active_addr 0
+let block_chars {BLOCK_CHARS}
+let truth_score {int(analysis.get('truth_score', 0) * 1000)}
+let convergence {int(analysis.get('convergence', 0) * 1000)}
+let backtrack {int(analysis.get('backtrack', 0) * 1000)}
+let cell_count {BLOCK_CHARS}
+let loop_A_hash {int(analysis.get('A', '0' * BLOCK_CHARS)[:8], 16)}
+let loop_B_hash {int(analysis.get('B', '0' * BLOCK_CHARS)[:8], 16)}
+let loop_C_hash {int(analysis.get('C', '0' * BLOCK_CHARS)[:8], 16)}
+let leftover_hash {int(analysis.get('leftover', '0' * BLOCK_CHARS)[:8], 16)}
+let op_A_hash {int(hashlib.sha256((analysis.get('op_A','')).encode()).hexdigest()[:8], 16)}
+let op_B_hash {int(hashlib.sha256((analysis.get('op_B','')).encode()).hexdigest()[:8], 16)}
+let op_C_hash {int(hashlib.sha256((analysis.get('op_C','')).encode()).hexdigest()[:8], 16)}
+let rot_A {analysis.get('rot_A', 0)}
+let rot_B {analysis.get('rot_B', 0)}
+let rot_C {analysis.get('rot_C', 0)}
+emit active_addr active_addr
+emit block_chars block_chars
+emit truth_score truth_score
+emit convergence convergence
+emit backtrack backtrack
+emit cell_count cell_count
+emit loop_A_hash loop_A_hash
+emit loop_B_hash loop_B_hash
+emit loop_C_hash loop_C_hash
+emit leftover_hash leftover_hash
+emit op_A_hash op_A_hash
+emit op_B_hash op_B_hash
+emit op_C_hash op_C_hash
+emit rot_A rot_A
+emit rot_B rot_B
+emit rot_C rot_C
+"""
+
+
+def _build_svg(hex_data: dict, analysis: dict, top_table: list = None) -> str:
+    leftover = analysis.get("leftover", "0" * BLOCK_CHARS)
+    A = analysis.get("A", "0" * BLOCK_CHARS)
+    B = analysis.get("B", "0" * BLOCK_CHARS)
+    C = analysis.get("C", "0" * BLOCK_CHARS)
+    top_table = top_table or []
+
+    # generate control cells from leftover nibbles
+    cols = 16
+    size = 32
+    gap = 4
+    cells = []
+    for i, ch in enumerate(leftover):
+        x = 24 + (i % cols) * (size + gap)
+        y = 180 + (i // cols) * (size + gap)
+        # color by nibble magnitude
+        intensity = int(ch, 16) / 15.0
+        fill = f"rgb({int(20+intensity*100)},{int(180-intensity*120)},{int(200-intensity*80)})"
+        cells.append(
+            f'<rect class="cell" data-do="select {i}" x="{x}" y="{y}" width="{size}" height="{size}" '
+            f'fill="{fill}" stroke="#252c38" stroke-width="1" rx="4"/>'
+            f'<text class="addr" x="{x + size/2}" y="{y + size/2 + 4}" text-anchor="middle">{ch}</text>'
+        )
+    cells_svg = "\n".join(cells)
+
+    # graph tracks
+    track_h = 24
+    track_w = 640
+    track_y = 380
+    tracks = []
+    for idx, (label, stream) in enumerate([("A", A), ("B", B), ("C", C), ("truth", leftover)]):
+        y = track_y + idx * (track_h + 16)
+        tracks.append(f'<text class="label" x="10" y="{y + 16}">{label}</text>')
+        for i, ch in enumerate(stream):
+            x = 50 + i * (track_w / max(len(stream), 1))
+            intensity = int(ch, 16) / 15.0
+            fill = f"rgb({int(20+intensity*100)},{int(180-intensity*120)},{int(200-intensity*80)})"
+            tracks.append(f'<rect x="{x}" y="{y}" width="{track_w/len(stream)-1}" height="{track_h}" fill="{fill}"/>')
+
+    tracks_svg = "\n".join(tracks)
+
+    svg = f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:atlas="https://nixstring/atlas" viewBox="0 0 720 560" width="720" height="560">
+  <atlas:program version="1">
+
+    <atlas:layer type="op" id="state" z="0">
+      <atlas:bb>
+        let active_addr 0
+        let block_chars {BLOCK_CHARS}
+        let truth_score {int(analysis.get('truth_score', 0) * 1000)}
+        let cell_count {BLOCK_CHARS}
+        let loop_A_hash {int(A[:8], 16)}
+        let loop_B_hash {int(B[:8], 16)}
+        let loop_C_hash {int(C[:8], 16)}
+        let leftover_hash {int(leftover[:8], 16)}
+        emit active_addr active_addr
+        emit block_chars block_chars
+        emit truth_score truth_score
+        emit cell_count cell_count
+        emit loop_A_hash loop_A_hash
+        emit loop_B_hash loop_B_hash
+        emit loop_C_hash loop_C_hash
+        emit leftover_hash leftover_hash
+      </atlas:bb>
+    </atlas:layer>
+
+    <atlas:layer type="style" id="theme" z="1">
+      <![CDATA[
+        .bg{{fill:#05070c}}
+        .panel{{fill:#0b0f16;stroke:#1f2630;stroke-width:1.5;rx:12}}
+        .title{{fill:#e6edf3;font-family:system-ui;font-size:20px;font-weight:700}}
+        .subtitle{{fill:#8b98a8;font-family:system-ui;font-size:11px}}
+        .label{{fill:#8b98a8;font-family:system-ui;font-size:11px;font-weight:600}}
+        .kpi{{fill:#e6edf3;font-family:system-ui;font-size:24px;font-weight:800}}
+        .addr{{fill:#05070c;font-family:monospace;font-size:12px;font-weight:700;pointer-events:none}}
+        .cell{{cursor:pointer}}
+        .cell:hover{{stroke:#38e8d0;stroke-width:2}}
+        .detail{{fill:#8b98a8;font-family:monospace;font-size:9px}}
+        .northstar{{fill:#38e8d0;font-family:system-ui;font-size:12px;font-weight:700}}
+      ]]>
+    </atlas:layer>
+
+    <atlas:layer type="render" id="scene" z="2">
+      <rect class="bg" x="0" y="0" width="720" height="560"/>
+      <text class="title" x="18" y="32">LOOP_HEX_MIRROR.svg · tri-loop bitwise DOM diff</text>
+      <text class="subtitle" x="18" y="50">op(A) XOR op(B) XOR op(C) → leftover truth grid · {analysis.get('op_A','rev')}·{analysis.get('op_B','id')}·{analysis.get('op_C','id')}</text>
+
+      <g transform="translate(14,64)">
+        <rect class="panel" x="0" y="0" width="692" height="96"/>
+        <text class="label" x="12" y="18">TRUTH SCORE</text>
+        <text class="kpi" x="12" y="46" id="truth-kpi">{{{{op.truth_score / 1000}}}}</text>
+        <text class="detail" x="12" y="60">convergence {analysis.get('convergence', 0)} · backtrack {analysis.get('backtrack', 0)}</text>
+
+        <text class="label" x="200" y="18">BLOCK CHARS</text>
+        <text class="kpi" x="200" y="46">{{{{op.block_chars}}}}</text>
+
+        <text class="label" x="330" y="18">A: {analysis.get('loop_A','events')[:8]} op={analysis.get('op_A','rev')[:6]} r{analysis.get('rot_A',0)}</text>
+        <text class="detail" x="330" y="46">{A[:8]}</text>
+
+        <text class="label" x="470" y="18">B: {analysis.get('loop_B','capture')[:8]} op={analysis.get('op_B','id')[:6]} r{analysis.get('rot_B',0)}</text>
+        <text class="detail" x="470" y="46">{B[:8]}</text>
+
+        <text class="label" x="610" y="18">C: {analysis.get('loop_C','reason')[:8]} op={analysis.get('op_C','id')[:6]} r{analysis.get('rot_C',0)}</text>
+        <text class="detail" x="610" y="46">{C[:8]}</text>
+      </g>
+
+      <g id="truth-grid" transform="translate(0,0)">
+        {cells_svg}
+      </g>
+
+      <g transform="translate(14,{track_y - 20})">
+        <rect class="panel" x="0" y="0" width="692" height="140"/>
+        <text class="label" x="12" y="18">Loop comparison graph</text>
+        {tracks_svg}
+      </g>
+
+      <text class="northstar" x="18" y="548">☆ {analysis.get('loop_A','events')}·{analysis.get('op_A','rev')} r{analysis.get('rot_A',0)} XOR {analysis.get('loop_B','capture')}·{analysis.get('op_B','id')} r{analysis.get('rot_B',0)} XOR {analysis.get('loop_C','reason')}·{analysis.get('op_C','id')} r{analysis.get('rot_C',0)} → control layer</text>
+      <g transform="translate(14, 388)">
+        <rect class="panel" x="0" y="0" width="692" height="{min(120, 14 + len(top_table)*12)}"/>
+        <text class="label" x="12" y="14">Top rotations (truth ↓)</text>
+{''.join(f'        <text class="detail" x="12" y="{26 + i*12}">{r.get("iteration", i+1):03d}: {"/".join(r["loops"][:3])} ops={"/".join(r["ops"][:3])} rots={"/".join(str(x) for x in r["rots"][:3])} truth={r["truth_score"]} conv={r["convergence"]} bt={r["backtrack"]}</text>\n' for i, r in enumerate(top_table[:8]))}
+      </g>
+    </atlas:layer>
+
+    <atlas:layer type="control" id="ui" z="3">
+      <script type="text/javascript">
+        <![CDATA[
+        (function(){{
+          if (window.__loopHexMirrorWired) return;
+          window.__loopHexMirrorWired = true;
+          const A = '{A}';
+          const B = '{B}';
+          const C = '{C}';
+          const leftover = '{leftover}';
+          const truthEl = document.getElementById('truth-kpi');
+          if (truthEl) truthEl.textContent = ({{op.truth_score}} / 1000).toFixed(4);
+          document.querySelectorAll('.cell').forEach((cell, i) => {{
+            cell.addEventListener('click', () => {{
+              const detail = `addr ${{i}}\\nA: ${{A[i] || '-'}}\\nB: ${{B[i] || '-'}}\\nC: ${{C[i] || '-'}}\\ntruth: ${{leftover[i] || '-'}}`;
+              console.log(detail);
+              if (window.__atlas && window.__atlas.fire) window.__atlas.fire('loop_hex_mirror.select', {{addr: i, a: A[i], b: B[i], c: C[i], truth: leftover[i]}});
+            }});
+          }});
+        }})();
+        ]]>
+      </script>
+    </atlas:layer>
+
+  </atlas:program>
+</svg>
+'''
+    return svg
+
+
+def _build_graph_svg(analysis: dict, top_table: list = None) -> str:
+    A = analysis.get("A", "0" * BLOCK_CHARS)
+    B = analysis.get("B", "0" * BLOCK_CHARS)
+    C = analysis.get("C", "0" * BLOCK_CHARS)
+    leftover = analysis.get("leftover", "0" * BLOCK_CHARS)
+    top_table = top_table or []
+
+    w, h = 900, 520
+    cols = len(A)
+    cell_w = w / cols
+    tracks = [
+        (f"A ({analysis.get('loop_A','events')}) op={analysis.get('op_A','rev')[:8]} r{analysis.get('rot_A',0)}", A, 60),
+        (f"B ({analysis.get('loop_B','capture')}) op={analysis.get('op_B','id')[:8]} r{analysis.get('rot_B',0)}", B, 120),
+        (f"C ({analysis.get('loop_C','reason')}) op={analysis.get('op_C','id')[:8]} r{analysis.get('rot_C',0)}", C, 180),
+        ("truth (leftover)", leftover, 260),
+    ]
+    rows_svg = []
+    for label, stream, y in tracks:
+        rows_svg.append(f'<text class="label" x="10" y="{y + 16}">{label}</text>')
+        for i, ch in enumerate(stream):
+            intensity = int(ch, 16) / 15.0
+            fill = f"rgb({int(20+intensity*100)},{int(180-intensity*120)},{int(200-intensity*80)})"
+            rows_svg.append(f'<rect x="{i*cell_w}" y="{y}" width="{cell_w-1}" height="30" fill="{fill}" stroke="#1f2630"/>')
+
+    # connection lines where leftover differs from C
+    lines = []
+    for i, (lc, cc) in enumerate(zip(leftover, C)):
+        if lc != cc:
+            x = (i + 0.5) * cell_w
+            lines.append(f'<line x1="{x}" y1="210" x2="{x}" y2="270" stroke="#ff4d4d" stroke-width="1" opacity="0.4"/>')
+
+    # top rotations bar chart
+    chart_y = 340
+    chart_h = 140
+    bar_w = w / max(len(top_table), 1) - 2
+    bars = []
+    bars.append(f'<text class="label" x="10" y="{chart_y + 16}">Top rotations truth scores (cold binary track)</text>')
+    for i, r in enumerate(top_table):
+        score = r.get("truth_score", 1.0)
+        bh = score * chart_h
+        fill = "#39ff14" if score < 0.35 else "#58a6ff"
+        bars.append(f'<rect x="{i* (bar_w+2)}" y="{chart_y + chart_h - bh}" width="{bar_w}" height="{bh}" fill="{fill}" opacity="0.8"/>')
+        bars.append(f'<text class="label" x="{i*(bar_w+2)}" y="{chart_y + chart_h + 12}" transform="rotate(45, {i*(bar_w+2)}, {chart_y + chart_h + 12})">{r.get("iteration", i+1)}</text>')
+
+    svg = f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <style>
+    .bg{{fill:#05070c}}
+    .label{{fill:#8b98a8;font-family:system-ui;font-size:12px;font-weight:600}}
+    .title{{fill:#e6edf3;font-family:system-ui;font-size:16px;font-weight:700}}
+  </style>
+  <rect class="bg" width="{w}" height="{h}"/>
+  <text class="title" x="20" y="30">LOOP_HEX_MIRROR_GRAPH · tri-loop diff graph + rotation truth bars</text>
+  {"\n".join(rows_svg)}
+  {"\n".join(lines)}
+  {"\n".join(bars)}
+</svg>
+'''
+    return svg
+
+
+def _build_report(data: dict, hex_data: dict, analysis: dict, top_table: list = None) -> str:
+    top_table = top_table or []
+    lines = [
+        "# LOOP_HEX_MIRROR Report",
+        "",
+        f"Session: `{data.get('session')}`",
+        f"Collected: {data.get('collected_at')}",
+        f"Analyzed: {analysis.get('analyzed_at')}",
+        "",
+        "## Loop sources",
+        "",
+        "| loop | blocks | source |",
+        "|------|--------|--------|",
+    ]
+    source_map = {
+        "events": "events.sqlite", "dom": "stores/browser_dom_memory",
+        "reason": "stores/reason_compiler.sqlite", "capture": "browser headers+cookies",
+        "dom_full": "browser_dom_memory.snapshot.full", "rgbs": "browser_dom_memory.rgbs",
+        "server_colors": "ATLAS /api/server-colors.json",
+        "binary": "browser_dom_memory.binary", "ascii": "browser_dom_memory.ascii",
+    }
+    loop_keys = [k for k in hex_data if k not in ("session", "collected_at", "hexified_at")]
+    for key in loop_keys:
+        src = source_map.get(key, key)
+        blocks = len(hex_data.get(key, []))
+        lines.append(f"| {key} | {blocks} | {src} |")
+    lines += [
+        "",
+        "## Bitwise analysis",
+        "",
+        f"- loops: `{analysis.get('loop_A')}` / `{analysis.get('loop_B')}` / `{analysis.get('loop_C')}`",
+        f"- ops: A=`{analysis.get('op_A','reverse_mirror')}` B=`{analysis.get('op_B','identity')}` C=`{analysis.get('op_C','identity')}`",
+        f"- rots: A={analysis.get('rot_A',0)} B={analysis.get('rot_B',0)} C={analysis.get('rot_C',0)}",
+        f"- A: `{analysis.get('A')}`",
+        f"- B: `{analysis.get('B')}`",
+        f"- C: `{analysis.get('C')}`",
+        f"- op(A): `{analysis.get('a_prime', analysis.get('mirror_A',''))}`",
+        f"- flip = op(A) XOR op(B): `{analysis.get('flip')}`",
+        f"- leftover = flip XOR op(C): `{analysis.get('leftover')}`",
+        f"- truth score: `{analysis.get('truth_score')}`",
+        f"- convergence (1 - truth): `{analysis.get('convergence')}`",
+        f"- backtrack (avg leftover↔loop): `{analysis.get('backtrack')}`",
+        "",
+    ]
+    if top_table:
+        lines += [
+            "## Rotation table (top truth scores)",
+            "",
+            "| iter | loops | ops | rots | truth | convergence | backtrack |",
+            "|------|-------|-----|------|-------|-------------|-----------|",
+        ]
+        for r in top_table:
+            lines.append(
+                f"| {r.get('iteration', 0)} | {'/'.join(r['loops'][:3])} | "
+                f"{'/'.join(r['ops'][:3])} | {'/'.join(str(x) for x in r['rots'][:3])} | "
+                f"{r.get('truth_score')} | {r.get('convergence')} | {r.get('backtrack')} |"
+            )
+        lines += [""]
+    lines += [
+        "## Surfaces",
+        "",
+        "- `passes/LOOP_HEX_MIRROR.svg` — interactive control-grid surface.",
+        "- `docs/LOOP_HEX_MIRROR_GRAPH.svg` — comparison graph + rotation truth bars.",
+        "- `stores/loop_hex_mirror/ROTATION_<session>.json` — full rotation table.",
+        "",
+        "## Interpretation",
+        "",
+        "Each nibble in the `leftover` row is a control address. The truth score measures how much information survives the tri-loop XOR; lower is closer to consensus. Convergence = 1 - truth_score (subtract from 100%). Backtrack = average XOR distance between the leftover and each original loop, measuring how much the residual still points back to the source loops.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_collect(args):
+    loops = [x.strip() for x in args.loops.split(",")]
+    data = _collect(args.session or os.environ.get("ATLAS_SESSION_CID", "unknown"), loops)
+    print(json.dumps(data, indent=2))
+
+
+def cmd_hexify(args):
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    hex_data = _hexify(data)
+    print(json.dumps(hex_data, indent=2))
+
+
+def cmd_flip(args):
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    hex_data = _hexify(data)
+    analysis = _analyze(hex_data)
+    print(json.dumps({"hex": hex_data, "analysis": analysis}, indent=2))
+
+
+def cmd_diff(args):
+    cmd_flip(args)
+
+
+def cmd_dom(args):
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    hex_data = _hexify(data)
+    analysis = _analyze(hex_data)
+    svg = _build_svg(hex_data, analysis)
+    out = Path(args.output)
+    out.write_text(svg, encoding="utf-8")
+    _log_event("loop_hex_mirror.dom", {"path": str(out), "session": data.get("session"), "truth_score": analysis.get("truth_score")})
+    print(json.dumps({"ok": True, "path": str(out), "truth_score": analysis.get("truth_score")}))
+
+
+def cmd_graph(args):
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    hex_data = _hexify(data)
+    analysis = _analyze(hex_data)
+    svg = _build_graph_svg(analysis)
+    out = Path(args.output)
+    out.write_text(svg, encoding="utf-8")
+    _log_event("loop_hex_mirror.graph", {"path": str(out), "session": data.get("session"), "truth_score": analysis.get("truth_score")})
+    print(json.dumps({"ok": True, "path": str(out)}))
+
+
+def cmd_converge(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    loops = [x.strip() for x in args.loops.split(",")]
+    if len(loops) != 3:
+        print(json.dumps({"ok": False, "error": "converge requires exactly 3 comma-separated loops"}))
+        sys.exit(1)
+
+    data = _collect(session, loops)
+    hex_data = _hexify(data)
+
+    # seed reason compiler with a meta-prompt about the convergence goal
+    try:
+        meta_prompt = (
+            f"Convergence target: find opcode+rotation triple that minimizes XOR entropy across "
+            f"cold binary, RGB, and server palette loops for session {session}. "
+            f"Save every rotation's truth value and reverse-engineer backwards."
+        )
+        subprocess.run(
+            [str(ATLAS / "bin" / "reason_compiler"), "seed", meta_prompt],
+            capture_output=True, text=True, timeout=120
+        )
+    except Exception:
+        pass
+
+    orderings = list(set(itertools.permutations(loops)))
+    rotations = list(range(args.rotations)) if args.rotations > 0 else [0]
+    table = []
+    iteration = 0
+    for order in orderings:
+        for op_A in OPCODES:
+            for op_B in OPCODES:
+                for op_C in OPCODES:
+                    for rot_A in rotations:
+                        for rot_B in rotations:
+                            for rot_C in rotations:
+                                iteration += 1
+                                if args.max_iter and iteration > args.max_iter:
+                                    break
+                                analysis = _analyze(hex_data, list(order), op_A, op_B, op_C, rot_A, rot_B, rot_C)
+                                rec = {
+                                    "session": session,
+                                    "iteration": iteration,
+                                    "loops": list(order),
+                                    "ops": [op_A, op_B, op_C],
+                                    "rots": [rot_A, rot_B, rot_C],
+                                    "truth_score": analysis.get("truth_score"),
+                                    "convergence": analysis.get("convergence"),
+                                    "backtrack": analysis.get("backtrack"),
+                                }
+                                table.append(rec)
+                                if args.save_rotations:
+                                    _log_event("loop_hex_mirror.converge_step", rec)
+                                if args.max_iter and iteration > args.max_iter:
+                                    break
+                            if args.max_iter and iteration > args.max_iter:
+                                break
+                        if args.max_iter and iteration > args.max_iter:
+                            break
+                    if args.max_iter and iteration > args.max_iter:
+                        break
+                if args.max_iter and iteration > args.max_iter:
+                    break
+            if args.max_iter and iteration > args.max_iter:
+                break
+        if args.max_iter and iteration > args.max_iter:
+            break
+
+    # sort by truth_score (lower better), then backtrack (lower better)
+    table.sort(key=lambda r: (r["truth_score"], r["backtrack"]))
+    best_rec = table[0]
+    best_analysis = _analyze(hex_data, best_rec["loops"], *best_rec["ops"], *best_rec["rots"])
+    top_table = table[:args.top_n]
+
+    # save rotation table
+    rot_dir = ATLAS / "stores" / "loop_hex_mirror"
+    rot_dir.mkdir(parents=True, exist_ok=True)
+    rot_path = rot_dir / f"ROTATION_{session}.json"
+    rot_path.write_text(json.dumps({
+        "session": session,
+        "iterations": iteration,
+        "loops": loops,
+        "generated_at": _iso(),
+        "best": best_rec,
+        "table": top_table,
+    }, indent=2), encoding="utf-8")
+
+    # emit artifacts for best result
+    dom_path = ATLAS / "passes" / "LOOP_HEX_MIRROR.svg"
+    graph_path = ATLAS / "docs" / "LOOP_HEX_MIRROR_GRAPH.svg"
+    report_path = ATLAS / "docs" / "LOOP_HEX_MIRROR_REPORT.md"
+    bb_path = ATLAS / "bb" / "loop_hex_mirror.bb"
+
+    dom_path.write_text(_build_svg(hex_data, best_analysis, top_table), encoding="utf-8")
+    graph_path.write_text(_build_graph_svg(best_analysis, top_table), encoding="utf-8")
+    report_path.write_text(_build_report(data, hex_data, best_analysis, top_table), encoding="utf-8")
+    bb_path.write_text(_build_bb(hex_data, best_analysis), encoding="utf-8")
+
+    _log_event("loop_hex_mirror.converge", {
+        "session": session,
+        "truth_score": best_analysis.get("truth_score"),
+        "convergence": best_analysis.get("convergence"),
+        "backtrack": best_analysis.get("backtrack"),
+        "loops": best_rec["loops"],
+        "ops": best_rec["ops"],
+        "rots": best_rec["rots"],
+        "iterations": iteration,
+        "paths": [str(dom_path), str(graph_path), str(report_path), str(bb_path), str(rot_path)],
+    })
+
+    print(json.dumps({
+        "ok": True,
+        "session": session,
+        "iterations": iteration,
+        "truth_score": best_analysis.get("truth_score"),
+        "convergence": best_analysis.get("convergence"),
+        "backtrack": best_analysis.get("backtrack"),
+        "loops": best_rec["loops"],
+        "ops": best_rec["ops"],
+        "rots": best_rec["rots"],
+        "paths": [str(dom_path), str(graph_path), str(report_path), str(bb_path), str(rot_path)],
+    }, indent=2))
+
+
+def cmd_run(args):
+    session = args.session or os.environ.get("ATLAS_SESSION_CID", "unknown")
+    loops = [x.strip() for x in args.loops.split(",")]
+    data = _collect(session, loops)
+    hex_data = _hexify(data)
+    analysis = _analyze(hex_data)
+
+    dom_path = ATLAS / "passes" / "LOOP_HEX_MIRROR.svg"
+    graph_path = ATLAS / "docs" / "LOOP_HEX_MIRROR_GRAPH.svg"
+    report_path = ATLAS / "docs" / "LOOP_HEX_MIRROR_REPORT.md"
+
+    dom_path.write_text(_build_svg(hex_data, analysis), encoding="utf-8")
+    graph_path.write_text(_build_graph_svg(analysis), encoding="utf-8")
+    report_path.write_text(_build_report(data, hex_data, analysis), encoding="utf-8")
+
+    bb_path = ATLAS / "bb" / "loop_hex_mirror.bb"
+    bb_path.write_text(_build_bb(hex_data, analysis), encoding="utf-8")
+
+    _log_event("loop_hex_mirror.run", {
+        "session": session,
+        "truth_score": analysis.get("truth_score"),
+        "paths": [str(dom_path), str(graph_path), str(report_path), str(bb_path)],
+        "analysis": analysis,
+    })
+
+    print(json.dumps({
+        "ok": True,
+        "session": session,
+        "truth_score": analysis.get("truth_score"),
+        "paths": [str(dom_path), str(graph_path), str(report_path), str(bb_path)],
+        "analysis": analysis,
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="loop_hex_mirror — tri-loop hex bitwise DOM diff")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("collect", help="collect the three loops")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--loops", default="events,dom,reason")
+    p.set_defaults(func=cmd_collect)
+
+    p = sub.add_parser("hexify", help="hexify collected loop JSON")
+    p.add_argument("--input", required=True)
+    p.set_defaults(func=cmd_hexify)
+
+    p = sub.add_parser("flip", help="reverse-mirror A and XOR with B")
+    p.add_argument("--input", required=True)
+    p.set_defaults(func=cmd_flip)
+
+    p = sub.add_parser("diff", help="run full XOR diff")
+    p.add_argument("--input", required=True)
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("dom", help="emit SVG DOM control surface")
+    p.add_argument("--input", required=True)
+    p.add_argument("--output", default=str(ATLAS / "passes" / "LOOP_HEX_MIRROR.svg"))
+    p.set_defaults(func=cmd_dom)
+
+    p = sub.add_parser("graph", help="emit comparison graph SVG")
+    p.add_argument("--input", required=True)
+    p.add_argument("--output", default=str(ATLAS / "docs" / "LOOP_HEX_MIRROR_GRAPH.svg"))
+    p.set_defaults(func=cmd_graph)
+
+    p = sub.add_parser("run", help="collect, analyze, and emit all artifacts")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--loops", default="events,dom,reason")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("converge", help="search opcode/orderings+rotations to minimize XOR entropy")
+    p.add_argument("--session", default=os.environ.get("ATLAS_SESSION_CID", "unknown"))
+    p.add_argument("--loops", default="binary,rgbs,server_colors")
+    p.add_argument("--threshold", type=float, default=0.0)
+    p.add_argument("--max-iter", type=int, default=0)
+    p.add_argument("--rotations", type=int, default=4, help="rotation offsets 0..N-1")
+    p.add_argument("--top-n", type=int, default=16)
+    p.add_argument("--save-rotations", action="store_true")
+    p.set_defaults(func=cmd_converge)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

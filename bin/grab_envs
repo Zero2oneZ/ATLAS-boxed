@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""bin/grab_envs — GRAB ALL vars from every .env file across Tom's projects
+and build ONE consolidated tree file. NEVER overwrites. NEVER picks a winner.
+Preserves every occurrence with provenance so validation can decide later.
+
+Per Tom 2026-06-22:
+  "should just garb all and make a a big 1 but seperate duplicates dont write
+   over them and we just make a tree and then we figure whats valid"
+
+The TREE format keeps every (key, source, value, mtime) tuple. Conflicting
+values across .env files are preserved as separate `occurrences` entries —
+not collapsed, not silently overwritten. Validation is a SEPARATE step
+(`bin/commit_tree`, run after Tom reviews the tree).
+
+Output: /data/Projects/ATLAS/.cc/credential_tree.json (plaintext · gitignored)
+
+The tree file lives under .cc/ which the project gitignores. After
+`bin/commit_tree` lands the validated subset into the encrypted secrets_store
+(AES-256-GCM via accounts_v2.json), Tom can shred the plaintext tree.
+
+Usage:
+  bin/grab_envs                           # build tree from default sources
+  bin/grab_envs --sources A.env B.env     # explicit list
+  bin/grab_envs --output /path/tree.json  # override output location
+  bin/grab_envs --summary                 # print human-readable summary
+                                            after writing the tree
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DEFAULT_OUTPUT = ATLAS / ".cc/credential_tree.json"
+
+DEFAULT_SOURCES = [
+    "/home/tom/Projects/TrollzDotFun/.env",
+    "/data/Projects/gently/.env",
+    "/data/Projects/MediaLab/.env",
+    "/data/Projects/zero2onez/.env",
+    "/data/Projects/cc/.env",
+    "/data/Projects/ATLAS/.env",
+    "/data/Projects/lyv-realty-ai/.env",
+    "/data/Projects/trade-blob/.env",
+    "/data/Projects/GentlyOS-Rusted-Metal/.env",
+]
+
+SOURCE_TAGS = {
+    "TrollzDotFun":          "TROLLZ",
+    "gently":                "GENTLY",
+    "MediaLab":              "MEDIALAB",
+    "zero2onez":             "Z2O",
+    "cc":                    "CC",
+    "ATLAS":                 "ATLAS",
+    "lyv-realty-ai":         "LYV",
+    "trade-blob":            "TRADEBLOB",
+    "GentlyOS-Rusted-Metal": "ROOTED",
+}
+
+
+def source_tag(source_path: str) -> str:
+    for p in reversed(Path(source_path).parts):
+        if p in SOURCE_TAGS:
+            return SOURCE_TAGS[p]
+    return "UNK"
+
+
+# Permissive parser — handles strict KEY=VAL, export KEY=VAL,
+# quoted multi-line, escapes, inline comments on unquoted values.
+def parse_env(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    i = 0
+    lines = text.splitlines()
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):]
+        eq = stripped.find("=")
+        if eq <= 0:
+            continue
+        key = stripped[:eq].strip()
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key):
+            continue
+        val = stripped[eq+1:]
+        if val.startswith('"') and not (val.endswith('"') and len(val) > 1):
+            buf = [val[1:]]
+            while i < len(lines):
+                buf.append(lines[i])
+                if lines[i].rstrip().endswith('"'):
+                    buf[-1] = lines[i].rstrip()[:-1]
+                    i += 1
+                    break
+                i += 1
+            val = "\n".join(buf)
+        elif val.startswith("'") and not (val.endswith("'") and len(val) > 1):
+            buf = [val[1:]]
+            while i < len(lines):
+                buf.append(lines[i])
+                if lines[i].rstrip().endswith("'"):
+                    buf[-1] = lines[i].rstrip()[:-1]
+                    i += 1
+                    break
+                i += 1
+            val = "\n".join(buf)
+        else:
+            hash_pos = val.find(" #")
+            if hash_pos != -1:
+                val = val[:hash_pos]
+            val = val.strip()
+            if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                val = val[1:-1]
+        out[key] = val
+    return out
+
+
+def build_tree(sources: list[str]) -> dict:
+    """One pass · grab every (key, value, source, mtime) · keep ALL occurrences."""
+    tree: dict[str, dict] = {}
+    sources_meta: list[dict] = []
+
+    for src in sources:
+        meta: dict = {"path": src, "tag": source_tag(src)}
+        if not os.path.isfile(src):
+            meta["exists"] = False
+            sources_meta.append(meta)
+            continue
+        try:
+            text = Path(src).read_text(encoding="utf-8", errors="replace")
+            parsed = parse_env(text)
+        except Exception as e:
+            meta["exists"] = True
+            meta["parse_error"] = str(e)
+            sources_meta.append(meta)
+            continue
+        mtime = int(os.path.getmtime(src))
+        meta["exists"] = True
+        meta["mtime"] = mtime
+        meta["vars_found"] = len(parsed)
+        sources_meta.append(meta)
+
+        for k, v in parsed.items():
+            slot = tree.setdefault(k, {"occurrences": [], "n_occurrences": 0,
+                                       "values_identical": True, "value_lens": []})
+            slot["occurrences"].append({
+                "tag":       meta["tag"],
+                "source":    src,
+                "mtime":     mtime,
+                "value":     v,
+                "value_len": len(v),
+            })
+
+    # Post-process: compute values_identical + n_occurrences
+    for k, slot in tree.items():
+        occs = slot["occurrences"]
+        slot["n_occurrences"] = len(occs)
+        slot["value_lens"] = [o["value_len"] for o in occs]
+        if len(occs) > 1:
+            first_val = occs[0]["value"]
+            slot["values_identical"] = all(o["value"] == first_val for o in occs)
+        else:
+            slot["values_identical"] = True
+
+    # Stats
+    n_keys = len(tree)
+    n_total_occurrences = sum(s["n_occurrences"] for s in tree.values())
+    n_collisions = sum(1 for s in tree.values() if s["n_occurrences"] > 1)
+    n_conflicts = sum(1 for s in tree.values()
+                      if s["n_occurrences"] > 1 and not s["values_identical"])
+    by_source: dict[str, int] = {}
+    for m in sources_meta:
+        if m.get("exists"):
+            by_source[m["tag"]] = by_source.get(m["tag"], 0) + m.get("vars_found", 0)
+
+    return {
+        "_schema": "credential_tree_v0",
+        "_warning": "PLAINTEXT credentials · gitignored · review · commit via bin/commit_tree · then shred",
+        "_generated_at": int(time.time()),
+        "sources": sources_meta,
+        "tree": tree,
+        "stats": {
+            "unique_keys":       n_keys,
+            "total_occurrences": n_total_occurrences,
+            "duplicates":        n_collisions,
+            "value_conflicts":   n_conflicts,
+            "by_source":         by_source,
+        },
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Grab all .env vars into one consolidated tree (no overwrites).")
+    ap.add_argument("--sources", nargs="*", default=None,
+                    help="Source .env paths (default: built-in list)")
+    ap.add_argument("--output", default=str(DEFAULT_OUTPUT),
+                    help=f"Output tree path (default: {DEFAULT_OUTPUT})")
+    ap.add_argument("--summary", action="store_true",
+                    help="Print a human-readable summary after writing the tree")
+    args = ap.parse_args()
+
+    sources = args.sources or DEFAULT_SOURCES
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tree = build_tree(sources)
+    out_path.write_text(json.dumps(tree, indent=2, sort_keys=True))
+    os.chmod(out_path, 0o600)   # owner read/write only · plaintext
+
+    s = tree["stats"]
+    print(f"  wrote tree: {out_path}", file=sys.stderr)
+    print(f"  size:       {os.path.getsize(out_path)} bytes  (mode 0o600)", file=sys.stderr)
+    print(f"  keys:       {s['unique_keys']}", file=sys.stderr)
+    print(f"  occurrences: {s['total_occurrences']}", file=sys.stderr)
+    print(f"  duplicates: {s['duplicates']}", file=sys.stderr)
+    print(f"  conflicts:  {s['value_conflicts']}  (same name, different values)", file=sys.stderr)
+    print(f"  by source:", file=sys.stderr)
+    for tag, n in sorted(s["by_source"].items()):
+        print(f"    {tag:10s} {n:4d} vars", file=sys.stderr)
+
+    if args.summary:
+        print()
+        print("═══ KEYS WITH CONFLICTS (same name · different values across sources) ═══")
+        for k in sorted(tree["tree"].keys()):
+            slot = tree["tree"][k]
+            if slot["n_occurrences"] > 1 and not slot["values_identical"]:
+                tags = [o["tag"] for o in slot["occurrences"]]
+                lens = slot["value_lens"]
+                print(f"  {k:40s} sources={tags}  value_lens={lens}")
+        print()
+        print("═══ KEYS WITH DUPLICATES (same name · IDENTICAL values · safe to canonicalize) ═══")
+        for k in sorted(tree["tree"].keys()):
+            slot = tree["tree"][k]
+            if slot["n_occurrences"] > 1 and slot["values_identical"]:
+                tags = [o["tag"] for o in slot["occurrences"]]
+                print(f"  {k:40s} sources={tags}")
+        print()
+        print("═══ NEXT STEP ═══")
+        print(f"  Inspect: less {out_path}")
+        print(f"  Commit:  bin/commit_tree (next tool · validates + lands into secrets_store)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

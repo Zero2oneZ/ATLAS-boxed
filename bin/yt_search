@@ -1,0 +1,95 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""yt_search — yt-dlp search → JSON grid for the chat-side YT card.
+
+Returns a flat list of result records suitable for rendering as thumbnails.
+
+Usage:
+  bin/yt_search "laura eisenhower"           # 12 results default
+  bin/yt_search "lex fridman 2024" --n 24
+  bin/yt_search --url <playlist_or_channel>  # browse a feed instead of search
+
+Output (JSON to stdout):
+  {"query": ..., "n": 12, "results": [
+      {"vid_id": "abc...", "title": "...", "channel": "...",
+       "duration_s": 6711, "thumbnail": "https://...",
+       "upload_date": "20260618", "view_count": 12345,
+       "url": "https://youtu.be/..."},
+      ...
+  ]}
+"""
+from __future__ import annotations
+import argparse, json, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+YTDLP = ATLAS / ".venv" / "bin" / "yt-dlp"
+
+
+def search(query, n=12):
+    spec = f"ytsearch{n}:{query}"
+    r = subprocess.run(
+        [str(YTDLP), spec, "--skip-download", "--flat-playlist", "-J",
+         "--quiet", "--no-warnings"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"yt-dlp search failed: {r.stderr[:300]}")
+    return json.loads(r.stdout)
+
+
+def browse(url):
+    r = subprocess.run(
+        [str(YTDLP), url, "--skip-download", "--flat-playlist", "-J",
+         "--quiet", "--no-warnings"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"yt-dlp browse failed: {r.stderr[:300]}")
+    return json.loads(r.stdout)
+
+
+def shape(entry):
+    """Map a flat-playlist entry to our card schema."""
+    vid_id = entry.get("id") or ""
+    # thumbnail: pick the highest-res from the thumbnails list, fallback to /hqdefault
+    thumb = ""
+    thumbs = entry.get("thumbnails") or []
+    if thumbs:
+        thumb = (thumbs[-1].get("url") or "")
+    if not thumb and vid_id:
+        thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+    return {
+        "vid_id": vid_id,
+        "title":  entry.get("title") or "",
+        "channel": entry.get("channel") or entry.get("uploader") or "",
+        "duration_s": entry.get("duration") or 0,
+        "thumbnail":  thumb,
+        "upload_date": entry.get("upload_date") or "",
+        "view_count":  entry.get("view_count") or 0,
+        "url": entry.get("webpage_url") or (f"https://youtu.be/{vid_id}" if vid_id else ""),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("query", nargs="?")
+    ap.add_argument("--n", type=int, default=12)
+    ap.add_argument("--url", help="playlist / channel / search URL — overrides query")
+    args = ap.parse_args()
+
+    if args.url:
+        payload = browse(args.url)
+    elif args.query:
+        payload = search(args.query, args.n)
+    else:
+        ap.error("provide a query or --url")
+    entries = payload.get("entries") or []
+    results = [shape(e) for e in entries if e and e.get("id")]
+    print(json.dumps({
+        "query": args.query, "url": args.url, "n": len(results),
+        "results": results,
+    }))
+
+
+if __name__ == "__main__":
+    main()

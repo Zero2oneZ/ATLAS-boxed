@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""bin/contribute — register a ContributionStream against atlas-server.
+
+The substrate-side on-ramp for ANY device · sensor · compute primitive ·
+attention beat · or platform-specific event (Snap · Meta · Livepeer ·
+ARKit · ARCore · webcam · GPU governor · CPU cycles · bandwidth).
+
+Per doctrine `contribution-stream-everything-is-typed-data` —
+one schema, one open registry, one CLI, one API.
+
+Per doctrine `token-as-meter-burn-only-ledger-is-router` —
+contributions Mint meter; service-burns route value back along
+network_path.
+
+Usage:
+  bin/contribute --kind <Kind> --target <cid> --measure <value> [opts]
+
+Examples:
+  # GPU host donates 30 seconds of render time toward an event livestream
+  bin/contribute --kind GpuRender --target 720a0eff7b5bc6672bed4e414e88721c \
+                 --measure 30 --measure-type seconds \
+                 --contributor wallet:tom \
+                 --params '{"vendor":"NVIDIA","model":"RTX 3090 Ti","vram_gb":24}'
+
+  # Snap Lens active for 12 seconds backing the same target
+  bin/contribute --kind ArLensSnap --target 720a0eff7b5bc6672bed4e414e88721c \
+                 --measure 12 --measure-type seconds \
+                 --contributor device:iphone-15-pro-A1 \
+                 --params '{"lens_id":"snap-graffiti-twitch-v1","kit_version":"1.21"}'
+
+  # Quest headset presence — 600 sec in a Horizon world
+  bin/contribute --kind VrPlayerMeta --target 4ddd7700f065488a1740caa45feb0f79 \
+                 --measure 600 --measure-type seconds \
+                 --contributor device:quest-3-XYZ \
+                 --params '{"device":"quest_3","spatial_volume_m3":40.0}'
+
+  # List the known kinds
+  bin/contribute --list-kinds
+
+  # List streams flowing into one target
+  bin/contribute --list --target 720a0eff7b5bc6672bed4e414e88721c
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_ENDPOINT = "http://localhost:7000"
+
+
+def _post(endpoint: str, path: str, body: dict) -> dict:
+    req = urllib.request.Request(
+        endpoint + path,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8") if e.fp else ""
+        return {"ok": False, "error": f"HTTP {e.code}", "detail": body}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _get(endpoint: str, path: str) -> dict:
+    try:
+        with urllib.request.urlopen(endpoint + path, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8") if e.fp else ""
+        return {"ok": False, "error": f"HTTP {e.code}", "detail": body}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Register a ContributionStream against atlas-server.")
+    ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+
+    actions = ap.add_mutually_exclusive_group()
+    actions.add_argument("--list-kinds", action="store_true", help="Print the canonical kind registry and exit")
+    actions.add_argument("--list", action="store_true", help="List existing contribution streams")
+    actions.add_argument("--aggregate", action="store_true", help="Per-kind {count,total} for a target")
+
+    ap.add_argument("--kind", help="ContribKind tag (e.g. GpuRender, ArLensSnap, VrPlayerMeta, Custom)")
+    ap.add_argument("--target", help="BLAKE3 cid of the substrate object this contribution feeds")
+    ap.add_argument("--measure", type=float, help="Measured value (seconds, bytes, flops, units, …)")
+    ap.add_argument("--measure-type", default="seconds",
+                    help="Measure type · seconds | bytes | flops | frames | viewers | depth | units")
+    ap.add_argument("--measure-unit", default=None, help="Optional unit override (taken from registry by default)")
+    ap.add_argument("--contributor", help="ContributorRef · wallet:<x> | device:<x> | agent:<id> | sensor:<id>")
+    ap.add_argument("--params", default="{}", help="Kind-specific params JSON")
+    ap.add_argument("--proof", default=None, help="Optional device-attestation signature")
+    ap.add_argument("--parent-stream", default=None, help="Optional parent stream_cid for recursive boost")
+    ap.add_argument("--network-path", default="[]", help="JSON array of upstream contributor refs")
+
+    ap.add_argument("--contributor-filter", help="Filter --list by contributor")
+    ap.add_argument("--kind-filter", help="Filter --list by kind")
+    ap.add_argument("--since", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=200)
+
+    args = ap.parse_args()
+
+    if args.list_kinds:
+        r = _get(args.endpoint, "/api/contrib/kinds")
+        print(json.dumps(r, indent=2))
+        return 0 if r.get("ok") else 1
+
+    if args.list:
+        if not args.target and not args.contributor_filter and not args.kind_filter:
+            print("--list requires --target or --contributor-filter or --kind-filter", file=sys.stderr)
+            return 2
+        q = []
+        if args.target: q.append(f"target={urllib.parse.quote(args.target)}")
+        if args.contributor_filter: q.append(f"contributor={urllib.parse.quote(args.contributor_filter)}")
+        if args.kind_filter: q.append(f"kind={urllib.parse.quote(args.kind_filter)}")
+        q.append(f"since={args.since}")
+        q.append(f"limit={args.limit}")
+        r = _get(args.endpoint, "/api/contrib/streams?" + "&".join(q))
+        print(json.dumps(r, indent=2))
+        return 0 if r.get("ok") else 1
+
+    if args.aggregate:
+        if not args.target:
+            print("--aggregate requires --target", file=sys.stderr); return 2
+        r = _get(args.endpoint, "/api/contrib/aggregate?target=" + urllib.parse.quote(args.target))
+        print(json.dumps(r, indent=2))
+        return 0 if r.get("ok") else 1
+
+    # Default: write a stream
+    if not (args.kind and args.target and args.measure is not None and args.contributor):
+        print("write requires --kind, --target, --measure, --contributor", file=sys.stderr)
+        ap.print_usage(sys.stderr)
+        return 2
+
+    try:
+        kind_params = json.loads(args.params)
+        network_path = json.loads(args.network_path)
+    except json.JSONDecodeError as e:
+        print(f"bad JSON in --params or --network-path: {e}", file=sys.stderr); return 2
+
+    body = {
+        "contributor":   args.contributor,
+        "kind":          args.kind,
+        "target":        args.target,
+        "measure":       {"type": args.measure_type, "value": args.measure, "unit": args.measure_unit},
+        "kind_params":   kind_params,
+        "proof":         args.proof,
+        "parent_stream": args.parent_stream,
+        "network_path":  network_path,
+    }
+    r = _post(args.endpoint, "/api/contrib/stream", body)
+    print(json.dumps(r, indent=2))
+    return 0 if r.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

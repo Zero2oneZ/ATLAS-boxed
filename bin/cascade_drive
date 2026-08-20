@@ -1,0 +1,180 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cascade_drive CLI — deep-level drive organization system.
+
+USAGE:
+  cascade_drive run "<prompt>" [scope]      # full pipeline: plan → route → act
+  cascade_drive plan "<prompt>" [scope]      # planner only (qwen3.5:27b)
+  cascade_drive route <task_id>             # router validation (llama3:latest)
+  cascade_drive act <task_id>               # actor execution (qwen3.5:0.8b)
+  cascade_drive status                       # drive state snapshot
+  cascade_drive chain [<task_id>]            # show .bb chain (optionally filtered)
+  cascade_drive inbox                        # list queued tasks
+  cascade_drive tasks [scope] [status]       # query indexed tasks
+  cascade_drive steps <task_id>              # query steps for a task
+  cascade_drive bb-compile <file> [out_dir]  # compile source → .bb file
+  cascade_drive bb-run <bb_file> [out_dir]     # run .bb → reconstructed source
+
+Env:
+  CASCADE_PLANNER  default qwen3.5:27b
+  CASCADE_ROUTER   default llama3:latest
+  CASCADE_ACTOR    default qwen3.5:0.8b
+"""
+from __future__ import annotations
+import json
+import os
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOGIC = ATLAS / "BACKEND" / "logic"
+if str(LOGIC) not in sys.path:
+    sys.path.insert(0, str(LOGIC))
+
+from cascade_drive import (
+    run_task, run_planner, run_router, run_actor,
+    bb_compile, bb_run, bb_materialize, bb_dematerialize,
+    drive, index,
+)  # noqa: E402
+
+
+def _out(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def cmd_run(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive run \"<prompt>\" [scope]", file=sys.stderr)
+        sys.exit(1)
+    prompt = args[0]
+    scope = args[1] if len(args) > 1 else "rlp-cascade"
+    result = run_task(prompt, scope)
+    _out(result)
+
+
+def cmd_plan(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive plan \"<prompt>\" [scope]", file=sys.stderr)
+        sys.exit(1)
+    prompt = args[0]
+    scope = args[1] if len(args) > 1 else "rlp-cascade"
+    task_id = drive.inbox_append(prompt, scope)
+    drive.state_transition(task_id, "pending")
+    result = run_planner(task_id, prompt, scope)
+    _out({"task_id": task_id, **result})
+
+
+def cmd_route(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive route <task_id>", file=sys.stderr)
+        sys.exit(1)
+    task_id = args[0]
+    plan = drive.plan_read(task_id)
+    if not plan:
+        print(json.dumps({"ok": False, "error": f"no plan for {task_id}"}), file=sys.stderr)
+        sys.exit(1)
+    scope = "rlp-cascade"
+    result = run_router(task_id, plan, scope)
+    _out({"task_id": task_id, **result})
+
+
+def cmd_act(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive act <task_id>", file=sys.stderr)
+        sys.exit(1)
+    task_id = args[0]
+    plan = drive.plan_read(task_id)
+    if not plan:
+        print(json.dumps({"ok": False, "error": f"no plan for {task_id}"}), file=sys.stderr)
+        sys.exit(1)
+    scope = "rlp-cascade"
+    result = run_actor(task_id, plan, scope)
+    _out({"task_id": task_id, **result})
+
+
+def cmd_status(_args: list[str]) -> None:
+    states = drive.state_all(limit=50)
+    plans = list((ATLAS / "stores" / "cascade_drive" / "plan").glob("*.json"))
+    acts = list((ATLAS / "stores" / "cascade_drive" / "act").glob("*.json"))
+    _out({
+        "tasks": len(states),
+        "plans": len(plans),
+        "acts": len(acts),
+        "latest_states": states,
+    })
+
+
+def cmd_chain(args: list[str]) -> None:
+    if args:
+        toks = drive.chain_for_task(args[0])
+        for t in toks:
+            print(t)
+    else:
+        toks = drive.chain_read(limit=100)
+        for t in toks:
+            print(t)
+
+
+def cmd_inbox(_args: list[str]) -> None:
+    tasks = drive.inbox_list(limit=50)
+    for t in tasks:
+        print(json.dumps(t, ensure_ascii=False))
+
+
+def cmd_tasks(args: list[str]) -> None:
+    scope = args[0] if args else None
+    status = args[1] if len(args) > 1 else None
+    rows = index.query_tasks(scope=scope, status=status, limit=50)
+    _out({"tasks": rows})
+
+
+def cmd_steps(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive steps <task_id>", file=sys.stderr)
+        sys.exit(1)
+    rows = index.query_steps(args[0])
+    _out({"steps": rows})
+
+
+def cmd_bb_compile(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive bb-compile <file> [out_dir]", file=sys.stderr)
+        sys.exit(1)
+    source_path = args[0]
+    out_dir = args[1] if len(args) > 1 else None
+    result = bb_materialize(source_path, out_dir)
+    _out(result)
+
+
+def cmd_bb_run(args: list[str]) -> None:
+    if not args:
+        print("usage: cascade_drive bb-run <bb_file> [out_dir]", file=sys.stderr)
+        sys.exit(1)
+    bb_path = args[0]
+    out_dir = args[1] if len(args) > 1 else None
+    result = bb_dematerialize(bb_path, out_dir)
+    _out(result)
+
+
+def main() -> None:
+    cmds = {
+        "run": cmd_run,
+        "plan": cmd_plan,
+        "route": cmd_route,
+        "act": cmd_act,
+        "status": cmd_status,
+        "chain": cmd_chain,
+        "inbox": cmd_inbox,
+        "tasks": cmd_tasks,
+        "steps": cmd_steps,
+        "bb-compile": cmd_bb_compile,
+        "bb-run": cmd_bb_run,
+    }
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__, file=sys.stderr)
+        print(f"commands: {', '.join(cmds.keys())}", file=sys.stderr)
+        sys.exit(1)
+    cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

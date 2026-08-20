@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""scenerank — rank-of-potential per prop in a scene_hash_v0 string.
+
+Pure deterministic v0: lookup-table + arithmetic. NO LLM, NO embeddings.
+
+Formula:
+  rank = 0.4 * band_weight
+       + 0.2 * size_saliency
+       + 0.3 * adjective_saliency
+       + 0.1 * relationship_centrality
+
+  band_weight             = {foreground:1.0, midground:0.6, background:0.3}
+  size_saliency           = clamp(cubed/scene_cubed,0,1) ** 0.5
+  adjective_saliency      = mean(adjective_style[adj].saliency) (default 0.3)
+  relationship_centrality = appearances_in_rels / max(1, total_rels)
+
+CLI:
+  scenerank <hash_or_path>             → {prop_key: rank} sorted desc
+  scenerank --explain <hash_or_path>   → per-prop breakdown of all 4 terms
+"""
+from __future__ import annotations
+import json, sys
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+SCENEHASH = ROOT / "bin" / "scenehash"
+ADJ_PATH = ROOT / "passes" / "adjective_style.json"
+NOUN_PATH = ROOT / "passes" / "noun_taxonomy.json"
+
+SEP = "·"
+SUB = ":"
+GAP = "_"
+
+# v0 weights — keep in sync with rank_formula_v0.md
+W_BAND = 0.4
+W_SIZE = 0.2
+W_ADJ  = 0.3
+W_REL  = 0.1
+
+BAND_WEIGHT = {"foreground": 1.0, "midground": 0.6, "background": 0.3}
+
+# v0 fixed capture volume. v1 will derive from bg_band_z_range × fov-derived
+# width × height of the camera frustum at far plane.
+SCENE_CUBED_M3 = 100.0
+
+
+def _load_json(p):
+    return json.loads(Path(p).read_text())
+
+
+def _strip_tag(slot: str) -> str:
+    """Drop trailing [c|w|l|h|d] provenance tag, returning the raw value."""
+    if len(slot) >= 3 and slot[-1] == "]" and slot[-3] == "[":
+        return slot[:-3]
+    return slot
+
+
+def _resolve_adj_saliency(name: str, table: dict) -> float:
+    """Follow alias chain, default 0.3, max-depth 4."""
+    seen = set()
+    cur = name
+    for _ in range(4):
+        if cur in seen:
+            break
+        seen.add(cur)
+        entry = table.get(cur)
+        if not isinstance(entry, dict):
+            return 0.3
+        if "saliency" in entry:
+            return float(entry["saliency"])
+        if "alias" in entry:
+            cur = entry["alias"]
+            continue
+        return 0.3
+    return 0.3
+
+
+def _resolve_noun(name: str, table: dict) -> dict:
+    seen = set()
+    cur = name
+    for _ in range(4):
+        if cur in seen:
+            break
+        seen.add(cur)
+        entry = table.get(cur)
+        if not isinstance(entry, dict):
+            return {}
+        if "alias" in entry and "class" not in entry:
+            # If this alias-row already supplies cubed/archetype, use them
+            base = dict(table.get(entry["alias"], {})) if isinstance(table.get(entry["alias"]), dict) else {}
+            base.update({k: v for k, v in entry.items() if k != "alias"})
+            return base
+        return entry
+    return {}
+
+
+def _parse_hash(h: str):
+    """Return (head_vals, prop_entries, rel_strings) for ranking."""
+    slots = h.split(SEP)
+    HEAD = 11  # canonical head length
+    head = slots[:HEAD]
+    tail = slots[HEAD:]
+
+    head_vals = {}
+    head_keys = ["scene_class", "canvas_aspect",
+                 "camera_pos_xyz", "camera_lookat_xyz", "camera_fov_deg",
+                 "bg_band_z_range", "bg_far_plane_class",
+                 "mid_band_z_range", "mid_floor_class",
+                 "fg_band_z_range", "fg_subject_main"]
+    for k, s in zip(head_keys, head):
+        head_vals[k] = _strip_tag(s)
+
+    # Last two tail slots are light_rig + style_overrides
+    middle = tail[:-2] if len(tail) >= 2 else tail
+
+    prop_entries = []  # canonical hash-position based props
+    rel_strings = []
+
+    for slot_pos_offset, s in enumerate(middle):
+        v = _strip_tag(s)
+        if ">" in v and ":" in v and not v.startswith("["):
+            # Looks like a relationship: "0>S:under"
+            head_token = v.split(":", 1)[0]
+            if ">" in head_token:
+                rel_strings.append(v)
+                continue
+        # Otherwise: prop sub-hash "noun:cubed:[adjs]:rank:phys:coll:hooks"
+        parts = v.split(SUB)
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        try:
+            cubed = float(parts[1])
+        except ValueError:
+            cubed = 0.0
+        adjs_raw = parts[2] if len(parts) > 2 else GAP
+        adjs = []
+        if adjs_raw and adjs_raw not in (GAP, ""):
+            inner = adjs_raw.strip("[]")
+            if inner:
+                adjs = [a for a in inner.split(",") if a]
+        prop_entries.append({
+            "hash_pos": HEAD + slot_pos_offset,
+            "name": name,
+            "cubed_size_m3": cubed,
+            "adjectives": adjs,
+            "depth_band": None,   # filled below
+            "is_subject": False,
+            "slot_parts": parts,
+        })
+
+    # Subject is encoded in head[10] = fg_subject_main; insert as virtual prop_0
+    subj_name = head_vals.get("fg_subject_main")
+    if subj_name and subj_name != GAP:
+        prop_entries.insert(0, {
+            "hash_pos": -1,  # head slot, not tail
+            "name": subj_name,
+            "cubed_size_m3": 0.0,  # resolved from noun_taxonomy below
+            "adjectives": [],      # subject adjectives live in style_overrides
+            "depth_band": "foreground",
+            "is_subject": True,
+            "slot_parts": [],
+        })
+
+    # Wall plane (bg) and floor plane (mid) come from head positions 6 and 8
+    if head_vals.get("bg_far_plane_class") not in (GAP, "", None):
+        prop_entries.append({
+            "hash_pos": -2,
+            "name": "wall_plane",
+            "cubed_size_m3": 0.0,
+            "adjectives": [],
+            "depth_band": "background",
+            "is_subject": False,
+            "slot_parts": [],
+        })
+    if head_vals.get("mid_floor_class") not in (GAP, "", None):
+        prop_entries.append({
+            "hash_pos": -3,
+            "name": "floor_plane",
+            "cubed_size_m3": 0.0,
+            "adjectives": [],
+            "depth_band": "midground",
+            "is_subject": False,
+            "slot_parts": [],
+        })
+
+    # Assign depth_band to tail props from bg/mid/fg z-ranges.
+    # Strategy: tail props get classified by looking up their noun in
+    # noun_taxonomy class — but for v0 we use a simple heuristic based on
+    # which band their hash position falls in. Tail props inherit from the
+    # context of their position vs. the bg/mid/fg z-ranges declared in head.
+    # Simpler v0: foreground if relationship target is subject_main and
+    # rel in {under,on,touching}; background if their relation is `inside`
+    # or position is far in the tail; else midground.
+    # Even simpler: rabbit's tail props in the ref are armchair(fg, under S),
+    # study(bg, inside scene), blinds(bg, behind S). We classify via relations.
+    rel_lookup = {}  # idx -> (target, rel)
+    for rs in rel_strings:
+        head_part, rel = rs.split(":", 1)
+        a, b = head_part.split(">")
+        try:
+            a_idx = int(a)
+        except ValueError:
+            continue
+        rel_lookup[a_idx] = (b, rel)
+
+    # tail prop index — counted within middle, excluding rel slots
+    tail_prop_idx = 0
+    for p in prop_entries:
+        if p["depth_band"] is not None:
+            continue
+        # Use relationship if present
+        rel = rel_lookup.get(tail_prop_idx)
+        if rel:
+            tgt, r = rel
+            if r == "inside" and tgt == "X":
+                p["depth_band"] = "background"
+            elif r == "behind":
+                p["depth_band"] = "background"
+            elif r in ("under", "on", "touching") and tgt == "S":
+                p["depth_band"] = "foreground"
+            elif r == "beside":
+                p["depth_band"] = "midground"
+            else:
+                p["depth_band"] = "midground"
+        else:
+            p["depth_band"] = "midground"
+        tail_prop_idx += 1
+
+    return head_vals, prop_entries, rel_strings
+
+
+def _compute_term_size(cubed_m3: float) -> float:
+    ratio = cubed_m3 / SCENE_CUBED_M3 if SCENE_CUBED_M3 > 0 else 0.0
+    ratio = max(0.0, min(1.0, ratio))
+    return ratio ** 0.5
+
+
+def _compute_term_adj(adjs, adj_table) -> float:
+    if not adjs:
+        return 0.3  # default saliency baseline (matches default per-entry)
+    sals = [_resolve_adj_saliency(a, adj_table) for a in adjs]
+    return sum(sals) / max(1, len(sals))
+
+
+def _compute_term_rel(prop_idx_in_tail: int, prop_name: str,
+                      is_subject: bool, rels) -> tuple[float, int]:
+    """Count appearances of this prop in relationships (as A or B)."""
+    if not rels:
+        return 0.0, 0
+    total = len(rels)
+    appearances = 0
+    for rs in rels:
+        head_part, _r = rs.split(":", 1)
+        a, b = head_part.split(">")
+        if is_subject:
+            # Subject appears whenever B == "S"
+            if b == "S":
+                appearances += 1
+        else:
+            # tail prop index
+            try:
+                a_idx = int(a)
+                if a_idx == prop_idx_in_tail:
+                    appearances += 1
+            except ValueError:
+                pass
+            try:
+                b_idx = int(b)
+                if b_idx == prop_idx_in_tail:
+                    appearances += 1
+            except ValueError:
+                pass
+    return appearances / max(1, total), appearances
+
+
+def rank(h: str, adj_table=None, noun_table=None):
+    if adj_table is None:
+        adj_table = _load_json(ADJ_PATH)
+    if noun_table is None:
+        noun_table = _load_json(NOUN_PATH)
+
+    head_vals, props, rels = _parse_hash(h)
+
+    # tail_idx counter: only tail-prop entries (those with hash_pos >= 0)
+    tail_idx = 0
+    rows = []
+    for p in props:
+        name = p["name"]
+        noun_info = _resolve_noun(name, noun_table)
+
+        cubed = p["cubed_size_m3"]
+        if cubed <= 0 and "cubed_size_m3" in noun_info:
+            cubed = float(noun_info["cubed_size_m3"])
+
+        band = p["depth_band"] or "midground"
+        band_w = BAND_WEIGHT.get(band, 0.6)
+
+        size_t = _compute_term_size(cubed)
+        adj_t  = _compute_term_adj(p["adjectives"], adj_table)
+
+        is_tail = p["hash_pos"] >= 0
+        prop_tail_idx = tail_idx if is_tail else -1
+        if is_tail:
+            tail_idx += 1
+        rel_t, rel_appearances = _compute_term_rel(
+            prop_tail_idx, name, p["is_subject"], rels)
+
+        score = (W_BAND * band_w + W_SIZE * size_t
+                 + W_ADJ * adj_t + W_REL * rel_t)
+
+        key = "subject_main" if p["is_subject"] else name
+        rows.append({
+            "key": key,
+            "name": name,
+            "depth_band": band,
+            "cubed_size_m3": cubed,
+            "adjectives": p["adjectives"],
+            "is_subject": p["is_subject"],
+            "rel_appearances": rel_appearances,
+            "total_rels": len(rels),
+            "term_band":  W_BAND * band_w,
+            "term_size":  W_SIZE * size_t,
+            "term_adj":   W_ADJ * adj_t,
+            "term_rel":   W_REL * rel_t,
+            "raw_band_weight":  band_w,
+            "raw_size_saliency": size_t,
+            "raw_adjective_saliency": adj_t,
+            "raw_relationship_centrality": rel_t,
+            "rank": round(score, 6),
+        })
+
+    rows.sort(key=lambda r: r["rank"], reverse=True)
+    return rows
+
+
+def _load_hash_arg(arg: str) -> str:
+    if not arg:
+        return ""
+    if SEP in arg:
+        return arg.strip()
+    p = Path(arg)
+    if p.exists():
+        return p.read_text().strip()
+    return arg.strip()
+
+
+def main(argv):
+    args = argv[1:]
+    if not args:
+        print("usage: scenerank [--explain] <hash_or_path>", file=sys.stderr)
+        return 2
+    explain = False
+    if args[0] == "--explain":
+        explain = True
+        args = args[1:]
+    if not args:
+        print("usage: scenerank [--explain] <hash_or_path>", file=sys.stderr)
+        return 2
+    h = _load_hash_arg(args[0])
+    rows = rank(h)
+    if explain:
+        out = []
+        for r in rows:
+            out.append({
+                "key": r["key"],
+                "rank": r["rank"],
+                "depth_band": r["depth_band"],
+                "cubed_size_m3": r["cubed_size_m3"],
+                "adjectives": r["adjectives"],
+                "terms": {
+                    "band":  {"weight": W_BAND, "raw": r["raw_band_weight"],
+                              "contribution": round(r["term_band"], 6)},
+                    "size":  {"weight": W_SIZE, "raw": round(r["raw_size_saliency"], 6),
+                              "contribution": round(r["term_size"], 6)},
+                    "adj":   {"weight": W_ADJ, "raw": round(r["raw_adjective_saliency"], 6),
+                              "contribution": round(r["term_adj"], 6)},
+                    "rel":   {"weight": W_REL, "raw": round(r["raw_relationship_centrality"], 6),
+                              "contribution": round(r["term_rel"], 6),
+                              "appearances": r["rel_appearances"],
+                              "total_rels": r["total_rels"]},
+                },
+            })
+        print(json.dumps(out, indent=2))
+    else:
+        # Sorted descending dict (insertion order preserved)
+        print(json.dumps({r["key"]: r["rank"] for r in rows}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

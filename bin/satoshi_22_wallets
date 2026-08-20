@@ -1,0 +1,146 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/satoshi_22_wallets · 22 deterministic Satoshi-wallet derivations · one per major arcana
+
+For each of the 22 Major Arcana:
+  seed       = SHA-256( SATOSHI_ADDR ‖ genesis ‖ major_name ‖ deck_pos_byte )
+  hash160    = first 20 bytes of seed (simulates RIPEMD160(SHA256(pubkey)))
+  versioned  = b'\\x00' ‖ hash160                                   (mainnet P2PKH prefix)
+  checksum   = double-SHA-256(versioned)[:4]                       (Bitcoin checksum)
+  wallet_v_n = base58( versioned ‖ checksum )                      (Bitcoin-format address)
+
+Each derived wallet is a VALID-FORMAT P2PKH address (starts with '1') but NOT
+signable · these are deterministic identities · one per major arcana · sealed
+into the genesis-Satoshi lineage.
+
+Subcommands:
+  list             show all 22 derived wallets · address + hash + mining stats
+  table            compact 22-row table with the 11 columns of substrate
+  index N          show wallet for major at position N (0..21)
+  json             dump full structured JSON · persist to .shared/satoshi_22_wallets.json
+  hashes           print just the 22 derivation SHA-256 hashes (raw)
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def major_name(pos):
+    return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+
+
+def base58_encode(b):
+    n = int.from_bytes(b, "big")
+    out = ""
+    while n > 0:
+        n, r = divmod(n, 58)
+        out = B58_ALPHABET[r] + out
+    # leading-zero bytes → leading '1's (Bitcoin convention)
+    for byte in b:
+        if byte == 0: out = "1" + out
+        else: break
+    return out
+
+
+def derive_wallet(pos):
+    name = major_name(pos)
+    genesis_bytes = bytes.fromhex(GENESIS_HASH)
+    payload = SATOSHI_ADDR.encode("utf-8") + genesis_bytes + name.encode("utf-8") + bytes([pos])
+    seed = hashlib.sha256(payload).digest()
+    hash160 = seed[:20]
+    versioned = b"\x00" + hash160
+    checksum = hashlib.sha256(hashlib.sha256(versioned).digest()).digest()[:4]
+    address_bytes = versioned + checksum
+    addr = base58_encode(address_bytes)
+    leading_zeros = 0
+    for c in seed.hex():
+        if c == "0": leading_zeros += 1
+        else: break
+    return {
+        "pos": pos,
+        "major": name,
+        "seed_sha256": seed.hex(),
+        "hash160_hex": hash160.hex(),
+        "versioned_hex": versioned.hex(),
+        "checksum_hex": checksum.hex(),
+        "address_bytes_hex": address_bytes.hex(),
+        "derived_address": addr,
+        "addr_length": len(addr),
+        "leading_zeros": leading_zeros,
+        "first_byte_hex": f"0x{seed[0]:02X}",
+        "first_byte_dec": seed[0],
+    }
+
+
+def cmd_list(args):
+    print(f"\n  22 SATOSHI-LINEAGE DERIVATIONS · one per major arcana\n")
+    print(f"  base wallet:    {SATOSHI_ADDR}")
+    print(f"  genesis block:  {GENESIS_HASH}\n")
+    for pos in range(22):
+        w = derive_wallet(pos)
+        print(f"  ───────────────────────────────────────────────────────")
+        print(f"  arr[{pos:>2d}]  {w['major']}")
+        print(f"       derived_address: {w['derived_address']}")
+        print(f"       seed_sha256:     {w['seed_sha256']}")
+        print(f"       hash160:         {w['hash160_hex']}")
+        print(f"       checksum:        {w['checksum_hex']}")
+        print(f"       leading_zeros:   {w['leading_zeros']}  ·  addr_len: {w['addr_length']}")
+
+
+def cmd_table(args):
+    print(f"\n  22 SATOSHI-LINEAGE WALLETS · compact table\n")
+    print(f"  {'POS':>3}  {'MAJOR':<22s}  {'DERIVED ADDRESS':<36s}  {'LEN':>3s}  {'Z':>2s}  {'seed prefix':<24s}")
+    print(f"  {'-'*3}  {'-'*22}  {'-'*36}  {'-'*3}  {'-'*2}  {'-'*24}")
+    for pos in range(22):
+        w = derive_wallet(pos)
+        print(f"  {pos:>3d}  {w['major']:<22s}  {w['derived_address']:<36s}  {w['addr_length']:>3d}  {w['leading_zeros']:>2d}  {w['seed_sha256'][:24]}")
+
+
+def cmd_index(args):
+    if not (0 <= args.idx < 22):
+        sys.exit("  index must be 0..21")
+    print(json.dumps(derive_wallet(args.idx), indent=2))
+
+
+def cmd_hashes(args):
+    print(f"\n  THE 22 DERIVATION SHA-256 HASHES (raw):\n")
+    for pos in range(22):
+        w = derive_wallet(pos)
+        print(f"  {pos:>2d}  {w['major']:<22s}  {w['seed_sha256']}")
+
+
+def cmd_json(args):
+    wallets = [derive_wallet(p) for p in range(22)]
+    out = {
+        "base_wallet": SATOSHI_ADDR,
+        "genesis_block": GENESIS_HASH,
+        "derivation": "SHA-256( base_wallet ‖ genesis ‖ major_name ‖ deck_pos ) → P2PKH base58",
+        "count": 22,
+        "wallets": wallets,
+    }
+    out_file = ATLAS / ".shared" / "satoshi_22_wallets.json"
+    out_file.parent.mkdir(exist_ok=True, parents=True)
+    out_file.write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=2))
+    print(f"\n  persisted → {out_file}  ({out_file.stat().st_size:,} bytes)", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    sub.add_parser("table")
+    p = sub.add_parser("index"); p.add_argument("idx", type=int)
+    sub.add_parser("hashes")
+    sub.add_parser("json")
+    args = ap.parse_args()
+    {"list": cmd_list, "table": cmd_table, "index": cmd_index, "hashes": cmd_hashes,
+     "json": cmd_json}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

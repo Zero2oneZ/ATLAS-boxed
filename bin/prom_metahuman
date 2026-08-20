@@ -1,0 +1,68 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""prom_metahuman — record a plan to convert an ATLAS biped → UE5 MetaHuman.
+
+MetaHuman binding is currently a MANUAL workflow (MetaHuman Creator + UE5
+import). This bin writes the plan + the per-step instructions PROMETHEUS
+will execute once the MetaHuman SDK has a headless path.
+
+Usage:
+  bin/prom_metahuman <brief_cid_or_path> [--character-cid <cid>] [--case <case_id>] [--out <dir>]
+
+Reads:
+  loras/datasets/<case>/avatar/layer6_rigged.glb  (from the S028-S031 chain)
+"""
+import argparse, json, sys
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, write_manifest, emit_log,
+                         atlas_log_emit, now_iso)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--character-cid", default="")
+    ap.add_argument("--case", default="")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    p = Path(args.brief)
+    if not p.is_file(): p = GAME_BRIEFS / f"{args.brief}.json"
+    if not p.is_file(): sys.exit(f"✗ brief not found")
+    brief = json.loads(p.read_text())
+
+    out_dir = Path(args.out) if args.out else (BUILDS / "unreal" / brief["brief_cid"])
+    mh_dir = out_dir / "uproject" / "MetaHumans"
+    mh_dir.mkdir(parents=True, exist_ok=True)
+
+    glb_candidate = ATLAS / "loras" / "datasets" / args.case / "avatar" / "layer6_rigged.glb" if args.case else None
+    glb_present = bool(glb_candidate and glb_candidate.is_file())
+
+    record = {
+        "schema": "prom_metahuman_v0",
+        "agent": "PROMETHEUS",
+        "brief_cid": brief["brief_cid"],
+        "character_cid": args.character_cid or None,
+        "case": args.case or None,
+        "rigged_glb": str(glb_candidate) if glb_candidate else None,
+        "rigged_glb_present": glb_present,
+        "status": "plan_only",
+        "manual_workflow": [
+            "1. Open MetaHuman Creator (web) · build base head matching the case's attributes.json",
+            "2. Export as MetaHumanAsset · import into uproject/Plugins/MetaHumanSDK",
+            "3. Open MetaHuman Identity asset · drag the rigged_glb above as a 'mesh source'",
+            "4. Solve 'identity' (auto-snap landmarks · 2-5 min on RTX 3090)",
+            "5. Bake to MetaHuman skeletal mesh · save to uproject/Content/MetaHumans/",
+        ],
+        "automation_blocker": "MetaHumanSDK lacks a headless CLI as of UE 5.4; manual GUI required",
+        "created_at": now_iso(),
+    }
+    write_manifest(mh_dir / "_plan.json", record)
+    emit_log("prom_metahuman.jsonl", "plan_only", **{k: record[k] for k in
+             ("brief_cid","case","character_cid","status","rigged_glb_present")})
+    atlas_log_emit("prom_metahuman", "plan_only", path=str(mh_dir / "_plan.json"))
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

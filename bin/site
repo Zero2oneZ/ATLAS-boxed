@@ -1,0 +1,205 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""site — the per-domain site model, learned across visits.
+
+Every navigation is cached as a reconstructable structural skeleton (tags/classes, text
+stripped → a `structure_hash`). The page's major areas (landmarks + repeating clusters) are
+decomposed into a DB. Each concurrent re-visit DIFFS against the stored model and HARDENS the
+stable parts: stability = seen_count / visits, so structure that recurs every visit → 1.0
+(hardened skeleton), volatile parts decay. Then the DOM passes through inference to LABEL the
+regions and RENAME the generic html tags to semantic ones (div.listing-card → <product-row>).
+
+  site visit <url>                 cache nav → skeleton + regions → DB → harden
+  site label <domain>              inference: label regions + rename tags (→ semantic_tag)
+  site model <domain>              emit the hardened, renamed skeleton (client-reconstructable)
+  site show  <domain>              the learned model (regions, stability, semantic tags)
+  site list                        every domain seen
+
+Store: stores/sites.sqlite. Model: local ollama (free). Browser: via bin/claw (site.* verbs).
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, sqlite3, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from urllib.parse import urlparse
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "sites.sqlite"
+
+
+import atlaslib
+_cid, _now, _load = atlaslib.cid, atlaslib.now, atlaslib.load_bin
+
+glean = _load("glean")           # reuse _claw (browser bridge) + _gen (local model)
+
+
+def db():
+    return atlaslib.connect(DB, """
+    CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, first_seen TEXT, last_seen TEXT, visits INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS pages(page_cid TEXT PRIMARY KEY, domain TEXT, url TEXT, structure_hash TEXT,
+        visits INTEGER DEFAULT 0, first_seen TEXT, last_seen TEXT);
+    CREATE TABLE IF NOT EXISTS skeletons(structure_hash TEXT PRIMARY KEY, domain TEXT, skeleton_json TEXT, seen INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS regions(region_cid TEXT PRIMARY KEY, domain TEXT, page_cid TEXT, area TEXT, kind TEXT,
+        selector TEXT, item_selector TEXT, label TEXT, semantic_tag TEXT, stability REAL DEFAULT 0,
+        seen_count INTEGER DEFAULT 0, first_visit INTEGER, last_visit INTEGER);
+    """)
+
+
+def _fetch(url_hint):
+    """Pull skeleton + regions from the live browser via claw."""
+    ok1, sk = glean._claw(["call", "site.skeleton", "--args", "{}"])
+    ok2, rg = glean._claw(["call", "site.regions", "--args", "{}"])
+    if not (ok1 and ok2):
+        return None, None, (sk if not ok1 else rg)
+    sk = sk.get("result", sk) if isinstance(sk, dict) else {}
+    rg = rg.get("result", rg) if isinstance(rg, dict) else {}
+    return sk, rg, None
+
+
+def cmd_visit(a):
+    dom = urlparse(a.url).netloc or "file"
+    # navigate the live tab, then read structure — UNLESS --no-goto (page is already here;
+    # the loop only observes, and re-navigating would reload & wipe in-page annotations)
+    if not getattr(a, "no_goto", False):
+        glean._claw(["goto", a.url]); time.sleep(1.0)
+    sk, rg, err = _fetch(a.url)
+    if err is not None:
+        print(json.dumps({"error": "browser bridge down", "detail": err,
+                          "fix": "launch the browser (npm start / electron .)"})); return
+    struct = sk.get("structure_hash", "0")
+    regions = rg.get("regions", [])
+    c = db(); now = _now()
+    # domain + visit counter (the hardening denominator)
+    row = c.execute("SELECT visits FROM domains WHERE domain=?", (dom,)).fetchone()
+    visits = (row["visits"] if row else 0) + 1
+    c.execute("""INSERT INTO domains(domain,first_seen,last_seen,visits) VALUES(?,?,?,1)
+                 ON CONFLICT(domain) DO UPDATE SET last_seen=?, visits=visits+1""", (dom, now, now, now))
+    page_cid = _cid(dom, a.url)
+    c.execute("""INSERT INTO pages(page_cid,domain,url,structure_hash,visits,first_seen,last_seen) VALUES(?,?,?,?,1,?,?)
+                 ON CONFLICT(page_cid) DO UPDATE SET visits=visits+1, structure_hash=?, last_seen=?""",
+              (page_cid, dom, a.url, struct, now, now, struct, now))
+    c.execute("""INSERT INTO skeletons(structure_hash,domain,skeleton_json,seen) VALUES(?,?,?,1)
+                 ON CONFLICT(structure_hash) DO UPDATE SET seen=seen+1""",
+              (struct, dom, json.dumps(sk.get("skeleton"))[:200000]))
+    # decompose regions + harden
+    fresh = 0
+    for r in regions:
+        rc = _cid(dom, r.get("area"), r.get("selector"), r.get("item_selector") or "")
+        ex = c.execute("SELECT seen_count FROM regions WHERE region_cid=?", (rc,)).fetchone()
+        if ex:
+            c.execute("UPDATE regions SET seen_count=seen_count+1, last_visit=? WHERE region_cid=?", (visits, rc))
+        else:
+            c.execute("""INSERT INTO regions(region_cid,domain,page_cid,area,kind,selector,item_selector,
+                         seen_count,first_visit,last_visit) VALUES(?,?,?,?,?,?,?,1,?,?)""",
+                      (rc, dom, page_cid, r.get("area"), r.get("kind"), r.get("selector"),
+                       r.get("item_selector"), visits, visits)); fresh += 1
+    # recompute stability across ALL domain regions (unseen ones decay as denominator grows)
+    c.execute("UPDATE regions SET stability = CAST(seen_count AS REAL)/? WHERE domain=?", (visits, dom))
+    c.commit()
+    hardened = c.execute("SELECT COUNT(*) FROM regions WHERE domain=? AND stability>=0.999", (dom,)).fetchone()[0]
+    print(json.dumps({"domain": dom, "visit": visits, "structure_hash": struct,
+                      "nodes": sk.get("nodes"), "regions_seen": len(regions), "new_regions": fresh,
+                      "hardened": hardened, "note": f"visit #{visits} · {hardened} region(s) hardened (stability=1.0)"}, indent=2))
+
+
+def cmd_label(a):
+    """Inference: label each region + rename its generic tag to a semantic one."""
+    c = db()
+    regs = c.execute("SELECT * FROM regions WHERE domain=? ORDER BY stability DESC", (a.domain,)).fetchall()
+    if not regs:
+        print(json.dumps({"error": "no regions — run `site visit` first"})); return
+    listing = "\n".join(f"  {i}. area={r['area']} kind={r['kind']} selector={r['selector']}"
+                        + (f" item={r['item_selector']}" if r['item_selector'] else "")
+                        + f" (stability={r['stability']:.2f})" for i, r in enumerate(regs))
+    prompt = ("You are a semantic web annotator. For each page region, give a LABEL (human name) and a "
+              "SEMANTIC_TAG: a kebab-case custom-element name that RENAMES the generic html tag to what it "
+              "MEANS (e.g. div.listing-card → product-card, nav → site-nav, footer → site-footer). "
+              "Output STRICT JSON: {\"regions\":[{\"i\":int,\"label\":str,\"semantic_tag\":str}]}.\n\n"
+              f"REGIONS:\n{listing}")
+    raw = glean._gen(prompt)
+    try:
+        items = json.loads(raw).get("regions", [])
+    except Exception:
+        items = []
+    n = 0
+    for it in items:
+        i = it.get("i")
+        if not isinstance(i, int) or i >= len(regs):
+            continue
+        c.execute("UPDATE regions SET label=?, semantic_tag=? WHERE region_cid=?",
+                  (str(it.get("label", ""))[:80], str(it.get("semantic_tag", ""))[:40], regs[i]["region_cid"])); n += 1
+    c.commit()
+    print(json.dumps({"domain": a.domain, "labeled": n,
+                      "renamed": [{"selector": regs[it["i"]]["selector"], "→": it.get("semantic_tag")}
+                                  for it in items if isinstance(it.get("i"), int) and it["i"] < len(regs)]}, indent=2))
+
+
+def cmd_model(a):
+    """Emit the HARDENED, renamed skeleton — the client-reconstructable site model."""
+    c = db()
+    dom = c.execute("SELECT * FROM domains WHERE domain=?", (a.domain,)).fetchone()
+    if not dom:
+        print(json.dumps({"error": "unknown domain"})); return
+    thr = a.min_stability
+    regs = c.execute("SELECT * FROM regions WHERE domain=? AND stability>=? ORDER BY area, stability DESC",
+                     (a.domain, thr)).fetchall()
+    skel = []
+    for r in regs:
+        tag = r["semantic_tag"] or r["area"] or "region"
+        line = f"<{tag}>"
+        if r["kind"] == "repeater" and r["item_selector"]:
+            line = f"<{tag}> …{r['item_selector']}× </{tag}>"
+        skel.append({"area": r["area"], "semantic_tag": tag, "from_selector": r["selector"],
+                     "item_selector": r["item_selector"], "stability": round(r["stability"], 3),
+                     "label": r["label"], "render": line})
+    model = {"domain": a.domain, "visits": dom["visits"], "hardened_regions": len(skel),
+             "min_stability": thr, "skeleton": skel,
+             "reconstructable": [s["render"] for s in skel]}
+    out = ATLAS / "r0" / "sites"; out.mkdir(parents=True, exist_ok=True)
+    (out / f"{a.domain or 'file'}.json").write_text(json.dumps(model, indent=2))
+    # pin the site model into CCU
+    cid = "site:" + _cid(a.domain)
+    pinned = atlaslib.register_root(cid, "site_model",
+                                    f"{a.domain}: {len(skel)} hardened regions across {dom['visits']} visits",
+                                    label=f"site:{a.domain}",
+                                    dims={"case_use": "site_model", "reasoning": f"{len(skel)} hardened"}) or "(skip)"
+    print(json.dumps({**model, "artifact": f"r0/sites/{a.domain or 'file'}.json", "pinned": pinned}, indent=2))
+
+
+def cmd_show(a):
+    c = db()
+    dom = c.execute("SELECT * FROM domains WHERE domain=?", (a.domain,)).fetchone()
+    if not dom:
+        print(json.dumps({"error": "unknown domain"})); return
+    print(f"── site {a.domain} · {dom['visits']} visits · since {dom['first_seen'][:10]} ──")
+    for r in c.execute("SELECT * FROM regions WHERE domain=? ORDER BY stability DESC, area", (a.domain,)):
+        bar = "█" * int(r["stability"] * 10)
+        tag = r["semantic_tag"] or "—"
+        print(f"  {r['stability']:.2f} {bar:10} {r['area']:7} {r['kind']:8} {r['selector']:28} → {tag}"
+              + (f"  «{r['label']}»" if r["label"] else ""))
+
+
+def cmd_list(a):
+    c = db()
+    rows = c.execute("SELECT d.domain,d.visits,COUNT(r.region_cid) regs, "
+                     "SUM(CASE WHEN r.stability>=0.999 THEN 1 ELSE 0 END) hard "
+                     "FROM domains d LEFT JOIN regions r ON r.domain=d.domain GROUP BY d.domain ORDER BY d.visits DESC").fetchall()
+    for r in rows:
+        print(f"  {r['domain']:32} visits={r['visits']:3} regions={r['regs']:3} hardened={r['hard'] or 0}")
+    if not rows:
+        print("  (no domains yet — run `site visit <url>`)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="site")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("visit"); v.add_argument("url"); v.add_argument("--no-goto", dest="no_goto", action="store_true")
+    for cmd in ("label", "show"):
+        sub.add_parser(cmd).add_argument("domain")
+    m = sub.add_parser("model"); m.add_argument("domain"); m.add_argument("--min-stability", dest="min_stability", type=float, default=0.5)
+    sub.add_parser("list")
+    a = ap.parse_args()
+    {"visit": cmd_visit, "label": cmd_label, "model": cmd_model, "show": cmd_show, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

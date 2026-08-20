@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""MORRIGAN · TTL eviction daemon tick
+   Walks loop.jsonl + chain_cache/ + streams · evicts entries older than TTL.
+   Idempotent · fires every 10 minutes via systemd timer.
+   Emits morrigan.evicted events to atlas_log.
+"""
+import os, sys, time, json, glob, sqlite3
+ATLAS = "/data/Projects/ATLAS"
+NOW = time.time()
+
+# Configurable TTLs (in seconds)
+TTL_LOOP_JSONL   = 7 * 86400     # loop entries older than 7d get archived
+TTL_CHAIN_CACHE  = 30 * 86400    # chain_cache older than 30d evicted
+TTL_STREAMS      = 90 * 86400    # detached streams older than 90d archived
+TTL_EMPTY_TURNS  = 3600          # ephemeral chat_turns older than 1h w/ no follow-on
+
+stats = {"loop_archived": 0, "cache_evicted": 0, "streams_archived": 0,
+         "turns_pruned": 0, "started_at": NOW}
+
+# 1. Prune old chat_turns that were never followed up
+try:
+    c = sqlite3.connect(f"{ATLAS}/stores/bot_memory.sqlite", isolation_level=None)
+    cutoff = NOW - TTL_EMPTY_TURNS
+    # Only prune turns from streams that have exactly 1 turn (i.e. system greeting only)
+    r = c.execute("""DELETE FROM chat_turns WHERE turn_id IN (
+                        SELECT ct.turn_id FROM chat_turns ct
+                        WHERE ct.ts < ?
+                        AND (SELECT COUNT(*) FROM chat_turns WHERE stream_id=ct.stream_id) = 1
+                    )""", (cutoff,))
+    stats["turns_pruned"] = r.rowcount
+    c.close()
+except Exception as e:
+    sys.stderr.write(f"turn prune failed: {e}\n")
+
+# 2. Archive old loop.jsonl entries (rename to loop.<yyyy-mm>.jsonl)
+try:
+    loop = f"{ATLAS}/loop.jsonl"
+    if os.path.isfile(loop):
+        size = os.path.getsize(loop)
+        # Archive if bigger than 5MB or older than TTL
+        mtime = os.path.getmtime(loop)
+        if size > 5 * 1024 * 1024 or (NOW - mtime) > TTL_LOOP_JSONL:
+            arc = f"{ATLAS}/loop.{time.strftime('%Y-%m', time.gmtime(mtime))}.jsonl"
+            if not os.path.exists(arc):
+                os.rename(loop, arc)
+                open(loop, "w").close()  # fresh empty
+                stats["loop_archived"] = size
+except Exception as e:
+    sys.stderr.write(f"loop archive: {e}\n")
+
+# 3. Evict old chain_cache entries
+try:
+    for path in glob.glob(f"{ATLAS}/chain_cache/*"):
+        try:
+            if os.path.isfile(path) and (NOW - os.path.getmtime(path)) > TTL_CHAIN_CACHE:
+                os.remove(path); stats["cache_evicted"] += 1
+        except Exception: pass
+except Exception as e:
+    sys.stderr.write(f"cache evict: {e}\n")
+
+# 4. Archive detached streams (streams with no matching thread_forks + old)
+try:
+    c = sqlite3.connect(f"{ATLAS}/stores/bot_memory.sqlite", isolation_level=None)
+    detached = c.execute("""SELECT DISTINCT stream_id FROM chat_turns
+                             WHERE stream_id NOT IN (
+                                SELECT DISTINCT COALESCE(child_thread_id, workflow_run_id, 0)
+                                FROM thread_forks
+                             ) AND ts < ?""", (NOW - TTL_STREAMS,)).fetchall()
+    for (sid,) in detached:
+        try:
+            # Move to archive table (created on first use)
+            c.execute("""CREATE TABLE IF NOT EXISTS archived_chat_turns AS
+                          SELECT * FROM chat_turns WHERE 1=0""")
+            c.execute("INSERT INTO archived_chat_turns SELECT * FROM chat_turns WHERE stream_id=?", (sid,))
+            c.execute("DELETE FROM chat_turns WHERE stream_id=?", (sid,))
+            stats["streams_archived"] += 1
+        except Exception: pass
+    c.close()
+except Exception as e:
+    sys.stderr.write(f"stream archive: {e}\n")
+
+# Emit
+stats["duration_ms"] = int((time.time() - NOW) * 1000)
+try:
+    import subprocess as _sp
+    _sp.run([f"{ATLAS}/bin/atlas_log", "emit", "morrigan.evicted", f"{ATLAS}/loop.jsonl",
+             "--kv", f"loop_bytes={stats['loop_archived']}",
+             "--kv", f"cache_files={stats['cache_evicted']}",
+             "--kv", f"streams={stats['streams_archived']}",
+             "--kv", f"turns={stats['turns_pruned']}",
+             "--kv", f"ms={stats['duration_ms']}"],
+            capture_output=True, timeout=3)
+except Exception: pass
+
+print(json.dumps(stats))

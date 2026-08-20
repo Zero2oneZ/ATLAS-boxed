@@ -1,0 +1,328 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""dict_lookup — offline English dictionary + WordNet semantic graph.
+
+Local-only. Zero API calls. Powers:
+  - Reed-Kellogg prose codec (atlas-prose-grammar-codec)
+  - Antonym/synonym → property adjectives (atlas-character-ontology-fonts-bg-artboard)
+  - Accessibility LinguistGate Flesch-Kincaid simplifier (atlas-accessibility-commitment)
+  - ontology classifier heuristic baseline (atlas-character-ontology-fonts-bg-artboard)
+  - field_value fill_kind=dictionary (atlas-runtime-fill-deterministic-vector-db)
+  - Dictionary discriminator reference table (atlas-platform-sovereignty Key A ‖ Key B)
+
+Subcommands:
+  define <word>                   fast definition (english-dictionary; fallback WordNet)
+  synonyms <word> [--pos n|v|a|r] WordNet lemma synonyms
+  antonyms <word> [--pos n|v|a|r] WordNet antonyms
+  hypernyms <word>                parent concepts ("sweater" → "garment" → "clothing")
+  hyponyms <word>                 child concepts ("clothing" → "sweater", "pants")
+  meronyms <word>                 part-of ("sweater" → "sleeve")
+  relate <a> <b>                  path distance + Wu-Palmer similarity
+  simplify <text>                 reduce Flesch-Kincaid grade via WordNet synonym sub
+  ontology <word>                 heuristic 12-axis mapping via WordNet glosses
+  serve [--port 9082]             HTTP endpoint for field_value fills
+
+All outputs deterministic given input.
+"""
+from __future__ import annotations
+import argparse, json, sys, re
+
+WN_POS_MAP = {"n": "n", "v": "v", "a": "a", "r": "r",
+              "noun": "n", "verb": "v", "adj": "a", "adv": "r"}
+
+# 12-axis ontology heuristic seeds — words whose glosses anchor each axis
+ONTOLOGY_ANCHORS = {
+    "earth":      ["soil", "stone", "rock", "ground", "mineral", "metal", "wood"],
+    "air":        ["wind", "breeze", "sky", "atmosphere", "vapor", "smoke", "breath"],
+    "fire":       ["flame", "burn", "blaze", "heat", "spark", "ember", "ignite"],
+    "water":      ["liquid", "wet", "fluid", "rain", "river", "ocean", "moisture"],
+    "particle":   ["dust", "spark", "glitter", "shimmer", "powder", "spray", "mist"],
+    "danger":     ["risk", "harm", "threat", "hazard", "peril", "wound", "violent"],
+    "wear":       ["worn", "torn", "frayed", "damaged", "decay", "rust", "erode"],
+    "age":        ["old", "ancient", "vintage", "elder", "aged", "young", "fresh"],
+    "intensity":  ["strong", "powerful", "vivid", "loud", "soft", "subtle", "extreme"],
+    "hardness":   ["hard", "rigid", "solid", "stiff", "firm", "tough"],
+    "softness":   ["soft", "plush", "tender", "gentle", "smooth", "supple"],
+    "brightness": ["bright", "luminous", "shining", "radiant", "dim", "dark", "glowing"],
+}
+
+
+# Lazy loaders
+_ED = None
+def english_dict():
+    global _ED
+    if _ED is None:
+        from english_dictionary.scripts.read_pickle import get_dict
+        _ED = get_dict()
+    return _ED
+
+
+_WN_LOADED = False
+def wn():
+    global _WN_LOADED
+    from nltk.corpus import wordnet as wn_mod
+    if not _WN_LOADED:
+        try:
+            wn_mod.synsets("test")  # triggers load
+        except LookupError:
+            import nltk
+            nltk.download("wordnet", quiet=True)
+            nltk.download("omw-1.4", quiet=True)
+        _WN_LOADED = True
+    return wn_mod
+
+
+def cmd_define(args):
+    w = args.word.lower()
+    d = english_dict()
+    if w in d:
+        out = {"word": w, "source": "english-dictionary", "definition": d[w].strip()}
+    else:
+        s = wn().synsets(w)
+        if not s:
+            print(json.dumps({"word": w, "found": False}, indent=2)); sys.exit(2)
+        out = {"word": w, "source": "wordnet",
+               "senses": [{"pos": x.pos(), "name": x.name(), "definition": x.definition(),
+                           "examples": x.examples()} for x in s[:5]]}
+    print(json.dumps(out, indent=2))
+
+
+def _pos_filter(args):
+    return WN_POS_MAP[args.pos] if getattr(args, "pos", None) else None
+
+
+def _lemmas_of(synset):
+    return [l.name().replace("_", " ") for l in synset.lemmas()]
+
+
+def cmd_synonyms(args):
+    w, pos = args.word.lower(), _pos_filter(args)
+    seen, out = {w}, []
+    for s in wn().synsets(w, pos=pos):
+        for lemma in _lemmas_of(s):
+            if lemma not in seen:
+                out.append({"lemma": lemma, "pos": s.pos(), "synset": s.name(),
+                            "definition": s.definition()})
+                seen.add(lemma)
+    print(json.dumps({"word": w, "synonyms": out}, indent=2))
+
+
+def cmd_antonyms(args):
+    w, pos = args.word.lower(), _pos_filter(args)
+    out, seen = [], set()
+    for s in wn().synsets(w, pos=pos):
+        for lemma in s.lemmas():
+            for ant in lemma.antonyms():
+                name = ant.name().replace("_", " ")
+                if name in seen: continue
+                seen.add(name)
+                out.append({"lemma": name, "pos": ant.synset().pos(),
+                            "synset": ant.synset().name(),
+                            "definition": ant.synset().definition()})
+    print(json.dumps({"word": w, "antonyms": out}, indent=2))
+
+
+def cmd_hypernyms(args):
+    w = args.word.lower()
+    out = []
+    for s in wn().synsets(w):
+        chain = []
+        for h in s.hypernym_paths()[0] if s.hypernym_paths() else []:
+            chain.append({"synset": h.name(), "definition": h.definition()[:80]})
+        out.append({"synset": s.name(), "pos": s.pos(), "chain": chain})
+    print(json.dumps({"word": w, "hypernym_paths": out[:3]}, indent=2))
+
+
+def cmd_hyponyms(args):
+    w = args.word.lower()
+    out = []
+    for s in wn().synsets(w):
+        for h in s.hyponyms()[:8]:
+            out.append({"parent_synset": s.name(), "hyponym": h.name(),
+                        "definition": h.definition()[:80]})
+    print(json.dumps({"word": w, "hyponyms": out[:20]}, indent=2))
+
+
+def cmd_meronyms(args):
+    w = args.word.lower()
+    out = []
+    for s in wn().synsets(w):
+        for kind, fn in [("part", s.part_meronyms), ("member", s.member_meronyms),
+                         ("substance", s.substance_meronyms)]:
+            for m in fn():
+                out.append({"parent_synset": s.name(), "kind": kind,
+                            "meronym": m.name(), "definition": m.definition()[:80]})
+    print(json.dumps({"word": w, "meronyms": out[:20]}, indent=2))
+
+
+def cmd_relate(args):
+    a, b = args.a.lower(), args.b.lower()
+    sa, sb = wn().synsets(a), wn().synsets(b)
+    if not sa or not sb:
+        print(json.dumps({"a": a, "b": b, "related": False})); sys.exit(2)
+    pairs = []
+    for x in sa[:3]:
+        for y in sb[:3]:
+            wup = x.wup_similarity(y)
+            path = x.path_similarity(y)
+            pairs.append({"a_synset": x.name(), "b_synset": y.name(),
+                          "wup_similarity": round(wup, 3) if wup else None,
+                          "path_similarity": round(path, 3) if path else None})
+    pairs.sort(key=lambda p: -(p["wup_similarity"] or 0))
+    print(json.dumps({"a": a, "b": b, "top_pairs": pairs[:5]}, indent=2))
+
+
+def cmd_simplify(args):
+    """Replace words above 6th-grade complexity with simpler synonyms (LinguistGate)."""
+    text = args.text
+    words = re.findall(r"\b[a-zA-Z]+\b", text)
+    subs = {}
+    for w in words:
+        if len(w) <= 4 or w.lower() in subs: continue
+        # find a shorter synonym from WordNet
+        candidates = []
+        for s in wn().synsets(w.lower())[:3]:
+            for lem in _lemmas_of(s):
+                if len(lem) < len(w) and lem.lower() != w.lower() and " " not in lem:
+                    candidates.append(lem)
+        if candidates:
+            subs[w.lower()] = min(candidates, key=len)
+    out_text = text
+    for orig, repl in subs.items():
+        out_text = re.sub(r"\b" + re.escape(orig) + r"\b", repl, out_text, flags=re.IGNORECASE)
+    print(json.dumps({"original": text, "simplified": out_text, "substitutions": subs}, indent=2))
+
+
+def cmd_ontology(args):
+    """Heuristic 12-axis ontology vector via WordNet gloss overlap with anchor words."""
+    w = args.word.lower()
+    glosses = []
+    for s in wn().synsets(w):
+        glosses.append(s.definition())
+        glosses.extend(s.examples())
+        for h in s.hypernyms()[:3]:
+            glosses.append(h.definition())
+    if not glosses:
+        d = english_dict()
+        if w in d:
+            glosses.append(d[w])
+    combined = " ".join(glosses).lower()
+    vec = {}
+    for axis, anchors in ONTOLOGY_ANCHORS.items():
+        score = sum(1 for a in anchors if a in combined) / len(anchors)
+        vec[axis] = round(score, 3)
+    print(json.dumps({"word": w, "ontology_heuristic_v0": vec,
+                      "gloss_count": len(glosses)}, indent=2))
+
+
+def cmd_serve(args):
+    import http.server, socketserver
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            sys.stderr.write(f"[{__import__('time').strftime('%H:%M:%S')}] {fmt % a}\n")
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            try:
+                if not parts:
+                    return self._json(200, {"endpoints": [
+                        "/define/<word>", "/synonyms/<word>?pos=n|v|a|r",
+                        "/antonyms/<word>?pos=...", "/hypernyms/<word>",
+                        "/hyponyms/<word>", "/meronyms/<word>",
+                        "/relate?a=...&b=...", "/simplify?text=...",
+                        "/ontology/<word>"]})
+                if parts[0] == "define" and len(parts) == 2:
+                    w = parts[1].lower(); d = english_dict()
+                    if w in d:
+                        return self._json(200, {"word": w, "source": "english-dictionary",
+                                                "definition": d[w].strip()})
+                    s = wn().synsets(w)
+                    if not s: return self._json(404, {"word": w, "found": False})
+                    return self._json(200, {"word": w, "source": "wordnet",
+                            "senses": [{"pos": x.pos(), "name": x.name(),
+                                        "definition": x.definition()} for x in s[:5]]})
+                if parts[0] in ("synonyms", "antonyms") and len(parts) == 2:
+                    w = parts[1].lower()
+                    pos = WN_POS_MAP.get((q.get("pos") or [None])[0])
+                    out, seen = [], {w}
+                    if parts[0] == "synonyms":
+                        for s in wn().synsets(w, pos=pos):
+                            for lem in _lemmas_of(s):
+                                if lem not in seen:
+                                    out.append({"lemma": lem, "synset": s.name()})
+                                    seen.add(lem)
+                    else:
+                        for s in wn().synsets(w, pos=pos):
+                            for lemma in s.lemmas():
+                                for ant in lemma.antonyms():
+                                    name = ant.name().replace("_", " ")
+                                    if name not in seen:
+                                        out.append({"lemma": name, "synset": ant.synset().name()})
+                                        seen.add(name)
+                    return self._json(200, {"word": w, parts[0]: out})
+                if parts[0] == "ontology" and len(parts) == 2:
+                    w = parts[1].lower()
+                    glosses = []
+                    for s in wn().synsets(w):
+                        glosses.append(s.definition()); glosses.extend(s.examples())
+                        for h in s.hypernyms()[:3]: glosses.append(h.definition())
+                    combined = " ".join(glosses).lower()
+                    vec = {axis: round(sum(1 for a in anchors if a in combined) / len(anchors), 3)
+                           for axis, anchors in ONTOLOGY_ANCHORS.items()}
+                    return self._json(200, {"word": w, "ontology_heuristic_v0": vec})
+                if parts[0] == "relate":
+                    a = (q.get("a") or [""])[0].lower()
+                    b = (q.get("b") or [""])[0].lower()
+                    if not a or not b: return self._json(400, {"error": "a= and b= required"})
+                    sa, sb = wn().synsets(a), wn().synsets(b)
+                    if not sa or not sb: return self._json(404, {"a": a, "b": b, "related": False})
+                    pairs = []
+                    for x in sa[:3]:
+                        for y in sb[:3]:
+                            wup = x.wup_similarity(y)
+                            pairs.append({"a": x.name(), "b": y.name(),
+                                          "wup": round(wup, 3) if wup else None})
+                    return self._json(200, {"a": a, "b": b, "pairs": pairs})
+                return self._json(404, {"error": "unknown route"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+
+    class ReuseTCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+    english_dict(); wn()  # warm
+    print(f"📖 dict_lookup serve · http://{args.host}:{args.port}")
+    with ReuseTCP((args.host, args.port), Handler) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: print("\nstopped")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("define"); p.add_argument("word"); p.set_defaults(func=cmd_define)
+    p = sub.add_parser("synonyms"); p.add_argument("word"); p.add_argument("--pos"); p.set_defaults(func=cmd_synonyms)
+    p = sub.add_parser("antonyms"); p.add_argument("word"); p.add_argument("--pos"); p.set_defaults(func=cmd_antonyms)
+    p = sub.add_parser("hypernyms"); p.add_argument("word"); p.set_defaults(func=cmd_hypernyms)
+    p = sub.add_parser("hyponyms"); p.add_argument("word"); p.set_defaults(func=cmd_hyponyms)
+    p = sub.add_parser("meronyms"); p.add_argument("word"); p.set_defaults(func=cmd_meronyms)
+    p = sub.add_parser("relate"); p.add_argument("a"); p.add_argument("b"); p.set_defaults(func=cmd_relate)
+    p = sub.add_parser("simplify"); p.add_argument("text"); p.set_defaults(func=cmd_simplify)
+    p = sub.add_parser("ontology"); p.add_argument("word"); p.set_defaults(func=cmd_ontology)
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=9082); p.set_defaults(func=cmd_serve)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

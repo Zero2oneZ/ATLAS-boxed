@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""vault_merge — merge KEY=VALUE sources into the one encrypted+salted store.
+
+accounts_v2.json is the store: AES-GCM per record, HKDF(master, tenant salt).
+This tool is the door for anything still living as plaintext lines — .env,
+.env.kimi, any dotenv fragment. Each line becomes a sealed record under a
+tenant; the plaintext source is left alone (delete it when you're ready —
+that's your call, not the tool's).
+
+Never prints values. Emits/updates stores/vault_index.jsonl — the merged
+JSONL INDEX of what's sealed (name, tenant, source, sealed_at) so "what keys
+do we have" is answerable without decrypting anything.
+
+  bin/vault_merge .env.kimi                # merge a dotenv file (tenant main)
+  bin/vault_merge .env.kimi --tenant x     # merge under another tenant
+  bin/vault_merge --index                  # print the index (names only)
+  bin/vault_merge --verify KIMI_API_KEY    # round-trip check one key
+"""
+import json
+import os
+import re
+import sys
+import time
+
+ATLAS = "/data/Projects/ATLAS"
+INDEX = f"{ATLAS}/stores/vault_index.jsonl"
+
+# secrets_store needs `cryptography`, which lives in the ATLAS venv.
+# NB: .venv/bin/python3 realpaths to the SAME binary as system python3 —
+# a realpath equality check reads "already venv" when it isn't. Probe the
+# import instead, with a sentinel so a broken venv can't exec-loop.
+_VENV_PY = f"{ATLAS}/.venv/bin/python3"
+if os.environ.get("_VAULT_MERGE_VENV") != "1":
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        os.environ["_VAULT_MERGE_VENV"] = "1"
+        os.execv(_VENV_PY, [_VENV_PY, os.path.abspath(__file__), *sys.argv[1:]])
+
+sys.path.insert(0, f"{ATLAS}/bin")
+import secrets_store as ss  # noqa: E402
+
+_KV = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def parse_dotenv(path):
+    out = []
+    with open(path, errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            m = _KV.match(line)
+            if not m:
+                continue
+            v = m.group(2).strip().strip('"').strip("'")
+            if v:
+                out.append((m.group(1), v))
+    return out
+
+
+def index_update(entries):
+    os.makedirs(os.path.dirname(INDEX), exist_ok=True)
+    seen = {}
+    if os.path.isfile(INDEX):
+        with open(INDEX) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    seen[(row["tenant"], row["service"])] = row
+                except Exception:
+                    pass
+    for tenant, service, source in entries:
+        seen[(tenant, service)] = {"tenant": tenant, "service": service,
+                                   "source": source, "sealed_at": int(time.time())}
+    with open(INDEX, "w") as f:
+        for row in sorted(seen.values(), key=lambda r: (r["tenant"], r["service"])):
+            f.write(json.dumps(row) + "\n")
+    return len(seen)
+
+
+def merge(path, tenant="main"):
+    pairs = parse_dotenv(path)
+    if not pairs:
+        return {"ok": False, "error": f"no KEY=VALUE lines in {path}"}
+    sealed, unchanged, failed = 0, 0, []
+    for service, value in pairs:
+        try:
+            existing = ss.secret_get(service, tenant=tenant)
+            if existing == value:
+                unchanged += 1
+                continue
+            ss.secret_set(service, value, tenant=tenant)
+            sealed += 1
+        except Exception as e:
+            failed.append(f"{service}: {type(e).__name__}")
+    total = index_update([(tenant, s, os.path.basename(path)) for s, _ in pairs])
+    return {"ok": not failed, "sealed": sealed, "unchanged": unchanged,
+            "failed": failed, "tenant": tenant, "index_total": total}
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__)
+        sys.exit(0)
+    if a[0] == "--index":
+        if os.path.isfile(INDEX):
+            with open(INDEX) as f:
+                for line in f:
+                    row = json.loads(line)
+                    print(f'{row["tenant"]:12s} {row["service"]:40s} src={row.get("source", "?")}')
+        else:
+            print("(no index yet)")
+        sys.exit(0)
+    if a[0] == "--verify":
+        tenant = "main"
+        if "--tenant" in a:
+            tenant = a[a.index("--tenant") + 1]
+        svc = a[1]
+        v = ss.secret_get(svc, tenant=tenant)
+        print(json.dumps({"service": svc, "tenant": tenant,
+                          "present": v is not None, "chars": len(v) if v else 0}))
+        sys.exit(0)
+    tenant = "main"
+    if "--tenant" in a:
+        tenant = a[a.index("--tenant") + 1]
+    print(json.dumps(merge(a[0], tenant), indent=1))

@@ -1,0 +1,240 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/wordsmith_notes_to_corpus · convert notes.jsonl findings → OP-trace training rows
+
+Closes the loop: scraped dCode page → notes.jsonl finding → typed OP trace → algo_corpus JSONL
+ready for the ML pipeline (bin/algo_model_train).
+
+Currently harvests three finding types:
+  gematria_assignment_en   → OP_TOKENIZE + OP_LOOKUP + OP_TERMINATE  (ordinal_english)
+  cipher_base_conversion_hint  → seed for bin/algo_radix corpus extension
+  cipher_chain_step (grouped per-page)  → CIPHER_RECIPE_v0 record · multi-step pointer
+
+Subcommands:
+  harvest [--limit N]          walk notes · emit corpus rows · idempotent (row_cid keyed)
+  status                       summary of harvested-row counts per kind
+"""
+import argparse, hashlib, json, re, sys
+from datetime import datetime, timezone
+from pathlib import Path
+from collections import defaultdict
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = ATLAS / "passes" / "dcode_tools"
+CORPUS_DIR = ATLAS / ".shared" / "algo_corpus"
+CORPUS_DIR.mkdir(parents=True, exist_ok=True)
+
+ORDINAL = {chr(ord('A')+i): i+1 for i in range(26)}
+
+
+def _short(*parts: str, n: int = 32) -> str:
+    try:
+        import blake3
+        h = blake3.blake3()
+    except ImportError:
+        h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+    return h.hexdigest()[:n]
+
+
+def iter_notes():
+    for nf in ROOT.rglob("notes.jsonl"):
+        slug = nf.parent.name
+        category = nf.parent.parent.parent.name
+        meta_p = nf.parent / "meta.json"
+        meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+        for line in nf.read_text().splitlines():
+            if line.strip():
+                yield slug, category, meta, json.loads(line)
+
+
+def gematria_to_op_trace(letter_or_word: str, value: int) -> dict:
+    """Build a deterministic OP trace for the gematria_assignment finding"""
+    norm = re.sub(r"[^A-Z]", "", letter_or_word.upper())
+    if not norm:
+        return None
+    trace = [
+        {"step_index": 0, "op": "OP_INIT",
+         "args": {"algo_id": "ordinal_english", "input": letter_or_word, "params": {}}},
+        {"step_index": 1, "op": "OP_NORMALIZE",
+         "args": {"from": letter_or_word, "to": norm, "mode": "uppercase_alpha_only"},
+         "writes": {"normalized": norm}},
+        {"step_index": 2, "op": "OP_TOKENIZE",
+         "args": {"text": norm, "mode": "char"}, "writes": {"tokens": list(norm)}},
+    ]
+    accum = 0
+    si = 3
+    for ch in norm:
+        v = ORDINAL.get(ch, 0)
+        trace.append({"step_index": si, "op": "OP_LOOKUP",
+                      "args": {"key": ch, "table": "ordinal_english"}, "writes": {"value": v}})
+        si += 1
+        accum += v
+        trace.append({"step_index": si, "op": "OP_ACCUMULATE",
+                      "args": {"value": v, "mode": "sum"}, "writes": {"accumulator": accum}})
+        si += 1
+    trace.append({"step_index": si, "op": "OP_TERMINATE", "args": {"result": accum}})
+    return {"trace": trace, "computed_output": accum}
+
+
+def cmd_harvest(args):
+    out_path = CORPUS_DIR / f"from_dcode_notes_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+    seen = set()
+    rows = 0
+    skipped = 0
+    discrepancies = 0
+    by_kind = defaultdict(int)
+    recipe_steps = defaultdict(list)  # slug → [steps]
+    base_hints = defaultdict(list)    # slug → [base mentions]
+    f = out_path.open("a")
+
+    for slug, category, meta, n in iter_notes():
+        kind = n["type"]
+
+        if kind == "cipher_key_hint" and n.get("hint_kind") == "gematria_assignment_en":
+            m = re.match(r"\s*([A-Za-z]{1,12})\s*=\s*(\d{1,4})\s*$", n["captured_value"])
+            if not m:
+                continue
+            letters, claimed_val = m.group(1).upper(), int(m.group(2))
+            row_cid = _short("ordinal_english", letters, slug)
+            if row_cid in seen:
+                continue
+            seen.add(row_cid)
+            trace_data = gematria_to_op_trace(letters, claimed_val)
+            if not trace_data:
+                continue
+            computed = trace_data["computed_output"]
+            # honesty flag · if claimed_val differs from canonical ordinal sum, flag it
+            note = "computed_matches_source" if computed == claimed_val else f"computed={computed}_differs_from_source={claimed_val}_(likely_reduction_or_alt_cipher)"
+            if computed != claimed_val:
+                discrepancies += 1
+            row = {
+                "row_cid": row_cid,
+                "algo_id": "ordinal_english",
+                "params": {},
+                "input": letters,
+                "output": computed,
+                "trace": trace_data["trace"],
+                "trace_length": len(trace_data["trace"]),
+                "model_input_text": f"<algo>ordinal_english</algo><val>{letters}</val>",
+                "model_output_text": str(computed),
+                "source_provenance": {
+                    "kind": "dcode_notes_gematria_assignment",
+                    "dcode_slug": slug,
+                    "dcode_category": meta.get("category"),
+                    "source_url": meta.get("source_url_fr"),
+                    "claimed_value_in_source": claimed_val,
+                    "honesty_note": note,
+                },
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generator_bin": "bin/wordsmith_notes_to_corpus",
+            }
+            f.write(json.dumps(row) + "\n")
+            rows += 1
+            by_kind["ordinal_english_from_notes"] += 1
+
+        elif kind == "cipher_base_conversion_hint":
+            base_hints[slug].append({"base": n["base"], "context": n.get("context_window", "")[:120]})
+
+        elif kind == "cipher_chain_step":
+            recipe_steps[slug].append({
+                "step_label": n["step_label"],
+                "matched_text": n.get("matched_text", ""),
+                "offset": n.get("match_offset", 0),
+            })
+
+    # Emit CIPHER_RECIPE_v0 records · one per page with >= 2 step markers
+    for slug, steps in recipe_steps.items():
+        if len(steps) < 2:
+            skipped += 1
+            continue
+        steps.sort(key=lambda s: s["offset"])
+        row_cid = _short("cipher_recipe_v0", slug, str(len(steps)))
+        if row_cid in seen:
+            continue
+        seen.add(row_cid)
+        row = {
+            "row_cid": row_cid,
+            "algo_id": "cipher_recipe_v0",
+            "params": {"step_count": len(steps)},
+            "input": slug,
+            "output": [s["step_label"] for s in steps],
+            "trace": [{"step_index": i, "op": "OP_LOOKUP",
+                       "args": {"key": f"step_{i}", "table": "cipher_recipe_step"},
+                       "writes": {"value": s["step_label"]}} for i, s in enumerate(steps)] + [
+                       {"step_index": len(steps), "op": "OP_TERMINATE",
+                        "args": {"result": [s["step_label"] for s in steps]}}],
+            "trace_length": len(steps) + 1,
+            "model_input_text": f"<algo>cipher_recipe_v0</algo><source>{slug}</source>",
+            "model_output_text": " → ".join(s["step_label"] for s in steps),
+            "source_provenance": {
+                "kind": "dcode_chain_step_aggregation",
+                "dcode_slug": slug,
+                "step_markers": [s["matched_text"] for s in steps[:8]],
+            },
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generator_bin": "bin/wordsmith_notes_to_corpus",
+        }
+        f.write(json.dumps(row) + "\n")
+        rows += 1
+        by_kind["cipher_recipe_aggregated"] += 1
+
+    # Emit BASE_CONVERSION_HINT records (one per slug · de-duped base mentions)
+    for slug, hints in base_hints.items():
+        unique_bases = sorted({h["base"] for h in hints})
+        if len(unique_bases) < 2:
+            skipped += 1
+            continue
+        row_cid = _short("base_conversion_seed", slug, str(unique_bases))
+        if row_cid in seen:
+            continue
+        seen.add(row_cid)
+        row = {
+            "row_cid": row_cid,
+            "algo_id": "base_conversion_seed",
+            "params": {"bases_mentioned": unique_bases},
+            "input": slug,
+            "output": unique_bases,
+            "model_input_text": f"<algo>base_conversion_seed</algo><source>{slug}</source>",
+            "model_output_text": " · ".join(str(b) for b in unique_bases),
+            "source_provenance": {
+                "kind": "dcode_base_conversion_hints",
+                "dcode_slug": slug,
+                "sample_contexts": [h["context"] for h in hints[:3]],
+            },
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generator_bin": "bin/wordsmith_notes_to_corpus",
+        }
+        f.write(json.dumps(row) + "\n")
+        rows += 1
+        by_kind["base_conversion_seed"] += 1
+
+    f.close()
+    print(json.dumps({
+        "out": str(out_path.relative_to(ATLAS)),
+        "rows_written": rows,
+        "by_kind": dict(by_kind),
+        "skipped_low_signal": skipped,
+        "gematria_discrepancies_flagged": discrepancies,
+    }, indent=2))
+
+
+def cmd_status(args):
+    files = sorted(CORPUS_DIR.glob("from_dcode_notes_*.jsonl"))
+    print(f"  harvest files: {len(files)}")
+    for f in files[-3:]:
+        n = sum(1 for _ in f.open())
+        print(f"    {f.name}  {n:>5} rows  ({f.stat().st_size//1024} KB)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("harvest"); p.add_argument("--limit", type=int, default=None)
+    sub.add_parser("status")
+    args = ap.parse_args()
+    {"harvest": cmd_harvest, "status": cmd_status}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

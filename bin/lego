@@ -1,0 +1,140 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lego — the app-building primitives registry. r0-managed modular libraries.
+
+The doctrine: functionality (HTMX front) is SEPARATED from orchestration (Rust/backend),
+both registered as composable primitives — a LEGO set. The frontier aia only ARRANGES
+blocks; tiny models snap them together; r0 owns the catalog. Force Rust + HTMX as hard as
+possible (stack-audit flags anything that should migrate).
+
+Build vs run: during BUILD the frontier reasons over which primitives to compose; once
+built, a running app is just those primitives operated by a tiny local model — a prompt at
+run-time is a cheap call, not a frontier call.
+
+The 15 orchestration tools built this session ARE the initial block set — `lego scan`
+catalogs them (+ web components + rust crates) so composition can start immediately.
+
+USAGE:
+  lego scan                       auto-catalog bins + web + rust crates as primitives
+  lego add <name> --kind functionality|orchestration --stack rust|htmx|python --does "..."
+  lego list [--kind K --stack S]  the catalog
+  lego compose <app> --use a,b,c  assemble an app spec (functionality | orchestration split)
+  lego stack-audit                how much is rust/htmx vs migrate-target (the doctrine metric)
+Store: stores/lego.sqlite.
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "lego.sqlite"
+
+# the orchestration block set built this session (the CCU/r0 substrate)
+CCU_TOOLS = ["codedag_lineage", "codedag_hook", "ccu", "genesis", "relevance_tick", "r0",
+             "behavior", "tween", "ledger", "aya", "act", "triage", "vault", "cap", "canvas", "glean", "site", "contextd", "set", "coldcrawl", "devgraph", "home", "stack"]
+
+
+def _db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS primitives(name TEXT PRIMARY KEY, kind TEXT,
+                 stack TEXT, does TEXT, address TEXT, scope TEXT, ts TEXT)""")
+    return c
+
+
+def _doc1(path: Path) -> str:
+    try:
+        for line in path.read_text("utf-8", "replace").splitlines():
+            if line.strip().startswith('"""'):
+                return line.strip().strip('"').split("—", 1)[-1].strip()[:80] or path.name
+    except OSError:
+        pass
+    return path.name
+
+
+def _add(c, name, kind, stack, does, address, scope="rl0"):
+    c.execute("INSERT OR REPLACE INTO primitives VALUES(?,?,?,?,?,?,?)",
+              (name, kind, stack, does, address, scope,
+               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+
+
+def cmd_scan(a):
+    c = _db(); n = 0
+    for t in CCU_TOOLS:                                   # orchestration blocks (python → rust target)
+        p = ATLAS / "bin" / t
+        if p.exists():
+            _add(c, t, "orchestration", "python", _doc1(p), f"bin/{t}"); n += 1
+    for w in (ATLAS / "web").glob("*.html"):              # functionality (htmx front)
+        _add(c, w.stem, "functionality", "htmx", f"web component {w.name}", f"web/{w.name}"); n += 1
+    for w in (ATLAS / "web").glob("*.jsx"):               # functionality (jsx → htmx migrate target)
+        _add(c, w.stem + "_jsx", "functionality", "jsx", f"jsx surface {w.name}", f"web/{w.name}"); n += 1
+    rc = ATLAS / "rust" / "atlas-runtime"
+    if rc.exists():
+        for crate in rc.glob("*/Cargo.toml"):             # rust orchestration crates
+            _add(c, crate.parent.name, "orchestration", "rust", "rust crate", str(crate.parent.relative_to(ATLAS))); n += 1
+    c.commit()
+    print(json.dumps({"cataloged": n, "note": "the built block set is now composable"}))
+
+
+def cmd_add(a):
+    c = _db(); _add(c, a.name, a.kind, a.stack, a.does, a.address or "", a.scope); c.commit()
+    print(json.dumps({"added": a.name, "kind": a.kind, "stack": a.stack}))
+
+
+def cmd_list(a):
+    c = _db()
+    q = "SELECT * FROM primitives WHERE 1=1"
+    args = []
+    if a.kind: q += " AND kind=?"; args.append(a.kind)
+    if a.stack: q += " AND stack=?"; args.append(a.stack)
+    for r in c.execute(q + " ORDER BY kind, stack, name", args):
+        print(f"  [{r['kind'][:5]:5} {r['stack']:6}] {r['name']:22} {r['does'][:44]}  ({r['address']})")
+
+
+def cmd_compose(a):
+    """Assemble an app spec from primitives — functionality SEPARATED from orchestration."""
+    c = _db()
+    use = [u.strip() for u in a.use.split(",") if u.strip()]
+    rows = {r["name"]: dict(r) for r in c.execute("SELECT * FROM primitives")}
+    picked = [rows[u] for u in use if u in rows]
+    missing = [u for u in use if u not in rows]
+    front = [p for p in picked if p["kind"] == "functionality"]
+    orch = [p for p in picked if p["kind"] == "orchestration"]
+    spec = {"app": a.app,
+            "functionality": [{"name": p["name"], "stack": p["stack"], "addr": p["address"]} for p in front],
+            "orchestration": [{"name": p["name"], "stack": p["stack"], "addr": p["address"]} for p in orch],
+            "missing": missing,
+            "run_time": "operated by a tiny local model — no frontier at runtime",
+            "note": "frontier ARRANGED these blocks; a tiny model snaps + runs them"}
+    print(json.dumps(spec, indent=2))
+
+
+def cmd_stack_audit(a):
+    c = _db()
+    tot = c.execute("SELECT COUNT(*) FROM primitives").fetchone()[0] or 1
+    by = dict(c.execute("SELECT stack, COUNT(*) FROM primitives GROUP BY stack").fetchall())
+    doctrine = (by.get("rust", 0) + by.get("htmx", 0))
+    migrate = by.get("python", 0) + by.get("jsx", 0)
+    print(json.dumps({"total": tot, "by_stack": by,
+                      "on_doctrine_rust+htmx": doctrine, "migrate_target_py+jsx": migrate,
+                      "doctrine_pct": round(100 * doctrine / tot, 1),
+                      "note": "force rust+htmx: python bins → rust crates, jsx → htmx"}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="lego")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+    ad = sub.add_parser("add"); ad.add_argument("name")
+    ad.add_argument("--kind", required=True, choices=["functionality", "orchestration"])
+    ad.add_argument("--stack", required=True, choices=["rust", "htmx", "python", "jsx"])
+    ad.add_argument("--does", default=""); ad.add_argument("--address"); ad.add_argument("--scope", default="rl0")
+    ls = sub.add_parser("list"); ls.add_argument("--kind"); ls.add_argument("--stack")
+    co = sub.add_parser("compose"); co.add_argument("app"); co.add_argument("--use", required=True)
+    sub.add_parser("stack-audit")
+    a = ap.parse_args()
+    {"scan": cmd_scan, "add": cmd_add, "list": cmd_list, "compose": cmd_compose,
+     "stack-audit": cmd_stack_audit}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

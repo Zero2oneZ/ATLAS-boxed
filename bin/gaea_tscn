@@ -1,0 +1,94 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""gaea_tscn — emit a Godot 4 .tscn scene scaffold from a game_brief.
+
+Godot .tscn is plain text — we can scaffold it without the engine installed.
+The resulting file imports cleanly into Godot 4 (Camera3D + WorldEnvironment +
+Player + 1 NPC per brief.npcs[], + meta-data block referencing brief_cid).
+
+Usage:
+  bin/gaea_tscn <brief_cid_or_path> [--out <dir>]
+
+Writes:
+  <out>/godot_project/scene_main.tscn
+  <out>/godot_project/scene_main.meta.json
+"""
+import argparse, json, sys, time
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS/bin")
+from _horus_lib import (ATLAS, BUILDS, GAME_BRIEFS, cid_from, write_manifest,
+                         emit_log, atlas_log_emit, now_iso, slug)
+
+
+def load_brief(arg):
+    p = Path(arg)
+    if p.is_file(): return json.loads(p.read_text())
+    p = GAME_BRIEFS / f"{arg}.json"
+    if p.is_file(): return json.loads(p.read_text())
+    sys.exit(f"✗ brief not found: {arg}")
+
+
+def emit_tscn(brief):
+    npcs = brief.get("npcs") or []
+    npc_nodes = ""
+    for i, archetype in enumerate(npcs[:5]):
+        nm = slug(str(archetype))[:24] or f"npc_{i+1}"
+        npc_nodes += (
+            f'\n[node name="NPC_{nm}" type="CharacterBody3D" parent="."]\n'
+            f'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, {3*(i+1)}, 0, 0)\n'
+            f'\n[node name="Mesh" type="MeshInstance3D" parent="NPC_{nm}"]\n'
+        )
+    return f"""[gd_scene load_steps=4 format=3]
+
+; HEPHAESTUS → GAEA  ·  brief_cid = {brief['brief_cid']}
+; Genre: {brief.get('genre') or 'unspecified'}
+; Setting: {brief.get('setting') or ''}
+
+[node name="Main" type="Node3D"]
+
+[node name="Camera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 8)
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+
+[node name="DirectionalLight" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866, -0.5, 0, 0.5, 0.866, 0, 0, 0, 1, 0, 5, 0)
+light_energy = 1.2
+
+[node name="Player" type="CharacterBody3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)
+{npc_nodes}
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("brief")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    brief = load_brief(args.brief)
+    out_dir = Path(args.out) if args.out else (BUILDS / "godot" / brief["brief_cid"])
+    project = out_dir / "godot_project"
+    project.mkdir(parents=True, exist_ok=True)
+
+    tscn = emit_tscn(brief)
+    (project / "scene_main.tscn").write_text(tscn)
+
+    record = {
+        "schema": "gaea_tscn_v0",
+        "agent": "GAEA",
+        "agent_id": "lurker-ca444aef",
+        "brief_cid": brief["brief_cid"],
+        "scene_path": str(project / "scene_main.tscn"),
+        "npc_count": len((brief.get('npcs') or [])[:5]),
+        "status": "scaffolded",
+        "created_at": now_iso(),
+    }
+    write_manifest(project / "scene_main.meta.json", record)
+    emit_log("gaea_tscn.jsonl", "scaffolded", **record)
+    atlas_log_emit("gaea_tscn", "scaffolded", path=record["scene_path"])
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

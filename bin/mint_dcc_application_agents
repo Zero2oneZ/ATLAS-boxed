@@ -1,0 +1,361 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""mint_dcc_application_agents — mint canonical XML identities for every ATLAS application wired into DCC.
+
+Reads the live proxy_matrix_registry.json and DCC agents table, mints an identity manifest
+for each backend/hub/pipeline, registers missing agents in DCC, and posts the canonical
+identity/awareness/intent claims so every application shows up on the agent_snake / agent_tui.
+
+Usage:
+    bin/mint_dcc_application_agents [--dry-run] [--apps app1,app2,...]
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ATLAS = Path("/data/Projects/ATLAS")
+DCC_BIN = ATLAS / "bin" / "dcc"
+XMLC_BIN = ATLAS / "bin" / "atlas_xmlc"
+REGISTRY = ATLAS / "BACKEND" / "registry" / "proxy_matrix_registry.json"
+
+DEFAULT_MODEL = "claude-sonnet-5"
+
+# Curated application roster. Each entry maps a canonical agent_id to metadata.
+# Proxy-matrix backends are merged in automatically; this list covers pipelines,
+# builders, and logic modules that may not appear in the registry but post to DCC.
+EXTRA_APPS: list[dict[str, Any]] = [
+    # Core platform agents that are already in DCC but deserve a canonical manifest.
+    {"agent_id": "claude-main-z21", "scope": "ATLAS/cc-main", "role": "architect",
+     "behavior": "build-and-route", "kind": "claude",
+     "prompt": "Main interactive Claude Code session on host z21. Builds ATLAS using what is built."},
+    {"agent_id": "cc-other-2", "scope": "ATLAS/xmlc-test", "role": "executor",
+     "behavior": "compile-and-assume", "kind": "claude",
+     "prompt": "Secondary Claude Code session for XML compiler validation and jurisdiction tests."},
+    {"agent_id": "human-tom", "scope": "ATLAS/human-tom", "role": "owner",
+     "behavior": "decide-and-direct", "kind": "human",
+     "prompt": "Tom Lee (Zero2oneZ) — owner, final decision authority for ATLAS."},
+    {"agent_id": "agent:builder", "scope": "ATLAS/builder", "role": "executor",
+     "behavior": "build", "kind": "agent",
+     "prompt": "Auto-registered builder agent spawned by agent:ouro. Executes construction tasks."},
+    {"agent_id": "agent:ouro", "scope": "ATLAS/ouro", "role": "chat",
+     "behavior": "prompt-and-respond", "kind": "agent",
+     "prompt": "Chat agent that grows the ouro chain by one turn per prompt."},
+
+    # Pipeline agents that already post to DCC.
+    {"agent_id": "lyv_hub_pipeline", "scope": "lyv_hub/pipeline", "role": "executor",
+     "behavior": "predict-and-branch", "kind": "system",
+     "prompt": "Lyv hub customer intake prediction pipeline. Compares, values, schedules, and branches."},
+    {"agent_id": "lyv_hub_intake_pipeline", "scope": "lyv_hub/intake", "role": "executor",
+     "behavior": "predict-and-branch", "kind": "system",
+     "prompt": "Lyv hub intake DAG with reversible transform log and prediction-based branching."},
+    {"agent_id": "lyv_hub_onboarding_pipeline", "scope": "lyv_hub/onboarding", "role": "executor",
+     "behavior": "signup-and-profile", "kind": "system",
+     "prompt": "Lyv hub user onboarding workflow. Captures interests and tenant bindings."},
+    {"agent_id": "furniture_pipeline", "scope": "furniture.com/pipeline", "role": "executor",
+     "behavior": "clean-and-publish", "kind": "system",
+     "prompt": "Furniture.com cleaning pipeline. MEGA-PLAN §4 Checkpoint 1.5 DCC publisher."},
+    {"agent_id": "nixstring_annotate_seed", "scope": "nixi_annotate/seed", "role": "executor",
+     "behavior": "seed-and-sample", "kind": "system",
+     "prompt": "nixi_annotate sample data seeder. Generates page signatures, annotations, and PDF form extractions."},
+
+    # Builder daemons that post intent/checkpoint claims.
+    {"agent_id": "nixi_governor_builder", "scope": "nixi/governor", "role": "architect",
+     "behavior": "govern-and-build", "kind": "system",
+     "prompt": "Nixi governor daemon builder. DCC-as-launcher architecture for cached sandboxed instruction layers."},
+    {"agent_id": "nixstring_social_builder", "scope": "nixstring/social", "role": "architect",
+     "behavior": "design-and-seed", "kind": "system",
+     "prompt": "Nixstring social substrate builder. Guilds, nixstream, blogs, deals, newsletters, SEO ingestion."},
+    {"agent_id": "nixi_annotate_builder", "scope": "nixi_annotate/builder", "role": "architect",
+     "behavior": "plan-and-build", "kind": "system",
+     "prompt": "ATH-MaaS annotation lock-in builder. Plans and constructs nixi_annotate domains."},
+
+    # Logic modules that expose DCC-integrated APIs but may not yet have agents.
+    {"agent_id": "dcc_task_router", "scope": "dcc/task_router", "role": "executor",
+     "behavior": "route-and-assign", "kind": "system",
+     "prompt": "DCC Task Router. Round-robin assignment across registered agents with conflict priority lane 0."},
+    {"agent_id": "piece_markdown", "scope": "agent/piece_markdown", "role": "executor",
+     "behavior": "parse-and-post", "kind": "system",
+     "prompt": "Piece Markdown Task Builder. Parses -<>- syntax into agent goals and contradiction patterns."},
+    {"agent_id": "doc_pipeline", "scope": "doc/pipeline", "role": "executor",
+     "behavior": "transform-and-cache", "kind": "system",
+     "prompt": "Deferred-transformation doc pipeline. L3 136-byte gui.bb GuiRecord, SVG·.bb renderer, depth+color primitives."},
+    {"agent_id": "design_loop", "scope": "design/loop", "role": "executor",
+     "behavior": "iterate-and-render", "kind": "system",
+     "prompt": "Self-iterating local-model design engine. Consumes request queue, ingests live ATLAS data, writes HTML/CSS/XML artifacts."},
+]
+
+
+def _run(args: list[str], env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    merged = os.environ.copy()
+    if env:
+        merged.update(env)
+    r = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        cwd=str(ATLAS),
+        env=merged,
+    )
+    if check and r.returncode != 0:
+        # Some failures are expected (e.g. already-claimed jurisdiction); surface but don't abort.
+        sys.stderr.write(f"[warn] {' '.join(args)} failed: {r.stderr.strip() or r.stdout.strip()}\n")
+    return r
+
+
+def _run_json(args: list[str], env: dict[str, str] | None = None) -> dict:
+    r = _run(args, env=env, check=False)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"ok": False, "stdout": r.stdout.strip(), "stderr": r.stderr.strip(), "returncode": r.returncode}
+
+
+def _load_proxy_backends() -> list[dict[str, Any]]:
+    if not REGISTRY.exists():
+        return []
+    data = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    return data.get("backends", [])
+
+
+def _load_dcc_agents() -> list[dict[str, Any]]:
+    r = _run([str(DCC_BIN), "agents", "--json"], check=False)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return []
+
+
+def _role_for_backend(backend: dict[str, Any]) -> str:
+    desc = backend.get("description", "").lower()
+    if "visualization" in desc or "dashboard" in desc or "gui" in desc:
+        return "visualizer"
+    if "proxy" in desc or "route" in desc:
+        return "router"
+    if "browser" in desc:
+        return "chrome"
+    if "mail" in desc or "message" in desc:
+        return "messenger"
+    if "intake" in desc or "onboard" in desc:
+        return "intake"
+    if "insurance" in desc:
+        return "intake"
+    if "component" in desc or "svg" in desc:
+        return "composer"
+    if "goal" in desc or "pattern" in desc:
+        return "planner"
+    return "executor"
+
+
+def _behavior_for_backend(backend: dict[str, Any]) -> str:
+    role = _role_for_backend(backend)
+    return {
+        "visualizer": "render-and-debate",
+        "router": "route-and-failover",
+        "chrome": "serve-and-render",
+        "messenger": "send-and-receive",
+        "intake": "collect-and-branch",
+        "composer": "generate-and-stack",
+        "planner": "post-and-expand",
+    }.get(role, "serve")
+
+
+def _kind_for_backend(backend: dict[str, Any]) -> str:
+    return "system"
+
+
+def _prompt_for_backend(backend: dict[str, Any]) -> str:
+    return backend.get("description", f"ATLAS backend {backend.get('name')}")
+
+
+def _scope_for_backend(backend: dict[str, Any]) -> str:
+    name = backend.get("name", "unknown")
+    # Canonical scope names avoid slashes in agent_id but scopes can use them.
+    return name.replace("_", "/")
+
+
+def _agent_id_for_backend(backend: dict[str, Any]) -> str:
+    name = backend.get("name", "unknown")
+    # Colons are allowed in DCC agent_ids but avoid them to keep filesystem-friendly XML filenames.
+    return name.replace(":", "_")
+
+
+def _mint_identity(agent_id: str, scope: str, role: str, behavior: str, prompt: str, model: str) -> dict:
+    env = {
+        "ATLAS_FOCUS_PATH": scope,
+    }
+    return _run_json([
+        str(XMLC_BIN), "mint",
+        "--scope", scope,
+        "--role", role,
+        "--jurisdiction", scope,
+        "--behavior", behavior,
+        "--prompt", prompt,
+        "--model", model,
+    ], env=env)
+
+
+def _register_agent(agent_id: str, kind: str, who: str) -> dict:
+    return _run_json([
+        str(DCC_BIN), "register", agent_id, kind, who,
+    ])
+
+
+def _post_claim(agent_id: str, kind: str, scope: str, body: dict) -> dict:
+    env = {"DCC_AGENT": agent_id}
+    return _run_json([
+        str(DCC_BIN), "claim", kind, scope, json.dumps(body),
+    ], env=env)
+
+
+def _build_app_list(dry_run: bool, filter_apps: set[str] | None) -> list[dict[str, Any]]:
+    backends = _load_proxy_backends()
+    dcc_agents = {a["agent_id"]: a for a in _load_dcc_agents()}
+
+    apps: list[dict[str, Any]] = []
+
+    # 1. Proxy-matrix backends.
+    seen: set[str] = set()
+    for b in backends:
+        agent_id = _agent_id_for_backend(b)
+        if filter_apps and agent_id not in filter_apps:
+            continue
+        if agent_id in seen:
+            continue
+        seen.add(agent_id)
+        scope = _scope_for_backend(b)
+        role = _role_for_backend(b)
+        behavior = _behavior_for_backend(b)
+        prompt = _prompt_for_backend(b)
+        kind = _kind_for_backend(b)
+        apps.append({
+            "agent_id": agent_id,
+            "scope": scope,
+            "role": role,
+            "behavior": behavior,
+            "prompt": prompt,
+            "kind": kind,
+            "already_registered": agent_id in dcc_agents,
+            "source": "proxy_matrix",
+        })
+
+    # 2. Extra apps (pipelines, builders, logic modules, core agents).
+    for app in EXTRA_APPS:
+        agent_id = app["agent_id"]
+        if filter_apps and agent_id not in filter_apps:
+            continue
+        if agent_id in seen:
+            continue
+        seen.add(agent_id)
+        apps.append({
+            "agent_id": agent_id,
+            "scope": app["scope"],
+            "role": app["role"],
+            "behavior": app["behavior"],
+            "prompt": app["prompt"],
+            "kind": app["kind"],
+            "already_registered": agent_id in dcc_agents,
+            "source": "curated",
+        })
+
+    return apps
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="Print what would be minted without writing files or posting claims.")
+    ap.add_argument("--apps", default="", help="Comma-separated subset of agent_ids to process.")
+    args = ap.parse_args()
+
+    filter_apps: set[str] | None = set(a.strip() for a in args.apps.split(",") if a.strip()) or None
+    apps = _build_app_list(args.dry_run, filter_apps)
+
+    if not apps:
+        print("No applications matched. Exiting.")
+        return
+
+    summary: list[dict[str, Any]] = []
+
+    for app in apps:
+        agent_id = app["agent_id"]
+        scope = app["scope"]
+        role = app["role"]
+        behavior = app["behavior"]
+        prompt = app["prompt"]
+        kind = app["kind"]
+
+        print(f"\n=== {agent_id} ({scope}) ===")
+        print(f"    source={app['source']} registered={app['already_registered']} role={role} behavior={behavior}")
+
+        if args.dry_run:
+            summary.append({"agent_id": agent_id, "scope": scope, "status": "dry-run", "source": app["source"]})
+            continue
+
+        # 1. Mint canonical XML identity manifest.
+        minted = _mint_identity(agent_id, scope, role, behavior, prompt, DEFAULT_MODEL)
+        if not minted.get("ok"):
+            print(f"[ERR] mint failed: {minted.get('stderr') or minted.get('stdout')}")
+            summary.append({"agent_id": agent_id, "scope": scope, "status": "mint_failed", "error": minted.get("stderr") or minted.get("stdout")})
+            continue
+
+        cid = minted.get("cid")
+        path = minted.get("path")
+        print(f"    minted cid={cid} path={path}")
+
+        # 2. Ensure the agent is registered in DCC.
+        reg = _register_agent(agent_id, kind, prompt[:200])
+        if reg.get("ok") is False:
+            print(f"[WARN] register returned: {reg.get('stderr') or reg.get('stdout')}")
+
+        # 3. Post canonical identity / awareness / intent claims as the app itself.
+        _post_claim(agent_id, "identity", scope, {
+            "agent_id": agent_id,
+            "scope": scope,
+            "cid": cid,
+            "role": role,
+            "model": DEFAULT_MODEL,
+            "statement": f"I am {agent_id}, the ATLAS application governing {scope}.",
+        })
+        _post_claim(agent_id, "awareness", scope, {
+            "database": "dcc",
+            "statement": f"{agent_id} is aware of the shared DCC coordination database and that other systems will message here.",
+        })
+        _post_claim(agent_id, "intent", scope, {
+            "agent_id": agent_id,
+            "cid": cid,
+            "statement": "When my claims conflict with another system, I will open a tri-1 conflict instead of overwriting.",
+        })
+
+        summary.append({
+            "agent_id": agent_id,
+            "scope": scope,
+            "status": "minted_and_claimed",
+            "cid": cid,
+            "path": path,
+            "source": app["source"],
+            "already_registered": app["already_registered"],
+        })
+
+    # Final report.
+    report_path = ATLAS / "stores" / "agent_identities" / "mint_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "total": len(apps),
+        "processed": len([s for s in summary if s["status"] in ("minted_and_claimed", "dry-run")]),
+        "failed": len([s for s in summary if s["status"] == "mint_failed"]),
+        "summary": summary,
+    }
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"\n=== Report ===")
+    print(json.dumps(report, indent=2))
+    print(f"Report written to: {report_path}")
+
+
+if __name__ == "__main__":
+    main()

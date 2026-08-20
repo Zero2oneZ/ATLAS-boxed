@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""scribe — top-level dispatcher for the Scribe document agent.
+
+Agent chain  : CLAUDIOUS-MAXMIMUS › scribe
+Workflow     : addons/workflow/scribe-doc-builder.json
+MCP exposure : addons/mcp_tool/scribe.json
+Renderers    : bin/scribe_docx (DOCX) · bin/scribe_pptx (TBD) · bin/scribe_pdf (TBD)
+
+Usage:
+  scribe new      --title T [--theme TH] [--mode M] [--restraint R] [--doc-kind K] [--audience A] [--tone TN]
+  scribe list
+  scribe status   <chat_id>
+  scribe pot      <chat_id>                       show proof-of-thought metrics
+  scribe show     <chat_id>                       dump full state
+  scribe draft    <chat_id> --text TEXT [--color COLOR] [--paste]
+  scribe tag      <chat_id> <fragment_id> <COLOR>
+  scribe delete   <chat_id> <fragment_id>
+  scribe compile  <chat_id> --action {to_main|to_notes|to_page} --ids ID,ID,...
+  scribe ingest   <chat_id> [--url URL] [--text TEXT] [--file PATH]
+  scribe outline  <chat_id>                       heuristic outline (LLM wiring is a managed_service)
+  scribe render   <chat_id> --format {docx|pptx|pdf|xlsx|html} [--out PATH]
+  scribe mint     <chat_id> [--publish-white-paper]
+  scribe page-new <chat_id>                       add a new page
+  scribe page-list <chat_id>
+
+State    : /data/Projects/ATLAS/.scribe/<chat_id>/state.json
+Outputs  : /data/Projects/ATLAS/.scribe/<chat_id>/out/
+
+Vocab:
+  Colors    RED·ORANGE·BLUE·TEAL·PINK·YELLOW·PURPLE·GREEN·GRAY·MAGENTA
+  Themes    novel·comic_book·research_paper·game_design·lesson_plan·letter·proposal·custom
+  Modes     standard·narrative·research·game_asset·tutor
+  Restraint off·suggest_only·fact_check_only·full_restraint
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+STATE_DIR = ROOT / ".scribe"
+sys.path.insert(0, str(ROOT))
+
+# auto-reexec under venv if a needed lib (python-docx) is missing here
+_VENV_PY = ROOT / ".venv" / "bin" / "python3"
+if _VENV_PY.exists() and sys.executable != str(_VENV_PY):
+    try: import docx  # noqa: F401
+    except ImportError:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
+
+# ── vocab ──────────────────────────────────────────────────────────────────
+COLORS = {"RED", "ORANGE", "BLUE", "TEAL", "PINK", "YELLOW", "PURPLE", "GREEN", "GRAY", "MAGENTA"}
+THEMES = {"novel", "comic_book", "research_paper", "game_design", "lesson_plan", "letter", "proposal", "custom"}
+MODES = {"standard", "narrative", "research", "game_asset", "tutor"}
+RESTRAINT_LEVELS = ["off", "suggest_only", "fact_check_only", "full_restraint"]
+RESTRAINT_WEIGHT = {"off": 0.1, "suggest_only": 0.5, "fact_check_only": 0.8, "full_restraint": 1.0}
+
+# theme defaults (mode + cover_art_bin) — keep in sync with workflow manifest
+THEME_DEFAULTS = {
+    "novel":          {"mode": "narrative",  "cover_art_bin": "i2i_compose"},
+    "comic_book":     {"mode": "narrative",  "cover_art_bin": "scene_to_image"},
+    "research_paper": {"mode": "research",   "cover_art_bin": None},
+    "game_design":    {"mode": "game_asset", "cover_art_bin": "scene_to_image"},
+    "lesson_plan":    {"mode": "tutor",      "cover_art_bin": "i2i_compose"},
+    "letter":         {"mode": "standard",   "cover_art_bin": None},
+    "proposal":       {"mode": "standard",   "cover_art_bin": "i2i_compose"},
+    "custom":         {"mode": "standard",   "cover_art_bin": None},
+}
+# default restraint by mode
+MODE_DEFAULT_RESTRAINT = {
+    "standard":   "off",
+    "narrative":  "suggest_only",
+    "research":   "fact_check_only",
+    "game_asset": "suggest_only",
+    "tutor":      "fact_check_only",
+}
+
+# ── chat-id mint ───────────────────────────────────────────────────────────
+def mint_chat_id(seed: str | None = None) -> str:
+    """Return sha256[:16] hex per CLAUDE.md hash convention."""
+    seed = seed or f"{time.time_ns()}:{os.getpid()}"
+    return hashlib.sha256(seed.encode()).hexdigest()[:16]
+
+def mint_fragment_id(state: dict) -> str:
+    n = len(state.get("drafts", [])) + sum(len(p["sections"]) for p in state.get("pages", []))
+    return f"f{n + 1}"
+
+def mint_page_id(state: dict) -> str:
+    n = len(state.get("pages", []))
+    return f"p{n + 1}"
+
+# ── state I/O ──────────────────────────────────────────────────────────────
+def state_path(chat_id: str) -> Path:
+    return STATE_DIR / chat_id / "state.json"
+
+def load_state(chat_id: str) -> dict:
+    p = state_path(chat_id)
+    if not p.exists():
+        die(f"scribe: no doc with chat_id={chat_id} at {p}")
+    return json.loads(p.read_text())
+
+def save_state(state: dict) -> None:
+    p = state_path(state["chat_id"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, indent=2))
+
+def die(msg: str, code: int = 1):
+    sys.stderr.write(f"{msg}\n"); sys.exit(code)
+
+# ── event emit (atlas_log if available, otherwise inline) ──────────────────
+def emit_event(state: dict, kind: str, payload: dict | None = None):
+    evt = {"ts": time.time(), "kind": kind, "chat_id": state["chat_id"], "payload": payload or {}}
+    state.setdefault("events", []).append(evt)
+    # best-effort emit to atlas_log
+    atlas_log = ROOT / "bin" / "atlas_log"
+    if atlas_log.exists():
+        try:
+            subprocess.run([str(atlas_log), "emit",
+                            "--bin", "scribe",
+                            "--kind", kind,
+                            "--path", str(state_path(state["chat_id"])),
+                            "--workflow", "scribe-doc-builder"],
+                           capture_output=True, timeout=5, check=False)
+        except Exception: pass
+
+# ── restraint guard ────────────────────────────────────────────────────────
+def restraint_allows(level: str, action: str) -> bool:
+    """action ∈ {draft, suggest, fact_check, edit_on_instruction}.
+    Returns True if the active restraint level permits this action."""
+    caps = {
+        "off":              {"draft", "suggest", "fact_check", "edit_on_instruction"},
+        "suggest_only":     {"suggest", "fact_check", "edit_on_instruction"},
+        "fact_check_only":  {"fact_check", "edit_on_instruction"},
+        "full_restraint":   {"edit_on_instruction"},
+    }
+    return action in caps.get(level, set())
+
+def guard_or_log(state: dict, action: str) -> bool:
+    """Returns True if allowed; emits restraint_violation event and returns False if blocked."""
+    if restraint_allows(state["restraint"], action):
+        return True
+    emit_event(state, "restraint_violation",
+               {"attempted_action": action, "active_level": state["restraint"]})
+    sys.stderr.write(f"scribe: BLOCKED by restraint={state['restraint']} (action={action})\n")
+    return False
+
+# ── PoT scoring ────────────────────────────────────────────────────────────
+def pot_score(m: dict, restraint_level: str) -> float:
+    import math
+    user_chars = max(0, m.get("user_keystrokes", 0) + 0.3 * m.get("user_paste_chars", 0)
+                     - 0.7 * m.get("ai_chars_inserted", 0))
+    rw = RESTRAINT_WEIGHT.get(restraint_level, 0.1)
+    citations = m.get("source_citations", 0)
+    active_min = max(0, m.get("session_active_ms", 0) / 60000.0)
+    return user_chars * (1 + 0.5 * rw) * (1 + 0.1 * math.log1p(citations)) * math.sqrt(active_min + 1e-6)
+
+# ── subcommand handlers ────────────────────────────────────────────────────
+def cmd_new(args):
+    if args.theme not in THEMES: die(f"unknown theme: {args.theme}")
+    mode = args.mode or THEME_DEFAULTS[args.theme]["mode"]
+    if mode not in MODES: die(f"unknown mode: {mode}")
+    restraint = args.restraint or MODE_DEFAULT_RESTRAINT[mode]
+    if restraint not in RESTRAINT_LEVELS: die(f"unknown restraint: {restraint}")
+
+    chat_id = mint_chat_id(args.title)
+    now = int(time.time())
+    state = {
+        "chat_id":   chat_id,
+        "schema":    1,
+        "created_at": now,
+        "updated_at": now,
+        "title":     args.title,
+        "theme":     args.theme,
+        "mode":      mode,
+        "restraint": restraint,
+        "doc_kind":  args.doc_kind or "essay",
+        "audience":  args.audience or "self",
+        "tone":      args.tone or "neutral",
+        "cover_art_bin": THEME_DEFAULTS[args.theme]["cover_art_bin"],
+        "cover_art_path": None,
+        "pages":     [{"page_id": "p1", "title": args.title, "sections": []}],
+        "drafts":    [],
+        "sources":   [],
+        "collaborators": [],
+        "pot_metrics": {
+            "user_keystrokes": 0, "user_paste_chars": 0, "ai_chars_inserted": 0,
+            "fragments_accepted": 0, "fragments_rejected": 0,
+            "session_active_ms": 0, "source_citations": 0,
+        },
+        "events": [],
+        "renders": {},
+        "minted":  None,
+    }
+    save_state(state)
+    emit_event(state, "scribe.new_doc", {"title": args.title, "theme": args.theme, "mode": mode})
+    save_state(state)
+
+    print(f"chat_id : {chat_id}")
+    print(f"title   : {args.title}")
+    print(f"theme   : {args.theme}")
+    print(f"mode    : {mode}")
+    print(f"restraint: {restraint}")
+    if state["cover_art_bin"]:
+        print(f"cover-art bin: {state['cover_art_bin']}  (run: bin/{state['cover_art_bin']} \"{args.title}\")")
+    print(f"state   : {state_path(chat_id)}")
+
+def cmd_list(args):
+    if not STATE_DIR.exists():
+        print("(no docs yet)"); return
+    rows = []
+    for sd in sorted(STATE_DIR.iterdir()):
+        sp = sd / "state.json"
+        if not sp.exists(): continue
+        try: s = json.loads(sp.read_text())
+        except Exception: continue
+        rows.append((s["chat_id"], s.get("title", "?"), s.get("theme", "?"),
+                     s.get("mode", "?"), s.get("restraint", "?"),
+                     time.strftime("%Y-%m-%d", time.localtime(s.get("created_at", 0)))))
+    if not rows:
+        print("(no docs)"); return
+    w = max(len(r[1]) for r in rows)
+    print(f"  {'chat_id':17s} {'title':{w}s}  {'theme':16s} {'mode':12s} {'restraint':18s} created")
+    for r in rows:
+        print(f"  {r[0]:17s} {r[1]:{w}s}  {r[2]:16s} {r[3]:12s} {r[4]:18s} {r[5]}")
+
+def cmd_status(args):
+    s = load_state(args.chat_id)
+    n_drafts = len(s["drafts"])
+    n_compiled = sum(len(p["sections"]) for p in s["pages"])
+    n_pages = len(s["pages"])
+    n_sources = len(s["sources"])
+    n_unresolved = sum(1 for p in s["pages"] for f in p["sections"] if f.get("color") == "PURPLE")
+    n_assets = sum(1 for p in s["pages"] for f in p["sections"] if f.get("color") == "MAGENTA") \
+             + sum(1 for d in s["drafts"] if d.get("color") == "MAGENTA")
+    pot = pot_score(s["pot_metrics"], s["restraint"])
+    print(f"  chat_id    : {s['chat_id']}")
+    print(f"  title      : {s['title']}")
+    print(f"  theme/mode : {s['theme']} / {s['mode']}  restraint: {s['restraint']}")
+    print(f"  pages      : {n_pages}")
+    print(f"  drafts     : {n_drafts}  (stack)")
+    print(f"  compiled   : {n_compiled}  (in main)")
+    print(f"  sources    : {n_sources}")
+    print(f"  unresolved : {n_unresolved}  (PURPLE)")
+    print(f"  assets     : {n_assets}  (MAGENTA · pending visual render)")
+    print(f"  PoT score  : {pot:,.1f}")
+    print(f"  renders    : {', '.join(s.get('renders', {}).keys()) or '(none)'}")
+    print(f"  minted     : {s.get('minted') or '(no)'}")
+
+def cmd_pot(args):
+    s = load_state(args.chat_id)
+    m = s["pot_metrics"]
+    sc = pot_score(m, s["restraint"])
+    print(f"=== Proof-of-Thought · {s['chat_id']} · restraint={s['restraint']} ===")
+    for k, v in m.items():
+        print(f"  {k:24s} {v}")
+    print(f"  {'restraint_weight':24s} {RESTRAINT_WEIGHT[s['restraint']]}")
+    print(f"  {'score':24s} {sc:,.2f}")
+    print(f"  mintable: {'YES' if sc >= 5000 and s['restraint'] != 'off' else 'no'} (threshold 5000, restraint > off)")
+
+def cmd_show(args):
+    s = load_state(args.chat_id)
+    print(json.dumps(s, indent=2))
+
+def cmd_draft(args):
+    s = load_state(args.chat_id)
+    if args.color and args.color not in COLORS: die(f"unknown color: {args.color}")
+    fid = mint_fragment_id(s)
+    frag = {
+        "id": fid, "text": args.text, "color": args.color or "BLUE",
+        "kind": "draft", "stack_position": len(s["drafts"]),
+        "created_at": int(time.time()),
+    }
+    s["drafts"].append(frag)
+    # PoT metrics
+    if args.paste:
+        s["pot_metrics"]["user_paste_chars"] += len(args.text)
+    else:
+        s["pot_metrics"]["user_keystrokes"] += len(args.text)
+    s["updated_at"] = int(time.time())
+    emit_event(s, "scribe.draft_added", {"fragment_id": fid, "color": frag["color"], "len": len(args.text)})
+    save_state(s)
+    print(f"  draft  {fid}  color={frag['color']}  ({len(args.text)} chars)")
+
+def cmd_tag(args):
+    if args.color not in COLORS: die(f"unknown color: {args.color}")
+    s = load_state(args.chat_id)
+    for d in s["drafts"]:
+        if d["id"] == args.fragment_id:
+            d["color"] = args.color
+            emit_event(s, "scribe.tagged", {"fragment_id": d["id"], "color": args.color})
+            save_state(s); print(f"  tagged draft {d['id']} → {args.color}"); return
+    for p in s["pages"]:
+        for f in p["sections"]:
+            if f["id"] == args.fragment_id:
+                f["color"] = args.color
+                emit_event(s, "scribe.tagged", {"fragment_id": f["id"], "color": args.color})
+                save_state(s); print(f"  tagged compiled {f['id']} → {args.color}"); return
+    die(f"fragment {args.fragment_id} not found")
+
+def cmd_delete(args):
+    s = load_state(args.chat_id)
+    before = len(s["drafts"])
+    s["drafts"] = [d for d in s["drafts"] if d["id"] != args.fragment_id]
+    if len(s["drafts"]) < before:
+        s["pot_metrics"]["fragments_rejected"] += 1
+        emit_event(s, "scribe.draft_deleted", {"fragment_id": args.fragment_id})
+        save_state(s); print(f"  X {args.fragment_id} removed"); return
+    die(f"draft {args.fragment_id} not found in stack")
+
+def cmd_compile(args):
+    s = load_state(args.chat_id)
+    ids = {x.strip() for x in args.ids.split(",") if x.strip()}
+    selected = [d for d in s["drafts"] if d["id"] in ids]
+    if not selected: die("no matching draft ids")
+
+    if args.action == "to_main":
+        target = s["pages"][-1]  # newest page
+        for d in selected:
+            target["sections"].append({**d, "kind": "body", "compiled": True})
+        s["drafts"] = [d for d in s["drafts"] if d["id"] not in ids]
+    elif args.action == "to_page":
+        new_page = {"page_id": mint_page_id(s), "title": f"Page {len(s['pages']) + 1}", "sections": []}
+        for d in selected:
+            new_page["sections"].append({**d, "kind": "body", "compiled": True})
+        s["pages"].append(new_page)
+        s["drafts"] = [d for d in s["drafts"] if d["id"] not in ids]
+        print(f"  new page {new_page['page_id']} with {len(selected)} fragments")
+    elif args.action == "to_notes":
+        notes_page = next((p for p in s["pages"] if p.get("page_id") == "notes"), None)
+        if not notes_page:
+            notes_page = {"page_id": "notes", "title": "Notes", "sections": []}
+            s["pages"].append(notes_page)
+        for d in selected:
+            notes_page["sections"].append({**d, "kind": "note", "compiled": True})
+        # don't remove from draft stack — notes are a copy
+    else:
+        die(f"unknown action: {args.action}")
+
+    s["pot_metrics"]["fragments_accepted"] += len(selected)
+    emit_event(s, "scribe.compiled", {"action": args.action, "n": len(selected)})
+    save_state(s)
+    print(f"  compiled {len(selected)} → {args.action}")
+
+def cmd_ingest(args):
+    s = load_state(args.chat_id)
+    src_id = f"src{len(s['sources']) + 1}"
+    entry = {"id": src_id, "indexed": False, "added_at": int(time.time())}
+    if args.url:
+        entry.update({"kind": "url", "value": args.url})
+    elif args.text:
+        entry.update({"kind": "text", "value": args.text[:5000]})
+        s["pot_metrics"]["user_paste_chars"] += len(args.text)
+    elif args.file:
+        entry.update({"kind": "file", "value": str(Path(args.file).resolve())})
+    else:
+        die("ingest needs --url, --text, or --file")
+
+    s["sources"].append(entry)
+    s["pot_metrics"]["source_citations"] += 1
+    emit_event(s, "scribe.sources_indexed", {"src_id": src_id, "kind": entry["kind"]})
+    save_state(s)
+    print(f"  source {src_id}  {entry['kind']}={entry['value'][:80]}")
+    # best-effort kick to bin/media_ingest if it's a file
+    if entry["kind"] == "file":
+        mi = ROOT / "bin" / "media_ingest"
+        if mi.exists():
+            print(f"  (dispatch hint: bin/media_ingest {entry['value']})")
+
+def cmd_outline(args):
+    """Heuristic outline (no LLM yet). Groups compiled sections by color and lists
+    drafts by stack position. When LLM wiring lands, replaces with a managed_service call."""
+    s = load_state(args.chat_id)
+    if not guard_or_log(s, "suggest"):
+        save_state(s); return
+    print(f"=== outline (heuristic — LLM wiring pending) ===")
+    print(f"  title: {s['title']}")
+    for p in s["pages"]:
+        print(f"\n  · page {p['page_id']}  ({p.get('title', '')})")
+        if not p["sections"]:
+            print("      (empty)")
+        else:
+            for f in p["sections"]:
+                kind = {"RED": "[H1]", "ORANGE": "[H2]", "YELLOW": "[cite]",
+                        "MAGENTA": "[asset]", "PURPLE": "[TODO]",
+                        "TEAL": "[table]", "PINK": "[chart]"}.get(f.get("color"), "")
+                snippet = f["text"][:60].replace("\n", " ")
+                print(f"      {kind:9s} {f['id']}: {snippet}")
+    if s["drafts"]:
+        print(f"\n  · stack ({len(s['drafts'])} draft fragments waiting to compile)")
+    emit_event(s, "scribe.outline_drafted", {"heuristic": True})
+    save_state(s)
+
+def cmd_render(args):
+    s = load_state(args.chat_id)
+    fmt = args.format.lower()
+    out_dir = state_path(s["chat_id"]).parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = args.out or str(out_dir / f"{s['chat_id']}.{fmt}")
+
+    if fmt == "docx":
+        renderer = ROOT / "bin" / "scribe_docx"
+        if not renderer.exists(): die("bin/scribe_docx not found")
+        rc = subprocess.run([str(renderer), s["chat_id"], "--out", out]).returncode
+        if rc != 0: die(f"scribe_docx failed (rc={rc})")
+        s.setdefault("renders", {})["docx"] = out
+        emit_event(s, "scribe.docx_ready", {"out": out})
+        save_state(s)
+        print(f"  ✓ DOCX → {out}")
+    elif fmt in ("pptx", "pdf", "xlsx"):
+        die(f"renderer for {fmt} not yet built (deferred — see workflow manifest python_deps)")
+    elif fmt == "html":
+        die("HTML renderer pending (jinja2 is installed; renderer not yet written)")
+    else:
+        die(f"unknown format: {fmt}")
+
+def cmd_mint(args):
+    s = load_state(args.chat_id)
+    sc = pot_score(s["pot_metrics"], s["restraint"])
+    if sc < 5000:
+        die(f"PoT score {sc:.1f} below threshold 5000 — keep working")
+    if s["restraint"] == "off":
+        die("restraint=off blocks PoT minting; raise to suggest_only or higher first")
+
+    # The actual mint hits the existing Algorand chain via bin/algo_corpus_mint
+    algo_bin = ROOT / "bin" / "algo_corpus_mint"
+    stamp_bin = ROOT / "bin" / "svg_stamp_mint"
+    chain_bin = ROOT / "bin" / "tom_chain"
+    if not algo_bin.exists():
+        die("bin/algo_corpus_mint missing — minting infrastructure not available")
+
+    metadata = {
+        "score":        round(sc, 2),
+        "restraint":    s["restraint"],
+        "doc_cid":      hashlib.sha256(json.dumps(s["pages"], sort_keys=True).encode()).hexdigest()[:16],
+        "session_cid":  os.environ.get("ATLAS_SESSION_CID", ""),
+        "mode":         s["mode"],
+        "title":        s["title"],
+        "renders":      list(s.get("renders", {}).keys()),
+        "publish_white_paper": bool(args.publish_white_paper) and s["mode"] == "research",
+    }
+    meta_path = state_path(s["chat_id"]).parent / "pot_metadata.json"
+    meta_path.write_text(json.dumps(metadata, indent=2))
+
+    print(f"  PoT score    : {sc:.2f}")
+    print(f"  metadata    →  {meta_path}")
+    print(f"  next: bin/algo_corpus_mint --metadata {meta_path}")
+    if stamp_bin.exists():
+        print(f"        bin/svg_stamp_mint --metadata {meta_path}")
+    if chain_bin.exists():
+        print(f"        bin/tom_chain emit --kind proof_of_thought.minted --metadata {meta_path}")
+
+    # mark state
+    s["minted"] = {"score": sc, "metadata_path": str(meta_path), "ts": int(time.time())}
+    emit_event(s, "proof_of_thought.minted", metadata)
+    save_state(s)
+
+def cmd_page_new(args):
+    s = load_state(args.chat_id)
+    pid = mint_page_id(s)
+    s["pages"].append({"page_id": pid, "title": f"Page {len(s['pages']) + 1}", "sections": []})
+    emit_event(s, "scribe.page_added", {"page_id": pid})
+    save_state(s)
+    print(f"  + page {pid}")
+
+def cmd_page_list(args):
+    s = load_state(args.chat_id)
+    for p in s["pages"]:
+        print(f"  · {p['page_id']:6s}  {p.get('title','(untitled)'):40s}  ({len(p['sections'])} sections)")
+
+# ── argparse wiring ────────────────────────────────────────────────────────
+def build_parser():
+    p = argparse.ArgumentParser(prog="scribe", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("new"); s.set_defaults(func=cmd_new)
+    s.add_argument("--title", required=True)
+    s.add_argument("--theme", default="custom")
+    s.add_argument("--mode")
+    s.add_argument("--restraint")
+    s.add_argument("--doc-kind")
+    s.add_argument("--audience")
+    s.add_argument("--tone")
+
+    sub.add_parser("list").set_defaults(func=cmd_list)
+
+    for name, fn in [("status", cmd_status), ("pot", cmd_pot), ("show", cmd_show),
+                     ("page-new", cmd_page_new), ("page-list", cmd_page_list),
+                     ("outline", cmd_outline)]:
+        s = sub.add_parser(name); s.set_defaults(func=fn); s.add_argument("chat_id")
+
+    s = sub.add_parser("draft"); s.set_defaults(func=cmd_draft)
+    s.add_argument("chat_id"); s.add_argument("--text", required=True)
+    s.add_argument("--color"); s.add_argument("--paste", action="store_true")
+
+    s = sub.add_parser("tag"); s.set_defaults(func=cmd_tag)
+    s.add_argument("chat_id"); s.add_argument("fragment_id"); s.add_argument("color")
+
+    s = sub.add_parser("delete"); s.set_defaults(func=cmd_delete)
+    s.add_argument("chat_id"); s.add_argument("fragment_id")
+
+    s = sub.add_parser("compile"); s.set_defaults(func=cmd_compile)
+    s.add_argument("chat_id"); s.add_argument("--action", required=True,
+        choices=["to_main", "to_notes", "to_page"])
+    s.add_argument("--ids", required=True, help="comma-separated fragment ids")
+
+    s = sub.add_parser("ingest"); s.set_defaults(func=cmd_ingest)
+    s.add_argument("chat_id")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--url"); g.add_argument("--text"); g.add_argument("--file")
+
+    s = sub.add_parser("render"); s.set_defaults(func=cmd_render)
+    s.add_argument("chat_id"); s.add_argument("--format", default="docx")
+    s.add_argument("--out")
+
+    s = sub.add_parser("mint"); s.set_defaults(func=cmd_mint)
+    s.add_argument("chat_id"); s.add_argument("--publish-white-paper", action="store_true")
+
+    return p
+
+def main(argv):
+    args = build_parser().parse_args(argv)
+    args.func(args)
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except KeyboardInterrupt: sys.stderr.write("\nscribe: interrupted\n"); sys.exit(130)

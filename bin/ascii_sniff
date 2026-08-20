@@ -1,0 +1,237 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/ascii_sniff — M0 head · zero-cost byte profiler.
+
+Spec: docs/CIPHER_SUPERMODEL.md §2 (M0 ASCII sniff).
+
+Profiles a blob of bytes and emits a JSON object describing what KIND of
+content it likely is. Feeds two consumers:
+
+  1. /api/cipher/solve fast-path        · short-circuits obvious cases
+  2. cipher decision-tree prescreen     · seeds the first split
+
+CLI:
+
+    bin/ascii_sniff "GUR DHVPX OEBJA SBK"          # → JSON profile
+    echo -n "deadbeef" | bin/ascii_sniff -          # stdin
+    bin/ascii_sniff -f path/to/blob                 # file
+    bin/ascii_sniff -t 'YWJjZGVm' --raw             # only the likely_kind
+
+Output shape:
+{
+  "len":           int,
+  "printable_pct": float,
+  "hex_pct":       float,
+  "b64_pct":       float,
+  "binary_pct":    float,
+  "morse_pct":     float,
+  "upper_pct":     float,
+  "alpha_pct":     float,
+  "digit_pct":     float,
+  "ws_pct":        float,
+  "shannon_H":     float,
+  "rle_signature": str,
+  "charset":       str,      // "ascii" | "latin1" | "utf8" | "binary"
+  "likely_kind":   str,      // HEX | B64 | BIN | MORSE | ALPHA | MIXED | BINARY_BLOB
+  "hints":         [str],    // diagnostic flags
+  "ms":            int
+}
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import string
+import sys
+import time
+from collections import Counter
+
+B64_ALPHABET = set(string.ascii_letters + string.digits + "+/=")
+B64_URL_ALPHABET = set(string.ascii_letters + string.digits + "-_=")
+HEX_ALPHABET = set("0123456789abcdefABCDEF")
+BIN_ALPHABET = set("01")
+MORSE_ALPHABET = set(".- /")
+PRINTABLE = set(string.printable) - {"\x0b", "\x0c"}
+
+
+def _pct(num: int, total: int) -> float:
+    if total == 0:
+        return 0.0
+    return round(num / total, 4)
+
+
+def _in_charset(blob: bytes, alphabet: set[str], allow_ws: bool = True) -> int:
+    n = 0
+    for b in blob:
+        c = chr(b)
+        if c in alphabet:
+            n += 1
+        elif allow_ws and c in " \t\n\r":
+            n += 1
+    return n
+
+
+def _shannon(blob: bytes) -> float:
+    if not blob:
+        return 0.0
+    counts = Counter(blob)
+    total = len(blob)
+    return round(-sum((c / total) * math.log2(c / total) for c in counts.values()), 4)
+
+
+def _rle_signature(blob: bytes, max_len: int = 64) -> str:
+    """Run-length-encode a class string · matches passes/cipher_pattern_links sigs."""
+
+    def cls(b: int) -> str:
+        c = chr(b)
+        if c.isupper():
+            return "L"
+        if c.islower():
+            return "l"
+        if c.isdigit():
+            return "D"
+        if c in " \t\n\r":
+            return "S"
+        if c in PRINTABLE:
+            return "P"
+        return "B"
+
+    if not blob:
+        return ""
+    out = []
+    prev = cls(blob[0])
+    run = 1
+    for b in blob[1:max_len]:
+        cur = cls(b)
+        if cur == prev:
+            run += 1
+        else:
+            out.append(f"{run}{prev}")
+            prev = cur
+            run = 1
+    out.append(f"{run}{prev}")
+    return "".join(out)
+
+
+def _charset_kind(blob: bytes) -> str:
+    if not blob:
+        return "ascii"
+    if all(b < 0x80 for b in blob):
+        return "ascii"
+    try:
+        blob.decode("utf-8")
+        return "utf8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        blob.decode("latin-1")
+        return "latin1"
+    except UnicodeDecodeError:
+        pass
+    return "binary"
+
+
+def _guess_kind(profile: dict, blob: bytes) -> tuple[str, list[str]]:
+    hints: list[str] = []
+    hex_pct = profile["hex_pct"]
+    b64_pct = profile["b64_pct"]
+    bin_pct = profile["binary_pct"]
+    morse_pct = profile["morse_pct"]
+    alpha_pct = profile["alpha_pct"]
+    printable = profile["printable_pct"]
+    upper_pct = profile["upper_pct"]
+    H = profile["shannon_H"]
+    n = profile["len"]
+
+    if profile["charset"] == "binary":
+        hints.append("non-printable bytes present")
+        return "BINARY_BLOB", hints
+
+    if morse_pct >= 0.95 and any(c in blob for c in b".-"):
+        hints.append("morse alphabet >= 95%")
+        return "MORSE", hints
+    if bin_pct >= 0.95 and len(set(blob) & set(b"01")) >= 2:
+        hints.append("binary 0/1 alphabet >= 95%")
+        return "BIN", hints
+    if hex_pct >= 0.95 and n >= 4:
+        hints.append("hex alphabet >= 95%")
+        return "HEX", hints
+    if b64_pct >= 0.95 and n >= 8 and upper_pct + profile["digit_pct"] > 0:
+        hints.append("b64 alphabet >= 95%")
+        return "B64", hints
+    if printable >= 0.95 and alpha_pct >= 0.7:
+        if upper_pct >= 0.85:
+            hints.append("mostly uppercase alpha")
+        hints.append(f"shannon H={H}")
+        return "ALPHA", hints
+    if printable >= 0.95:
+        return "MIXED", hints
+    return "BINARY_BLOB", hints
+
+
+def profile(blob: bytes) -> dict:
+    t0 = time.time()
+    n = len(blob)
+    printable_n = sum(1 for b in blob if chr(b) in PRINTABLE)
+    hex_n = _in_charset(blob, HEX_ALPHABET)
+    b64_std = _in_charset(blob, B64_ALPHABET)
+    b64_url = _in_charset(blob, B64_URL_ALPHABET)
+    b64_n = max(b64_std, b64_url)
+    bin_n = _in_charset(blob, BIN_ALPHABET)
+    morse_n = _in_charset(blob, MORSE_ALPHABET)
+    upper_n = sum(1 for b in blob if chr(b).isupper())
+    lower_n = sum(1 for b in blob if chr(b).islower())
+    digit_n = sum(1 for b in blob if chr(b).isdigit())
+    ws_n = sum(1 for b in blob if chr(b) in " \t\n\r")
+    out = {
+        "len":           n,
+        "printable_pct": _pct(printable_n, n),
+        "hex_pct":       _pct(hex_n, n),
+        "b64_pct":       _pct(b64_n, n),
+        "binary_pct":    _pct(bin_n, n),
+        "morse_pct":     _pct(morse_n, n),
+        "upper_pct":     _pct(upper_n, n),
+        "alpha_pct":     _pct(upper_n + lower_n, n),
+        "digit_pct":     _pct(digit_n, n),
+        "ws_pct":        _pct(ws_n, n),
+        "shannon_H":     _shannon(blob),
+        "rle_signature": _rle_signature(blob),
+        "charset":       _charset_kind(blob),
+    }
+    kind, hints = _guess_kind(out, blob)
+    out["likely_kind"] = kind
+    out["hints"] = hints
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ascii_sniff", description=__doc__)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("text", nargs="?", help="text to profile (use - for stdin)")
+    g.add_argument("-t", "--text-flag", help="text to profile (flag form)")
+    g.add_argument("-f", "--file", help="file path")
+    ap.add_argument("--raw", action="store_true", help="emit only likely_kind")
+    args = ap.parse_args(argv)
+
+    if args.file:
+        with open(args.file, "rb") as f:
+            blob = f.read()
+    else:
+        src = args.text_flag if args.text_flag is not None else args.text
+        if src is None or src == "-":
+            blob = sys.stdin.buffer.read()
+        else:
+            blob = src.encode("utf-8")
+
+    prof = profile(blob)
+    if args.raw:
+        print(prof["likely_kind"])
+    else:
+        print(json.dumps(prof, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

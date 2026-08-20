@@ -1,0 +1,298 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_router_serve — HTTP head for the trained router LoRA.
+
+Spec: docs/CIPHER_AI.md §3.2 (I/O contract) · docs/CIPHER_SUPERMODEL.md §2 head=classify.
+
+Loads models/cipher_router/v1/ (base qwen2.5:0.5b + LoRA adapter) and serves:
+
+    POST /classify       {text, top_k?}        → {candidates:[{slug, confidence}], ms}
+    POST /classify/batch {texts:[...], top_k?} → {results:[...], ms}
+    GET  /healthz                              → {ok, adapter_path, label_count, base, cuda}
+    GET  /info                                 → {labels, manifest, eval}
+
+Same shape as the /api/cipher/route endpoint described in ML_PLAN.md §3.4 —
+production server.py can call this localhost HTTP instead of in-process if
+GPU isolation is needed.
+
+CLI:
+
+    bin/cipher_router_serve                          # bind :7100
+    bin/cipher_router_serve --port 7100 --host 0.0.0.0
+    bin/cipher_router_serve --check                  # validate setup without binding
+    bin/cipher_router_serve --classify "GUR DHVPX"   # one-shot CLI mode (no HTTP)
+
+Graceful degrade · if torch/transformers/peft missing OR adapter not trained,
+returns clear error JSON with the next action.
+"""
+
+from __future__ import annotations
+
+# NixOS self-bootstrap (matches cipher_router_train + atlas-server.service)
+import os
+import sys
+if "ATLAS_ML_BOOTSTRAPPED" not in os.environ:
+    import glob
+    libstdc_dirs = [d for d in glob.glob("/nix/store/*-stdenv*/lib")
+                    + glob.glob("/nix/store/*-gcc-*-lib/lib")
+                    + glob.glob("/nix/store/*-steam*/usr/lib64")
+                    if os.path.isfile(os.path.join(d, "libstdc++.so.6"))]
+    nvdrv = "/run/opengl-driver/lib"
+    parts = []
+    if os.path.isdir(nvdrv):
+        parts.append(nvdrv)
+    if libstdc_dirs:
+        parts.append(libstdc_dirs[0])
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    if existing:
+        parts.append(existing)
+    if parts:
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+        os.environ["ATLAS_ML_BOOTSTRAPPED"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import argparse
+import http.server
+import json
+import socketserver
+import time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+MODEL_DIR = ATLAS / "models" / "cipher_router" / "v1"
+def _resolve_base_model() -> str:
+    env = os.environ.get("ROUTER_BASE_MODEL")
+    if env:
+        return env
+    mf = Path("/data/Projects/ATLAS/models/cipher_router/v1/manifest.json")
+    if mf.exists():
+        try:
+            import json as _json
+            return _json.loads(mf.read_text()).get("base_model", "Qwen/Qwen2.5-0.5B")
+        except Exception:
+            pass
+    return "Qwen/Qwen2.5-0.5B"
+
+BASE_MODEL = _resolve_base_model()
+MAX_LEN = 256
+
+
+_STATE: dict = {
+    "ready":         False,
+    "error":         None,
+    "model":         None,
+    "tokenizer":     None,
+    "label_map":     None,
+    "label_ids":     None,
+    "manifest":      None,
+    "eval":          None,
+}
+
+
+def _try_load() -> dict:
+    if _STATE["ready"]:
+        return _STATE
+    if not (MODEL_DIR / "adapter").exists():
+        _STATE["error"] = {
+            "code":   "no_adapter",
+            "msg":    f"no adapter at {MODEL_DIR}/adapter · run `bin/cipher_router_train` first",
+        }
+        return _STATE
+    try:
+        import torch  # type: ignore[import-not-found]
+        from transformers import AutoTokenizer, AutoModelForCausalLM  # type: ignore[import-not-found]
+        from peft import PeftModel  # type: ignore[import-not-found]
+    except ImportError as e:
+        _STATE["error"] = {
+            "code":   "deps_missing",
+            "msg":    str(e),
+            "hint":   "see bin/cipher_router_train --check-deps for the install command",
+        }
+        return _STATE
+    try:
+        tok_dir = MODEL_DIR / "tokenizer"
+        if tok_dir.exists():
+            tok = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
+        else:
+            tok = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
+        if tok.pad_token_id is None:
+            tok.pad_token = tok.eos_token
+        base = AutoModelForCausalLM.from_pretrained(
+            BASE_MODEL, torch_dtype=torch.float16,
+            device_map="auto", trust_remote_code=True,
+        )
+        model = PeftModel.from_pretrained(base, str(MODEL_DIR / "adapter"))
+        model.eval()
+        label_map = json.loads((MODEL_DIR / "label_map.json").read_text())
+        manifest = {}
+        if (MODEL_DIR / "manifest.json").exists():
+            manifest = json.loads((MODEL_DIR / "manifest.json").read_text())
+        eval_rec = {}
+        if (MODEL_DIR / "eval.json").exists():
+            eval_rec = json.loads((MODEL_DIR / "eval.json").read_text())
+        label_ids = {s: tok(" " + s, add_special_tokens=False).input_ids[0]
+                     for s in label_map}
+        _STATE.update({
+            "ready":     True,
+            "model":     model,
+            "tokenizer": tok,
+            "label_map": label_map,
+            "label_ids": label_ids,
+            "manifest":  manifest,
+            "eval":      eval_rec,
+        })
+    except Exception as e:  # noqa: BLE001
+        _STATE["error"] = {"code": "load_failed", "msg": str(e)}
+    return _STATE
+
+
+def _render_prompt(text: str) -> str:
+    if len(text) > MAX_LEN * 2:
+        text = text[:MAX_LEN * 2]
+    return (
+        "[CIPHER-ROUTER]\n"
+        "Identify the cipher/encoding that produced the following text.\n"
+        "Reply with a single bare slug from the registered set.\n"
+        f"TEXT: {text}\n"
+        "SLUG: "
+    )
+
+
+def _classify_one(text: str, top_k: int = 3) -> dict:
+    state = _try_load()
+    if not state["ready"]:
+        return {"error": state["error"], "candidates": []}
+    import torch  # type: ignore[import-not-found]
+    t0 = time.time()
+    prompt = _render_prompt(text)
+    inp = state["tokenizer"](prompt, return_tensors="pt", truncation=True,
+                              max_length=MAX_LEN).to(state["model"].device)
+    with torch.no_grad():
+        logits = state["model"](**inp).logits[0, -1, :]
+    label_ids = state["label_ids"]
+    scores = {s: float(logits[lid]) for s, lid in label_ids.items()}
+    # softmax over label vocabulary (not full vocab) for calibrated confidence
+    import math
+    mx = max(scores.values())
+    exps = {s: math.exp(scores[s] - mx) for s in scores}
+    Z = sum(exps.values())
+    ranked = sorted(scores, key=lambda s: -scores[s])[:max(1, top_k)]
+    candidates = [{
+        "slug":       s,
+        "logit":      round(scores[s], 4),
+        "confidence": round(exps[s] / Z, 4),
+    } for s in ranked]
+    return {
+        "candidates": candidates,
+        "ms":         int((time.time() - t0) * 1000),
+        "model":      "cipher_router/v1",
+        "base":       BASE_MODEL,
+    }
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    state = _try_load()
+    print(json.dumps({
+        "ready":        state["ready"],
+        "error":        state["error"],
+        "model_dir":    str(MODEL_DIR),
+        "adapter":      str(MODEL_DIR / "adapter") + (
+                          " (exists)" if (MODEL_DIR / "adapter").exists() else " (MISSING)"),
+        "label_count":  len(state["label_map"]) if state["label_map"] else None,
+        "eval":         state["eval"],
+    }, indent=2))
+    return 0 if state["ready"] else 1
+
+
+def cmd_classify_cli(text: str, top_k: int) -> int:
+    rec = _classify_one(text, top_k=top_k)
+    print(json.dumps(rec, ensure_ascii=False, indent=2))
+    return 0 if rec.get("candidates") else 2
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _send(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002  — silence default access log
+        return
+
+    def do_GET(self):
+        state = _try_load()
+        if self.path == "/healthz":
+            self._send(200 if state["ready"] else 503, {
+                "ok":              state["ready"],
+                "adapter_path":    str(MODEL_DIR / "adapter"),
+                "base":            BASE_MODEL,
+                "label_count":     len(state["label_map"] or []),
+                "error":           state["error"],
+            }); return
+        if self.path == "/info":
+            self._send(200, {
+                "ready":      state["ready"],
+                "labels":     list((state["label_map"] or {}).keys()),
+                "manifest":   state["manifest"],
+                "eval":       state["eval"],
+            }); return
+        self._send(404, {"error": f"no such path: {self.path}"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except json.JSONDecodeError:
+            self._send(400, {"error": "invalid JSON body"}); return
+        if self.path == "/classify":
+            text = body.get("text") or ""
+            top_k = int(body.get("top_k", 3))
+            self._send(200, _classify_one(text, top_k=top_k)); return
+        if self.path == "/classify/batch":
+            texts = body.get("texts") or []
+            top_k = int(body.get("top_k", 3))
+            t0 = time.time()
+            results = [_classify_one(t, top_k=top_k) for t in texts]
+            self._send(200, {"results": results, "ms": int((time.time() - t0) * 1000)}); return
+        self._send(404, {"error": f"no such path: {self.path}"})
+
+
+def serve(host: str, port: int) -> int:
+    state = _try_load()
+    if not state["ready"]:
+        print(json.dumps({
+            "warning": "binding HTTP but router NOT ready — requests will return error JSON",
+            "error":   state["error"],
+            "next":    "run bin/cipher_router_train --check-deps and follow the install_cmd",
+        }, indent=2), file=sys.stderr)
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer((host, port), Handler) as httpd:
+        print(json.dumps({"event": "listening", "host": host, "port": port,
+                          "ready": state["ready"]}), file=sys.stderr)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nbye", file=sys.stderr)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_router_serve", description=__doc__)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=7100)
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--classify", help="one-shot CLI classify (no HTTP)")
+    ap.add_argument("--top-k", type=int, default=3)
+    args = ap.parse_args(argv)
+    if args.check:
+        return cmd_check(args)
+    if args.classify is not None:
+        return cmd_classify_cli(args.classify, args.top_k)
+    return serve(args.host, args.port)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

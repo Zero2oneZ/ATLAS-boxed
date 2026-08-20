@@ -1,0 +1,400 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codie_bench — compression test harness.
+
+Runs each prompt through 4 compression levels (NONE/MIN/MID/MAX) · fires each
+through the router · measures size + latency + output similarity · recommends
+the highest compression level whose output is still ≥ threshold similar to
+the uncompressed baseline.
+
+USAGE:
+  codie_bench compress <text> [--level MAX]            # one-off · prints compressed
+  codie_bench run [--prompts FILE] [--kind TASK]       # full bench · writes JSONL
+                  [--levels NONE,MIN,MID,MAX]
+                  [--backend router|dry]
+                  [--max-tokens 256] [--out FILE]
+  codie_bench report <results.jsonl>                    # render comparison table
+  codie_bench recommend <results.jsonl> [--threshold 0.7]
+                                                        # per-prompt level pick
+
+Compression doctrine: passes/compression_levels_v0.json
+Calls router by default at http://127.0.0.1:3456 · sub-agents NEVER call back.
+"""
+from __future__ import annotations
+import argparse, json, os, re, statistics, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DOCTRINE_PATH = ATLAS / "passes" / "compression_levels_v0.json"
+DEFAULT_PROMPTS = ATLAS / "bench" / "prompts" / "sample.jsonl"
+RESULTS_DIR = ATLAS / "bench" / "results"
+ENV_FILE = ATLAS / ".env.router"
+
+DOCTRINE = json.loads(DOCTRINE_PATH.read_text())
+STOPWORDS = set(DOCTRINE["stopwords_en_50"])
+LEVELS = list(DOCTRINE["levels"].keys())                 # ["NONE","MIN","MID","MAX"]
+
+
+# ─────────────────────────────────── compression primitives ──
+
+_PUNCT_TRIM = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+
+# Directive allowlist · matched against ORIGINAL text BEFORE other ops run.
+# Hits are pulled out + reinjected verbatim AFTER the rest of the chain so
+# the model still sees "in 1-3 words", "as JSON", "up to 5 bullets", etc.
+# Bench v0 (2026-06-22) showed LABEL kind regressed under MAX because the
+# directive "Label this code in 1-3 words" lost its budget clause and the
+# model defaulted to a full code dump.
+_DIRECTIVE_PATTERNS = [
+    # numeric budget · "in 1-3 words", "to 2 sentences", "up to 5 bullets"
+    re.compile(
+        r"\b(?:in|to|with|under|over|up\s+to|at\s+most|no\s+more\s+than|within)\s+"
+        r"(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)"
+        r"(?:\s*[-–]\s*\d+)?\s+"
+        r"(?:words?|sentences?|bullets?|lines?|paragraphs?|items?|steps?|"
+        r"names?|characters?|tokens?|points?|examples?|rows?|columns?)\b",
+        re.IGNORECASE,
+    ),
+    # "list 3 X" · "give me 5 Y" · "suggest two names"
+    re.compile(
+        r"\b(?:list|name|suggest|give|provide|return|output|produce|generate|"
+        r"write|compose|create|enumerate|propose|pick)\s+"
+        r"(?:up\s+to\s+|at\s+most\s+|me\s+|us\s+)?"
+        r"(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+\w+\b",
+        re.IGNORECASE,
+    ),
+    # output format · "as JSON", "in markdown", "return as a table"
+    re.compile(
+        r"\b(?:as|in|using|return\s+as|format\s+as|format\s+in)\s+"
+        r"(?:json|yaml|markdown|csv|html|xml|a\s+table|a\s+list|a\s+single|"
+        r"a\s+one[\-\s]?liner|one[\-\s]?liner|bullet\s+points)\b",
+        re.IGNORECASE,
+    ),
+    # single-X shorthand · "one-liner", "single function"
+    re.compile(r"\b(?:one[\-\s]?liner|single\s+\w+)\b", re.IGNORECASE),
+    # "two sentences" / "three bullets" — works even without leading "in"
+    re.compile(
+        r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)"
+        r"(?:\s*[-–]\s*\d+)?\s+"
+        r"(?:words?|sentences?|bullets?|lines?|paragraphs?|items?|steps?|"
+        r"names?|points?|examples?)\b",
+        re.IGNORECASE,
+    ),
+]
+
+def op_preserve_directives(t: str, _state: dict) -> str:
+    """Extract directive phrases from t, stash in _state['_preserved'], return residual.
+    The compress() driver re-injects _state['_preserved'] at the end so the
+    directives survive stopword removal + keyword_filter. When multiple
+    patterns match overlapping spans, the longest (most-specific) phrase wins."""
+    all_m = []
+    for pat in _DIRECTIVE_PATTERNS:
+        for m in pat.finditer(t):
+            all_m.append((m.start(), m.end(), m.group(0).strip()))
+    if not all_m:
+        return t
+    # Longest-first · keep a match only if its span doesn't overlap any kept one
+    all_m.sort(key=lambda x: -(x[1] - x[0]))
+    kept = []
+    for s, e, txt in all_m:
+        if any(not (e <= cs or s >= ce) for cs, ce, _ in kept):
+            continue
+        kept.append((s, e, txt))
+    kept.sort(key=lambda x: x[0])
+    parts, last = [], 0
+    for s, e, _ in kept:
+        parts.append(t[last:s])
+        last = e
+    parts.append(t[last:])
+    residual = " ".join(p.strip() for p in parts if p.strip())
+    _state["_preserved"] = " · ".join(txt for _, _, txt in kept)
+    return residual
+
+def op_lowercase(t: str) -> str: return t.lower()
+def op_collapse_whitespace(t: str) -> str: return re.sub(r"\s+", " ", t).strip()
+def op_strip_word_punctuation(t: str) -> str:
+    return " ".join(_PUNCT_TRIM.sub("", w) for w in t.split() if _PUNCT_TRIM.sub("", w))
+def op_remove_stopwords(t: str) -> str:
+    return " ".join(w for w in t.split() if w not in STOPWORDS)
+def op_dedup_consecutive(t: str) -> str:
+    out, prev = [], None
+    for w in t.split():
+        if w != prev:
+            out.append(w); prev = w
+    return " ".join(out)
+def op_keyword_filter(t: str, min_chars: int = 4, top_k: int = 24) -> str:
+    seen, out = set(), []
+    for w in t.split():
+        if len(w) < min_chars: continue
+        if w in seen: continue
+        seen.add(w); out.append(w)
+        if len(out) >= top_k: break
+    return " ".join(out)
+
+def compress(text: str, level: str) -> str:
+    if level not in DOCTRINE["levels"]:
+        raise ValueError(f"unknown level: {level}")
+    out = text
+    state: dict = {}
+    for op in DOCTRINE["levels"][level]["ops"]:
+        if op == "preserve_directives":    out = op_preserve_directives(out, state)
+        elif op == "lowercase":            out = op_lowercase(out)
+        elif op == "collapse_whitespace":  out = op_collapse_whitespace(out)
+        elif op == "strip_word_punctuation": out = op_strip_word_punctuation(out)
+        elif op == "remove_stopwords":     out = op_remove_stopwords(out)
+        elif op == "dedup_consecutive":    out = op_dedup_consecutive(out)
+        elif op.startswith("keyword_filter:"):
+            params = dict(p.split("=") for p in op.split(":",1)[1].split(","))
+            out = op_keyword_filter(out, min_chars=int(params.get("min_chars",4)),
+                                         top_k=int(params.get("top_k",24)))
+    preserved = state.get("_preserved", "")
+    if preserved:
+        out = (preserved + " · " + out).strip(" ·") if out else preserved
+    return out
+
+
+# ─────────────────────────────────── similarity ──
+
+def word_bigrams(t: str) -> set[tuple[str,str]]:
+    ws = t.lower().split()
+    return set(zip(ws, ws[1:])) if len(ws) > 1 else set()
+
+def jaccard(a: str, b: str) -> float:
+    A, B = word_bigrams(a), word_bigrams(b)
+    if not A and not B: return 1.0
+    if not A or not B:  return 0.0
+    return len(A & B) / len(A | B)
+
+
+# ─────────────────────────────────── router HTTP ──
+
+def _load_env() -> dict[str,str]:
+    env: dict[str,str] = {}
+    if not ENV_FILE.exists(): return env
+    for line in ENV_FILE.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line: continue
+        k,_,v = line.partition("=")
+        env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+def router_call(prompt: str, kind: str, max_tokens: int = 256, timeout: int = 120) -> tuple[str,int]:
+    """Returns (output_text, latency_ms)."""
+    env = _load_env()
+    host = env.get("ATLAS_ROUTER_HOST","127.0.0.1")
+    port = env.get("ATLAS_ROUTER_PORT","3456")
+    body = {
+        "model": "router",
+        "messages": [{"role":"user","content":prompt}],
+        "metadata": {"task_kind": kind},
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        f"http://{host}:{port}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type":"application/json","X-Atlas-Task":kind,
+                 "Authorization": f"Bearer {env.get('ATLAS_ROUTER_APIKEY','')}"},
+    )
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = json.loads(r.read())
+    dt = int((time.time()-t0)*1000)
+    try:
+        msg = resp["choices"][0]["message"]["content"]
+    except Exception:
+        msg = json.dumps(resp)[:1000]
+    return msg, dt
+
+
+# ─────────────────────────────────── token estimator ──
+
+def est_tokens(text: str) -> int:
+    """Char/4 heuristic (Anthropic-ish · within 10-20% for English)."""
+    return max(1, len(text) // 4)
+
+
+# ─────────────────────────────────── commands ──
+
+def cmd_compress(args):
+    out = compress(args.text, args.level.upper())
+    print(out)
+    if args.verbose:
+        sys.stderr.write(f"\n[{args.level}] {len(args.text)} → {len(out)} chars "
+                         f"({100*len(out)/max(1,len(args.text)):.0f}%)\n")
+
+def cmd_run(args):
+    prompts_path = Path(args.prompts) if args.prompts else DEFAULT_PROMPTS
+    if not prompts_path.exists():
+        sys.stderr.write(f"missing prompts file: {prompts_path}\n"); sys.exit(2)
+    prompts = []
+    for line in prompts_path.read_text().splitlines():
+        line = line.strip()
+        if line: prompts.append(json.loads(line))
+
+    levels = [l.upper() for l in args.levels.split(",")]
+    for L in levels:
+        if L not in LEVELS:
+            sys.stderr.write(f"unknown level: {L}\n  known: {LEVELS}\n"); sys.exit(2)
+
+    out_path = Path(args.out) if args.out else (RESULTS_DIR / f"run_{int(time.time())}.jsonl")
+    out_path.parent.mkdir(exist_ok=True)
+    out_f = out_path.open("w")
+
+    print(f"prompts:    {prompts_path} ({len(prompts)})")
+    print(f"levels:     {levels}")
+    print(f"backend:    {args.backend}")
+    print(f"out:        {out_path}")
+    print()
+
+    # per-prompt: 4 calls (or len(levels)) + per-level row
+    for p in prompts:
+        pid, base_prompt = p["id"], p["prompt"]
+        kind = args.kind or p.get("task","TASK")
+        print(f"━━━ {pid} · kind={kind} · base={len(base_prompt)}c ━━━")
+
+        baseline_out: str | None = None
+        rows = []
+        for L in levels:
+            compressed = compress(base_prompt, L)
+            row = {
+                "prompt_id": pid, "kind": kind, "level": L,
+                "prompt_chars": len(compressed),
+                "prompt_tokens_est": est_tokens(compressed),
+                "ratio_vs_none": round(len(compressed)/max(1,len(base_prompt)), 3),
+                "compressed_prompt": compressed,
+            }
+            if args.backend == "dry":
+                row.update({"output":"(dry-run)","output_chars":0,"output_tokens_est":0,
+                            "latency_ms":0,"similarity_vs_none":None,"error":None})
+            else:
+                try:
+                    out_text, lat = router_call(compressed, kind, max_tokens=args.max_tokens)
+                    row.update({"output":out_text,"output_chars":len(out_text),
+                                "output_tokens_est":est_tokens(out_text),
+                                "latency_ms":lat,"error":None})
+                except urllib.error.URLError as e:
+                    row.update({"output":"","output_chars":0,"output_tokens_est":0,
+                                "latency_ms":0,"similarity_vs_none":None,
+                                "error":f"router unreachable: {e}"})
+                except Exception as e:
+                    row.update({"output":"","output_chars":0,"output_tokens_est":0,
+                                "latency_ms":0,"similarity_vs_none":None,
+                                "error":str(e)[:200]})
+            if L == "NONE" and row.get("output"):
+                baseline_out = row["output"]
+            if row.get("output") and baseline_out is not None:
+                row["similarity_vs_none"] = round(jaccard(row["output"], baseline_out), 3)
+            else:
+                row["similarity_vs_none"] = None
+            rows.append(row)
+            sim = row["similarity_vs_none"]
+            sim_s = "—" if sim is None else f"{sim:.2f}"
+            lat = row.get("latency_ms",0)
+            err = row.get("error") or ""
+            print(f"  {L:<5} in={row['prompt_chars']:>4}c "
+                  f"out={row['output_chars']:>4}c "
+                  f"lat={lat:>5}ms "
+                  f"sim={sim_s:>5}  {err[:60]}")
+            out_f.write(json.dumps(row) + "\n"); out_f.flush()
+        print()
+    out_f.close()
+    print(f"\nresults → {out_path}")
+    print(f"render:  bin/codie_bench report {out_path}")
+    print(f"recommend: bin/codie_bench recommend {out_path}")
+
+
+def cmd_report(args):
+    path = Path(args.results)
+    if not path.exists():
+        sys.stderr.write(f"missing: {path}\n"); sys.exit(2)
+    rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    by_prompt: dict[str,list] = {}
+    for r in rows: by_prompt.setdefault(r["prompt_id"], []).append(r)
+    print(f"\n{'PROMPT':<12} {'KIND':<10} {'LEVEL':<5} {'IN':>5} {'OUT':>5} "
+          f"{'%IN':>5} {'LAT(ms)':>8} {'SIM':>6}")
+    print("─" * 70)
+    for pid, group in by_prompt.items():
+        for r in group:
+            sim = r.get("similarity_vs_none")
+            sim_s = "—" if sim is None else f"{sim:.2f}"
+            ratio = f"{int(r['ratio_vs_none']*100)}%"
+            print(f"{pid:<12} {r['kind']:<10} {r['level']:<5} "
+                  f"{r['prompt_chars']:>5} {r.get('output_chars',0):>5} "
+                  f"{ratio:>5} {r.get('latency_ms',0):>8} {sim_s:>6}")
+        print()
+
+
+def cmd_recommend(args):
+    path = Path(args.results)
+    if not path.exists():
+        sys.stderr.write(f"missing: {path}\n"); sys.exit(2)
+    rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    by_prompt: dict[str,list] = {}
+    for r in rows: by_prompt.setdefault(r["prompt_id"], []).append(r)
+    th = args.threshold
+    print(f"\nrecommendation rule: highest-rank level with similarity_vs_NONE >= {th}\n")
+    print(f"{'PROMPT':<12} {'KIND':<10} {'PICK':<5} {'SIM':>5} {'SAVED':>6} {'LAT(ms)':>8}")
+    print("─" * 56)
+    for pid, group in by_prompt.items():
+        # sort by level rank
+        group.sort(key=lambda r: DOCTRINE["levels"][r["level"]]["rank"])
+        none_row = next((r for r in group if r["level"]=="NONE"), None)
+        if not none_row:
+            print(f"{pid:<12} (no NONE baseline · skip)"); continue
+        pick = "NONE"; pick_sim = 1.0; pick_lat = none_row.get("latency_ms",0)
+        saved_pct = 0
+        for r in group:
+            sim = r.get("similarity_vs_none")
+            if sim is None: continue
+            if sim >= th and DOCTRINE["levels"][r["level"]]["rank"] >= DOCTRINE["levels"][pick]["rank"]:
+                pick = r["level"]; pick_sim = sim; pick_lat = r.get("latency_ms",0)
+                saved_pct = int((1 - r["ratio_vs_none"]) * 100)
+        kind = none_row["kind"]
+        print(f"{pid:<12} {kind:<10} {pick:<5} {pick_sim:>5.2f} {saved_pct:>5}% {pick_lat:>8}")
+
+    # global summary
+    counts = {L:0 for L in LEVELS}
+    for pid, group in by_prompt.items():
+        group.sort(key=lambda r: DOCTRINE["levels"][r["level"]]["rank"])
+        pick = "NONE"
+        for r in group:
+            sim = r.get("similarity_vs_none")
+            if sim is not None and sim >= th and DOCTRINE["levels"][r["level"]]["rank"] >= DOCTRINE["levels"][pick]["rank"]:
+                pick = r["level"]
+        counts[pick] = counts[pick] + 1
+    print()
+    print("distribution of picks across prompts:")
+    for L,n in counts.items(): print(f"  {L:<5} {n}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("compress"); p.add_argument("text")
+    p.add_argument("--level", default="MID"); p.add_argument("-v","--verbose", action="store_true")
+    p.set_defaults(func=cmd_compress)
+
+    p = sub.add_parser("run")
+    p.add_argument("--prompts", help=f"jsonl prompts file (default: {DEFAULT_PROMPTS})")
+    p.add_argument("--kind", help="override task_kind per prompt")
+    p.add_argument("--levels", default="NONE,MIN,MID,MAX")
+    p.add_argument("--backend", choices=["router","dry"], default="router")
+    p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--out", help="output jsonl path")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("report"); p.add_argument("results")
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("recommend"); p.add_argument("results")
+    p.add_argument("--threshold", type=float, default=0.7)
+    p.set_defaults(func=cmd_recommend)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

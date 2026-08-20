@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""porkbun_dns — Porkbun DNS-record + domain-registration editor.
+
+Companion to bin/porkbun_hunt (which only CHECKS availability). This one MUTATES:
+it lists/sets/deletes DNS records and (gated) registers domains. Same creds path
+as porkbun_hunt — secrets_store PORKBUN_API_KEY + PORKBUN_SECRET_KEY. No raw keys.
+
+  bin/porkbun_dns list <domain>
+  bin/porkbun_dns set-a <domain> <name|@> <ip> [--ttl 600]   # upsert one A record
+  bin/porkbun_dns del <domain> <record_id>
+  bin/porkbun_dns check <domain>                              # availability + price
+  bin/porkbun_dns register <domain> [--years 1] --yes        # SPENDS MONEY (balance)
+
+`set-a` is idempotent: name "@" is the apex. It deletes any existing A records for
+that exact name first, then creates the new one, so re-runs converge.
+"""
+import json, os, sys, urllib.request, urllib.error
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ROOT))
+
+# secrets_store needs `cryptography`; re-exec under the ATLAS venv if missing (same as porkbun_hunt).
+_VENV_PY = ROOT / ".venv" / "bin" / "python3"
+if _VENV_PY.exists() and sys.executable != str(_VENV_PY):
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
+
+API_BASE = "https://api.porkbun.com/api/json/v3"
+
+
+def _creds():
+    from secrets_store import secret_get as sg
+    ak = (sg("PORKBUN_API_KEY") or "").strip()
+    sk = (sg("PORKBUN_SECRET_KEY") or "").strip()
+    if not ak or not sk:
+        sys.exit("porkbun_dns: PORKBUN_API_KEY / PORKBUN_SECRET_KEY not in secrets_store")
+    return ak, sk
+
+
+def call(ep, extra=None):
+    ak, sk = _creds()
+    payload = {"apikey": ak, "secretapikey": sk}
+    payload.update(extra or {})
+    req = urllib.request.Request(
+        f"{API_BASE}/{ep.lstrip('/')}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=30))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()[:400]
+        try:
+            return json.loads(body)
+        except Exception:
+            return {"status": "ERROR", "_http": e.code, "message": body}
+
+
+def _ok(r):
+    if r.get("status") != "SUCCESS":
+        sys.exit(f"porkbun_dns ERROR: {r.get('message') or r}")
+    return r
+
+
+def cmd_list(dom):
+    r = _ok(call(f"dns/retrieve/{dom}"))
+    recs = r.get("records", [])
+    if not recs:
+        print(f"{dom}: no records")
+        return
+    for rec in recs:
+        print(f"  {rec['type']:6} {rec['name']:34} -> {rec['content']:30} ttl={rec.get('ttl')} id={rec.get('id')}")
+
+
+def cmd_set_a(dom, name, ip, ttl="600"):
+    apex = name in ("@", "", dom)
+    fqdn = dom if apex else f"{name}.{dom}"
+    sub = "" if apex else name
+    # delete existing A records for this exact name so the op is idempotent
+    cur = _ok(call(f"dns/retrieve/{dom}")).get("records", [])
+    for rec in cur:
+        if rec["type"] == "A" and rec["name"] == fqdn:
+            call(f"dns/delete/{dom}/{rec['id']}")
+            print(f"  - removed old A {fqdn} -> {rec['content']} (id {rec['id']})")
+    body = {"name": sub, "type": "A", "content": ip, "ttl": str(ttl)}
+    r = _ok(call(f"dns/create/{dom}", body))
+    print(f"  + A {fqdn} -> {ip} ttl={ttl} (id {r.get('id')})")
+
+
+def cmd_del(dom, rid):
+    _ok(call(f"dns/delete/{dom}/{rid}"))
+    print(f"  deleted record {rid} from {dom}")
+
+
+def cmd_check(dom):
+    r = _ok(call(f"domain/checkDomain/{dom}"))
+    resp = r.get("response", {})
+    print(f"{dom}: avail={resp.get('avail')} type={resp.get('type')} "
+          f"price=${resp.get('price')} premium={resp.get('premium')}")
+
+
+def cmd_register(dom, years, yes):
+    # Porkbun create endpoint is POST domain/create/{domain} (domain in the PATH), and the body
+    # schema is strict (additionalProperties:false): {apikey, secretapikey, cost, agreeToTerms}
+    # + optional whoisPrivacy. `cost` is integer US cents and must match the checkDomain quote.
+    # The old code posted to `domain/create` with {domain, years} → wrong path + illegal keys → 500.
+    import time
+    chk_raw = call(f"domain/checkDomain/{dom}")
+    # checkDomain is rate-capped at 1 per 10s; back off and retry rather than aborting.
+    _tries = 0
+    while (chk_raw.get("status") != "SUCCESS"
+           and "within 10 seconds" in str(chk_raw.get("message", ""))
+           and _tries < 4):
+        time.sleep(11)
+        chk_raw = call(f"domain/checkDomain/{dom}")
+        _tries += 1
+    chk = chk_raw.get("response", {}) if chk_raw.get("status") == "SUCCESS" else {}
+    price = chk.get("price")
+    if chk and chk.get("avail") != "yes":
+        sys.exit(f"porkbun_dns: {dom} is not available to register (avail={chk.get('avail')})")
+    if not price:
+        sys.exit(f"porkbun_dns: no price quote for {dom} ({chk_raw.get('message') or chk_raw}); aborting")
+    cost_cents = int(round(float(price) * 100))   # create body wants cents matching the quote exactly
+    if not yes:
+        sys.exit(f"porkbun_dns: registering {dom} costs ${price} (={cost_cents}¢) from your Porkbun balance.\n"
+                 f"  This is irreversible. Re-run with --yes to confirm.")
+    print(f"→ registering {dom} at ${price} (debits Porkbun balance; WHOIS privacy on)…")
+    r = call(f"domain/create/{dom}", {"cost": cost_cents, "agreeToTerms": "yes"})
+    if r.get("status") == "SUCCESS":
+        print(f"  ✓ registered {dom}")
+    else:
+        sys.exit(f"porkbun_dns: registration failed: {r.get('message') or r}")
+
+
+def main(argv):
+    if not argv:
+        print(__doc__); return 2
+    cmd, rest = argv[0], argv[1:]
+
+    def flag(name, default=None):
+        if name in rest:
+            i = rest.index(name)
+            return rest[i + 1] if i + 1 < len(rest) else default
+        return default
+
+    pos = [a for i, a in enumerate(rest)
+           if not a.startswith("--") and (i == 0 or rest[i - 1] not in ("--ttl", "--years"))]
+
+    if cmd == "list":
+        cmd_list(pos[0])
+    elif cmd == "set-a":
+        cmd_set_a(pos[0], pos[1], pos[2], flag("--ttl", "600"))
+    elif cmd == "del":
+        cmd_del(pos[0], pos[1])
+    elif cmd == "check":
+        cmd_check(pos[0])
+    elif cmd == "register":
+        cmd_register(pos[0], flag("--years", "1"), "--yes" in rest)
+    else:
+        print(__doc__); return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

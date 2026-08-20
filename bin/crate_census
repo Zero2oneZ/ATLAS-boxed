@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""crate_census — query the deterministic crate-census SSOT.
+
+Usage:
+  crate_census                       summary
+  crate_census --gui                 every crate with a card surface
+  crate_census --needs-card          card_kind=none active crates (gap list)
+  crate_census --roadmap [N]         top-N next-to-wire (default 20)
+  crate_census --domain <d>          all crates in a domain
+  crate_census --orphan              crates with no `used_by`
+  crate_census --card <name>         render-ready card JSON for one crate
+  crate_census --json <name>         full descriptor row for one crate
+  crate_census --diff                re-hash inventory, show what changed
+  crate_census --status <s>          filter by status: active|archive|stub|broken
+  crate_census --search <substr>     name substring search
+
+Reads /data/Projects/ATLAS/crates_ssot.json + card_catalog.json.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+SSOT = ROOT / "crates_ssot.json"
+CATALOG = ROOT / "card_catalog.json"
+
+
+def load_ssot() -> dict:
+    if not SSOT.exists():
+        print(f"crate_census: {SSOT} not found — run bin/_census_synth.py first",
+              file=sys.stderr)
+        sys.exit(2)
+    return json.loads(SSOT.read_text())
+
+
+def load_catalog() -> dict:
+    if not CATALOG.exists():
+        return {"cards": {}}
+    return json.loads(CATALOG.read_text())
+
+
+def cmd_summary(ssot: dict) -> None:
+    print(f"crate_census · {ssot['total']} entries · {ssot.get('generated_at','?')}")
+    print()
+    print("by root:")
+    for k, v in sorted(ssot["by_root"].items(), key=lambda x: -x[1]):
+        print(f"  {k:>14}: {v}")
+    print()
+    print("by status:")
+    for k, v in sorted(ssot.get("by_status", {}).items(), key=lambda x: -x[1]):
+        print(f"  {k:>14}: {v}")
+    print()
+    print("by card kind:")
+    for k, v in sorted(ssot.get("by_card_kind", {}).items(), key=lambda x: -x[1]):
+        print(f"  {k:>20}: {v}")
+    print()
+    print("by dispatch kind:")
+    for k, v in sorted(ssot.get("by_dispatch_kind", {}).items(), key=lambda x: -x[1]):
+        print(f"  {k:>14}: {v}")
+
+
+def cmd_gui(ssot: dict) -> None:
+    rows = [r for r in ssot["rows"] if r["card"]["primary_kind"] != "none"]
+    rows.sort(key=lambda r: (r["card"]["primary_kind"], r["name"]))
+    for r in rows:
+        print(f"{r['card']['primary_kind']:<20} {r['dispatch']['kind']:<10} "
+              f"{r['name']:<40} {r.get('purpose_one_line','')[:60]}")
+
+
+def cmd_needs_card(ssot: dict) -> None:
+    rows = [r for r in ssot["rows"]
+            if r["card"]["primary_kind"] == "none" and r.get("status") == "active"]
+    rows.sort(key=lambda r: r.get("name", ""))
+    for r in rows:
+        print(f"{r['name']:<45} {r.get('domain','?'):<14} "
+              f"{r.get('purpose_one_line','')[:80]}")
+
+
+def cmd_roadmap(ssot: dict, n: int = 20) -> None:
+    ranked = []
+    for r in ssot["rows"]:
+        if r.get("status") in ("archive", "stub", "broken"):
+            continue
+        if r["card"]["primary_kind"] == "none":
+            continue
+        s = r["scores"]
+        denom = max(0.05, s["card_complexity"]) + max(0.05, 1.0 - s["wire_readiness"])
+        ranked.append((s["leverage"] / denom, r))
+    ranked.sort(key=lambda x: -x[0])
+    print(f"{'rank':>4} {'score':>6} {'lev':>5} {'wr':>5} {'cx':>5}  "
+          f"{'crate':<35} {'card':<18} purpose")
+    for i, (score, r) in enumerate(ranked[:n], 1):
+        s = r["scores"]
+        print(f"{i:>4} {score:>6.2f} {s['leverage']:>5.2f} "
+              f"{s['wire_readiness']:>5.2f} {s['card_complexity']:>5.2f}  "
+              f"{r['name']:<35} {r['card']['primary_kind']:<18} "
+              f"{r.get('purpose_one_line','')[:60]}")
+
+
+def cmd_domain(ssot: dict, d: str) -> None:
+    rows = [r for r in ssot["rows"] if r.get("domain", "") == d]
+    if not rows:
+        print(f"no crates in domain '{d}'")
+        return
+    rows.sort(key=lambda r: r.get("name", ""))
+    for r in rows:
+        print(f"{r['name']:<40} {r.get('status','?'):<8} "
+              f"{r['card']['primary_kind']:<18} {r.get('purpose_one_line','')[:60]}")
+
+
+def cmd_orphan(ssot: dict) -> None:
+    rows = [r for r in ssot["rows"]
+            if not r.get("used_by") and r.get("status") == "active"]
+    rows.sort(key=lambda r: r.get("name", ""))
+    for r in rows:
+        print(f"{r['name']:<45} {r.get('domain','?'):<14} "
+              f"{r.get('purpose_one_line','')[:80]}")
+
+
+def cmd_card(name: str) -> None:
+    catalog = load_catalog()
+    card = catalog.get("cards", {}).get(name)
+    if not card:
+        print(f"no card for '{name}'", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(card, indent=2))
+
+
+def cmd_json(ssot: dict, name: str) -> None:
+    for r in ssot["rows"]:
+        if r.get("name") == name:
+            print(json.dumps(r, indent=2))
+            return
+    print(f"no crate '{name}'", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_status(ssot: dict, s: str) -> None:
+    rows = [r for r in ssot["rows"] if r.get("status") == s]
+    rows.sort(key=lambda r: (r.get("domain", ""), r.get("name", "")))
+    for r in rows:
+        print(f"{r['name']:<45} {r.get('domain','?'):<14} "
+              f"{r.get('purpose_one_line','')[:80]}")
+
+
+def cmd_search(ssot: dict, q: str) -> None:
+    ql = q.lower()
+    for r in ssot["rows"]:
+        hay = (r.get("name", "") + " " + (r.get("purpose_one_line") or "")).lower()
+        if ql in hay:
+            print(f"{r['name']:<40} {r.get('domain','?'):<14} "
+                  f"{r['card']['primary_kind']:<18} {r.get('purpose_one_line','')[:60]}")
+
+
+def cmd_diff() -> None:
+    """Re-run L0 inventory + compare hash sets vs current SSOT."""
+    import subprocess
+    inv_script = ROOT / "bin/_census_inventory.py"
+    proc = subprocess.run(["python3", str(inv_script)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(proc.stderr, file=sys.stderr)
+        sys.exit(proc.returncode)
+    current = json.loads(SSOT.read_text())
+    new_inv = json.loads(SSOT.read_text())  # inventory rewrites SSOT skeleton — caveat
+    cur_hashes = {r["crate_hash"] for r in current.get("rows", [])}
+    new_hashes = {r["crate_hash"] for r in new_inv.get("rows", [])}
+    added = new_hashes - cur_hashes
+    removed = cur_hashes - new_hashes
+    print(f"added:   {len(added)}")
+    for h in sorted(added)[:30]:
+        print(f"  +{h}")
+    print(f"removed: {len(removed)}")
+    for h in sorted(removed)[:30]:
+        print(f"  -{h}")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) <= 1:
+        cmd_summary(load_ssot())
+        return 0
+    flag = argv[1]
+    if flag == "--gui":
+        cmd_gui(load_ssot())
+    elif flag == "--needs-card":
+        cmd_needs_card(load_ssot())
+    elif flag == "--roadmap":
+        n = int(argv[2]) if len(argv) > 2 else 20
+        cmd_roadmap(load_ssot(), n)
+    elif flag == "--domain" and len(argv) > 2:
+        cmd_domain(load_ssot(), argv[2])
+    elif flag == "--orphan":
+        cmd_orphan(load_ssot())
+    elif flag == "--card" and len(argv) > 2:
+        cmd_card(argv[2])
+    elif flag == "--json" and len(argv) > 2:
+        cmd_json(load_ssot(), argv[2])
+    elif flag == "--status" and len(argv) > 2:
+        cmd_status(load_ssot(), argv[2])
+    elif flag == "--search" and len(argv) > 2:
+        cmd_search(load_ssot(), argv[2])
+    elif flag == "--diff":
+        cmd_diff()
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

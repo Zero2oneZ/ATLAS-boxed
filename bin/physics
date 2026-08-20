@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""physics — noun_describe pass: semantic understanding → rigidbody/physics + material feel.
+
+Final baking loop: grab the NOUN (a segmented object), let the model describe it (bumpy/soft/hard/
+bouncy/heavy), map those words → deterministic physics (body type, mass, friction, restitution,
+collision shape) + material feel (bump/roughness). Pattern = Tom's deterministic-language layer:
+fixed vocab → fixed physics; the model only fills the open descriptor, constrained to the vocab.
+
+PRESENCE PRINCIPLE: the passes (depth/normal/ao/alpha/segmentation) ARE the scene. A noun absent from
+every pass is NOT in the scene → it gets NO physics body (don't simulate a phantom).
+
+  physics describe <noun> [descriptors...]   noun + words (bumpy soft hard bouncy heavy) → physics tags
+  physics vocab                              the descriptor → physics mapping (the logic gates)
+"""
+import json, sys
+
+# semantic class priors: noun → physics defaults (deterministic). density kg/L, restitution 0-1.
+CLASS={
+ "ball":     {"body":"rigid",    "density":0.10,"restitution":0.85,"friction":0.6,"collision":"sphere"},
+ "character":{"body":"kinematic","density":1.00,"restitution":0.0, "friction":0.8,"collision":"capsule"},
+ "furniture":{"body":"rigid",    "density":0.60,"restitution":0.2, "friction":0.8,"collision":"convex"},
+ "ground":   {"body":"static",   "density":0.0, "restitution":0.1, "friction":0.9,"collision":"box"},
+ "cloth":    {"body":"soft",     "density":0.30,"restitution":0.0, "friction":0.5,"collision":"mesh"},
+ "liquid":   {"body":"fluid",    "density":1.00,"restitution":0.0, "friction":0.1,"collision":"none"},
+ "metal":    {"body":"rigid",    "density":7.8, "restitution":0.3, "friction":0.5,"collision":"convex"},
+ "prop":     {"body":"rigid",    "density":0.5, "restitution":0.3, "friction":0.6,"collision":"convex"},
+}
+# noun → class
+NOUN2CLASS={"basketball":"ball","ball":"ball","sphere":"ball","player":"character","person":"character",
+ "man":"character","woman":"character","table":"furniture","chair":"furniture","box":"furniture",
+ "floor":"ground","ground":"ground","court":"ground","wall":"ground","cloth":"cloth","shirt":"cloth",
+ "flag":"cloth","hair":"cloth","water":"liquid","rock":"metal","stone":"metal","car":"metal"}
+
+# descriptor → physics deltas (the logic gates). model picks words; words map deterministically.
+VOCAB={
+ "bumpy":   {"friction":+0.2,"bump":+0.6,"why":"rough surface → more grip + normal/bump strength"},
+ "smooth":  {"friction":-0.2,"bump":-0.4,"why":"low grip, flat normals"},
+ "soft":    {"body":"soft","restitution":-0.3,"why":"deformable → soft-body sim"},
+ "hard":    {"body":"rigid","deform":0.0,"why":"no deformation → rigid"},
+ "bouncy":  {"restitution":+0.5,"why":"high restitution"},
+ "rigid":   {"body":"rigid","why":"locked geometry"},
+ "heavy":   {"density":+2.0,"why":"more mass"},
+ "light":   {"density":-0.4,"why":"less mass"},
+ "sticky":  {"friction":+0.4,"why":"high friction"},
+ "slippery":{"friction":-0.4,"why":"low friction"},
+}
+
+def clamp(v,lo,hi): return max(lo,min(hi,v))
+
+def cmd_describe(args):
+    if not args: print("usage: physics describe <noun> [bumpy soft hard bouncy heavy ...]"); return
+    noun=args[0].lower(); descriptors=[d.lower() for d in args[1:]]
+    cls=NOUN2CLASS.get(noun,"prop")
+    p=dict(CLASS[cls]); p["noun"]=noun; p["class"]=cls; p["bump"]=0.3; p["deform"]=None
+    applied=[]
+    for d in descriptors:
+        if d in VOCAB:
+            for k,v in VOCAB[d].items():
+                if k=="why": continue
+                if isinstance(v,str): p[k]=v
+                else: p[k]=p.get(k,0)+v if k in ("friction","restitution","density","bump") else v
+            applied.append(d)
+    p["friction"]=round(clamp(p["friction"],0,1.5),2)
+    p["restitution"]=round(clamp(p["restitution"],0,1),2)
+    p["density"]=round(max(0,p["density"]),2)
+    print(f"NOUN_DESCRIBE: {noun}  (class={cls}, words={applied or 'none'})\n")
+    print(f"  body_type   : {p['body']}        ← rigidBody {'ENABLED' if p['body'] in('rigid','soft') else 'disabled ('+p['body']+')'}")
+    print(f"  collision   : {p['collision']}   (from alpha silhouette + depth extent)")
+    print(f"  mass        : density {p['density']} kg/L × volume(from metric depth/scale) = mass_kg")
+    print(f"  friction    : {p['friction']}")
+    print(f"  restitution : {p['restitution']}  (bounciness)")
+    print(f"  surface     : bump {p['bump']:+.1f} (→ normal-map strength; feeds the material editor)")
+    print(f"\n  → Godot: {p['collision'].title()}Shape3D + {'RigidBody3D' if p['body']=='rigid' else 'StaticBody3D' if p['body']=='static' else 'SoftBody3D' if p['body']=='soft' else 'CharacterBody3D'}"
+          f", physics_material(friction={p['friction']},bounce={p['restitution']})")
+    print(f"  → Blender: rigid_body type={'ACTIVE' if p['body']=='rigid' else 'PASSIVE'}, collision_shape={p['collision'].upper()}")
+    print(f"\n  PRESENCE CHECK: confirm '{noun}' appears in by-pass/ (alpha/segmentation). If absent from")
+    print(f"  every pass → NOT in the scene → emit NO physics body (no phantom sim).")
+
+def cmd_vocab(_):
+    print("descriptor → physics (the logic gates; model picks words, words map deterministically):\n")
+    for w,m in VOCAB.items():
+        print(f"  {w:9} {m['why']}")
+    print("\n  classes:", ", ".join(CLASS.keys()))
+
+CMDS={"describe":cmd_describe,"vocab":cmd_vocab}
+if __name__=="__main__":
+    c=sys.argv[1] if len(sys.argv)>1 else "vocab"
+    (CMDS.get(c) or cmd_vocab)(sys.argv[2:] if len(sys.argv)>1 else [])

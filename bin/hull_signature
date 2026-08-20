@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""hull_signature — serialize a visual hull into a Claude-readable shape signature.
+
+S035. The "3D black hole" — converts the voxel envelope (from hull_to_mesh GLB)
+into a compact text+number form that an LLM can reason over directly.
+
+Three components per signature:
+
+  1. voxel_string  — coarse 16³ occupancy as `#`/`.` flattened with `|` between
+                     rows and `\n` between Z-layers. ~4400 chars total.
+  2. slices        — 8 horizontal Z-slices at 16×16 ASCII art for human/Claude
+                     pattern-reading (CT-scan style).
+  3. anchors       — extremal vertices (top/bottom/L/R/F/B), bbox, centroid,
+                     per-axis symmetry score, concavity_ratio (convex/hull
+                     volume — 1.0=convex, <1.0=concave).
+
+Lands on the scene as labels.hull_signature_v0 with Phase-9 provenance
+(step_id=S035, substep depending on flow). Also emits a standalone JSON
+file at /data/Projects/ATLAS/hulls/<cid>.sig.json for downstream consumption.
+
+USAGE:
+  bin/hull_signature --scene <cid>
+  bin/hull_signature --hull <path.glb>
+  bin/hull_signature --scene <cid> --resolution 16     # voxel grid resolution
+  bin/hull_signature --scene <cid> --print             # also dump slices to stdout
+  bin/hull_signature --all                             # walk scenes/*.hull.glb
+
+This is what gets fed into render_audit Stage 2 as the "EXPECTED 3D HULL"
+context so kimi can flag structural misses, not just semantic ones.
+"""
+import os, sys
+if not os.environ.get("ATLAS_HULLSIG_BOOTSTRAPPED"):
+    try:
+        import numpy, trimesh, rtree  # noqa
+    except ImportError:
+        os.environ["ATLAS_HULLSIG_BOOTSTRAPPED"] = "1"
+        os.execvp("nix-shell", ["nix-shell", "-p",
+                                "python3Packages.numpy", "python3Packages.trimesh",
+                                "python3Packages.scipy", "python3Packages.rtree",
+                                "--run", sys.executable + " " + " ".join(map(repr, sys.argv))])
+
+import argparse, datetime, hashlib, json
+from pathlib import Path
+import numpy as np
+import trimesh
+
+ATLAS  = Path("/data/Projects/ATLAS")
+SCENES_D = ATLAS / "scenes"
+HULLS_D  = ATLAS / "hulls"
+LOG_P    = ATLAS / "cascade_signals.jsonl"
+STEP_ID  = "S035"
+
+HULLS_D.mkdir(exist_ok=True)
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+# ── core voxelization ───────────────────────────────────────────────────
+def voxelize_hull(mesh, resolution=16):
+    """Sample the mesh into a [R, R, R] occupancy grid using ray-stabbing.
+    Uses trimesh's inside-mesh test on a grid of points."""
+    bbox = mesh.bounds          # (2, 3)
+    extent = bbox[1] - bbox[0]
+    if extent.max() == 0: return None, None
+    # use uniform cell size from longest axis so shape isn't squashed
+    cell = extent.max() / resolution
+    # grid centers
+    R = resolution
+    xs = bbox[0,0] + (np.arange(R) + 0.5) * cell
+    ys = bbox[0,1] + (np.arange(R) + 0.5) * cell
+    zs = bbox[0,2] + (np.arange(R) + 0.5) * cell
+    grid = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1)  # [R,R,R,3]
+    points = grid.reshape(-1, 3)
+    inside = mesh.contains(points).reshape(R, R, R)   # bool
+    return inside, {"bbox": bbox.tolist(), "cell_size": float(cell), "resolution": R}
+
+def voxel_string(occ):
+    """Serialize occupancy as `#`/`.` with row + Z-layer separators."""
+    R = occ.shape[0]
+    layers = []
+    for z in range(R):
+        rows = ["".join("#" if occ[x, y, z] else "." for x in range(R))
+                for y in range(R)]
+        layers.append("|".join(rows))   # rows joined within a layer
+    return "\n".join(layers)            # layers joined by newline
+
+def make_slices(occ, n_slices=8):
+    """Pull n_slices evenly-spaced horizontal Z-slices as 16x16 ASCII strings."""
+    R = occ.shape[0]
+    if n_slices >= R: zs = list(range(R))
+    else: zs = [int(round(i * (R - 1) / (n_slices - 1))) for i in range(n_slices)]
+    out = []
+    for z in zs:
+        rows = ["".join("#" if occ[x, y, z] else "." for x in range(R))
+                for y in range(R)]
+        out.append({"z_index": z, "z_frac": round(z / max(R-1, 1), 2),
+                    "ascii": "\n".join(rows)})
+    return out
+
+def compute_anchors(mesh, occ, bbox):
+    """Extremal vertices + bbox stats + symmetry per axis + concavity ratio."""
+    bb_min = np.array(bbox[0]); bb_max = np.array(bbox[1])
+    extent = bb_max - bb_min
+    centroid = (bb_min + bb_max) / 2
+
+    # extremal vertices (6 per axis pair)
+    V = np.asarray(mesh.vertices)
+    if len(V) == 0:
+        return {"empty": True}
+    ext = {
+        "top":    V[V[:,2].argmax()].tolist(),  # +Z
+        "bottom": V[V[:,2].argmin()].tolist(),  # -Z
+        "right":  V[V[:,0].argmax()].tolist(),  # +X
+        "left":   V[V[:,0].argmin()].tolist(),  # -X
+        "front":  V[V[:,1].argmax()].tolist(),  # +Y
+        "back":   V[V[:,1].argmin()].tolist(),  # -Y
+    }
+
+    # per-axis symmetry score: fraction of voxels matching mirror across center
+    sym = {}
+    for axis, name in ((0,"x"), (1,"y"), (2,"z")):
+        flipped = np.flip(occ, axis=axis)
+        match = (occ == flipped).mean()
+        sym[name] = round(float(match), 3)
+
+    # concavity ratio: convex_hull_volume / voxel_volume (1.0=convex, <1=concave)
+    vox_volume_units = int(occ.sum())
+    try:
+        ch_volume = float(mesh.convex_hull.volume)
+        hull_volume = float(mesh.volume) if mesh.volume > 0 else ch_volume
+        concavity = round(hull_volume / ch_volume, 3) if ch_volume > 0 else 1.0
+    except Exception:
+        concavity = None
+
+    # bbox aspect ratio (descending) — describes shape elongation
+    ext_sorted = sorted(extent.tolist(), reverse=True)
+    aspect = [round(e / ext_sorted[0], 2) for e in ext_sorted]
+
+    return {
+        "bbox_min":   [round(float(x), 3) for x in bb_min],
+        "bbox_max":   [round(float(x), 3) for x in bb_max],
+        "extent":     [round(float(x), 3) for x in extent],
+        "centroid":   [round(float(x), 3) for x in centroid],
+        "aspect_ratio_sorted": aspect,
+        "extremal":   {k: [round(float(x), 3) for x in v] for k, v in ext.items()},
+        "symmetry":   sym,
+        "concavity_ratio": concavity,
+        "voxel_filled": vox_volume_units,
+        "voxel_total":  int(occ.size),
+        "voxel_fill_pct": round(100 * vox_volume_units / occ.size, 2),
+    }
+
+# ── orchestration ───────────────────────────────────────────────────────
+def signature_for_hull(hull_path, resolution=16):
+    mesh = trimesh.load(str(hull_path), force="mesh")
+    if isinstance(mesh, trimesh.Scene): mesh = mesh.dump(concatenate=True)
+    occ, meta = voxelize_hull(mesh, resolution=resolution)
+    if occ is None or occ.sum() == 0:
+        return None, "hull voxelization produced empty grid"
+    anchors = compute_anchors(mesh, occ, meta["bbox"])
+    sig = {
+        "schema": "hull_signature_v0",
+        "resolution": resolution,
+        "anchors": anchors,
+        "voxel_string": voxel_string(occ),
+        "slices": make_slices(occ, n_slices=8),
+        "source_glb": str(hull_path),
+        "meta": meta,
+    }
+    return sig, None
+
+def stamp_scene(cid, sig, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    now = _now()
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities in scene"
+    provenance = {"by": "hull_signature", "step_id": STEP_ID,
+                  "substep": "S035d", "at": now}
+    # stamp full signature on the scene root + a compact summary per entity
+    # (the full string is shared across entities so we don't bloat per-entity)
+    scene.setdefault("labels", {})
+    scene["labels"]["hull_signature_v0"] = {"value": sig, **provenance}
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["hull_signature_ref_v0"] = {
+            "value": {
+                "schema": sig["schema"],
+                "resolution": sig["resolution"],
+                "anchors": sig["anchors"],
+                "scene_path": f"scenes/{cid}.json#labels.hull_signature_v0",
+            },
+            **provenance,
+        }
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), None
+
+def process(cid_or_path, resolution=16, print_slices=False, dry=False):
+    if cid_or_path.endswith(".glb"):
+        hull_path = Path(cid_or_path)
+        cid = hull_path.stem.replace(".hull", "")
+    else:
+        cid = cid_or_path
+        hull_path = SCENES_D / f"{cid}.hull.glb"
+        if not hull_path.exists():
+            return {"cid": cid, "error": f"no hull GLB at {hull_path}"}
+
+    sig, err = signature_for_hull(hull_path, resolution=resolution)
+    if err: return {"cid": cid, "error": err}
+
+    # write standalone artifact
+    sig_path = HULLS_D / f"{cid}.sig.json"
+    if not dry:
+        sig_path.write_text(json.dumps(sig, indent=2))
+
+    n_ents, stamp_err = stamp_scene(cid, sig, dry=dry)
+
+    _log("hull_signature_run", cid=cid, hull=str(hull_path),
+         resolution=resolution, voxel_fill_pct=sig["anchors"]["voxel_fill_pct"],
+         concavity=sig["anchors"]["concavity_ratio"],
+         symmetry=sig["anchors"]["symmetry"], entities_labeled=n_ents, dry=dry)
+
+    out = {"cid": cid, "hull": str(hull_path), "sig_path": str(sig_path),
+           "entities_labeled": n_ents, "anchors": sig["anchors"],
+           "n_slices": len(sig["slices"])}
+    if stamp_err: out["stamp_error"] = stamp_err
+    if print_slices: out["slices"] = sig["slices"]
+    return out
+
+def pretty(r):
+    if r.get("error"): print(f"  ✗ {r.get('cid','?')}: {r['error']}"); return
+    a = r["anchors"]
+    print(f"  ─── {r['cid']} ──────────────────────────────────────")
+    print(f"  hull:        {r['hull']}")
+    print(f"  sig file:    {r['sig_path']}")
+    print(f"  voxel fill:  {a['voxel_filled']}/{a['voxel_total']} ({a['voxel_fill_pct']}%)")
+    print(f"  bbox extent: {a['extent']}  aspect: {a['aspect_ratio_sorted']}")
+    print(f"  centroid:    {a['centroid']}")
+    print(f"  symmetry:    x={a['symmetry']['x']} y={a['symmetry']['y']} z={a['symmetry']['z']}")
+    print(f"  concavity:   {a['concavity_ratio']} (1.0=convex, <1.0=concave)")
+    print(f"  extremal:    top={a['extremal']['top']}  bot={a['extremal']['bottom']}")
+    print(f"               L={a['extremal']['left']}  R={a['extremal']['right']}")
+    print(f"  stamped on {r['entities_labeled']} entities")
+    if r.get("slices"):
+        print(f"  ─── slices (16×16, Z bottom→top) ───")
+        for s in r["slices"]:
+            print(f"    [z_frac={s['z_frac']}]")
+            for row in s["ascii"].split("\n"):
+                print(f"      {row}")
+            print()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--hull", help="path to a hull GLB (overrides --scene lookup)")
+    ap.add_argument("--all", action="store_true", help="process all scenes/*.hull.glb")
+    ap.add_argument("--resolution", type=int, default=16)
+    ap.add_argument("--print", dest="print_slices", action="store_true",
+                    help="dump slice ASCII art to stdout")
+    ap.add_argument("--dry", action="store_true")
+    args = ap.parse_args()
+
+    if args.all:
+        for p in sorted(SCENES_D.glob("*.hull.glb")):
+            r = process(str(p), resolution=args.resolution,
+                        print_slices=False, dry=args.dry)
+            pretty(r)
+        return
+
+    target = args.hull or args.scene
+    if not target: ap.error("provide --scene OR --hull OR --all")
+    r = process(target, resolution=args.resolution,
+                print_slices=args.print_slices, dry=args.dry)
+    pretty(r)
+
+if __name__ == "__main__":
+    main()

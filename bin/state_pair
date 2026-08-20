@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""state_pair — promote render_audit pairs into animation + game state labels.
+
+S037. The audit's "negative/antonym" wasn't FLUX correction — it was the OTHER
+end of a state machine. Every (intended, observed) tuple from labels.render_audit_v0
+is a candidate animation keyframe pair or game state transition.
+
+Examples:
+  "perched"      ↔ "flying with outstretched wings"   → pose_pair (anim keyframes)
+  "under bridge" ↔ "inside dungeon room"              → location_pair (game states)
+  "mouth closed" ↔ "open mouth"                        → attribute_pair (cycle)
+
+This step walks an existing audit and asks kimi to:
+  1. Extract paired states from missing_elements + spurious_elements + spatial_drift + species_drift
+  2. Classify each pair as pose_pair | location_pair | attribute_pair | skip
+  3. Emit an animation/transition name for non-skip pairs
+
+Outputs (stamped on each entity in the scene):
+  labels.animation_state_pairs_v0  — pose_pair list (for rig NLA stack)
+  labels.game_state_pairs_v0       — location_pair list (for state-machine graph)
+  labels.attribute_pairs_v0        — attribute_pair list (for behavior cycles)
+
+Provenance: by=state_pair, step_id=S037, substep=S037c, at=now, model=...
+
+USAGE:
+  bin/state_pair --scene <cid>
+  bin/state_pair --all              # walk every scene with labels.render_audit_v0
+  bin/state_pair --scene <cid> --dry
+"""
+import argparse, datetime, json, os, sys, urllib.request, urllib.error
+from pathlib import Path
+sys.path.insert(0, "/data/Projects/ATLAS")
+import ai_cache
+
+ATLAS  = Path("/data/Projects/ATLAS")
+SCENES_D = ATLAS / "scenes"
+LOG_P  = ATLAS / "cascade_signals.jsonl"
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").rstrip("/")
+DEFAULT_MODEL = "kimi-k2.6:cloud"
+STEP_ID = "S037"
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+SYSTEM_PROMPT = """You are converting render-audit findings into PAIRED STATES for animation and game state machines.
+
+Each (intended_state, observed_state) tuple from an audit is a candidate keyframe pair: the
+PROMPT asked for state A, the IMAGE drew state B — both are valid configurations of the same
+entity. Together they form a transition the rig (animation) or scene graph (gameplay) can express.
+
+For each tuple, classify into ONE of:
+
+  pose_pair        — action / body posture / orientation. State_a and state_b are alternative
+                     poses of the SAME body. ("perched" ↔ "flying", "sitting" ↔ "standing",
+                     "head facing forward" ↔ "head turned", "wings folded" ↔ "wings extended",
+                     "mouth closed" ↔ "mouth open"). Becomes an animation keyframe pair.
+
+  location_pair    — setting / environment / position in world. State_a and state_b are
+                     alternative LOCATIONS for the same entity. ("under bridge" ↔ "in dungeon",
+                     "in forest" ↔ "in courtyard", "on stone" ↔ "on tiled platform"). Becomes
+                     a game state graph node pair.
+
+  attribute_pair   — material / color / count / non-pose physical state. ("gray scales" ↔
+                     "red scales", "single dragon" ↔ "three dragons", "moss-covered" ↔
+                     "bare stone"). Becomes a behavior cycle / variant.
+
+  skip             — vague, style-only, redundant, or not pair-shaped (e.g. just "missing
+                     lighting" without an alternative; "realistic 3D style" — style not state).
+
+Extract pairs from the audit's missing_elements / spurious_elements / spatial_drift / species_drift.
+Treat spatial_drift entries as pre-formed pairs (they explicitly say "X but Y").
+
+Output ONLY strict JSON, no prose or fences:
+
+{
+  "pairs": [
+    {
+      "state_a": "<intended state, short noun phrase>",
+      "state_b": "<observed state, short noun phrase>",
+      "kind": "pose_pair" | "location_pair" | "attribute_pair" | "skip",
+      "confidence": <float 0.0-1.0>,
+      "source": "spatial_drift" | "missing_vs_spurious" | "species_drift",
+      "transition_name": "<short snake_case id, e.g. perched_to_takeoff>" or null,
+      "rationale": "<one short clause: why this kind>"
+    }
+  ]
+}
+
+Aim for HIGH-QUALITY pairs (5-10 per audit). Skip noise. Each non-skip pair must be a
+real alternative the entity can BE in — not a render artifact."""
+
+def call_kimi(audit_value, model=DEFAULT_MODEL):
+    user = f"AUDIT FINDINGS (from labels.render_audit_v0.value):\n\n{json.dumps(audit_value, indent=2)}\n\nExtract and classify the state pairs. Output strict JSON per the schema."
+    payload = {
+        "model": model, "stream": False, "think": False,
+        "options": {"temperature": 0.15, "num_predict": 1800},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ],
+    }
+    url = f"http://{OLLAMA_HOST}/api/chat"
+    def _infer():
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                     headers={"content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return r.read().decode()
+    try:
+        raw = ai_cache.cached(
+            workflow=f"state_pair:{model}", inputs=[SYSTEM_PROMPT, user],
+            params={"model": model, "temperature": 0.15, "num_predict": 1800},
+            infer=_infer, scope="rlp-browser", label="state_pair",
+            kind="inference", model=model)["output"]
+        return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        return {"error": f"http {e.code}: {e.read().decode()[:300]}"}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+def parse_pairs(content):
+    if not content: return None, "empty model response"
+    s, e = content.find("{"), content.rfind("}")
+    if s < 0 or e <= s: return None, f"no json object: {content[:200]}"
+    try: obj = json.loads(content[s:e+1])
+    except json.JSONDecodeError as je: return None, f"json parse: {je}"
+    return obj.get("pairs") or [], None
+
+VALID_KINDS = {"pose_pair", "location_pair", "attribute_pair", "skip"}
+
+def clean_pairs(pairs):
+    out = []
+    for p in pairs:
+        kind = p.get("kind")
+        if kind not in VALID_KINDS: continue
+        if not p.get("state_a") or not p.get("state_b"): continue
+        out.append({
+            "state_a": str(p["state_a"])[:120],
+            "state_b": str(p["state_b"])[:120],
+            "kind": kind,
+            "confidence": round(float(p.get("confidence") or 0.5), 2),
+            "source": p.get("source"),
+            "transition_name": p.get("transition_name"),
+            "rationale": (p.get("rationale") or "")[:160],
+        })
+    return out
+
+def stamp_scene(cid, pairs, model, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return 0, "scene json not found"
+    scene = json.loads(sp.read_text())
+    entities = scene.get("entities") or []
+    if not entities: return 0, "no entities"
+    now = _now()
+    provenance = {"by": "state_pair", "step_id": STEP_ID,
+                  "substep": "S037c", "at": now, "model": model}
+    anim = [p for p in pairs if p["kind"] == "pose_pair"]
+    game = [p for p in pairs if p["kind"] == "location_pair"]
+    attr = [p for p in pairs if p["kind"] == "attribute_pair"]
+    for e in entities:
+        e.setdefault("labels", {})
+        e["labels"]["animation_state_pairs_v0"] = {
+            "value": anim, "count": len(anim), **provenance}
+        e["labels"]["game_state_pairs_v0"] = {
+            "value": game, "count": len(game), **provenance}
+        e["labels"]["attribute_pairs_v0"] = {
+            "value": attr, "count": len(attr), **provenance}
+    if not dry:
+        tmp = Path(str(sp) + ".tmp")
+        tmp.write_text(json.dumps(scene, indent=2))
+        tmp.replace(sp)
+    return len(entities), {"anim": len(anim), "game": len(game), "attr": len(attr)}
+
+def process_one(cid, model, dry=False):
+    sp = SCENES_D / f"{cid}.json"
+    if not sp.exists(): return {"cid": cid, "error": "scene not found"}
+    scene = json.loads(sp.read_text())
+    # find an audit on any entity
+    audit_value = None
+    for e in (scene.get("entities") or []):
+        v = ((e.get("labels") or {}).get("render_audit_v0") or {}).get("value")
+        if v: audit_value = v; break
+    if not audit_value:
+        return {"cid": cid, "error": "no render_audit_v0 on this scene (run S032 first)"}
+    resp = call_kimi(audit_value, model=model)
+    if resp.get("error"):
+        _log("state_pair_fail", cid=cid, error=resp["error"])
+        return {"cid": cid, "error": resp["error"]}
+    content = (resp.get("message") or {}).get("content", "").strip()
+    if not content:
+        content = ((resp.get("message") or {}).get("thinking") or "").strip()
+    pairs_raw, perr = parse_pairs(content)
+    if perr:
+        _log("state_pair_parse_fail", cid=cid, error=perr, content=content[:300])
+        return {"cid": cid, "error": perr}
+    pairs = clean_pairs(pairs_raw)
+    n_ents, counts = stamp_scene(cid, pairs, model=model, dry=dry)
+    _log("state_pair_run", scene_cid=cid, model=model,
+         n_pairs=len(pairs), anim=counts.get("anim",0) if isinstance(counts,dict) else 0,
+         game=counts.get("game",0) if isinstance(counts,dict) else 0,
+         attr=counts.get("attr",0) if isinstance(counts,dict) else 0,
+         entities_labeled=n_ents, dry=dry)
+    return {"cid": cid, "pairs": pairs, "counts": counts,
+            "entities_labeled": n_ents,
+            "audited_prompt": (audit_value.get("audited_prompt") or "")[:120]}
+
+def pretty(r):
+    if r.get("error"): print(f"  ✗ {r.get('cid','?')}: {r['error']}"); return
+    print(f"  ─── {r['cid']} ──────────────────────────────────────")
+    print(f"  prompt: {r['audited_prompt']}")
+    c = r.get("counts") or {}
+    if isinstance(c, dict):
+        print(f"  → anim:{c.get('anim',0)} game:{c.get('game',0)} attr:{c.get('attr',0)}  stamped on {r['entities_labeled']} entities")
+    for p in r["pairs"]:
+        if p["kind"] == "skip": continue
+        ic = {"pose_pair":"🎬","location_pair":"🗺️ ","attribute_pair":"🎨"}.get(p["kind"],"?")
+        print(f"    {ic} {p['kind']:14s} conf={p['confidence']:.2f}  {p['state_a']}  ↔  {p['state_b']}")
+        if p.get("transition_name"): print(f"        name: {p['transition_name']}")
+        if p.get("rationale"): print(f"        why:  {p['rationale']}")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene")
+    ap.add_argument("--all", action="store_true",
+                    help="walk every scene with labels.render_audit_v0")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    if args.all:
+        cids = []
+        for sp in sorted(SCENES_D.glob("*.json")):
+            try:
+                d = json.loads(sp.read_text())
+                for e in d.get("entities") or []:
+                    if (e.get("labels") or {}).get("render_audit_v0"):
+                        cids.append(sp.stem); break
+            except Exception: pass
+        results = [process_one(c, args.model, args.dry) for c in cids]
+        if args.json: print(json.dumps(results, indent=2, default=str))
+        else:
+            for r in results: pretty(r)
+            ok = [r for r in results if not r.get("error")]
+            total_anim = sum((r.get("counts") or {}).get("anim",0) for r in ok)
+            total_game = sum((r.get("counts") or {}).get("game",0) for r in ok)
+            total_attr = sum((r.get("counts") or {}).get("attr",0) for r in ok)
+            print(f"\n  ═══ summary across {len(ok)} scenes ═══")
+            print(f"  total animation pairs (rig NLA candidates): {total_anim}")
+            print(f"  total game state pairs (scene graph nodes): {total_game}")
+            print(f"  total attribute pairs (behavior cycles):    {total_attr}")
+        return
+
+    if not args.scene: ap.error("provide --scene OR --all")
+    r = process_one(args.scene, args.model, args.dry)
+    if args.json: print(json.dumps(r, indent=2, default=str))
+    else: pretty(r)
+
+if __name__ == "__main__":
+    main()

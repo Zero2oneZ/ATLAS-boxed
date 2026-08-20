@@ -1,0 +1,326 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""tenant_app — nixstring.com tenant-scoped app creation pipeline.
+
+A user picks an @name, bio, theme, and capabilities; the tool creates a tenant
+entity (via nixadmin) and a tenant_apps row, then mints a shareable slug.
+
+USAGE (CLI):
+  tenant_app create --owner dana@realtor.com --slug dana-archviz --name "Dana's Archviz" \
+                    --bio "3D home tours + scheduling" --capabilities archviz_hub,appointments,comments \
+                    --region MA --office-id bay-state-001
+  tenant_app list --tenant dana-archviz
+  tenant_app get --slug dana-archviz
+  tenant_app add-capability --slug dana-archviz --capability customer_messaging
+
+USAGE (HTTP server on 7806):
+  tenant_app serve --port 7806
+  GET  /api/tenant_app?tenant=&slug=&owner=
+  POST /api/tenant_app/create  {owner, slug, name, bio, capabilities, theme_spec, region, office_id}
+  POST /api/tenant_app/add-capability {slug, capability}
+  POST /api/tenant_app/publish {slug}   # status: draft -> live
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, sqlite3, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+PORT = int(os.environ.get("TENANT_APP_PORT", "7806"))
+
+CAPABILITIES = {
+    "archviz_hub", "customer_messaging", "appointments", "comments",
+    "blueprints", "listings", "p2p_messaging", "seo_feed", "subadmin_roles",
+}
+
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+# Import nixadmin as a module (extensionless)
+import importlib.util
+from importlib.machinery import SourceFileLoader
+_nixadmin_spec = importlib.util.spec_from_loader("nixadmin", SourceFileLoader("nixadmin", str(Path(__file__).resolve().parent / "nixadmin.py")))
+nixadmin = importlib.util.module_from_spec(_nixadmin_spec)
+_nixadmin_spec.loader.exec_module(nixadmin)
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _slugify(s: str) -> str:
+    s = s.lower().strip()
+    s = re.sub(r"[^a-z0-9-]+", "-", s)
+    s = re.sub(r"^-+|-+$", "", s)
+    s = re.sub(r"-+", "-", s)
+    return s[:48]
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "tenant_app",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", json.dumps(meta, default=str)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+def list_apps(*, tenant: str | None = None, slug: str | None = None, owner_ident: str | None = None) -> dict:
+    c = _conn()
+    q = "SELECT * FROM tenant_apps WHERE 1=1"
+    vals = []
+    if tenant:      q += " AND tenant = ?"; vals.append(tenant)
+    if slug:        q += " AND slug = ?"; vals.append(slug)
+    if owner_ident: q += " AND owner_ident = ?"; vals.append(owner_ident)
+    q += " ORDER BY created_at DESC"
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    _log_event("tenant_app.list", {"tenant": tenant, "slug": slug, "owner": owner_ident, "count": len(rows)})
+    return {"ok": True, "tenant": tenant, "slug": slug, "owner": owner_ident, "count": len(rows), "apps": rows}
+
+
+def get_app(slug: str, tenant: str | None = None) -> dict | None:
+    c = _conn()
+    q = "SELECT * FROM tenant_apps WHERE slug=?"
+    vals = [slug]
+    if tenant:
+        q += " AND tenant=?"; vals.append(tenant)
+    row = c.execute(q, vals).fetchone()
+    c.close()
+    return dict(row) if row else None
+
+
+def create_app(*, owner_ident: str, slug: str | None = None, display_name: str, bio: str = "",
+               capabilities: list[str] | None = None, theme_spec: dict | None = None,
+               region: str | None = None, office_id: str | None = None,
+               status: str = "draft") -> dict:
+    if not owner_ident or not display_name:
+        return {"ok": False, "error": "owner_ident and display_name required"}
+    slug = _slugify(slug or display_name)
+    if not slug:
+        return {"ok": False, "error": "could not derive a valid slug"}
+    # tenant name mirrors the slug for dogfood apps
+    tenant = slug
+    caps = [c for c in (capabilities or []) if c in CAPABILITIES]
+
+    # ensure nixadmin tenant exists
+    try:
+        nixadmin.ensure_tenant(tenant, parent="nixstring", tier="pro", is_master=False)
+    except Exception as e:
+        return {"ok": False, "error": f"tenant ensure failed: {e}"}
+
+    app_cid = "ta_" + hashlib.sha256(f"{tenant}|{slug}|{owner_ident}|{_now()}".encode()).hexdigest()[:16]
+    manifest = {
+        "app_cid": app_cid,
+        "tenant": tenant,
+        "owner_ident": owner_ident,
+        "slug": slug,
+        "display_name": display_name,
+        "bio": bio,
+        "capabilities": caps,
+        "theme_spec": theme_spec or {},
+        "region": region,
+        "office_id": office_id,
+        "status": status,
+        "created_at": _now(),
+    }
+    manifest_cid = "mf_" + hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:16]
+
+    c = _conn()
+    try:
+        c.execute(
+            """INSERT INTO tenant_apps (app_cid, tenant, owner_ident, slug, display_name, bio, theme_spec,
+               capabilities, region, office_id, status, created_at, updated_at, manifest_cid)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (app_cid, tenant, owner_ident, slug, display_name, bio,
+             json.dumps(theme_spec) if theme_spec else None,
+             json.dumps(caps), region, office_id, status, _now(), _now(), manifest_cid)
+        )
+    except sqlite3.IntegrityError:
+        c.close()
+        return {"ok": False, "error": f"slug '{slug}' already exists for this tenant"}
+    c.commit(); c.close()
+    _log_event("tenant_app.create", {"app_cid": app_cid, "tenant": tenant, "slug": slug, "owner": owner_ident, "capabilities": caps, "manifest_cid": manifest_cid})
+    manifest["manifest_cid"] = manifest_cid
+    manifest["ok"] = True
+    return manifest
+
+
+def add_capability(slug: str, capability: str, tenant: str | None = None) -> dict:
+    if capability not in CAPABILITIES:
+        return {"ok": False, "error": f"unknown capability: {capability!r}. valid: {sorted(CAPABILITIES)}"}
+    app = get_app(slug, tenant)
+    if not app:
+        return {"ok": False, "error": "tenant app not found"}
+    caps = json.loads(app.get("capabilities") or "[]")
+    if capability in caps:
+        return {"ok": True, "slug": slug, "capabilities": caps, "note": "already present"}
+    caps.append(capability)
+    c = _conn()
+    c.execute("UPDATE tenant_apps SET capabilities=?, updated_at=? WHERE app_cid=?",
+              (json.dumps(caps), _now(), app["app_cid"]))
+    c.commit(); c.close()
+    _log_event("tenant_app.capability.add", {"slug": slug, "tenant": app["tenant"], "capability": capability})
+    return {"ok": True, "slug": slug, "capabilities": caps}
+
+
+def publish(slug: str, tenant: str | None = None) -> dict:
+    app = get_app(slug, tenant)
+    if not app:
+        return {"ok": False, "error": "tenant app not found"}
+    c = _conn()
+    c.execute("UPDATE tenant_apps SET status='live', updated_at=? WHERE app_cid=?", (_now(), app["app_cid"]))
+    c.commit(); c.close()
+    _log_event("tenant_app.status.change", {"slug": slug, "tenant": app["tenant"], "status": "live"})
+    return {"ok": True, "slug": slug, "status": "live", "url": f"/{slug}"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code: int, body: bytes, ct: str = "application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, indent=2).encode())
+
+    def do_GET(self):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(self.path).query)
+        self._json(list_apps(
+            tenant=q.get("tenant", [None])[0],
+            slug=q.get("slug", [None])[0],
+            owner_ident=q.get("owner", [None])[0],
+        ))
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            return self._json({"ok": False, "error": "invalid JSON"}, 400)
+        path = self.path.split("?", 1)[0]
+        if path == "/api/tenant_app/create":
+            out = create_app(
+                owner_ident=payload.get("owner_ident", ""),
+                slug=payload.get("slug"),
+                display_name=payload.get("display_name", ""),
+                bio=payload.get("bio", ""),
+                capabilities=payload.get("capabilities"),
+                theme_spec=payload.get("theme_spec"),
+                region=payload.get("region"),
+                office_id=payload.get("office_id"),
+                status=payload.get("status", "draft"),
+            )
+            return self._json(out, 200 if out["ok"] else 400)
+        if path == "/api/tenant_app/add-capability":
+            out = add_capability(
+                slug=payload.get("slug", ""),
+                capability=payload.get("capability", ""),
+                tenant=payload.get("tenant"),
+            )
+            return self._json(out, 200 if out["ok"] else 400)
+        if path == "/api/tenant_app/publish":
+            out = publish(slug=payload.get("slug", ""), tenant=payload.get("tenant"))
+            return self._json(out, 200 if out["ok"] else 400)
+        self._json({"ok": False, "error": "no such endpoint"}, 404)
+
+
+def cmd_list(args):
+    print(json.dumps(list_apps(tenant=args.tenant, slug=args.slug, owner_ident=args.owner), indent=2))
+
+
+def cmd_create(args):
+    caps = [c.strip() for c in args.capabilities.split(",")] if args.capabilities else []
+    print(json.dumps(create_app(
+        owner_ident=args.owner,
+        slug=args.slug,
+        display_name=args.name,
+        bio=args.bio,
+        capabilities=caps,
+        theme_spec=json.loads(args.theme_spec) if args.theme_spec else None,
+        region=args.region,
+        office_id=args.office_id,
+        status=args.status,
+    ), indent=2))
+
+
+def cmd_get(args):
+    app = get_app(args.slug, args.tenant)
+    print(json.dumps({"ok": bool(app), **(app or {"error": "not found"})}, indent=2))
+
+
+def cmd_add_capability(args):
+    print(json.dumps(add_capability(slug=args.slug, capability=args.capability, tenant=args.tenant), indent=2))
+
+
+def cmd_publish(args):
+    print(json.dumps(publish(slug=args.slug, tenant=args.tenant), indent=2))
+
+
+def cmd_serve(args):
+    port = args.port
+    print(f"tenant_app · http://127.0.0.1:{port}/api/tenant_app", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.allow_reuse_address = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="tenant_app — nixstring.com app creation pipeline")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="list tenant apps")
+    p.add_argument("--tenant"); p.add_argument("--slug"); p.add_argument("--owner")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("create", help="create a tenant app")
+    p.add_argument("--owner", required=True)
+    p.add_argument("--slug")
+    p.add_argument("--name", required=True)
+    p.add_argument("--bio", default="")
+    p.add_argument("--capabilities", default="")
+    p.add_argument("--theme-spec")
+    p.add_argument("--region")
+    p.add_argument("--office-id")
+    p.add_argument("--status", default="draft")
+    p.set_defaults(func=cmd_create)
+    p = sub.add_parser("get", help="get one app by slug")
+    p.add_argument("--slug", required=True); p.add_argument("--tenant")
+    p.set_defaults(func=cmd_get)
+    p = sub.add_parser("add-capability", help="add a capability to an app")
+    p.add_argument("--slug", required=True); p.add_argument("--capability", required=True); p.add_argument("--tenant")
+    p.set_defaults(func=cmd_add_capability)
+    p = sub.add_parser("publish", help="mark app live")
+    p.add_argument("--slug", required=True); p.add_argument("--tenant")
+    p.set_defaults(func=cmd_publish)
+    p = sub.add_parser("serve", help="run HTTP server")
+    p.add_argument("--port", type=int, default=PORT)
+    p.set_defaults(func=cmd_serve)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

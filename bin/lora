@@ -1,0 +1,168 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""lora — front-door CLI for the ATLAS character-LoRA + modeling-spread pipeline.
+
+Five stages, all independently invokable as bin/lora_<stage>:
+
+  intake     raw photos      → cropped + manifested dataset       (READY)
+  zeroshot   reference image → 8-frame face-locked spread (PuLID) (NEEDS INSTALL)
+  train      dataset         → flux-dev LoRA safetensors          (NEEDS INSTALL)
+  spread     LoRA + recipe   → curated portfolio batch            (NEEDS INSTALL)
+  curate     spread folder   → vision-LLM scored top-N            (READY)
+
+Plus:
+
+  status     show client progress through all stages
+  install    print the one-time install commands needed to unblock each stage
+
+Dataset layout:
+  loras/datasets/<client>/raw/*.png         original photos
+  loras/datasets/<client>/cropped/*.png     1024² face-cropped, captioned
+  loras/datasets/<client>/zeroshot/*.png    PuLID preview spread
+  loras/datasets/<client>/manifest.json     trigger token + counts
+  loras/datasets/<client>/consent.json      likeness consent record
+  loras/<client>/<client>_v1.safetensors    trained LoRA
+  spreads/<client>/<ts>/look_NN/v_NN.png    final spread frames
+
+RECREATE NOTES (for a future AI rebuilding this from scratch):
+  - Master doc:           /data/Projects/ATLAS/loras/CLAUDE.md
+  - Templates:            /data/Projects/ATLAS/loras/_templates/
+  - Each stage's bin (bin/lora_<stage>) is independently invokable so the
+    pipeline composes into the broader ATLAS chain pattern.
+  - This file is just a dispatcher — adds no logic. To add a new stage:
+    1. add it to STAGES, 2. write bin/lora_<stage>, 3. register the
+    workflow entry in passes/workflow_registry_v0.json.
+  - `_status` shows ✓/· per stage by checking for the artifact each stage
+    produces. Update its `rows` list when artifact paths change.
+  - `_install` prints commands only; the actual installer is bin/lora_install.
+"""
+import argparse, os, subprocess, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN   = ATLAS / "bin"
+
+STAGES = ["intake", "zeroshot", "train", "spread", "curate"]
+
+
+def _dispatch(stage, argv):
+    target = BIN / f"lora_{stage}"
+    if not target.exists():
+        sys.exit(f"missing: {target}")
+    os.execv(str(target), [str(target)] + list(argv))
+
+
+def _status(client):
+    """One-line per stage, ✓ / ✗ / · based on artifact presence + consent strictness."""
+    import json as _json
+    ds = ATLAS / "loras" / "datasets" / client
+    lora_dir = ATLAS / "loras" / client
+    spread_dir = ATLAS / "spreads" / client
+    consent_p = ds / "consent.json"
+    consent_signed = False
+    consent_label = "consent.json"
+    if consent_p.is_file():
+        try:
+            cd = _json.loads(consent_p.read_text())
+            consent_signed = cd.get("acknowledges_ai_likeness") is True and bool(cd.get("signed_at"))
+            if not consent_signed:
+                consent_label = "consent.json (NOT signed — acknowledges_ai_likeness or signed_at empty)"
+        except Exception:
+            consent_label = "consent.json (parse error)"
+    rows = [
+        ("intake",   "cropped",   (ds / "cropped").is_dir() and any((ds / "cropped").glob("*.png"))),
+        ("consent",  consent_label, consent_signed),
+        ("zeroshot", "zeroshot",  (ds / "zeroshot").is_dir() and any((ds / "zeroshot").glob("*.png"))),
+        ("train",    f"{client}_v*.safetensors",
+                     lora_dir.is_dir() and any(lora_dir.glob(f"{client}_v*.safetensors"))),
+        ("spread",   "spreads/",  spread_dir.is_dir() and any(spread_dir.glob("*/look_*"))),
+    ]
+    print(f"client: {client}")
+    print(f"  dataset root: {ds}")
+    for label, art, ok in rows:
+        mark = "✓" if ok else "·"
+        print(f"   {mark} {label:8s}  {art}")
+
+
+def _install():
+    """One-time installs to unblock zeroshot/train. Prints commands only."""
+    from pathlib import Path as _P
+    comfy = _P("/home/tom/models/LTX2.3-Studio/comfyui")
+    flux_dev_linked = (comfy / "models/unet/flux-dev/flux1-dev.safetensors").exists()
+    toolkit = _P("/data/Projects/ATLAS/.tools/ai-toolkit").exists()
+    pulid_node = any((comfy / "custom_nodes").glob("*PuLID*")) if (comfy / "custom_nodes").exists() else False
+
+    def _stamp(ok):
+        return "DONE" if ok else "TODO"
+
+    print(f"""
+# ── ATLAS LoRA pipeline · install state ────────────────────────────────
+# [{_stamp(flux_dev_linked)}] FLUX.1-dev UNET wired into atlas-comfy
+# [{_stamp(pulid_node)}] PuLID-FLUX custom_node + weights
+# [{_stamp(toolkit)}] ai-toolkit (FLUX LoRA trainer)
+
+# ── 1) FLUX.1-dev (already on disk; just symlinked into atlas-comfy)
+# Source:   /data/Projects/FLUX.1-dev/flux1-dev.safetensors  (23.8 GB)
+# Linked:   /home/tom/models/LTX2.3-Studio/comfyui/models/unet/flux-dev/
+# License:  BFL FLUX.1-dev license — non-commercial use is free; delivering
+#           paid client spreads needs a BFL commercial license. Confirm before
+#           billing a client off these renders.
+# Manual re-link if ever needed:
+COMFY=/home/tom/models/LTX2.3-Studio/comfyui
+mkdir -p $COMFY/models/unet/flux-dev
+ln -sf /data/Projects/FLUX.1-dev/flux1-dev.safetensors $COMFY/models/unet/flux-dev/flux1-dev.safetensors
+ln -sf /data/Projects/FLUX.1-dev/ae.safetensors        $COMFY/models/unet/flux-dev/ae.safetensors
+
+# ── 2) PuLID-FLUX  (unblocks: bin/lora_zeroshot — zero-shot face identity)
+cd $COMFY/custom_nodes
+git clone https://github.com/sipie800/ComfyUI-PuLID-Flux-Enhanced
+mkdir -p $COMFY/models/pulid $COMFY/models/clip_vision $COMFY/models/insightface/models
+# PuLID-FLUX weights (~1.1 GB)
+huggingface-cli download guozinan/PuLID pulid_flux_v0.9.1.safetensors \\
+  --local-dir $COMFY/models/pulid
+# EVA-CLIP-L (~1.7 GB)
+huggingface-cli download QuanSun/EVA-CLIP EVA02_CLIP_L_336_psz14_s6B.pt \\
+  --local-dir $COMFY/models/clip_vision
+# InsightFace antelopev2 (~250 MB) — usually auto-pulled on first prompt;
+# pre-cache to skip the first-call delay:
+#   $COMFY/models/insightface/models/antelopev2/{{1k3d68,2d106det,genderage,glintr100,scrfd_10g_bnkps}}.onnx
+systemctl --user restart atlas-comfy
+
+# ── 3) ai-toolkit  (unblocks: bin/lora_train)
+mkdir -p /data/Projects/ATLAS/.tools
+cd /data/Projects/ATLAS/.tools
+git clone https://github.com/ostris/ai-toolkit
+cd ai-toolkit && git submodule update --init --recursive
+python -m venv venv && . venv/bin/activate
+pip install -r requirements.txt
+""".rstrip())
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="ATLAS LoRA + modeling-spread pipeline",
+        usage="bin/lora <stage> [options]   (stages: %s | status | install)" % " ".join(STAGES),
+    )
+    ap.add_argument("stage", nargs="?")
+    ap.add_argument("rest", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+
+    if not args.stage:
+        ap.print_help(); return
+
+    if args.stage == "install":
+        _install(); return
+
+    if args.stage == "status":
+        # bin/lora status <client>
+        if not args.rest:
+            sys.exit("usage: bin/lora status <client>")
+        _status(args.rest[0]); return
+
+    if args.stage in STAGES:
+        _dispatch(args.stage, args.rest); return
+
+    sys.exit(f"unknown stage: {args.stage}  (try: {' | '.join(STAGES + ['status', 'install'])})")
+
+
+if __name__ == "__main__":
+    main()

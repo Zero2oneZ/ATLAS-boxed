@@ -1,0 +1,158 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/btc_synchronicity_scan · brute-force scan BTC chain for self-referential events
+
+Same findings as bin/btc_first72_walk surfaced:
+  block 20 → Judgement (nonce%78 == 20 == height)
+  block 31 → Ten of Wands (nonce%78 == 31 == height)
+  block 55 → Six of Swords (nonce%78 == 55 == height)
+
+This bin generalises: scan a configurable range of blocks looking for ANY block
+where nonce%78 == height%78 (or other resonance modes). Reports rate vs expected.
+
+Modes scanned (per block):
+  nonce_eq_height           · nonce%78 == height%78         (full deck resonance)
+  nonce_eq_major            · nonce%22 == height%22         (major-arcana resonance)
+  nonce_zero                · nonce%78 == 0                 (lands on The Fool)
+  nonce_top_value           · nonce%22 ∈ {19, 20, 21}       (Sun · Judgement · World)
+  height_zero               · height%78 == 0                (height-mapped Fool)
+  matching_kind             · same card-kind (Major/Wands/etc) under both readings
+
+Expected rates (uniform random):
+  nonce_eq_height           · 1/78  ≈ 1.28%
+  nonce_eq_major            · 1/22  ≈ 4.55%
+
+Usage:
+  bin/btc_synchronicity_scan scan [--count N] [--offset H]
+                             default 200 blocks · starts at height 0
+  bin/btc_synchronicity_scan rate-check [--count N]
+                             measure observed vs expected rate
+"""
+import argparse, json, math, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+MEMPOOL = "https://mempool.space/api"
+UA = "ATLAS-btc-sync-scan/1.0 (research · contact: tomlee3ddesign@gmail.com)"
+TARGET_RATE_MS = 3000
+
+
+def fetch_blocks(start_height, count):
+    """Fetch `count` blocks starting at `start_height` (going forward by polling /v1/blocks at descending heights)"""
+    blocks = []
+    cur = start_height + count - 1
+    while len(blocks) < count and cur >= 0:
+        url = f"{MEMPOOL}/v1/blocks/{cur}"
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+        r.raise_for_status()
+        batch = r.json()
+        if not batch: break
+        for b in batch:
+            if b["height"] >= start_height and b["height"] < start_height + count:
+                blocks.append(b)
+        cur = batch[-1]["height"] - 1
+        if cur < start_height: break
+        time.sleep(3)
+    blocks.sort(key=lambda b: b["height"])
+    return blocks
+
+
+def analyse_block(b):
+    """Return dict of all resonance properties for this block"""
+    nonce = int(b.get("nonce", 0))
+    h = b["height"]
+    return {
+        "height": h,
+        "nonce": nonce,
+        "nonce_mod_78": nonce % 78,
+        "nonce_mod_22": nonce % 22,
+        "height_mod_78": h % 78,
+        "height_mod_22": h % 22,
+        "nonce_eq_height_full": (nonce % 78) == (h % 78),
+        "nonce_eq_height_major": (nonce % 22) == (h % 22),
+        "nonce_lands_on_fool": (nonce % 78) == 0,
+        "nonce_top_value": (nonce % 22) in (19, 20, 21),
+        "nonce_eq_height_exact": (nonce % 78) == h,  # only meaningful if h < 78
+    }
+
+
+def cmd_scan(args):
+    n = args.count; offset = args.offset
+    print(f"  fetching blocks {offset}..{offset + n - 1} (≈{n // 15 + 1} calls · 3s polite rate · est {(n // 15 + 1) * 3}s wall)…", file=sys.stderr)
+    blocks = fetch_blocks(offset, n)
+    print(f"  got {len(blocks)} blocks · height {blocks[0]['height']} → {blocks[-1]['height']}\n", file=sys.stderr)
+
+    hits = {"nonce_eq_height_full": [], "nonce_eq_height_major": [], "nonce_lands_on_fool": [], "nonce_top_value": [], "nonce_eq_height_exact": []}
+    for b in blocks:
+        a = analyse_block(b)
+        for k in hits:
+            if a[k]:
+                hits[k].append({"height": a["height"], "nonce": a["nonce"], "nonce_mod_78": a["nonce_mod_78"], "nonce_mod_22": a["nonce_mod_22"]})
+
+    print(f"  RESULTS over {len(blocks)} blocks:")
+    print(f"  {'TYPE':<35s} {'HITS':>5s} {'RATE':>8s} {'EXPECTED':>10s} {'DELTA':>8s}")
+    print(f"  {'-'*35} {'-'*5} {'-'*8} {'-'*10} {'-'*8}")
+    expectations = {
+        "nonce_eq_height_full":  1/78,
+        "nonce_eq_height_major": 1/22,
+        "nonce_lands_on_fool":   1/78,
+        "nonce_top_value":       3/22,
+        "nonce_eq_height_exact": 78 / len(blocks) if len(blocks) <= 78 else (1.0 if False else "n/a"),
+    }
+    for k, lst in hits.items():
+        rate = len(lst) / len(blocks)
+        exp = expectations.get(k, 0)
+        if isinstance(exp, str):
+            exp_str = exp; delta_str = "n/a"
+        else:
+            exp_str = f"{exp:.4f}"; delta_str = f"{(rate - exp):+.4f}"
+        print(f"  {k:<35s} {len(lst):>5} {rate:>8.4f} {exp_str:>10s} {delta_str:>8s}")
+
+    print(f"\n  SAMPLES · nonce_eq_height_full (the marquee finding):")
+    for h in hits["nonce_eq_height_full"][:15]:
+        ts = "?"  # we don't have timestamp in our analyse output · cheap to add
+        print(f"    block {h['height']:>7,d}  nonce {h['nonce']:>10,d}  nonce%78={h['nonce_mod_78']}  height%78={h['height'] % 78}")
+    if len(hits["nonce_eq_height_full"]) > 15:
+        print(f"    + {len(hits['nonce_eq_height_full']) - 15} more")
+
+    print(f"\n  SAMPLES · nonce_eq_height_exact (only triggers when height < 78):")
+    for h in hits["nonce_eq_height_exact"][:10]:
+        print(f"    block {h['height']:>4d}  nonce={h['nonce']:>11d}  nonce%78={h['nonce_mod_78']}")
+
+
+def cmd_rate_check(args):
+    """Just count the rate of self-referential events over a sample · compare to expected"""
+    n = args.count
+    blocks = fetch_blocks(args.offset, n)
+    print(f"  scanned {len(blocks)} blocks · offset {args.offset}")
+    total_full = sum(1 for b in blocks if (int(b.get("nonce", 0)) % 78) == (b["height"] % 78))
+    total_major = sum(1 for b in blocks if (int(b.get("nonce", 0)) % 22) == (b["height"] % 22))
+    expected_full = len(blocks) / 78
+    expected_major = len(blocks) / 22
+    print(json.dumps({
+        "blocks_scanned": len(blocks),
+        "nonce_eq_height_full_hits": total_full,
+        "nonce_eq_height_full_rate": round(total_full / len(blocks), 5),
+        "expected_full_rate": round(1/78, 5),
+        "expected_full_count": round(expected_full, 2),
+        "ratio_full_observed_vs_expected": round(total_full / expected_full, 3) if expected_full > 0 else None,
+        "nonce_eq_height_major_hits": total_major,
+        "nonce_eq_height_major_rate": round(total_major / len(blocks), 5),
+        "expected_major_rate": round(1/22, 5),
+        "expected_major_count": round(expected_major, 2),
+        "ratio_major_observed_vs_expected": round(total_major / expected_major, 3) if expected_major > 0 else None,
+    }, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scan"); p.add_argument("--count", type=int, default=200); p.add_argument("--offset", type=int, default=0)
+    p = sub.add_parser("rate-check"); p.add_argument("--count", type=int, default=500); p.add_argument("--offset", type=int, default=0)
+    args = ap.parse_args()
+    {"scan": cmd_scan, "rate-check": cmd_rate_check}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

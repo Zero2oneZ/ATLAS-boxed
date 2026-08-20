@@ -1,0 +1,202 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/genesis_wallet_78_array · 78 forced mined hashes · genesis ⊕ wallet ⊕ card
+
+Inputs (chained · deterministic):
+  block_0_hash    = genesis = 000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+  wallet          = 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa  (Satoshi · OG address)
+  card_name       = each of 78 tarot card names
+
+Output per card:
+  forced_hash     = SHA-256( genesis_bytes ‖ wallet_bytes ‖ deck_pos_byte ‖ card_name_utf8 )
+  hash_int        = forced_hash as a 256-bit integer (for sort)
+  location        = first_byte(forced_hash) mod 78 → deck-slot the card points at
+  lands_card      = card_at(location)
+  leading_zeros   = how many leading 0-hex-chars (mining difficulty)
+
+The 78 cards are then PERFECTLY SORTED by hash_int ascending.
+Lowest hash = best-mined = array index 0.
+Highest hash = worst-mined = array index 77 = array index -1 (Python negative indexing).
+
+Programmer array indexing (Python-style):
+  arr[0]    = first card (best mined · smallest hash)
+  arr[1]    = second card
+  ...
+  arr[77]   = last card (worst mined · largest hash)
+  arr[-1]   = same as arr[77]   (last card)
+  arr[-2]   = same as arr[76]
+  arr[-78]  = same as arr[0]    (first card)
+
+Subcommands:
+  array              show all 78 entries in sorted (mining) order · both indices
+  pretty             same · prettier table with location markers
+  index N            show specific index (accepts negative)
+  by-card POS        show a specific deck position's array entry (look up by tarot pos)
+  json               dump full JSON array · queryable downstream
+  endpoints          show only arr[0] and arr[-1] · the two pillars
+"""
+import argparse, hashlib, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+TAROT = json.loads((ATLAS / "passes" / "tarot_v0.json").read_text())
+GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+SATOSHI_ADDR = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+
+
+def card_at(pos):
+    pos = int(pos) % 78
+    if pos < 22:
+        return TAROT["MAJOR_ARCANA"][str(pos)]["name"]
+    p = pos - 22
+    suit_idx = p // 14
+    rank_idx = p % 14
+    suit = ["wands", "cups", "swords", "disks"][suit_idx]
+    ranks = ["ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "princess", "prince", "queen", "knight"]
+    return TAROT["MINOR_ARCANA"][suit][ranks[rank_idx]]["name"]
+
+
+def card_kind(pos):
+    if pos < 22: return "MAJOR"
+    return ["wands", "cups", "swords", "disks"][(pos - 22) // 14]
+
+
+def build_array():
+    genesis_bytes = bytes.fromhex(GENESIS_HASH)
+    wallet_bytes = SATOSHI_ADDR.encode("utf-8")
+    entries = []
+    for deck_pos in range(78):
+        name = card_at(deck_pos)
+        payload = genesis_bytes + wallet_bytes + bytes([deck_pos]) + name.encode("utf-8")
+        digest = hashlib.sha256(payload).digest()
+        hex_digest = digest.hex()
+        hash_int = int.from_bytes(digest, "big")
+        location = digest[0] % 78
+        leading_zeros = 0
+        for c in hex_digest:
+            if c == "0": leading_zeros += 1
+            else: break
+        entries.append({
+            "deck_pos": deck_pos,
+            "card": name,
+            "kind": card_kind(deck_pos),
+            "forced_hash": hex_digest,
+            "hash_int": hash_int,
+            "location": location,
+            "lands_card": card_at(location),
+            "leading_zeros": leading_zeros,
+            "first_byte_hex": f"0x{digest[0]:02X}",
+            "first_byte_dec": digest[0],
+        })
+    # Perfect sort · ascending hash_int
+    entries.sort(key=lambda e: e["hash_int"])
+    # Assign array indices
+    for i, e in enumerate(entries):
+        e["arr_fwd"] = i
+        e["arr_neg"] = i - 78  # python-style negative: arr[-78] = arr[0], arr[-1] = arr[77]
+    return entries
+
+
+def render_row(e):
+    return (f"  arr[{e['arr_fwd']:>2d}]  arr[{e['arr_neg']:>3d}]  "
+            f"pos={e['deck_pos']:>2d}  {e['card']:<25s}  {e['kind']:<5s}  "
+            f"zeros={e['leading_zeros']:>2d}  loc={e['location']:>2d}({e['lands_card']:<22s}) "
+            f"hash={e['forced_hash'][:32]}…")
+
+
+def cmd_array(args):
+    entries = build_array()
+    print(f"\n  GENESIS hash:  {GENESIS_HASH}")
+    print(f"  WALLET:        {SATOSHI_ADDR}\n")
+    print(f"  78-CARD MINED ARRAY · perfectly sorted by hash value (ascending = best-mined first)\n")
+    print(f"  {'FWD':>5s} {'NEG':>5s}  {'pos':>4s}  {'CARD':<25s}  {'KIND':<5s}  {'zeros':>5s}  {'location':>8s}  {'lands':<22s}  hash (first 32 hex chars)")
+    print(f"  {'-'*5} {'-'*5}  {'-'*4}  {'-'*25}  {'-'*5}  {'-'*5}  {'-'*8}  {'-'*22}  ---")
+    for e in entries:
+        print(f"  arr[{e['arr_fwd']:>2d}] arr[{e['arr_neg']:>3d}]  pos={e['deck_pos']:>2d}  "
+              f"{e['card']:<25s}  {e['kind']:<5s}  {e['leading_zeros']:>5d}  "
+              f"{e['location']:>3d}={e['first_byte_hex']:<5s}  {e['lands_card']:<22s}  "
+              f"{e['forced_hash'][:32]}")
+
+
+def cmd_pretty(args):
+    entries = build_array()
+    print(f"\n  ╔════════════════════════════════════════════════════════════════════════════════╗")
+    print(f"  ║  GENESIS (Block 0)  ⊕  Satoshi wallet  ⊕  78 cards  →  forced 78-card array   ║")
+    print(f"  ╚════════════════════════════════════════════════════════════════════════════════╝")
+    print(f"\n  genesis: {GENESIS_HASH}")
+    print(f"  wallet:  {SATOSHI_ADDR}\n")
+    print(f"  array sorted ASCENDING by hash_int · arr[0] = lowest hash = best-mined")
+    print(f"  arr[-1] = arr[77] = highest hash = worst-mined (Python negative indexing)\n")
+    for e in entries:
+        marker = ""
+        if e["arr_fwd"] == 0: marker = "  ← arr[0] BEST MINED"
+        elif e["arr_fwd"] == 77: marker = "  ← arr[-1] WORST MINED"
+        elif e["arr_fwd"] == 1: marker = "  ← arr[1]"
+        elif e["arr_fwd"] == 76: marker = "  ← arr[-2]"
+        elif e["leading_zeros"] >= 2: marker = f"  ← {e['leading_zeros']} leading zeros"
+        elif e["location"] == e["deck_pos"]: marker = "  ★ self-resonant landing"
+        print(f"  arr[{e['arr_fwd']:>2d}] / arr[{e['arr_neg']:>3d}]  "
+              f"pos={e['deck_pos']:>2d}  {e['card']:<24s}  "
+              f"loc→{e['lands_card']:<22s}  z={e['leading_zeros']}{marker}")
+
+
+def cmd_index(args):
+    entries = build_array()
+    idx = args.idx
+    if idx < 0:
+        idx = 78 + idx
+    if not (0 <= idx < 78):
+        sys.exit(f"  index out of range · use -78..77")
+    e = entries[idx]
+    print(json.dumps(e, indent=2))
+
+
+def cmd_by_card(args):
+    entries = build_array()
+    matches = [e for e in entries if e["deck_pos"] == args.pos]
+    if not matches:
+        sys.exit(f"  deck_pos {args.pos} not found")
+    print(json.dumps(matches[0], indent=2))
+
+
+def cmd_endpoints(args):
+    entries = build_array()
+    print(f"\n  THE TWO PILLARS of the forced 78-card array:\n")
+    print(f"  arr[0]   (best-mined · lowest hash)")
+    print(json.dumps(entries[0], indent=2))
+    print(f"\n  arr[-1]  (worst-mined · highest hash · index 77)")
+    print(json.dumps(entries[-1], indent=2))
+
+
+def cmd_json(args):
+    entries = build_array()
+    out = {
+        "genesis_block_hash": GENESIS_HASH,
+        "wallet_address": SATOSHI_ADDR,
+        "array_size": 78,
+        "sort_order": "ascending by forced_hash hash_int (best-mined first)",
+        "indexing": "arr[0] = best · arr[77] = arr[-1] = worst",
+        "array": entries,
+    }
+    out_file = ATLAS / ".shared" / "genesis_wallet_78_array.json"
+    out_file.parent.mkdir(exist_ok=True, parents=True)
+    out_file.write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=2))
+    print(f"\n  (also written → {out_file})", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("array")
+    sub.add_parser("pretty")
+    p = sub.add_parser("index"); p.add_argument("idx", type=int)
+    p = sub.add_parser("by-card"); p.add_argument("pos", type=int)
+    sub.add_parser("endpoints")
+    sub.add_parser("json")
+    args = ap.parse_args()
+    {"array": cmd_array, "pretty": cmd_pretty, "index": cmd_index, "by-card": cmd_by_card,
+     "endpoints": cmd_endpoints, "json": cmd_json}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

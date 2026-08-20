@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""
+asset_thumbnail_strips — Wave 6 agent 20/30
+============================================
+For each `assets/by_category/<cat>/` directory, pick up to 10 representative
+files, render each as a 128x128 thumbnail (cover-fit, dark mat for non-images),
+stitch them into a single horizontal 1280x128 PNG at
+`assets/thumbnails/<cat>_strip.png`, and write a mapping at
+`assets/thumbnails/INDEX.json`.
+
+The category names follow the canonical asset layout (mirrors
+`passes/folder_layout_v0.json` artifacts axis · 12 well-known categories).
+
+Non-image categories (mesh/.glb, video_clip/.mp4) get a textual placeholder
+tile rather than a real raster — the strip still has 10 tiles so the GUI
+layout is uniform across all categories.
+
+Usage:
+    bin/asset_thumbnail_strips           # regenerate all
+    bin/asset_thumbnail_strips --dry-run
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import sys
+from pathlib import Path
+
+# Use the project venv's Pillow.
+sys.path.insert(0, "/data/Projects/ATLAS/.venv/lib/python3.12/site-packages")
+sys.path.insert(0, "/data/Projects/ATLAS/.venv/lib/python3.13/site-packages")
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception as e:
+    print(f"PIL import failed: {e}", file=sys.stderr)
+    sys.exit(2)
+
+ATLAS = Path("/data/Projects/ATLAS")
+BY_CAT = ATLAS / "assets" / "by_category"
+OUT = ATLAS / "assets" / "thumbnails"
+
+TILE = 128
+N_TILES = 10
+STRIP_W = TILE * N_TILES
+STRIP_H = TILE
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp"}
+SVG_EXT = {".svg"}
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv"}
+MESH_EXTS = {".glb", ".gltf", ".obj", ".fbx", ".ply", ".stl"}
+
+# Category-hint colors so non-image categories render as a recognizable strip
+# instead of a wall of identical black tiles. Sourced from the nixstring palette
+# (terminal greens + cool accents).
+CATEGORY_HINT = {
+    "character":     ("#1a1a2e", "#e94560", "char"),
+    "depth_map":     ("#0f0f1e", "#9ca3af", "depth"),
+    "mask":          ("#1a1a1a", "#39ff14", "mask"),
+    "mesh":          ("#0d1b2a", "#00b4d8", "mesh"),
+    "normal_map":    ("#1a0d2e", "#7e57c2", "normal"),
+    "reference":     ("#000000", "#39ff14", "ref"),
+    "scene":         ("#0a2540", "#fbbf24", "scene"),
+    "texture":       ("#1f1f1f", "#10b981", "tex"),
+    "ui_element":    ("#0b0b0f", "#60a5fa", "ui"),
+    "video_caption": ("#1a1a1a", "#f97316", "vcap"),
+    "video_clip":    ("#0e0e10", "#ef4444", "video"),
+    "video_frame":   ("#111111", "#a78bfa", "frame"),
+}
+
+DEFAULT_HINT = ("#111111", "#888888", "asset")
+
+
+def deterministic_sample(paths, n, seed_str):
+    """Pick up to n paths deterministically by hashing for a stable strip."""
+    paths_sorted = sorted(paths)
+    if len(paths_sorted) <= n:
+        return paths_sorted
+    # Score each path by blake2b(seed + path) and take the n smallest.
+    scored = []
+    for p in paths_sorted:
+        h = hashlib.blake2b(
+            (seed_str + ":" + p.name).encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        scored.append((h, p))
+    scored.sort()
+    return [p for _, p in scored[:n]]
+
+
+def make_placeholder_tile(label_short, bg_hex, fg_hex, sub_label):
+    img = Image.new("RGB", (TILE, TILE), bg_hex)
+    d = ImageDraw.Draw(img)
+    # Border.
+    d.rectangle([0, 0, TILE - 1, TILE - 1], outline=fg_hex, width=2)
+    try:
+        font_big = ImageFont.truetype(
+            "/run/current-system/sw/share/X11/fonts/DejaVuSansMono.ttf", 18
+        )
+        font_small = ImageFont.truetype(
+            "/run/current-system/sw/share/X11/fonts/DejaVuSansMono.ttf", 9
+        )
+    except Exception:
+        font_big = ImageFont.load_default()
+        font_small = ImageFont.load_default()
+    # Center label.
+    bbox = d.textbbox((0, 0), label_short, font=font_big)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    d.text(((TILE - tw) // 2, (TILE - th) // 2 - 8), label_short,
+           fill=fg_hex, font=font_big)
+    # Subtitle (short cid).
+    bbox2 = d.textbbox((0, 0), sub_label, font=font_small)
+    tw2 = bbox2[2] - bbox2[0]
+    d.text(((TILE - tw2) // 2, TILE - 18), sub_label,
+           fill=fg_hex, font=font_small)
+    return img
+
+
+def make_image_tile(path, bg_hex, fg_hex, fallback_label):
+    """Open image and cover-fit to TILE×TILE. SVG → placeholder."""
+    try:
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            # Cover-fit (preserve aspect, crop center).
+            w, h = im.size
+            scale = max(TILE / w, TILE / h)
+            new_w, new_h = int(w * scale + 0.5), int(h * scale + 0.5)
+            im = im.resize((new_w, new_h), Image.LANCZOS)
+            left = (new_w - TILE) // 2
+            top = (new_h - TILE) // 2
+            im = im.crop((left, top, left + TILE, top + TILE))
+            return im
+    except Exception:
+        return make_placeholder_tile(
+            fallback_label, bg_hex, fg_hex, path.stem[:10]
+        )
+
+
+def build_strip(category, files, dry_run=False):
+    bg_hex, fg_hex, hint = CATEGORY_HINT.get(category, DEFAULT_HINT)
+    strip = Image.new("RGB", (STRIP_W, STRIP_H), "#000000")
+    used = []
+    for i in range(N_TILES):
+        if i < len(files):
+            p = files[i]
+            ext = p.suffix.lower()
+            if ext in IMAGE_EXTS:
+                tile = make_image_tile(p, bg_hex, fg_hex, hint)
+            elif ext in SVG_EXT:
+                tile = make_placeholder_tile("SVG", bg_hex, fg_hex, p.stem[:10])
+            elif ext in VIDEO_EXTS:
+                tile = make_placeholder_tile("VID", bg_hex, fg_hex, p.stem[:10])
+            elif ext in MESH_EXTS:
+                tile = make_placeholder_tile("3D", bg_hex, fg_hex, p.stem[:10])
+            else:
+                tile = make_placeholder_tile(
+                    ext.lstrip(".").upper()[:4] or "FILE",
+                    bg_hex, fg_hex, p.stem[:10],
+                )
+            used.append(p.name)
+        else:
+            # Empty slot — render a dim placeholder so the strip width stays
+            # consistent and the GUI never sees a short strip.
+            tile = make_placeholder_tile("·", "#0a0a0a", "#333333", "")
+        strip.paste(tile, (i * TILE, 0))
+
+    out_path = OUT / f"{category}_strip.png"
+    if dry_run:
+        return out_path, used, None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    strip.save(out_path, "PNG", optimize=True)
+    raw = out_path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()[:16]
+    return out_path, used, sha
+
+
+def collect_files(cat_dir, limit_scan=2000):
+    """Walk the category dir; cap so reference/ (3M files) doesn't OOM."""
+    files = []
+    try:
+        with os.scandir(cat_dir) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                files.append(Path(entry.path))
+                if len(files) >= limit_scan:
+                    break
+    except FileNotFoundError:
+        return []
+    return files
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--seed", default="atlas-wave-6-agent-20")
+    args = ap.parse_args()
+
+    if not BY_CAT.exists():
+        print(f"missing: {BY_CAT}", file=sys.stderr)
+        sys.exit(1)
+
+    cats = sorted([d.name for d in BY_CAT.iterdir() if d.is_dir()])
+    index = {
+        "_schema": "asset_thumbnail_strips_v0",
+        "_generated_by": "bin/asset_thumbnail_strips (Wave 6 agent 20/30)",
+        "_tile_px": TILE,
+        "_tiles_per_strip": N_TILES,
+        "_strip_w": STRIP_W,
+        "_strip_h": STRIP_H,
+        "_category_hint_source": "passes/folder_layout_v0.json artifacts axis "
+                                 "+ in-script CATEGORY_HINT palette",
+        "strips": {},
+    }
+
+    total_bytes = 0
+    n_strips = 0
+    for cat in cats:
+        cat_dir = BY_CAT / cat
+        scanned = collect_files(cat_dir, limit_scan=2000)
+        chosen = deterministic_sample(scanned, N_TILES,
+                                       seed_str=args.seed + ":" + cat)
+        out_path, used, sha = build_strip(cat, chosen, dry_run=args.dry_run)
+        n_strips += 1
+        if not args.dry_run and out_path.exists():
+            total_bytes += out_path.stat().st_size
+        rel = str(out_path.relative_to(ATLAS))
+        index["strips"][cat] = {
+            "strip_path": rel,
+            "strip_url":  "/" + rel,  # served via static-prefix expansion
+            "tile_count": len([f for f in used]),
+            "scanned":    len(scanned),
+            "files":      used,
+            "sha256_16":  sha,
+            "hint":       CATEGORY_HINT.get(cat, DEFAULT_HINT)[2],
+        }
+        print(f"  {cat:14s} → {rel}  tiles={len(used):2d}/{N_TILES}  "
+              f"scanned={len(scanned)}  sha={sha or '-'}")
+
+    if not args.dry_run:
+        idx_path = OUT / "INDEX.json"
+        idx_path.write_text(json.dumps(index, indent=2, sort_keys=True))
+        print(f"\nINDEX.json → {idx_path.relative_to(ATLAS)}")
+    print(f"\nstrips: {n_strips}  disk: {total_bytes/1024:.1f} KB")
+
+
+if __name__ == "__main__":
+    main()

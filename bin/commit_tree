@@ -1,0 +1,192 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/commit_tree — read the credential tree (output of bin/grab_envs) and
+commit a validated subset into ATLAS's encrypted secrets_store
+(accounts_v2.json · AES-256-GCM).
+
+NEVER auto-resolves conflicts. NEVER overwrites silently. Tom picks the
+strategy; conflicts are EXPLICITLY refused unless `--namespace-conflicts`
+is set.
+
+Per Tom 2026-06-22 ("we just make a tree and then we figure whats valid"):
+  - grab_envs builds the tree (every occurrence preserved)
+  - commit_tree validates + lands the safe slice
+  - plaintext tree gets shredded after (--shred-source)
+
+Strategies (pick at least one):
+  --singletons         commit keys that appear in exactly ONE source
+  --identical          commit keys that appear in N sources with IDENTICAL values
+  --namespace-conflicts  commit conflicting keys as <TAG>_<KEY> for each source
+                       (e.g. TROLLZ_FOO_KEY · MEDIALAB_FOO_KEY)
+  --select KEY1 KEY2…  commit only these specific keys (asks if conflict)
+                       conflicts in --select require an explicit --prefer TAG
+
+Usage:
+  bin/commit_tree --dry-run --singletons --identical    # safe preview
+  bin/commit_tree --singletons --identical              # commit the easy wins
+  bin/commit_tree --namespace-conflicts                 # commit conflicts under tagged names
+  bin/commit_tree --select IO_API_KEY --prefer TROLLZ   # commit one specific key, pick winner
+  bin/commit_tree --shred-source                        # delete the tree file after commit
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DEFAULT_TREE = ATLAS / ".cc/credential_tree.json"
+
+
+def load_tree(path: Path) -> dict:
+    if not path.exists():
+        raise SystemExit(f"tree not found at {path}  (run bin/grab_envs first)")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Commit validated credentials from tree → encrypted secrets_store.")
+    ap.add_argument("--tree", default=str(DEFAULT_TREE), help=f"Input tree (default: {DEFAULT_TREE})")
+    ap.add_argument("--tenant", default="main", help="secrets_store tenant")
+    ap.add_argument("--dry-run", action="store_true", help="Simulate · print plan · no writes")
+    ap.add_argument("--singletons", action="store_true", help="Commit keys with exactly 1 occurrence")
+    ap.add_argument("--identical", action="store_true",
+                    help="Commit keys with multiple occurrences when ALL values are identical")
+    ap.add_argument("--namespace-conflicts", action="store_true",
+                    help="Commit conflicting keys as <TAG>_<KEY> for each source occurrence")
+    ap.add_argument("--select", nargs="*", default=None, help="Specific key names to commit")
+    ap.add_argument("--prefer", default=None,
+                    help="Preferred source TAG for --select conflicts (e.g. TROLLZ)")
+    ap.add_argument("--shred-source", action="store_true",
+                    help="Delete the tree file after a successful commit")
+    args = ap.parse_args()
+
+    if not any([args.singletons, args.identical, args.namespace_conflicts, args.select]):
+        print("specify at least one strategy: --singletons | --identical | --namespace-conflicts | --select", file=sys.stderr)
+        return 2
+
+    tree_data = load_tree(Path(args.tree))
+    tree = tree_data.get("tree", {})
+
+    # Classify each key into a planned action
+    plan: list[dict] = []
+    refused: list[dict] = []
+
+    for key, slot in tree.items():
+        occs = slot["occurrences"]
+        n = slot["n_occurrences"]
+        identical = slot["values_identical"]
+
+        if args.select and key not in args.select:
+            continue
+
+        if args.select and key in args.select:
+            # Explicit select · pick the value
+            if n == 1:
+                plan.append({"name": key, "value": occs[0]["value"], "from": occs[0]["tag"], "rule": "select-singleton"})
+            elif identical:
+                plan.append({"name": key, "value": occs[0]["value"], "from": "merged-identical", "rule": "select-identical"})
+            else:
+                if args.prefer:
+                    chosen = next((o for o in occs if o["tag"] == args.prefer), None)
+                    if chosen:
+                        plan.append({"name": key, "value": chosen["value"], "from": chosen["tag"], "rule": f"select-prefer({args.prefer})"})
+                    else:
+                        refused.append({"name": key, "reason": f"--prefer {args.prefer} not in occurrences", "tags": [o["tag"] for o in occs]})
+                else:
+                    refused.append({"name": key, "reason": "conflict in --select without --prefer", "tags": [o["tag"] for o in occs]})
+            continue
+
+        if n == 1 and args.singletons:
+            plan.append({"name": key, "value": occs[0]["value"], "from": occs[0]["tag"], "rule": "singleton"})
+        elif n > 1 and identical and args.identical:
+            plan.append({"name": key, "value": occs[0]["value"], "from": "merged-identical", "rule": "identical"})
+        elif n > 1 and not identical and args.namespace_conflicts:
+            for o in occs:
+                plan.append({
+                    "name":  f"{o['tag']}_{key}",
+                    "value": o["value"],
+                    "from":  o["tag"],
+                    "rule":  "namespace-conflict",
+                })
+        elif n > 1 and not identical:
+            refused.append({"name": key, "reason": "value conflict · use --namespace-conflicts", "tags": [o["tag"] for o in occs]})
+
+    # Filter zero-length values out (don't ingest empties)
+    plan = [p for p in plan if p["value"]]
+
+    print(f"═══ plan: {len(plan)} keys to commit · {len(refused)} refused ═══", file=sys.stderr)
+    print(f"  by rule:", file=sys.stderr)
+    by_rule: dict[str, int] = {}
+    for p in plan:
+        by_rule[p["rule"]] = by_rule.get(p["rule"], 0) + 1
+    for r, n in sorted(by_rule.items()):
+        print(f"    {r:30s} {n}", file=sys.stderr)
+
+    if args.dry_run:
+        print(file=sys.stderr)
+        print("══ DRY RUN · names only ══", file=sys.stderr)
+        for p in plan:
+            print(f"  {p['name']:50s} ← {p['from']:20s} ({p['rule']})")
+        if refused:
+            print(file=sys.stderr)
+            print("══ REFUSED ══", file=sys.stderr)
+            for r in refused:
+                print(f"  {r['name']:50s} {r['reason']:50s} tags={r.get('tags','-')}")
+        return 0
+
+    # Commit
+    sys.path.insert(0, str(ATLAS))
+    from secrets_store import secret_set, master_key_load_or_create
+    master_key_load_or_create()
+
+    committed: list[str] = []
+    errors: list[dict] = []
+    for p in plan:
+        try:
+            secret_set(p["name"], p["value"], args.tenant)
+            committed.append(p["name"])
+        except Exception as e:
+            errors.append({"name": p["name"], "error": str(e)})
+
+    print(file=sys.stderr)
+    print(f"  committed: {len(committed)}", file=sys.stderr)
+    print(f"  errors:    {len(errors)}", file=sys.stderr)
+    if errors:
+        for e in errors:
+            print(f"    {e['name']}  →  {e['error']}", file=sys.stderr)
+
+    if refused:
+        print(file=sys.stderr)
+        print("  refused (NOT committed):", file=sys.stderr)
+        for r in refused:
+            print(f"    {r['name']:50s} {r['reason']}", file=sys.stderr)
+
+    print()
+    print(json.dumps({
+        "committed_names": committed,
+        "refused":         refused,
+        "errors":          errors,
+        "tenant":          args.tenant,
+        "tree_source":     args.tree,
+    }, indent=2))
+
+    if args.shred_source and not errors:
+        try:
+            tp = Path(args.tree)
+            # Best-effort shred: overwrite with random bytes before unlink
+            size = tp.stat().st_size
+            with open(tp, "wb") as f:
+                f.write(os.urandom(size))
+            tp.unlink()
+            print(f"  shredded: {tp}", file=sys.stderr)
+        except Exception as e:
+            print(f"  shred failed: {e}", file=sys.stderr)
+
+    return 0 if not errors else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# bin/find_my_seed · search this machine for stored BIP39 seed phrases and wallet files
+#
+# Walks known locations + scans plaintext files for 12+ BIP39 word sequences.
+# Does NOT brute force · just finds what's already saved.
+
+set -uo pipefail
+
+echo ""
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  FIND MY SEED · searching for stored BIP39 phrases and wallet files"
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo ""
+
+# 1 · standard wallet locations
+echo "  ─── STEP 1 · standard wallet directories ─────────────────────────"
+found_any=0
+for d in ~/.bitcoin ~/.bitcoin/wallets ~/.electrum ~/.electrum/wallets ~/.sparrow ~/.sparrow/wallets \
+         ~/.bluewallet ~/.config/electrum ~/.config/sparrow ~/.config/bluewallet \
+         ~/Bitcoin "$HOME/Library/Application Support/Bitcoin" \
+         "$HOME/Library/Application Support/Electrum" \
+         "$HOME/AppData/Roaming/Bitcoin" "$HOME/AppData/Roaming/Electrum"; do
+    if [ -d "$d" ]; then
+        echo "    ✓ FOUND: $d"
+        ls -la "$d" 2>/dev/null | head -10 | sed 's/^/        /'
+        found_any=1
+    fi
+done
+[ $found_any -eq 0 ] && echo "    (no standard wallet directories found)"
+echo ""
+
+# 2 · search for wallet.dat anywhere under home
+echo "  ─── STEP 2 · wallet.dat files anywhere in home ───────────────────"
+WD=$(find "$HOME" -name "wallet.dat" -not -path "*/.cache/*" 2>/dev/null | head -20)
+if [ -n "$WD" ]; then echo "$WD" | sed 's/^/    /'; else echo "    (none found)"; fi
+echo ""
+
+# 3 · search for .env files with key/seed variables
+echo "  ─── STEP 3 · .env files with key/seed vars ───────────────────────"
+found_env=0
+for f in $(find "$HOME" -maxdepth 4 -name ".env*" 2>/dev/null | head -50); do
+    if grep -qiE "^(PRIVKEY|PRIV_KEY|SEED|MNEMONIC|WIF|XPRV|RECOVERY|WORDS)=" "$f" 2>/dev/null; then
+        echo "    ★ $f contains key/seed vars:"
+        grep -iE "^(PRIVKEY|PRIV_KEY|SEED|MNEMONIC|WIF|XPRV|RECOVERY|WORDS|PUBKEY|ADDRESS)=" "$f" 2>/dev/null \
+            | awk -F= '{print "        "$1"=<"length($2)" chars>"}'
+        found_env=1
+    fi
+done
+[ $found_env -eq 0 ] && echo "    (no .env files contain PRIVKEY/SEED/MNEMONIC vars)"
+echo ""
+
+# 4 · Electrum / Sparrow wallet files
+echo "  ─── STEP 4 · Electrum / Sparrow wallet files ─────────────────────"
+EW1=$(find "$HOME" -path "*/electrum/wallets/*" 2>/dev/null | head -20)
+EW2=$(find "$HOME" -name "*.mv.db" 2>/dev/null | head -20)
+if [ -n "$EW1$EW2" ]; then echo "$EW1$EW2" | sed 's/^/    /'; else echo "    (no Electrum/Sparrow wallet files found)"; fi
+echo ""
+
+# 5 · scan plaintext for BIP39 12-word sequences
+echo "  ─── STEP 5 · scan plaintext files for 12+ BIP39 word sequences ──"
+/data/Projects/ATLAS/.venv/bin/python3 <<'PYEOF'
+import os, re
+from pathlib import Path
+
+try:
+    from mnemonic import Mnemonic
+    wordlist = set(Mnemonic("english").wordlist)
+except ImportError:
+    print("    (mnemonic lib not available · skipping)")
+    raise SystemExit
+
+home = Path.home()
+search_dirs = ["Documents", "Downloads", "Desktop", "Notes", "txt", "Backup", "backup",
+               "Dropbox", "OneDrive", "Sync", "secrets", ".local"]
+candidates = []
+files_scanned = 0
+for sd in search_dirs:
+    p = home / sd
+    if not p.exists(): continue
+    try:
+        for f in p.rglob("*"):
+            if not f.is_file(): continue
+            try:
+                if f.stat().st_size > 2_000_000: continue
+            except OSError: continue
+            if f.suffix.lower() not in (".txt", ".md", ".asc", ".rtf", ".note", ".log", ".json", ".yml", ".yaml", ""):
+                continue
+            try:
+                text = f.read_text(errors="ignore").lower()
+            except Exception:
+                continue
+            files_scanned += 1
+            words = re.findall(r"\b[a-z]{3,}\b", text)
+            for n in (12, 15, 18, 21, 24):
+                hit = False
+                for i in range(len(words) - n + 1):
+                    window = words[i:i+n]
+                    if all(w in wordlist for w in window):
+                        # Validate it's a valid BIP39 (with checksum)
+                        try:
+                            valid = Mnemonic("english").check(" ".join(window))
+                        except Exception:
+                            valid = False
+                        candidates.append((f, n, " ".join(window), valid))
+                        hit = True
+                        break
+                if hit: break
+    except (PermissionError, OSError): continue
+
+print(f"    scanned {files_scanned} text files")
+if candidates:
+    print(f"    ★★★ POTENTIAL SEED PHRASES FOUND:")
+    for f, n, phrase, valid in candidates[:20]:
+        mark = "✓ VALID BIP39" if valid else "(words match but invalid checksum · could be partial)"
+        w = phrase.split()
+        preview = f"{w[0]} {w[1]} ... {w[-2]} {w[-1]}"
+        print(f"      file:    {f}")
+        print(f"      words:   {n}  ·  {mark}")
+        print(f"      preview: {preview}")
+        print()
+else:
+    print(f"    (no 12+ BIP39 word sequences found in scanned files)")
+PYEOF
+echo ""
+
+# 6 · hardware wallets via USB
+echo "  ─── STEP 6 · hardware wallets connected via USB ──────────────────"
+LS=$(lsusb 2>/dev/null | grep -iE "ledger|trezor|coldcard|coinkite|keepkey|bitbox|foundation|tangem")
+if [ -n "$LS" ]; then echo "$LS" | sed 's/^/    /'; else echo "    (no hardware wallet detected)"; fi
+echo ""
+
+# 7 · password managers + KeePass files
+echo "  ─── STEP 7 · password manager files ──────────────────────────────"
+PM_FOUND=0
+for f in "$HOME/.config/Bitwarden/data.json" \
+         "$HOME/Library/Application Support/Bitwarden/data.json" \
+         "$HOME/.password-store" \
+         "$HOME/keepass.kdbx" "$HOME/passwords.kdbx"; do
+    if [ -e "$f" ]; then echo "    ✓ $f"; PM_FOUND=1; fi
+done
+KDBX=$(find "$HOME" -maxdepth 4 -name "*.kdbx" -not -path "*/.cache/*" 2>/dev/null | head -10)
+if [ -n "$KDBX" ]; then echo "$KDBX" | sed 's/^/    /'; PM_FOUND=1; fi
+[ $PM_FOUND -eq 0 ] && echo "    (no password manager files found in standard locations)"
+echo ""
+
+# 8 · browser localStorage (MetaMask, etc)
+echo "  ─── STEP 8 · browser profiles (may contain web wallets) ──────────"
+for d in "$HOME/.config/google-chrome" "$HOME/.config/chromium" "$HOME/.mozilla/firefox" \
+         "$HOME/.config/BraveSoftware" "$HOME/snap/firefox/common/.mozilla/firefox"; do
+    if [ -d "$d" ]; then
+        echo "    ✓ profile at $d"
+        echo "      (open browser · check MetaMask/Phantom/Brave Wallet extensions)"
+    fi
+done
+echo ""
+
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  NEXT STEPS"
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo ""
+echo "  IF anything was found above ★ → open it and copy your 12 words."
+echo ""
+echo "  IF nothing was found · the words are likely:"
+echo "    1. On PAPER (you wrote them down)"
+echo "    2. On a HARDWARE WALLET (the seed lives on the device · plug it in)"
+echo "    3. In a PHONE NOTE / messaging app (Signal · iMessage · Notes app)"
+echo "    4. In an EMAIL draft you sent to yourself"
+echo "    5. In a CLOUD BACKUP (iCloud · Google Drive · Dropbox you haven't synced)"
+echo "    6. With a TRUSTED PERSON or LEGAL CUSTODIAN (estate plan · attorney)"
+echo ""
+echo "  IF you genuinely cannot find them and never wrote them down:"
+echo "    The wallet is mathematically unrecoverable. This is by design."
+echo "    The same property that makes BTC secure makes lost seeds permanent."

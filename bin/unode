@@ -1,0 +1,210 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""unode — the UNIFIED NODE read-model (russian-doll cascade).
+
+ONE uniform list `{cid, kind, scope, name, meta}` over the fragmented stores. Built as
+nested loops whose exit condition is a DETERMINISTIC ORDERED ARRAY: the top loop walks
+`passes/node_canon_v0.json` kinds in canon index-order; each kind-loop reads its source
+store and returns its own ordered array; the parent composes them in that set order.
+Edge cases (a source missing/empty) resolve to [] gracefully — never throw.
+
+SANDBOX: reads realm=local nodes only (rl1/rlp — this device). realm=global (rl0,
+cross-device) is skipped unless --realm global, which is gated by passes/r0_access_v0.json
+(profile·app·ip·permission·scope + a split-XOR key reconstructed across devices). This
+read-model does NOT do the cross-device fetch (that crypto is the r0 layer built later);
+it just honours the sandbox boundary.
+
+  unode list [--scope rlp-x] [--kinds image,note,change] [--realm local|global] [--json]
+  unode kinds                 # the canon (ordered)
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, subprocess, re
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+S = ATLAS / "stores"
+CANON = ATLAS / "passes" / "node_canon_v0.json"
+
+
+def _canon():
+    try: return json.loads(CANON.read_text())["kinds"]
+    except Exception: return []
+
+
+def _sq(*names):
+    """First existing store among names → ro connection, else None (graceful)."""
+    for nm in names:
+        p = Path(nm if str(nm).endswith(".sqlite") else (S / f"{nm}.sqlite"))
+        if p.exists():
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True); c.row_factory = sqlite3.Row; return c
+            except Exception: pass
+    return None
+
+
+def _node(cid, kind, scope, name, **meta):
+    return {"cid": str(cid), "kind": kind, "scope": scope, "name": (name or str(cid))[:120], "meta": meta}
+
+
+# ── per-kind child loops · each returns a DETERMINISTIC ORDERED ARRAY, graceful ──
+def rk_chat(scope):
+    try:
+        out = subprocess.run([str(ATLAS / "bin" / "chat"), "list"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        out = ""
+    rows = []
+    for m in re.finditer(r"\[([^\]]+)\]\s+(\S+)\s+(.*)", out):
+        sc, cid, label = m.group(1), m.group(2), m.group(3).strip().replace("chat:", "", 1)
+        if scope and sc != scope: continue
+        rows.append(_node(cid, "chat", sc, label))
+    return sorted(rows, key=lambda x: x["name"])
+
+
+def rk_note(scope):
+    c = _sq("stacks"); out = []
+    if c:
+        try:
+            for r in c.execute("SELECT item_cid,text,ref FROM items WHERE kind='note' ORDER BY seq LIMIT 60"):
+                out.append(_node(r["item_cid"] or r["ref"], "note", scope, r["text"] or r["ref"]))
+        except Exception: pass
+    return out
+
+
+def rk_change(scope):
+    d = ATLAS / "r0" / "intake"; out = []
+    if d.exists():
+        for f in sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                r = json.loads(f.read_text())
+                if scope and r.get("scope") != scope: continue
+                out.append(_node(r["cid"], "change", r.get("scope", scope), r.get("instruction") or r.get("file"),
+                                 status=r.get("status"), steps=len(r.get("steps", []))))
+            except Exception: pass
+    return out
+
+
+def rk_decision(scope):
+    c = _sq("ccu"); out = []
+    if c:
+        try:
+            for r in c.execute("SELECT decision_cid,decision,reason FROM decisions ORDER BY ts_iso DESC LIMIT 40"):
+                out.append(_node(r["decision_cid"], "decision", scope, r["decision"], why=(r["reason"] or "")[:160]))
+        except Exception: pass
+    return out
+
+
+def rk_assets(scope, kinds):
+    """image/video/doc/pdf/mesh — from the asset registry, filtered by kind/ext."""
+    c = _sq("assets", "events"); out = []
+    if not c: return out
+    KMAP = {"image": ("image",), "video": ("video",),
+            "doc": ("whitepaper", "readme", "report", "manifest", "doc", "case", "dataset"),
+            "pdf": ("pdf",), "mesh": ("mesh", "glb")}
+    try:
+        for r in c.execute("SELECT cid,path,kind FROM assets ORDER BY rowid DESC LIMIT 400"):
+            p = r["path"] or ""; ext = p.rsplit(".", 1)[-1].lower() if "." in p else ""
+            ak = (r["kind"] or "").lower()
+            for k in kinds:
+                hit = (ak in KMAP.get(k, ())) or (k == "pdf" and ext == "pdf") \
+                    or (k == "image" and ext in ("png", "jpg", "jpeg", "webp", "gif")) \
+                    or (k == "mesh" and ext in ("glb", "obj", "fbx"))
+                if hit:
+                    out.append(_node(r["cid"], k, scope, p.rsplit("/", 1)[-1] or r["cid"], path=p)); break
+    except Exception: pass
+    return out[:80]
+
+
+def rk_sets(scope, app=False):
+    c = _sq("sets"); out = []
+    if c:
+        try:
+            for r in c.execute("SELECT set_cid,name,kind FROM sets ORDER BY created DESC LIMIT 60"):
+                is_app = (r["kind"] or "") in ("microapp", "webapp")
+                if app != is_app: continue
+                out.append(_node(r["set_cid"], "app" if app else "set", scope, r["name"], setkind=r["kind"]))
+        except Exception: pass
+    return out
+
+
+def rk_tool(scope):
+    cats = [("Media", "DAG launcher · 432 workflows"), ("Web app / design", "set render --as webapp"),
+            ("Research → doc", "scribe → scribe_docx"), ("Automation", "ARGUS · pipeline · coldcrawl")]
+    return [_node("tool:" + n.lower().split()[0], "tool", scope, n, engine=e) for n, e in cats]
+
+
+def rk_automation(scope):
+    d = ATLAS / "r0" / "automations"; out = []
+    if d.exists():
+        for f in sorted(d.glob("*.json")):
+            try:
+                r = json.loads(f.read_text())
+                out.append(_node("auto:" + f.stem, "automation", scope, r.get("automation", f.stem),
+                                 **{"as": r.get("as"), "steps": len(r.get("steps", []))}))
+            except Exception: pass
+    return out
+
+
+ASSET_KINDS = {"image", "video", "doc", "pdf", "mesh"}
+USERNODE_KINDS = {"note", "idea", "goal", "todo"}  # user-authored simple text nodes (creatable from the toolbar)
+
+
+def rk_usernode(scope, kind):
+    """User-authored text nodes (note/idea/goal/todo) from r0/usernodes/<scope>.json."""
+    f = ATLAS / "r0" / "usernodes" / f"{scope}.json"
+    out = []
+    if scope and f.exists():
+        try:
+            for r in json.loads(f.read_text()).get("nodes", []):
+                if r.get("kind") == kind:
+                    out.append(_node(r["cid"], kind, scope, r.get("text"),
+                                     status=r.get("status"), created=r.get("created")))
+        except Exception: pass
+    return out
+
+
+def read_kind(kind, scope):
+    """Dispatch one kind → its ordered array. Never throws (returns [])."""
+    try:
+        if kind in USERNODE_KINDS: return rk_usernode(scope, kind)
+        if kind == "chat": return rk_chat(scope)
+        if kind == "change": return rk_change(scope)
+        if kind == "decision": return rk_decision(scope)
+        if kind in ASSET_KINDS: return rk_assets(scope, [kind])
+        if kind == "set": return rk_sets(scope, app=False)
+        if kind == "app": return rk_sets(scope, app=True)
+        if kind == "tool": return rk_tool(scope)
+        if kind == "automation": return rk_automation(scope)
+    except Exception: pass
+    return []  # message/idea/goal/todo/prompt/friend/project — gap or non-local realm
+
+
+def cascade(scope=None, kinds=None, realm="local"):
+    """The russian doll: walk the canon in order; each kind-loop returns its ordered
+    array; compose in canon order. realm=local skips global (cross-device) kinds."""
+    out, order, gated = [], [], []
+    for spec in _canon():
+        k = spec["kind"]
+        if kinds and k not in kinds: continue
+        if spec.get("realm") == "global" and realm != "global":
+            gated.append(k); continue  # sandbox boundary — needs the r0 capability
+        arr = read_kind(k, scope)      # child loop · deterministic ordered array (exit condition)
+        order.append({"kind": k, "n": len(arr)})
+        out.extend(arr)
+    return {"scope": scope, "realm": realm, "counts": order, "gated_global": gated, "nodes": out}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="unode")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list")
+    p.add_argument("--scope"); p.add_argument("--kinds"); p.add_argument("--realm", default="local")
+    p.add_argument("--json", action="store_true")
+    sub.add_parser("kinds")
+    a = ap.parse_args()
+    if a.cmd == "kinds":
+        print(json.dumps({"kinds": _canon()}, indent=1)); return
+    kinds = [k.strip() for k in a.kinds.split(",")] if a.kinds else None
+    print(json.dumps(cascade(scope=a.scope, kinds=kinds, realm=a.realm), indent=1))
+
+
+if __name__ == "__main__":
+    main()

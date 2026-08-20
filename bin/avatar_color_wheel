@@ -1,0 +1,391 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""avatar_color_wheel — 12-step 360° color rotation of a blank biped avatar.
+
+One full 360 around the OKLCH color wheel (12 hues at 30° steps) using the field
+placement layer. For each hue:
+  1. place_in_field on the input text
+  2. OVERRIDE the resolved color.H to the loop hue (force the color wheel)
+  3. field_to_prompt → FLUX-ready prompt with biped/T-pose/seamless-bg additions
+  4. submit FLUX-schnell to ComfyUI :8188
+  5. fetch PNG → preview path
+  6. pipe through bin/i2i_bgremove (rembg u2net_human_seg by default) → RGBA alpha
+  7. save frame to bundle
+
+After all 12 frames: write turntable.html that auto-cycles through them.
+
+OPTIONAL --3d: pick a midpoint frame, run scene_to_mesh_gguf → blank biped GLB
+(TRELLIS image-to-mesh) and include the GLB in the bundle.
+
+OPTIONAL --blender-rig: post-process the GLB through biped_locate + biped_rig
+(headless Blender via studio/bin/blender) to produce a fibonacci-proportioned
+Rigify-rigged biped. ~30-60s per pass.
+
+USAGE:
+  bin/avatar_color_wheel "blank humanoid biped mannequin"
+  bin/avatar_color_wheel "..." --width 832 --height 1216 --steps 4
+  bin/avatar_color_wheel "..." --3d                            # add a GLB to the bundle
+  bin/avatar_color_wheel "..." --3d --blender-rig              # add a rigged GLB
+  bin/avatar_color_wheel "..." --at-time 2026-11-07T18:00:00   # different cycle clock
+  bin/avatar_color_wheel "..." --dry                            # show hues+prompts, no render
+"""
+import argparse, copy, hashlib, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error, uuid
+from pathlib import Path
+
+ATLAS    = Path("/data/Projects/ATLAS")
+PREVIEWS = ATLAS / "previews"; PREVIEWS.mkdir(exist_ok=True)
+BUNDLES  = ATLAS / "bundles"
+COMFY    = os.environ.get("COMFY", "http://localhost:8188")
+CLIENT_ID = str(uuid.uuid4())
+
+NIX_LD = "/run/opengl-driver/lib:/run/current-system/sw/share/nix-ld/lib"
+
+HUES = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330]  # 12 steps · 30° each
+HUE_NAMES = ["scarlet","amber","gold","chartreuse","emerald","spring","cyan",
+             "azure","cobalt","violet","magenta","crimson"]
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m); return m
+
+
+PIF = _load("place_in_field", ATLAS / "bin" / "place_in_field")
+
+
+# ── FLUX workflow (same as field_avatar) ─────────────────────────────────────
+def workflow_flux_schnell(prompt: str, *, seed: int, steps: int, width: int, height: int) -> dict:
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+            "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux-schnell/ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": width, "height": height, "batch_size": 1}},
+        "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+        "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "9": {"class_type": "BasicScheduler", "inputs": {
+            "scheduler": "simple", "steps": int(steps), "denoise": 1.0, "model": ["1", 0]}},
+        "10": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
+            "sigmas": ["9", 0], "latent_image": ["5", 0]}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveImage", "inputs": {
+            "images": ["11", 0], "filename_prefix": "wheel_frame"}},
+    }
+
+
+def submit_workflow(wf: dict) -> str:
+    payload = {"prompt": wf, "client_id": CLIENT_ID}
+    req = urllib.request.Request(COMFY + "/prompt",
+                                  data=json.dumps(payload).encode(),
+                                  headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())["prompt_id"]
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"ComfyUI /prompt {e.code}: {e.read().decode('utf-8','replace')[:600]}") from e
+
+
+def poll_history(prompt_id: str, timeout: int = 120) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with urllib.request.urlopen(COMFY + f"/history/{prompt_id}", timeout=10) as r:
+                h = json.loads(r.read().decode())
+            if prompt_id in h: return h[prompt_id]
+        except Exception:
+            pass
+        time.sleep(0.8)
+    raise TimeoutError(f"history poll timed out for {prompt_id}")
+
+
+def fetch_image(filename: str, subfolder: str = "") -> bytes:
+    qs = f"?filename={urllib.request.quote(filename)}&subfolder={subfolder}&type=output"
+    with urllib.request.urlopen(COMFY + "/view" + qs, timeout=30) as r:
+        return r.read()
+
+
+# ── biped/seamless prompt shaping ────────────────────────────────────────────
+BIPED_BASE = (
+    "blank humanoid biped mannequin, full body, neutral T-pose, "
+    "fibonacci-proportioned anatomy (1:1.618 golden ratio), "
+    "centered, looking straight at camera, "
+    "seamless solid white background, "
+    "neutral studio lighting, even illumination, no shadows on background, "
+    "high-contrast subject silhouette for clean matting, "
+    "sharp focus, photorealistic, 35mm"
+)
+
+NEGATIVE_BASE = (
+    "background scenery, environment, props, accessories, text, watermark, "
+    "logo, ui, signs, complex background, gradient background, blurry, deformed, "
+    "bad anatomy, extra fingers, extra limbs, multiple subjects, low quality"
+)
+
+
+def build_prompt(base_text: str, hue_deg: int, hue_name: str, coord: dict, style: str) -> str:
+    """Compose the FLUX prompt: style + biped + base_text + forced-hue tint + field tags."""
+    # field-derived bundle/archetype hints (compact)
+    bp = coord.get("bundle_pulls") or {}
+    tp = coord.get("tree_path") or {}
+    bundles_str = ", ".join(k for k, v in sorted(bp.items(), key=lambda kv: -kv[1])[:2] if v >= 0.5)
+    archetype = tp.get("tarot", "")
+
+    parts = [
+        PIF._STYLE_PREFIX.get(style, ""),
+        base_text + ",",
+        BIPED_BASE + ",",
+        f"dominant {hue_name} accent tint (OKLCH hue {hue_deg}°),",
+        f"costume + skin highlights tinted {hue_name},",
+    ]
+    if bundles_str: parts.append(f"aesthetic: {bundles_str} cluster,")
+    if archetype:   parts.append(f"archetype: {archetype},")
+    return " ".join(parts).strip()
+
+
+def force_color_hue(coord: dict, hue_deg: int) -> dict:
+    c = copy.deepcopy(coord)
+    c["color"] = {"L": 60.0, "C": 0.18, "H": float(hue_deg), "source": f"forced_wheel_step:{hue_deg}"}
+    return c
+
+
+# ── pipeline ────────────────────────────────────────────────────────────────
+def render_one(prompt: str, *, seed: int, steps: int, width: int, height: int) -> tuple[bytes, float]:
+    wf = workflow_flux_schnell(prompt, seed=seed, steps=steps, width=width, height=height)
+    t0 = time.time()
+    pid = submit_workflow(wf)
+    hist = poll_history(pid)
+    out = None
+    for n in hist.get("outputs", {}).values():
+        imgs = n.get("images", [])
+        if imgs:
+            out = imgs[0]
+            break
+    if not out: raise RuntimeError("FLUX produced no image")
+    img = fetch_image(out["filename"], out.get("subfolder", ""))
+    return img, time.time() - t0
+
+
+def bgremove(in_png: Path, out_png: Path, model: str = "u2net_human_seg") -> bool:
+    """Run bin/i2i_bgremove via subprocess with NixOS LD_LIBRARY_PATH set."""
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = NIX_LD + ":" + env.get("LD_LIBRARY_PATH", "")
+    r = subprocess.run(
+        [str(ATLAS / "bin/i2i_bgremove"), str(in_png), "--out", str(out_png), "--model", model],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        sys.stderr.write(f"  bg-remove failed: {r.stderr[-300:]}\n")
+        return False
+    return out_png.exists()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("text", nargs="+", help="subject description (e.g. 'blank humanoid biped mannequin')")
+    ap.add_argument("--at-time", help="YYYY-MM-DD or ISO ts (default: now) · the substrate clock")
+    ap.add_argument("--style",   default="photoreal")
+    ap.add_argument("--width",   type=int, default=832)
+    ap.add_argument("--height",  type=int, default=1216)
+    ap.add_argument("--steps",   type=int, default=4)
+    ap.add_argument("--seed",    type=int, default=0, help="0 = derive deterministically per (chain, hue)")
+    ap.add_argument("--bgremove-model", default="u2net_human_seg")
+    ap.add_argument("--3d",       dest="three_d", action="store_true",
+                    help="run scene_to_mesh_gguf on midpoint frame → blank biped GLB")
+    ap.add_argument("--blender-rig", action="store_true",
+                    help="post-process the GLB via biped_locate + biped_rig (~30-60s)")
+    ap.add_argument("--dry",      action="store_true", help="show hues+prompts only · no render")
+    args = ap.parse_args()
+
+    text = " ".join(args.text)
+    when = PIF._parse_at_time(args.at_time)
+    chain_hash = hashlib.blake2b(("wheel:" + text).encode(), digest_size=8).hexdigest()
+    bdir = BUNDLES / f"wheel_{chain_hash}"
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    # Build base field coord ONCE (shared across hues) — only color.H changes per frame.
+    base_coord = PIF.place(text=text + " biped humanoid", at_time=when)
+    print(f"┌─ 360° COLOR WHEEL · {chain_hash} ─────────────────────────────")
+    print(f"│ input:        {text}")
+    print(f"│ torus_id:     {base_coord['foam_coord']['torus_id']}")
+    print(f"│ θ/φ:          ({base_coord['foam_coord']['theta']:.3f}, {base_coord['foam_coord']['phi']:.3f})")
+    print(f"│ at_time:      {when.isoformat()}")
+    print(f"│ bundle:       {bdir}")
+    print(f"│ size:         {args.width}×{args.height} · {args.steps} steps")
+    print(f"│ steps:        12 hues at 30° each")
+    print("├─────────────────────────────────────────────────────────────────")
+
+    frames = []
+    for i, hue in enumerate(HUES):
+        name = HUE_NAMES[i]
+        coord = force_color_hue(base_coord, hue)
+        prompt = build_prompt(text, hue, name, coord, args.style)
+        # seed: deterministic per (chain, hue) so same wheel reproduces
+        seed = args.seed or (int(chain_hash[:8], 16) ^ (hue * 1000_000)) & 0x7FFFFFFF
+
+        print(f"│ {i+1:>2}/12 · H={hue:3d}° {name:>10s} · seed={seed} ", end="", flush=True)
+
+        if args.dry:
+            print(f"\n│      {prompt[:160]}{'...' if len(prompt)>160 else ''}")
+            continue
+
+        try:
+            png, dt = render_one(prompt, seed=seed,
+                                  steps=args.steps, width=args.width, height=args.height)
+        except Exception as e:
+            print(f"  ✗ render failed: {e}")
+            continue
+
+        raw_path = PREVIEWS / f"wheel_{chain_hash}_h{hue:03d}_raw.png"
+        raw_path.write_bytes(png)
+        rgba_path = bdir / f"frame_{i:02d}_h{hue:03d}.png"
+        ok = bgremove(raw_path, rgba_path, model=args.bgremove_model)
+        if not ok:
+            shutil.copy(raw_path, rgba_path)  # fall back: keep RGB (no alpha)
+        print(f"  render={dt:.1f}s  bg={'rgba' if ok else 'rgb_fallback'}  {rgba_path.stat().st_size//1024}KB")
+        frames.append({"i": i, "hue": hue, "name": name, "path": rgba_path.name,
+                       "seed": seed, "render_ms": int(dt*1000), "alpha": ok})
+
+    if args.dry:
+        return 0
+
+    # 3D mesh blank (optional)
+    glb_path = None
+    if args.three_d and frames:
+        # pick midpoint frame (#6 / 180° cyan-ish) as the cleanest seamless silhouette
+        mid = frames[len(frames)//2]
+        mid_png = bdir / mid["path"]
+        glb_path = bdir / f"biped_blank_{chain_hash}.glb"
+        print(f"\n▶ 3D mesh blank via scene_to_mesh_gguf on {mid_png.name}")
+        t0 = time.time()
+        r = subprocess.run(
+            [str(ATLAS / "bin/scene_to_mesh_gguf"), "--image", str(mid_png), "--out", str(glb_path)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if r.returncode == 0 and glb_path.exists():
+            print(f"  ✓ GLB: {glb_path.name} ({glb_path.stat().st_size//1024}KB · {time.time()-t0:.1f}s)")
+        else:
+            print(f"  ✗ scene_to_mesh_gguf failed: {r.stderr[-300:]}")
+            glb_path = None
+
+        if args.blender_rig and glb_path and glb_path.exists():
+            rigged = bdir / f"biped_rigged_{chain_hash}.glb"
+            print(f"\n▶ biped_rig via headless Blender (rigify · fibonacci anchors)")
+            t0 = time.time()
+            r = subprocess.run(
+                [str(ATLAS / "bin/biped_rig"), "--input", str(glb_path), "--out", str(rigged)],
+                capture_output=True, text=True, timeout=600,
+            )
+            if r.returncode == 0 and rigged.exists():
+                glb_path = rigged
+                print(f"  ✓ rigged GLB: {rigged.name} ({rigged.stat().st_size//1024}KB · {time.time()-t0:.1f}s)")
+            else:
+                print(f"  ✗ biped_rig failed (this is optional · GLB still available)")
+
+    # Manifest + turntable HTML
+    manifest = {
+        "chain_hash":      chain_hash,
+        "torus_id":        base_coord["foam_coord"]["torus_id"],
+        "at_time":         when.isoformat(),
+        "text":            text,
+        "frames":          frames,
+        "hues_deg":        HUES,
+        "hue_names":       HUE_NAMES,
+        "bundle_pulls":    base_coord.get("bundle_pulls"),
+        "tree_path":       base_coord.get("tree_path"),
+        "size":            [args.width, args.height],
+        "steps":           args.steps,
+        "bgremove_model":  args.bgremove_model,
+        "glb_path":        glb_path.name if glb_path else None,
+        "foam_coord":      base_coord["foam_coord"],
+        "_use_as":         "12-frame 360° hue-rotation turntable · RGBA alpha · cycles every 12 frames",
+    }
+    (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # Auto-cycling HTML turntable
+    img_lines = []
+    for f in frames:
+        img_lines.append(
+            "<img class='frame' data-hue='%d' src='%s' alt='hue %d %s'>" % (
+                f["hue"], f["path"], f["hue"], f["name"]
+            )
+        )
+    frame_imgs = "\n".join(img_lines)
+    # Build the HTML in plain string concat to avoid f-string + JS quote-escaping headaches
+    stage_w  = args.width  // 2
+    stage_h  = args.height // 2
+    pre_max  = stage_h + 16
+    names_js = json.dumps(HUE_NAMES)
+    manifest_pretty = json.dumps(manifest, indent=2)
+
+    html = (
+        "<!doctype html><meta charset=utf-8><title>color-wheel " + chain_hash + "</title>\n"
+        "<style>\n"
+        "  body { background:#0a0a0a; color:#eee; font-family:monospace; margin:0;\n"
+        "         padding:24px; display:grid; gap:18px; grid-template-columns:auto 1fr; }\n"
+        f"  .stage {{ width:{stage_w}px; height:{stage_h}px; position:relative;\n"
+        "            background: conic-gradient(from 0deg,\n"
+        "              #d6193a, #d68c19, #d6c419, #88d619, #19d669, #19d6c4,\n"
+        "              #198cd6, #1f4fbf, #6019d6, #c419d6, #d6198c, #d6193a);\n"
+        "            border-radius:50%; padding:8px; }\n"
+        "  .stage-inner { width:100%; height:100%; background:#181818; border-radius:50%;\n"
+        "                 overflow:hidden; display:flex; align-items:center; justify-content:center; }\n"
+        "  .frame { width:auto; height:100%; display:none; }\n"
+        "  .frame.active { display:block; }\n"
+        f"  pre {{ font-size:11px; background:#111; padding:14px; border-radius:6px;\n"
+        f"         white-space:pre-wrap; max-height:{pre_max}px; overflow:auto; }}\n"
+        "  h1 { grid-column:1/-1; margin:0; font-size:16px; }\n"
+        "  .controls { grid-column:1/-1; display:flex; gap:8px; align-items:center; }\n"
+        "  button { background:#222; color:#eee; border:1px solid #444; padding:6px 12px; cursor:pointer; }\n"
+        "  .hue-label { grid-column:1/-1; font-size:14px; opacity:0.7; }\n"
+        "</style>\n"
+        f"<h1>color-wheel · {chain_hash} · {len(frames)} frames · {text}</h1>\n"
+        "<div class='controls'>\n"
+        '  <button id=playbtn>⏸ pause</button>\n'
+        "  <span id='speed'>0.5s/frame</span>\n"
+        "  <input id='speedctl' type='range' min='80' max='2000' value='500'>\n"
+        "</div>\n"
+        "<div class='hue-label'>current hue: <span id='hueval'>0°</span> · <span id='hname'>scarlet</span></div>\n"
+        f"<div class='stage'><div class='stage-inner'>{frame_imgs}</div></div>\n"
+        f"<pre>{manifest_pretty}</pre>\n"
+        "<script>\n"
+        "let i = 0, running = true, speed = 500;\n"
+        "const frames = document.querySelectorAll('.frame');\n"
+        "const huev   = document.getElementById('hueval');\n"
+        "const hname  = document.getElementById('hname');\n"
+        "const spv    = document.getElementById('speed');\n"
+        f"const names  = {names_js};\n"
+        "document.getElementById('playbtn').onclick = function() {\n"
+        "  running = !running; this.textContent = running ? '⏸ pause' : '▶ play';\n"
+        "};\n"
+        "document.getElementById('speedctl').oninput = function() {\n"
+        "  speed = parseInt(this.value); spv.textContent = (speed/1000).toFixed(2) + 's/frame';\n"
+        "  clearInterval(timer); timer = setInterval(tick, speed);\n"
+        "};\n"
+        "function tick() {\n"
+        "  frames.forEach(f => f.classList.remove('active'));\n"
+        "  frames[i].classList.add('active');\n"
+        "  huev.textContent  = frames[i].dataset.hue + '°';\n"
+        "  hname.textContent = names[i];\n"
+        "  if (running) i = (i + 1) % frames.length;\n"
+        "}\n"
+        "tick(); let timer = setInterval(tick, speed);\n"
+        "</script>\n"
+    )
+    (bdir / "turntable.html").write_text(html)
+
+    print(f"\n└─ done · {len([f for f in frames if f.get('alpha')])}/{len(frames)} frames with alpha")
+    print(f"   bundle:    {bdir}")
+    print(f"   turntable: file://{bdir}/turntable.html")
+    if glb_path: print(f"   3d_blank:  {glb_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

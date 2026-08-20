@@ -1,0 +1,117 @@
+{
+  "verifications": [
+    {
+      "file": "shell/src/wasm_host.js",
+      "line": 128,
+      "fn_name": "_buildEnv",
+      "claim": "_buildEnv returns { ...env, ...hostApi, memory: mem } but env is not defined in _buildEnv scope → ReferenceError on every loadFromFile call, breaking the entire WASM host bridge",
+      "verdict": "confirmed",
+      "evidence": "Line 48: `_buildEnv() {` (no parameters). Lines 49-127 define only: mem, encoder, decoder, writeStr, readStr, hostApi, bind. No `env` variable declared. Line 128: `return { ...env, ...hostApi, memory: mem };` references `env` which is not in scope (not a parameter, not declared, not a Node global). This throws ReferenceError: env is not defined. Called from loadFromFile line 37 (`const env = this._buildEnv();`) — but the throw happens inside _buildEnv before returning, so the assignment at line 37 never receives a value. Every loadFromFile call rejects. Note: line 39 `WebAssembly.instantiate(mod, { env })` would receive the result if _buildEnv returned, but it never does.",
+      "real_severity": "HIGH"
+    },
+    {
+      "file": "shell/src/mcp_runtime.js",
+      "line": 18,
+      "fn_name": "<module top-level>",
+      "claim": "NIXI_ROOT default points to <_NIXSTRING_BROWSER>/nixstring_smart_browser/nixi which does not exist in canonical layout; poller silently no-ops via fs.existsSync",
+      "verdict": "confirmed",
+      "evidence": "Line 18: `const NIXI_ROOT = process.env.NIXI_ROOT || path.join(__dirname, '..', '..', '..', 'nixstring_smart_browser', 'nixi');` — resolves to /data/Projects/ATLAS/nixstring_smart_browser/nixi (verified via node: existsSync=false). The canonical nixi dir is at /data/Projects/ATLAS/_NIXSTRING_BROWSER/nixi (existsSync=true, contains nixi_div/nixi_focus/nixi_instructions/nixi_mix). The correct expression would be path.join(__dirname, '..', '..', 'nixi'). _tick (line 47) calls fs.existsSync(p) → false → `continue` silently. No log, no error. The poller runs every 1500ms doing nothing.",
+      "real_severity": "MED"
+    },
+    {
+      "file": "shell/src/net.js",
+      "line": 102,
+      "fn_name": "setRules",
+      "claim": "stores rules but does NOT bind CDP Fetch.requestPaused listener; onLog callback never persisted so handlePaused can't access per-tab logger; rule sets inert if main.js wiring missing",
+      "verdict": "refuted",
+      "evidence": "setRules (line 102-114) does store rules in perTab and calls Fetch.enable, and does NOT itself bind a message listener or store onLog in perTab state (line 104: `perTab.set(tabId, { rules: rules || [] })` — onLog not stored). HOWEVER main.js wires both: (a) the Fetch.requestPaused listener is bound in the debugger 'message' handler at main.js line 230-237, and (b) handlePaused is called with a fresh onLog closure each time (main.js line 232-233: `netInterceptor.handlePaused(dbg, tabId, params, (entry) => pushRing(winState, tabId, 'network', { ...entry, intercept: true }))`). handlePaused's signature (net.js line 46) takes onLog as a parameter and uses it directly (line 52). The design is耦合 but functional: setRules relies on main.js having bound the listener (which it has for every tab with debugger attached). setRules is invoked from main.js IPC handlers at lines 695 and 1112, also passing onLog. Rules are NOT inert — the wiring is present.",
+      "real_severity": "LOW"
+    }
+  ],
+  "new_bugs": [
+    {
+      "file": "shell/src/net.js",
+      "line": 21,
+      "fn_name": "globMatch",
+      "bug": "Non-wildcard patterns use substring match: `if (!p.includes('*')) return s.includes(p)` — a url_pattern of 'evil.com' matches 'https://good.com/evil.com' and 'https://evil.com.attacker.tld'. For block/rewrite/mock rules this causes over-matching (wrong requests blocked/hijacked). Inconsistent with the wildcard branch which correctly anchors start (line 28) and end (line 31). Security/correctness bug for the request interception policy.",
+      "severity": "MED"
+    },
+    {
+      "file": "shell/src/wasm_host.js",
+      "line": 137,
+      "fn_name": "_malloc",
+      "bug": "Bump allocator is confined to the LAST page only. bumpBase=(pages-1)*PAGE_SIZE and the bound check is `if (next > PAGE_SIZE)` (line 142) — so max alloc ~64KB minus 8 bytes metadata. host_screenshot (line 100-106) and host_get_dom (line 108-114) write arbitrary-length base64/HTML strings via writeStr → _malloc. Any DOM screenshot or base64 PNG over ~64KB returns ptr=0 and the host call silently returns 0 (writeStr line 56: `if (ptr === 0) return { ptr: 0, len: 0 }`). Real DOMs/screenshots routinely exceed 64KB, so these host calls fail silently.",
+      "severity": "MED"
+    },
+    {
+      "file": "shell/src/wasm_host.js",
+      "line": 154,
+      "fn_name": "_realloc",
+      "bug": "_realloc copies `size` bytes from old ptr via `u8.copyWithin(newPtr, ptr, ptr + size)` but the bump allocator does not track old allocation size (comment line 158 admits 'we don't know old size; caller knows'). If `size` exceeds the old allocation, this reads adjacent memory (other allocations or metadata) and copies it into the new allocation — heap information leak / corruption. Caller-side contract is unenforced.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/webdriver_loop.js",
+      "line": 38,
+      "fn_name": "stop",
+      "bug": "stop() calls `_mcp.removeAllListeners('delta')` which removes EVERY delta listener on the McpRuntime emitter, not just the one registered in start() (line 25). If any other consumer (e.g. a future debugger, inspector, or second webdriver loop) is listening on 'delta', stop() silently breaks them. Should remove only the specific handler (store the listener fn and call removeListener('delta', fn)).",
+      "severity": "MED"
+    },
+    {
+      "file": "shell/src/webdriver_loop.js",
+      "line": 50,
+      "fn_name": "_routeDelta",
+      "bug": "Line 50 `const dbg = rec.tab.view.webContents.debugger` is reached after only checking `if (!rec) continue` (line 49). If rec.tab.view is null/undefined (tab destroyed, mid-close), accessing `.webContents` throws. This line is OUTSIDE the try/catch at lines 27-31 (which wraps _routeDelta's body but the for-loop iterating windows is inside _routeDelta — actually the throw would be caught by the try at line 27). Wait — re-check: the for-loop (line 45) and dbg access (line 50) are inside _routeDelta's body which is wrapped by try/catch at lines 27-31 in the 'delta' listener. So the throw IS caught and logged. Real impact: one destroyed tab aborts delta routing to ALL remaining tabs in that same tick (the for-loop breaks on throw). Should guard `if (!rec.tab || !rec.tab.view) continue`.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/harness.js",
+      "line": 146,
+      "fn_name": "urlMatches",
+      "bug": "Same substring-match defect as net.js globMatch: `if (!p.includes('*')) return s.includes(p)` — a context extension with url_pattern 'example.com' matches 'https://attacker.com/example.com' too. Causes over-application of context prompts to wrong tabs. Inconsistent with the wildcard branch which does anchored segment matching.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/harness.js",
+      "line": 171,
+      "fn_name": "makeRegistry",
+      "bug": "manifest_cid (line 171) is computed from `good.map(e => e.content_cid)` BEFORE duplicate-id filtering at lines 174-182 moves dupes into `bad`. So manifest_cid hashes a set that includes duplicates which are later removed from `extensions`. The snapshot's manifest_cid thus doesn't match the actual `extensions` array returned by snapshot() (line 192 uses `unique`). Two loads with the same extensions but different duplicate sets would produce different manifest_cids for identical effective registries.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/capture.js",
+      "line": 75,
+      "fn_name": "attachCapture",
+      "bug": "Line 75 sends `Network.setCacheDisabled` with `{ cacheDisabled: false }` — explicitly ENABLES the HTTP cache for the tab. While CDP still fires Network events for cache-served responses, this is the opposite of what a faithful capture tap wants: cached responses may skip getResponseBody body fetches in some cases and serve stale content. The line is also redundant (false is the browser default). Should be `{ cacheDisabled: true }` for a capture pipeline, or just removed.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/core_client.js",
+      "line": 64,
+      "fn_name": "_write",
+      "bug": "When the socket is missing, _connect (line 26) sets conn=null and _write (line 66) pushes the line onto this.queue. But nothing ever flushes the queue unless _write is called again (which re-attempts _connect). emit() is fire-and-forget so callers never retry. If the Rust core starts up AFTER emit()s are queued, those events are stuck in this.queue until the next _write/call — which may never come for an idle emitter. Queued events are effectively lost. The 'connect' handler (line 33-36) flushes the queue, but only fires if _connect actually creates a connection, which only happens on the next _write call.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/svg_agent_host.js",
+      "line": 42,
+      "fn_name": "parse",
+      "bug": "Line 41-42: `const size = json.length + 1; this.instance.exports.dealloc_bytes(outPtr, size)` passes CHARACTER count + 1 to dealloc_bytes, but the wasm allocated by BYTE count (UTF-8). _writeStr (line 81) correctly returns `len: buf.length` (bytes). For non-ASCII SVG text (e.g. CJK labels, emoji agent names), json.length (chars) < byte count, so dealloc_bytes receives a smaller size than allocated — wasm-side allocator may leak the trailing bytes or mis-account. Inconsistent with _writeStr's byte-length convention used everywhere else in this file (mutate lines 56-57 correctly pass idLen/stLen as bytes).",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/redact.js",
+      "line": 11,
+      "fn_name": "<module top-level>",
+      "bug": "SENSITIVE_KEY regex includes `session` (line 11) which over-redacts benign keys like 'session_id', 'session_count', 'session_timeout' — keys whose value is often a non-sensitive identifier, not a secret. Combined with line 69 `typeof val === 'string'`, a session_id string value becomes `<redacted:sha256:...>` in exports, breaking downstream debugging/audit correlation. Over-redaction reduces usefulness of exports without meaningfully improving security.",
+      "severity": "LOW"
+    },
+    {
+      "file": "shell/src/companion_inject.js",
+      "line": 222,
+      "fn_name": "showMenu",
+      "bug": "showMenu references `expanded` (line 222: `['💬 Nixi ' + (expanded ? 'hide' : 'show'), 'companion']`) but `expanded` is declared with `let` at line 414 — AFTER showMenu is defined (line 219). showMenu is only invoked from the contextmenu event handler (line 211) which fires after init, so at runtime `expanded` is initialized by then and no TDZ error occurs. However, this is a fragile ordering dependency: if showMenu is ever called synchronously during init before line 414 executes, it throws ReferenceError (TDZ). The function closes over a `let` declared 200 lines below its own definition.",
+      "severity": "LOW"
+    }
+  ]
+}

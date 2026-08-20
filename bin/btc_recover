@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# bin/btc_recover · recover BTC wallet from a BIP39 mnemonic · scan all 4 standard paths
+#
+# Usage:
+#   bin/btc_recover "word1 word2 ... word12"
+#   bin/btc_recover --file mnemonic.txt
+#   bin/btc_recover --file mnemonic.txt --passphrase "extra word"
+#   bin/btc_recover --file mnemonic.txt --depth 20         (check first 20 addresses)
+#   echo "word1 ... word12" | bin/btc_recover
+#
+# Scans these 4 standard BIP derivation paths (the 4 address types in modern wallets):
+#   BIP44   m/44'/0'/0'/0/i    P2PKH        legacy '1...'
+#   BIP49   m/49'/0'/0'/0/i    P2SH-P2WPKH  wrapped SegWit '3...'
+#   BIP84   m/84'/0'/0'/0/i    P2WPKH       native SegWit 'bc1q...'
+#   BIP86   m/86'/0'/0'/0/i    P2TR         Taproot 'bc1p...'
+#
+# Reports balance at each derived address via mempool.space public API.
+#
+# SECURITY: this script runs in a hot terminal on a hot machine. For a real wallet
+# with real funds, run it on an air-gapped machine OR use Electrum/Sparrow with
+# a hardware wallet. Never paste real mnemonics into chat history.
+
+set -uo pipefail
+
+PHRASE=""
+PASSPHRASE=""
+DEPTH=5
+
+# Parse args · accumulate positional tokens into PHRASE
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --file)        PHRASE=$(cat "$2"); shift 2 ;;
+        --passphrase)  PASSPHRASE="$2";    shift 2 ;;
+        --depth)       DEPTH="$2";         shift 2 ;;
+        --help|-h)     sed -n '2,30p' "$0"; exit 0 ;;
+        --)            shift; PHRASE="$*"; break ;;
+        -*)            echo "unknown flag: $1" >&2; exit 1 ;;
+        *)             # Accumulate non-flag tokens until next flag
+                       [ -n "$PHRASE" ] && PHRASE="$PHRASE "
+                       PHRASE="${PHRASE}$1"
+                       shift ;;
+    esac
+done
+
+# Stdin fallback
+if [ -z "$PHRASE" ] && [ ! -t 0 ]; then PHRASE=$(cat); fi
+
+if [ -z "$PHRASE" ]; then
+    echo "Usage: bin/btc_recover \"<12-24 words>\""
+    echo "       bin/btc_recover --file mnemonic.txt [--passphrase X] [--depth N]"
+    exit 1
+fi
+
+# Normalize whitespace
+PHRASE=$(echo "$PHRASE" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')
+WORD_COUNT=$(echo "$PHRASE" | awk '{print NF}')
+
+case $WORD_COUNT in
+    12|15|18|21|24) : ;;
+    *) echo "ERROR: phrase has $WORD_COUNT words · must be 12/15/18/21/24" >&2; exit 1 ;;
+esac
+
+echo ""
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo "  BTC WALLET RECOVERY · from BIP39 mnemonic"
+echo "  ═══════════════════════════════════════════════════════════════════"
+echo ""
+echo "  word count:   $WORD_COUNT"
+echo "  depth/path:   $DEPTH addresses"
+echo "  passphrase:   ${PASSPHRASE:+[set]}"
+echo ""
+
+VENV_PY=/data/Projects/ATLAS/.venv/bin/python3
+
+# Install bip_utils if missing
+if ! $VENV_PY -c "import bip_utils" 2>/dev/null; then
+    echo "  installing bip_utils (one-time)..." >&2
+    /data/Projects/ATLAS/.venv/bin/pip install bip_utils >&2 2>&1 | tail -3 >&2
+fi
+
+# Export for the Python heredoc
+export _PHRASE="$PHRASE"
+export _PASSPHRASE="$PASSPHRASE"
+export _DEPTH="$DEPTH"
+
+$VENV_PY <<'PYEOF'
+import os, json, urllib.request, urllib.error, time
+
+phrase = os.environ.get("_PHRASE", "").strip()
+passphrase = os.environ.get("_PASSPHRASE", "")
+depth = int(os.environ.get("_DEPTH", "5"))
+
+try:
+    from bip_utils import (
+        Bip39SeedGenerator, Bip39MnemonicValidator,
+        Bip44, Bip49, Bip84, Bip86,
+        Bip44Coins, Bip49Coins, Bip84Coins, Bip86Coins,
+        Bip44Changes,
+    )
+except ImportError as e:
+    print(f"  bip_utils not available: {e}")
+    raise SystemExit(2)
+
+# Validate
+try:
+    Bip39MnemonicValidator().Validate(phrase)
+except Exception as e:
+    print(f"  ✗ INVALID BIP39 phrase: {e}")
+    raise SystemExit(3)
+
+# Derive 64-byte master seed (PBKDF2-HMAC-SHA512 · 2048 iter)
+seed = Bip39SeedGenerator(phrase).Generate(passphrase)
+print(f"  ✓ MNEMONIC VALID")
+print(f"  master seed (64 bytes · BIP32 root):")
+print(f"    {seed.hex()}")
+print()
+
+paths = [
+    ("BIP44 (legacy P2PKH '1...')",   Bip44, Bip44Coins.BITCOIN, "m/44'/0'/0'/0"),
+    ("BIP49 (wrapped SegWit '3...')", Bip49, Bip49Coins.BITCOIN, "m/49'/0'/0'/0"),
+    ("BIP84 (native SegWit 'bc1q')",  Bip84, Bip84Coins.BITCOIN, "m/84'/0'/0'/0"),
+    ("BIP86 (Taproot 'bc1p')",        Bip86, Bip86Coins.BITCOIN, "m/86'/0'/0'/0"),
+]
+
+all_addrs = []
+for name, mod, coin, path in paths:
+    print(f"  {name}")
+    print(f"    path: {path}/i")
+    bip = mod.FromSeed(seed, coin).Purpose().Coin().Account(0).Change(Bip44Changes.CHAIN_EXT)
+    for i in range(depth):
+        addr_obj = bip.AddressIndex(i)
+        addr = addr_obj.PublicKey().ToAddress()
+        all_addrs.append({"path": f"{path}/{i}", "kind": name, "i": i, "address": addr})
+        print(f"      [{i:>2d}]  {addr}")
+    print()
+
+print(f"  ─────────────────────────────────────────────────────────────────")
+print(f"  CHECKING ON-CHAIN BALANCE for {len(all_addrs)} derived addresses...")
+print(f"  via mempool.space (3s polite rate · est ~{len(all_addrs)*3}s wall)")
+print(f"  ─────────────────────────────────────────────────────────────────\n")
+
+UA = "ATLAS-btc-recover/1.0"
+total_sat = 0
+funded_addrs = []
+for r in all_addrs:
+    try:
+        req = urllib.request.Request(f"https://mempool.space/api/address/{r['address']}",
+                                       headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            d = json.loads(resp.read())
+        funded = d["chain_stats"]["funded_txo_sum"] + d["mempool_stats"]["funded_txo_sum"]
+        spent  = d["chain_stats"]["spent_txo_sum"]  + d["mempool_stats"]["spent_txo_sum"]
+        bal = funded - spent
+        txc = d["chain_stats"]["tx_count"] + d["mempool_stats"]["tx_count"]
+        total_sat += bal
+        if bal > 0:
+            funded_addrs.append({**r, "balance_sat": bal, "tx_count": txc})
+            mark = "★ FUNDS"
+        else:
+            mark = "  empty"
+        if txc > 0 or bal > 0:
+            print(f"    {mark}  {r['kind'][:30]:<30s}  [{r['i']:>2d}]  {r['address']:<44s}  bal={bal:>12,d} sat  tx={txc}")
+        time.sleep(3)
+    except Exception as e:
+        print(f"            {r['kind'][:30]:<30s}  [{r['i']:>2d}]  {r['address']:<44s}  fetch fail: {e}")
+
+print()
+print(f"  ═══════════════════════════════════════════════════════════════════")
+print(f"  RECOVERY SUMMARY")
+print(f"  ═══════════════════════════════════════════════════════════════════")
+print(f"  total addresses scanned: {len(all_addrs)}")
+print(f"  funded addresses found:  {len(funded_addrs)}")
+print(f"  total balance:           {total_sat:>15,d} satoshis = {total_sat/1e8:.8f} BTC")
+
+if funded_addrs:
+    print(f"\n  ✓ WALLET HAS FUNDS · funded addresses:")
+    for f in funded_addrs:
+        print(f"    {f['address']:<44s}  {f['balance_sat']/1e8:>15.8f} BTC  ({f['path']})")
+    print(f"\n  TO SPEND:")
+    print(f"    1) install Electrum or Sparrow on a clean machine")
+    print(f"    2) restore wallet from the same 12 words + passphrase")
+    print(f"    3) wallet will see these funds · sign + broadcast a tx normally")
+else:
+    print(f"\n  ⚠ NO FUNDS at the first {depth} addresses per path.")
+    print(f"     Possible reasons:")
+    print(f"       1) this mnemonic was never funded (e.g. it's a demo from this chat)")
+    print(f"       2) uses a non-standard derivation path (try a different wallet)")
+    print(f"       3) funds are at indices ≥ {depth} (re-run with --depth 20 or higher)")
+    print(f"       4) wallet uses a passphrase you haven't provided (--passphrase X)")
+PYEOF
+
+PY_EXIT=$?
+if [ $PY_EXIT -ne 0 ]; then
+    echo ""
+    echo "  python helper exited with code $PY_EXIT" >&2
+fi
+exit $PY_EXIT

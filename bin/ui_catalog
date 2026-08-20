@@ -1,0 +1,337 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""ui_catalog — keep docs/architecture/gui-elements.md + per-app ui_catalog.yaml
+in sync with the actual app.py / surface.py files.
+
+Two artifacts per app are produced:
+
+  apps/<name>/ui_catalog.yaml      machine-readable inventory of every GUI element
+                                   (Name, Component, Scope, file:line, Anchor,
+                                   Connections, API/bin)
+  apps/<name>/ui_catalog.json      same, JSON copy for fast LLM consumption
+
+And a global one:
+  docs/architecture/gui-elements.md   the human-readable index; this script
+                                   regenerates the per-app inventory tables
+                                   from each ui_catalog.yaml
+
+Usage:
+  bin/ui_catalog --register <name>     # called by bin/new_app on creation
+  bin/ui_catalog --scan <name>         # re-extract elements for one app
+  bin/ui_catalog --rebuild             # re-extract + regenerate gui-elements.md
+  bin/ui_catalog --list                # list all apps with element counts
+  bin/ui_catalog --doc                 # regenerate gui-elements.md only
+
+RECREATE NOTES (for future AI):
+  - Master doc:    /data/Projects/ATLAS/apps/CLAUDE.md
+  - This script reads app.py via Python AST so unsafe imports never run.
+    Gradio components are detected by attribute access:
+      `gr.Dropdown(...)` → ast.Call with func.attr in GRADIO_COMPONENTS
+      `st.button(...)`   → same for STREAMLIT_COMPONENTS
+  - Handler wiring is detected from `.click(`, `.change(`, etc. attached
+    to a previously assigned variable. We do not interpret the args
+    semantically — we just record the textual reference for the doc.
+  - The DEMO BANNER is detected via the literal "ATLAS DEMO" string
+    inside any gr.HTML / st.markdown call; if missing the script
+    emits a WARN row so reviewers notice the missing banner.
+"""
+import argparse, ast, json, re, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+APPS = ATLAS / "apps"
+DOC_P = ATLAS / "docs" / "architecture" / "gui-elements.md"
+
+GRADIO_COMPONENTS = {
+    "HTML", "Markdown", "Textbox", "Number", "Slider", "Dropdown",
+    "Checkbox", "Radio", "File", "Image", "Gallery", "Audio", "Video",
+    "Button", "Group", "Row", "Column", "Tab", "Tabs", "Accordion",
+    "Code", "JSON", "Plot", "Dataframe", "ColorPicker", "DateTime",
+    "DownloadButton", "ClearButton", "ChatInterface", "Chatbot",
+}
+STREAMLIT_COMPONENTS = {
+    "text_input", "text_area", "number_input", "slider", "selectbox",
+    "multiselect", "checkbox", "radio", "file_uploader", "image",
+    "video", "audio", "button", "form_submit_button", "tabs", "expander",
+    "columns", "container", "sidebar", "markdown", "title", "header",
+    "subheader", "info", "warning", "error", "success", "dataframe",
+    "json", "code", "metric", "progress",
+}
+
+EVENT_METHODS = {"click", "change", "submit", "input", "select", "release",
+                 "upload", "stream", "blur", "focus"}
+
+
+def _detect_kind(src):
+    if "import gradio" in src or "import gradio as gr" in src: return "gradio"
+    if "import streamlit" in src or "import streamlit as st" in src: return "streamlit"
+    return "unknown"
+
+
+def _short_call(node):
+    """Render an ast.Call's func + a few kwargs as a short string."""
+    try:
+        # func part
+        if isinstance(node.func, ast.Attribute):
+            obj = node.func.value.id if isinstance(node.func.value, ast.Name) else "?"
+            name = node.func.attr
+            head = f"{obj}.{name}"
+        elif isinstance(node.func, ast.Name):
+            head = node.func.id
+        else:
+            head = "<call>"
+        # short kwargs preview (just the keys)
+        kw_keys = [k.arg for k in node.keywords if k.arg]
+        return head + ("(" + ",".join(kw_keys[:3]) + ")" if kw_keys else "()")
+    except Exception:
+        return "<call>"
+
+
+def _is_component_call(node, kind):
+    if not isinstance(node, ast.Call): return None, None
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        obj = func.value.id
+        name = func.attr
+        if kind == "gradio" and obj == "gr" and name in GRADIO_COMPONENTS:
+            return "gradio", name
+        if kind == "streamlit" and obj == "st" and name in STREAMLIT_COMPONENTS:
+            return "streamlit", name
+    return None, None
+
+
+def _extract_handlers(tree):
+    """Find chains like `btn.click(handler, [inputs], [outputs])`."""
+    handlers = {}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in EVENT_METHODS):
+            target = node.func.value
+            if isinstance(target, ast.Name):
+                tgt = target.id
+                fn_name = "<lambda>"
+                if node.args:
+                    a0 = node.args[0]
+                    if isinstance(a0, ast.Name): fn_name = a0.id
+                    elif isinstance(a0, ast.Attribute): fn_name = ast.unparse(a0)
+                handlers.setdefault(tgt, []).append(
+                    {"event": node.func.attr, "fn": fn_name, "line": node.lineno})
+    return handlers
+
+
+def _label_for_call(node):
+    """Pull a sensible label = first string arg or `label=` kwarg."""
+    for kw in node.keywords:
+        if kw.arg == "label" and isinstance(kw.value, ast.Constant):
+            return str(kw.value.value)[:64]
+    for arg in node.args:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return arg.value[:64]
+    return ""
+
+
+def scan_app(app_dir):
+    """Return a structured catalog dict for one app."""
+    app_py = app_dir / "app.py"
+    if not app_py.exists():
+        return None
+    src = app_py.read_text()
+    kind = _detect_kind(src)
+    tree = ast.parse(src, filename=str(app_py))
+    handlers = _extract_handlers(tree)
+
+    elements = []
+    # The DEMO BANNER text is typically assigned to a module-level constant
+    # (DEMO_BANNER = "...ATLAS DEMO...") then passed to gr.HTML / st.markdown
+    # by Name reference, so AST-level Constant scanning misses it. Cheapest
+    # reliable detector: literal substring in the file source.
+    demo_banner_found = "ATLAS DEMO" in src
+
+    for node in ast.walk(tree):
+        ck, cname = _is_component_call(node, kind)
+        if not ck: continue
+        line = node.lineno
+        label = _label_for_call(node)
+
+        # find the variable this call is being assigned to (walk parents would
+        # need a parent map; cheap approach: regex on source line)
+        line_src = src.splitlines()[line - 1] if line <= len(src.splitlines()) else ""
+        m = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=", line_src)
+        var = m.group(1) if m else ""
+
+        elements.append({
+            "name": label or var or cname,
+            "component": f"gr.{cname}" if ck == "gradio" else f"st.{cname}",
+            "var": var,
+            "line": line,
+            "label": label,
+            "handlers": handlers.get(var, []),
+        })
+
+    return {
+        "app": app_dir.name,
+        "kind": kind,
+        "demo_banner_found": demo_banner_found,
+        "element_count": len(elements),
+        "elements": elements,
+        "files": {"app_py": str(app_py.relative_to(ATLAS))},
+    }
+
+
+def write_per_app(catalog, app_dir):
+    """Write YAML + JSON copies."""
+    import json as _json
+    (app_dir / "ui_catalog.json").write_text(_json.dumps(catalog, indent=2))
+    # tiny YAML emitter (no PyYAML dep)
+    lines = []
+    lines.append(f"app: {catalog['app']}")
+    lines.append(f"kind: {catalog['kind']}")
+    lines.append(f"demo_banner_found: {str(catalog['demo_banner_found']).lower()}")
+    lines.append(f"element_count: {catalog['element_count']}")
+    lines.append(f"files:")
+    lines.append(f"  app_py: {catalog['files']['app_py']}")
+    lines.append(f"elements:")
+    for e in catalog["elements"]:
+        lines.append(f"  - name: {_yaml_str(e['name'])}")
+        lines.append(f"    component: {_yaml_str(e['component'])}")
+        lines.append(f"    var: {_yaml_str(e['var'])}")
+        lines.append(f"    line: {e['line']}")
+        if e["handlers"]:
+            lines.append(f"    handlers:")
+            for h in e["handlers"]:
+                lines.append(f"      - event: {h['event']}")
+                lines.append(f"        fn: {_yaml_str(h['fn'])}")
+                lines.append(f"        line: {h['line']}")
+        else:
+            lines.append(f"    handlers: []")
+    (app_dir / "ui_catalog.yaml").write_text("\n".join(lines) + "\n")
+
+
+def _yaml_str(s):
+    if s is None: return "''"
+    s = str(s)
+    if any(c in s for c in ":#{}[]&*!|>%@`,"):
+        return '"' + s.replace('"', '\\"') + '"'
+    return s
+
+
+def list_apps():
+    if not APPS.is_dir(): return []
+    return sorted(p for p in APPS.iterdir()
+                  if p.is_dir() and (p / "app.py").exists()
+                  and not p.name.startswith("_"))
+
+
+def regen_doc():
+    """Rewrite the Status table + 'Inventory' counts in gui-elements.md.
+
+    We preserve the hand-curated prose; only the Status table and the
+    per-app status row count are regenerated.
+    """
+    if not DOC_P.exists():
+        print(f"  ✗ doc missing: {DOC_P}"); return False
+    apps = list_apps()
+    rows = []
+    for app in apps:
+        cj = app / "ui_catalog.json"
+        if not cj.exists():
+            rows.append({"name": app.name, "count": "?", "kind": "?", "port": "?",
+                         "status": "PENDING SCAN"})
+            continue
+        cat = json.loads(cj.read_text())
+        rows.append({
+            "name": app.name,
+            "count": cat["element_count"],
+            "kind": cat["kind"],
+            "port": _read_port_from_app(app),
+            "demo_ok": cat["demo_banner_found"],
+        })
+    # build new status block (HTML-comment delimited so we don't blow away prose)
+    block_lines = [
+        "<!-- ui_catalog: BEGIN STATUS (regenerated by bin/ui_catalog) -->",
+        "| App                  | kind      | port  | elements | DEMO banner | status |",
+        "|----------------------|-----------|-------|----------|-------------|--------|",
+    ]
+    for r in rows:
+        block_lines.append(
+            f"| `apps/{r['name']}`   | {r.get('kind','?')}    | {r.get('port','?')}  | {r['count']} | "
+            f"{'✓' if r.get('demo_ok') else '✗'} | "
+            f"{'✅ LIVE' if r.get('demo_ok') else '⚠ banner missing'} |"
+        )
+    block_lines.append("<!-- ui_catalog: END STATUS -->")
+    new_block = "\n".join(block_lines)
+
+    doc = DOC_P.read_text()
+    pat = re.compile(r"<!-- ui_catalog: BEGIN STATUS.*?ui_catalog: END STATUS -->",
+                     re.S)
+    if pat.search(doc):
+        doc = pat.sub(new_block, doc)
+    else:
+        # append before "## How to add a new app"
+        anchor = "## How to add a new app"
+        i = doc.find(anchor)
+        if i < 0: doc += "\n\n" + new_block + "\n"
+        else: doc = doc[:i] + new_block + "\n\n" + doc[i:]
+    DOC_P.write_text(doc)
+    print(f"  ✓ regenerated status block in {DOC_P} ({len(rows)} apps)")
+    return True
+
+
+def _read_port_from_app(app):
+    """Find the literal port the app launches on."""
+    p = app / "app.py"
+    if not p.is_file(): return "?"
+    src = p.read_text()
+    m = re.search(r'APP_PORT["\'],?\s*["\'](\d+)', src)
+    if m: return m.group(1)
+    m = re.search(r'server_port\s*=\s*(\d+)', src)
+    if m: return m.group(1)
+    return "?"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--register", help="scan + re-doc after a new_app run")
+    g.add_argument("--scan", help="re-extract one app")
+    g.add_argument("--rebuild", action="store_true", help="scan all + regen doc")
+    g.add_argument("--doc", action="store_true", help="regenerate gui-elements.md only")
+    g.add_argument("--list", action="store_true")
+    args = ap.parse_args()
+
+    if args.list:
+        for app in list_apps():
+            cj = app / "ui_catalog.json"
+            n = "?" if not cj.exists() else json.loads(cj.read_text())["element_count"]
+            print(f"  {app.name:24s}  elements={n}")
+        return
+
+    if args.scan or args.register:
+        name = args.scan or args.register
+        app_dir = APPS / name
+        if not app_dir.is_dir(): sys.exit(f"no such app: {name}")
+        cat = scan_app(app_dir)
+        if not cat: sys.exit(f"no app.py in {app_dir}")
+        write_per_app(cat, app_dir)
+        print(f"  ✓ {name}  elements={cat['element_count']}  "
+              f"demo_banner={'✓' if cat['demo_banner_found'] else '✗'}")
+        if args.register:
+            regen_doc()
+        return
+
+    if args.rebuild:
+        for app in list_apps():
+            cat = scan_app(app)
+            if cat:
+                write_per_app(cat, app)
+                print(f"  ✓ {app.name}  elements={cat['element_count']}")
+        regen_doc()
+        return
+
+    if args.doc:
+        regen_doc(); return
+
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

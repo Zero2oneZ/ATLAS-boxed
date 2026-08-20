@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""gui_census — deterministic GUI-element census + runtime registry.
+
+Scans web/app.jsx + web/style.css + server.py + docs/architecture/ui-surfaces.md
+and emits gui_registry.json — the same content-addressed treatment as the
+substrate doctrine, applied to every visible element.
+
+Schema per element:
+  element_id      stable identifier (component name | selector | route | workflow key)
+  structure_hash  blake2b(type|level|scope|element_id)[:16]   ← Zobrist-equivalent
+  type            react-component | css-selector | css-custom-property |
+                  api-route | workflow-entry | flow-function | card-kind
+  level           one of 11 canonical surfaces (chrome-bar / app-rail / ...)
+                  or 'global' / 'public-microsite'
+  scope           operator | customer | end-user | admin | all
+  visibility_gates  short string condition (e.g., 'data-skin!=customer')
+  depends_on      list of upstream hooks / services / contexts
+  propagates_to   list of downstream APIs / state mutations / surfaces
+  data_tour_id    Tour Guide marker or null
+  reuse_count     grep-count of references to this element across the repo
+  maturity        wound | soft_clot | scab | scar | tissue   (clotting ladder)
+  file_path       absolute path
+  line            line number (best-effort)
+
+Usage:
+  gui_census                emit gui_registry.json (default)
+  gui_census --stats        summary only
+  gui_census --json         full registry to stdout
+  gui_census --level <name> filter by canonical surface
+  gui_census --scope <name> filter by scope (operator|customer|all|...)
+  gui_census --orphan       elements with reuse_count == 1
+  gui_census --untracked    components without data-tour-id
+  gui_census --diff         re-scan, show what changed vs last write
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path("/data/Projects/ATLAS")
+APP_JSX = ROOT / "web" / "app.jsx"
+STYLE_CSS = ROOT / "web" / "style.css"
+SCENES_CSS = ROOT / "web" / "branding" / "nixstring-scenes.css"
+SERVER_PY = ROOT / "server.py"
+UI_SURFACES_DOC = ROOT / "docs" / "architecture" / "ui-surfaces.md"
+OUT = ROOT / "gui_registry.json"
+
+# Canonical 11 surfaces per ui-surfaces.md
+SURFACES = [
+    "chrome-bar", "app-rail", "project-sidebar", "app-facets",
+    "workspace", "composer", "boost-dial", "agents-dock",
+    "card-surface", "manager", "tour-overlay",
+    # Auxiliary (not in the 11 but referenced)
+    "global", "public-microsite",
+]
+
+# Heuristics for level inference from naming
+LEVEL_HINTS = {
+    "chrome-bar":      [r"\btopnav\b", r"\bNixstring\b", r"\bSearchBar\b", r"\bTopNav"],
+    "app-rail":        [r"\bside-app-rail\b", r"\bSideAppRail\b", r"\bApp Rail\b"],
+    "project-sidebar": [r"\bsidebar\b", r"\bProject Sidebar\b"],
+    "app-facets":      [r"\bapp-context-tabs\b", r"\bAppContextTabs\b", r"\bAppFacets"],
+    "composer":        [r"\bcomposer\b", r"\bComposer\b"],
+    "boost-dial":      [r"\bboost-dial\b", r"\bBoostDial\b"],
+    "agents-dock":     [r"\bside-agents-dock\b", r"\bSideAgentsDock\b", r"\bAgents Dock\b"],
+    "card-surface":    [r"\bCard\b", r"\bCARD_TYPES\b", r"\bMessageCard\b"],
+    "manager":         [r"\bSettings\b", r"\bManager\b", r"\bSection\b"],
+    "tour-overlay":    [r"\bTour\b", r"\bdata-tour-id\b"],
+    "workspace":       [r"\bWorkspace\b", r"\bchat-feed\b", r"\bmain\b"],
+}
+
+# Maturity buckets by reuse_count (clotting ladder)
+def maturity_for(reuse: int) -> str:
+    if reuse <= 1:  return "wound"
+    if reuse <= 3:  return "soft_clot"
+    if reuse <= 10: return "scab"
+    if reuse <= 30: return "scar"
+    return "tissue"
+
+def structure_hash(type_: str, level: str, scope: str, element_id: str) -> str:
+    h = hashlib.blake2b(digest_size=8)
+    h.update(f"{type_}|{level}|{scope}|{element_id}".encode())
+    return h.hexdigest()
+
+def infer_level(text: str, default: str = "global") -> str:
+    for level, patterns in LEVEL_HINTS.items():
+        for p in patterns:
+            if re.search(p, text):
+                return level
+    return default
+
+def grep_count(needle: str, *files: Path) -> int:
+    n = 0
+    for f in files:
+        try:
+            with open(f, "r", errors="ignore") as fh:
+                for line in fh:
+                    n += line.count(needle)
+        except FileNotFoundError:
+            continue
+    return n
+
+# ─── SCANNERS ─────────────────────────────────────────────────────────────
+
+def scan_jsx_components(text: str) -> list[dict]:
+    """Find React components: function X(...) or const X = (...) => or export default function X."""
+    rows = []
+    lines = text.split("\n")
+    pat_fn  = re.compile(r"^\s*(?:export\s+default\s+)?function\s+([A-Z]\w+)\s*\(")
+    pat_arr = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z]\w+)\s*=\s*(?:React\.memo\s*\(\s*)?\(\s*(?:\{[^}]*\}|\w+)?\s*\)\s*=>")
+    pat_use = re.compile(r"^\s*(?:export\s+)?function\s+(use[A-Z]\w+)\s*\(")  # hooks
+
+    seen = set()
+    for i, line in enumerate(lines, 1):
+        for m in (pat_fn.match(line), pat_arr.match(line), pat_use.match(line)):
+            if not m: continue
+            name = m.group(1)
+            if name in seen or name in {"React"}: continue
+            seen.add(name)
+
+            # Look forward ~50 lines for data-tour-id + scope hints
+            block = "\n".join(lines[i-1:min(i+50, len(lines))])
+            tour_id = None
+            tm = re.search(r'data-tour-id="([^"]+)"', block)
+            if tm: tour_id = tm.group(1)
+
+            # Scope inference
+            scope = "all"
+            if re.search(r'role\s*[!=]==?\s*"customer"', block): scope = "operator"
+            elif re.search(r'role\s*[!=]==?\s*"admin"', block):   scope = "operator"
+            elif re.search(r'role\s*[!=]==?\s*"operator"', block): scope = "operator"
+            elif "data-operator-only" in block: scope = "operator"
+            elif "customer" in block.lower() and "Customer" in name: scope = "customer"
+
+            # Visibility gates (short)
+            gates = []
+            if "return null" in block: gates.append("conditional-render")
+            if "role !==" in block: gates.append("role-gated")
+            if not gates: gates.append("none")
+
+            level = infer_level(name + " " + (tour_id or ""))
+
+            rows.append({
+                "element_id": name,
+                "type": "react-component" if not name.startswith("use") else "react-hook",
+                "level": level,
+                "scope": scope,
+                "visibility_gates": ",".join(gates),
+                "depends_on": [],
+                "propagates_to": [],
+                "data_tour_id": tour_id,
+                "file_path": str(APP_JSX),
+                "line": i,
+            })
+    return rows
+
+def scan_css_scope(path: Path) -> list[dict]:
+    """Find CSS selectors that gate scope / propagate state."""
+    rows = []
+    if not path.exists(): return rows
+    text = path.read_text(errors="ignore")
+    lines = text.split("\n")
+
+    # Scope-defining patterns
+    patterns = [
+        # (regex, type, level_default, scope_default)
+        (r'^\s*(\.[\w-]+)\s*\{',                     "css-selector", None, "all"),
+        (r'^\s*(body\[data-skin="customer"\][^{]*)\{', "css-selector", "global", "customer"),
+        (r'^\s*(body\[data-tenant=[^]]*\][^{]*)\{',  "css-selector", "global", "all"),
+        (r'^\s*(\[data-operator-only\][^{]*)\{',     "css-selector", "global", "operator"),
+        (r'^\s*(--scene-[\w-]+)\s*:',                "css-custom-property", "global", "all"),
+        (r'^\s*(--brand-[\w-]+)\s*:',                "css-custom-property", "global", "customer"),
+        (r'^\s*@media\s*\(([^)]+)\)',                "css-media-query", "global", "all"),
+    ]
+    seen = set()
+    for i, line in enumerate(lines, 1):
+        for pat, type_, lvl_default, scope in patterns:
+            m = re.match(pat, line)
+            if not m: continue
+            sel = m.group(1).strip()
+            key = (sel, type_)
+            if key in seen: continue
+            seen.add(key)
+
+            # Skip noise: utility selectors
+            if type_ == "css-selector":
+                if any(noise in sel for noise in ["::-webkit", "::before", "::after", ":hover"]):
+                    continue
+                if len(sel) < 5: continue
+
+            level = lvl_default or infer_level(sel)
+            gate = "always" if scope == "all" else (
+                "display:none when data-skin=customer" if "customer" in sel else
+                "operator-only" if "operator-only" in sel else
+                ("media:" + sel) if type_ == "css-media-query" else
+                "always"
+            )
+            rows.append({
+                "element_id": sel,
+                "type": type_,
+                "level": level,
+                "scope": scope,
+                "visibility_gates": gate,
+                "depends_on": [],
+                "propagates_to": [],
+                "data_tour_id": None,
+                "file_path": str(path),
+                "line": i,
+            })
+    return rows
+
+def scan_server_py(text: str) -> list[dict]:
+    """Find /api/* endpoints + WORKFLOWS entries + flow_* functions."""
+    rows = []
+    lines = text.split("\n")
+
+    # API routes (do_GET / do_POST + self.path == "/api/...")
+    pat_path_eq = re.compile(r'self\.path\s*==\s*"(/api/[^"]+)"')
+    pat_path_sw = re.compile(r'self\.path\.startswith\("(/api/[^"]+)"\)')
+    seen_routes = set()
+    for i, line in enumerate(lines, 1):
+        for pat in (pat_path_eq, pat_path_sw):
+            for m in pat.finditer(line):
+                path = m.group(1).rstrip("/")
+                if path in seen_routes: continue
+                seen_routes.add(path)
+                scope = "operator" if any(k in path for k in [
+                    "/accounts/", "/team/", "/health/", "/notifications/",
+                    "/webhooks/", "/mcp/", "/marketplace/", "/prompts/",
+                    "/identity/", "/voice/", "/proxy/", "/ptc/", "/spawn",
+                    "/cases/create", "/cases/update", "/cases/publish", "/cases/archive",
+                ]) else "all"
+                level = infer_level(path)
+                rows.append({
+                    "element_id": path,
+                    "type": "api-route",
+                    "level": level,
+                    "scope": scope,
+                    "visibility_gates": "auth-required" if scope == "operator" else "public",
+                    "depends_on": [],
+                    "propagates_to": [],
+                    "data_tour_id": None,
+                    "file_path": str(SERVER_PY),
+                    "line": i,
+                })
+
+    # WORKFLOWS = { ... } — find every "key": { ... operator_only: True/False ... }
+    in_workflows = False
+    wf_brace = 0
+    wf_start_line = 0
+    for i, line in enumerate(lines, 1):
+        if "WORKFLOWS" in line and "=" in line and "{" in line:
+            in_workflows = True; wf_brace = line.count("{") - line.count("}"); wf_start_line = i
+            continue
+        if in_workflows:
+            wf_brace += line.count("{") - line.count("}")
+            m = re.match(r'\s*"([\w-]+)"\s*:\s*\{', line)
+            if m and wf_brace > 0:
+                wf_key = m.group(1)
+                # Look forward 30 lines for operator_only flag + steps count
+                fwd = "\n".join(lines[i-1:min(i+30, len(lines))])
+                operator_only = bool(re.search(r'operator_only\s*:\s*True', fwd))
+                steps_match = re.search(r'"steps"\s*:\s*\[', fwd)
+                rows.append({
+                    "element_id": f'WORKFLOWS["{wf_key}"]',
+                    "type": "workflow-entry",
+                    "level": "composer" if not operator_only else (
+                        "app-rail" if wf_key == "new-case" else
+                        "chrome-bar" if wf_key == "new-project" else "composer"
+                    ),
+                    "scope": "operator" if operator_only else "all",
+                    "visibility_gates": "operator_only" if operator_only else "all-roles",
+                    "depends_on": [],
+                    "propagates_to": [],
+                    "data_tour_id": None,
+                    "file_path": str(SERVER_PY),
+                    "line": i,
+                })
+            if wf_brace <= 0:
+                in_workflows = False
+
+    # flow_X functions
+    pat_flow = re.compile(r'^\s*def\s+(flow_\w+)\s*\(')
+    for i, line in enumerate(lines, 1):
+        m = pat_flow.match(line)
+        if not m: continue
+        name = m.group(1)
+        rows.append({
+            "element_id": name,
+            "type": "flow-function",
+            "level": "composer",
+            "scope": "operator" if any(k in name for k in ["case_", "project_", "epic", "ezlynx", "rta_"]) else "all",
+            "visibility_gates": "internal",
+            "depends_on": [],
+            "propagates_to": [],
+            "data_tour_id": None,
+            "file_path": str(SERVER_PY),
+            "line": i,
+        })
+
+    return rows
+
+def scan_card_kinds(jsx_text: str) -> list[dict]:
+    """Extract CARD_TYPES entries — card kind → component dispatch."""
+    rows = []
+    m = re.search(r'CARD_TYPES\s*=\s*\{([^}]+)\}', jsx_text, re.DOTALL)
+    if not m: return rows
+    body = m.group(1)
+    for em in re.finditer(r'"?(\w+)"?\s*:\s*([A-Z]\w+)', body):
+        kind, comp = em.group(1), em.group(2)
+        rows.append({
+            "element_id": f'CARD_TYPES["{kind}"]',
+            "type": "card-kind",
+            "level": "card-surface",
+            "scope": "customer" if kind in {"customer_summary"} else (
+                "operator" if kind in {"quote_options", "rta_status", "composition_preview"} else "all"
+            ),
+            "visibility_gates": "renders-in-chat-feed",
+            "depends_on": [comp],
+            "propagates_to": [],
+            "data_tour_id": None,
+            "file_path": str(APP_JSX),
+            "line": 0,
+        })
+    return rows
+
+# ─── ASSEMBLY ────────────────────────────────────────────────────────────
+
+def build_registry() -> dict:
+    jsx_text = APP_JSX.read_text(errors="ignore") if APP_JSX.exists() else ""
+    css_text = STYLE_CSS.read_text(errors="ignore") if STYLE_CSS.exists() else ""
+    py_text = SERVER_PY.read_text(errors="ignore") if SERVER_PY.exists() else ""
+
+    elements: list[dict] = []
+    elements += scan_jsx_components(jsx_text)
+    elements += scan_css_scope(STYLE_CSS)
+    elements += scan_css_scope(SCENES_CSS)
+    elements += scan_server_py(py_text)
+    elements += scan_card_kinds(jsx_text)
+
+    # Compute reuse + maturity + structure_hash per element
+    for el in elements:
+        needle = el["element_id"]
+        # Strip CARD_TYPES["x"] → x for grep
+        if needle.startswith('CARD_TYPES["'):
+            needle = needle[len('CARD_TYPES["'):-2]
+        # Strip WORKFLOWS["x"] → x for grep
+        elif needle.startswith('WORKFLOWS["'):
+            needle = needle[len('WORKFLOWS["'):-2]
+        reuse = grep_count(needle, APP_JSX, STYLE_CSS, SCENES_CSS, SERVER_PY)
+        el["reuse_count"] = max(reuse, 1)
+        el["maturity"] = maturity_for(reuse)
+        el["structure_hash"] = structure_hash(
+            el["type"], el["level"], el["scope"], el["element_id"]
+        )
+
+    # Stats
+    by_type: dict = {}
+    by_level: dict = {}
+    by_scope: dict = {}
+    by_maturity: dict = {}
+    tour_count = 0
+    operator_only_count = 0
+    customer_visible_count = 0
+    for el in elements:
+        by_type[el["type"]] = by_type.get(el["type"], 0) + 1
+        by_level[el["level"]] = by_level.get(el["level"], 0) + 1
+        by_scope[el["scope"]] = by_scope.get(el["scope"], 0) + 1
+        by_maturity[el["maturity"]] = by_maturity.get(el["maturity"], 0) + 1
+        if el.get("data_tour_id"): tour_count += 1
+        if el["scope"] == "operator": operator_only_count += 1
+        if el["scope"] in ("customer", "all"): customer_visible_count += 1
+
+    return {
+        "version": "0.1.0",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "doctrine": "atlas-speculative-substrate-2026-06-21.md (Layer 5 — Surface)",
+        "schema_notes": (
+            "Every GUI element gets content-addressed treatment per the substrate "
+            "doctrine. structure_hash = blake2b(type|level|scope|element_id)[:16] "
+            "— Zobrist-equivalent for UI position. Same maturity ladder as clotting."
+        ),
+        "surfaces": SURFACES,
+        "stats": {
+            "total_elements": len(elements),
+            "by_type": by_type,
+            "by_level": by_level,
+            "by_scope": by_scope,
+            "by_maturity": by_maturity,
+            "tour_marked": tour_count,
+            "operator_only": operator_only_count,
+            "customer_visible": customer_visible_count,
+        },
+        "elements": elements,
+    }
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stats", action="store_true", help="summary only")
+    ap.add_argument("--json", action="store_true", help="full registry to stdout")
+    ap.add_argument("--level", help="filter by canonical surface")
+    ap.add_argument("--scope", help="filter by scope")
+    ap.add_argument("--type", help="filter by element type")
+    ap.add_argument("--orphan", action="store_true", help="reuse_count == 1")
+    ap.add_argument("--untracked", action="store_true", help="components without data-tour-id")
+    ap.add_argument("--diff", action="store_true", help="re-scan, show changes vs last write")
+    args = ap.parse_args()
+
+    reg = build_registry()
+
+    # --diff mode
+    if args.diff:
+        prev = json.loads(OUT.read_text()) if OUT.exists() else {"elements": []}
+        prev_hashes = {e["structure_hash"]: e for e in prev["elements"]}
+        new_hashes = {e["structure_hash"]: e for e in reg["elements"]}
+        added = [e for h, e in new_hashes.items() if h not in prev_hashes]
+        removed = [e for h, e in prev_hashes.items() if h not in new_hashes]
+        print(f"diff: +{len(added)} added, -{len(removed)} removed")
+        for e in added[:20]:
+            print(f"  + {e['type']:18s} {e['level']:14s} {e['scope']:10s} {e['element_id']}")
+        for e in removed[:20]:
+            print(f"  - {e['type']:18s} {e['level']:14s} {e['scope']:10s} {e['element_id']}")
+        return
+
+    # --stats
+    if args.stats:
+        print(f"GUI registry — {reg['generated_at']}")
+        print(f"  total elements:       {reg['stats']['total_elements']}")
+        print(f"  tour-marked:          {reg['stats']['tour_marked']}")
+        print(f"  operator_only:        {reg['stats']['operator_only']}")
+        print(f"  customer_visible:     {reg['stats']['customer_visible']}")
+        print()
+        print("  by type:")
+        for k, v in sorted(reg["stats"]["by_type"].items(), key=lambda x: -x[1]):
+            print(f"    {k:20s} {v:5d}")
+        print()
+        print("  by level (11 canonical + global/public):")
+        for k, v in sorted(reg["stats"]["by_level"].items(), key=lambda x: -x[1]):
+            print(f"    {k:20s} {v:5d}")
+        print()
+        print("  by scope:")
+        for k, v in sorted(reg["stats"]["by_scope"].items(), key=lambda x: -x[1]):
+            print(f"    {k:20s} {v:5d}")
+        print()
+        print("  by maturity (clotting ladder):")
+        for k in ["wound", "soft_clot", "scab", "scar", "tissue"]:
+            v = reg["stats"]["by_maturity"].get(k, 0)
+            print(f"    {k:20s} {v:5d}")
+        return
+
+    # Filter
+    els = reg["elements"]
+    if args.level: els = [e for e in els if e["level"] == args.level]
+    if args.scope: els = [e for e in els if e["scope"] == args.scope]
+    if args.type:  els = [e for e in els if e["type"] == args.type]
+    if args.orphan: els = [e for e in els if e["reuse_count"] <= 1]
+    if args.untracked:
+        els = [e for e in els if e["type"] == "react-component" and not e.get("data_tour_id")]
+
+    if args.json:
+        print(json.dumps({**reg, "elements": els}, indent=2))
+        return
+
+    # Default: write gui_registry.json
+    if not (args.level or args.scope or args.type or args.orphan or args.untracked):
+        OUT.write_text(json.dumps(reg, indent=2))
+        print(f"wrote {OUT} ({len(reg['elements'])} elements)")
+    else:
+        # Filtered: print a table
+        print(f"{'TYPE':20s} {'LEVEL':14s} {'SCOPE':10s} {'MATURITY':10s} {'REUSE':5s} {'TOUR':18s} {'ID'}")
+        for e in els[:200]:
+            tour = e.get("data_tour_id") or "-"
+            print(f"{e['type']:20s} {e['level']:14s} {e['scope']:10s} {e['maturity']:10s} "
+                  f"{e['reuse_count']:5d} {tour[:18]:18s} {e['element_id'][:60]}")
+        print(f"({len(els)} matches)")
+
+if __name__ == "__main__":
+    main()

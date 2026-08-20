@@ -1,0 +1,210 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cold_triage — label incoming web content COLD (no inference) first, promote the clean inputs,
+and defer the expensive vision pass until it's actually needed.
+
+Everything grabbed from other websites (pinterest pins, crawled/harvested images) runs through here:
+  1. COLD PASS (pure Pillow · zero inference · ~ms): detect blank/uniform background, a centered
+     single subject (headshot-like), and overall visual complexity → a cleanliness + promote score.
+  2. LABEL: attach source website + case-use + the cold flags as searchable semantic metadata.
+  3. PROMOTE: clean headshots / blank backgrounds rank up — they're the cheap-to-process inputs, so
+     downstream cold-code (bg-remove, crop, compose) can handle them WITHOUT an inference pass.
+  4. DEFER inference: only when the cold pass is uncertain (or --vision) do we fire qwen2.5vl (local,
+     free) for rich semantic tags — cached + labelled into the graph.
+
+  cold_triage triage <path|url> [--source URL] [--case CASE] [--vision]
+  cold_triage vision <path|url|cid>                 force the deferred VL pass (local qwen2.5vl)
+  cold_triage search <query> [--clean] [--case C]   search the labelled index (promote-ranked)
+  cold_triage promoted [--n 20]                      the promoted (clean, cold-ready) inputs
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "ingest_labels.sqlite"
+CACHE_DIR = ATLAS / "r0" / "uploads"
+CLEAN_THRESHOLD = 0.62      # cleanliness above this → cold-ready, no inference needed
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def db():
+    first = not DB.exists()
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS ingest(cid TEXT PRIMARY KEY, path TEXT, source TEXT,
+        case_use TEXT, w INT, h INT, blank_bg REAL, complexity REAL, centered REAL, cleanliness REAL,
+        cold_ready INT, promote REAL, flags TEXT, semantic TEXT, vision_json TEXT, ts TEXT)""")
+    c.commit()
+    if first:
+        try: os.chmod(DB, 0o600)
+        except Exception: pass
+    return c
+
+def _fetch(ref):
+    """Resolve a path or URL to a local file (downloads URLs into r0/uploads, content-addressed)."""
+    if ref.startswith(("http://", "https://")):
+        try:
+            raw = urllib.request.urlopen(ref, timeout=10).read()
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            ext = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png"
+            p = CACHE_DIR / (hashlib.sha256(raw).hexdigest()[:16] + "." + ext)
+            p.write_bytes(raw); return str(p)
+        except Exception: return None
+    return ref if Path(ref).exists() else None
+
+def _cold(path):
+    """The COLD pass — pure Pillow, no inference, no numpy. Returns deterministic signals."""
+    from PIL import Image, ImageFilter, ImageStat
+    im = Image.open(path).convert("RGB")
+    W, H = im.size
+    small = im.copy(); small.thumbnail((96, 96))
+    sw, sh = small.size
+    px = list(small.getdata())
+    # 1. blank background: variance of the border ring. low variance → uniform/studio bg.
+    border = []
+    for i, (x, y) in enumerate([(x, y) for y in range(sh) for x in range(sw)]):
+        if x == 0 or y == 0 or x == sw - 1 or y == sh - 1: border.append(px[i])
+    def _var(vals):
+        if not vals: return 0.0
+        m = [sum(c[k] for c in vals) / len(vals) for k in range(3)]
+        return sum(sum((c[k] - m[k]) ** 2 for k in range(3)) for c in vals) / len(vals)
+    bvar = _var(border)                     # 0 (flat) .. ~ up to ~20000
+    blank_bg = max(0.0, min(1.0, 1.0 - bvar / 2200.0))
+    # 2. complexity: edge density via FIND_EDGES mean brightness (0 flat .. 255 busy)
+    edges = small.convert("L").filter(ImageFilter.FIND_EDGES)
+    edge_mean = ImageStat.Stat(edges).mean[0]
+    complexity = max(0.0, min(1.0, edge_mean / 60.0))
+    # 3. centered subject (headshot-like): edge mass in the center/upper-center 3x3 cells vs the rest
+    ed = list(edges.getdata()); ew, eh = edges.size
+    def cell(cx, cy):
+        s = 0
+        for y in range(eh * cy // 3, eh * (cy + 1) // 3):
+            for x in range(ew * cx // 3, ew * (cx + 1) // 3):
+                s += ed[y * ew + x]
+        return s
+    total = sum(ed) or 1
+    center_mass = (cell(1, 0) + cell(1, 1)) / total     # top-center + center
+    centered = max(0.0, min(1.0, center_mass * 2.4))
+    # cleanliness: blank bg + low complexity + a centered subject
+    cleanliness = round(0.5 * blank_bg + 0.3 * (1 - complexity) + 0.2 * centered, 3)
+    headshot_like = blank_bg > 0.55 and centered > 0.30 and 0.55 <= W / max(H, 1) <= 1.6
+    flags = []
+    if blank_bg > 0.62: flags.append("blank_bg")
+    if headshot_like: flags.append("headshot")
+    if complexity < 0.4: flags.append("simple")
+    if cleanliness >= CLEAN_THRESHOLD: flags.append("cold_ready")
+    return {"w": W, "h": H, "blank_bg": round(blank_bg, 3), "complexity": round(complexity, 3),
+            "centered": round(centered, 3), "cleanliness": cleanliness,
+            "cold_ready": cleanliness >= CLEAN_THRESHOLD, "flags": flags}
+
+def triage(ref, source="", case="", vision=False):
+    path = _fetch(ref)
+    if not path: return {"ok": False, "error": f"could not resolve image: {ref}"}
+    try: cold = _cold(path)
+    except Exception as e: return {"ok": False, "error": f"cold pass failed: {e}"}
+    cid = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    # promote score: clean, cold-ready inputs rank up (cheap to process → surface first)
+    promote = round(cold["cleanliness"] * (1.15 if cold["cold_ready"] else 1.0), 3)
+    semantic = " ".join(filter(None, [source, case] + cold["flags"] + [f"{cold['w']}x{cold['h']}"]))
+    c = db()
+    c.execute("""INSERT OR REPLACE INTO ingest VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (cid, path, source, case, cold["w"], cold["h"], cold["blank_bg"], cold["complexity"],
+               cold["centered"], cold["cleanliness"], int(cold["cold_ready"]), promote,
+               json.dumps(cold["flags"]), semantic, None, _now()))
+    c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"ingest:{cid}", "web_ingest",
+            f"web content · {source or 'web'} · {','.join(cold['flags']) or 'unlabeled'} · clean {cold['cleanliness']}",
+            scope="rlp-atlas", label=f"ingest · {','.join(cold['flags'][:2]) or 'raw'}",
+            dims={"source": source, "case": case, "cleanliness": cold["cleanliness"], "promote": promote})
+    except Exception: pass
+    out = {"ok": True, "cid": cid, "source": source, "case_use": case, **cold, "promote": promote,
+           "needs_vision": not cold["cold_ready"],
+           "note": "cold-ready → no inference needed" if cold["cold_ready"] else "uncertain → run `cold_triage vision` for rich tags"}
+    if vision or not cold["cold_ready"]:
+        v = _vision(path, cid)
+        if v.get("ok"): out["vision"] = v.get("tags")
+    return out
+
+def label_link(url, source="", case="", flags=None, cleanliness=0.0, w=0, h=0):
+    """NO-DOWNLOAD label — the browser ran the cold pass client-side; we keep only the LABEL + the
+    HYPERLINK (never the asset). Builds the searchable 'browse = search engine' index for free."""
+    flags = flags or []
+    cid = "lnk_" + hashlib.sha256(url.encode()).hexdigest()[:13]
+    cold_ready = "cold_ready" in flags
+    promote = round(float(cleanliness) * (1.15 if cold_ready else 1.0), 3)
+    semantic = " ".join(filter(None, [source, case] + flags + ([f"{w}x{h}"] if w else [])))
+    c = db()
+    c.execute("INSERT OR REPLACE INTO ingest VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (cid, url, source, case, int(w), int(h), None, None, None, float(cleanliness),
+               int(cold_ready), promote, json.dumps(flags), semantic, None, _now()))
+    c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"link:{cid}", "browse_label",
+            f"browsed · {source or 'web'} · {','.join(flags) or 'raw'} · {url[:60]}",
+            scope="rlp-atlas", label=f"link · {','.join(flags[:2]) or 'raw'}",
+            dims={"source": source, "case": case, "url": url, "cleanliness": cleanliness, "promote": promote})
+    except Exception: pass
+    return {"ok": True, "cid": cid, "url": url, "promote": promote, "cold_ready": cold_ready, "held": False}
+
+def _vision(path, cid=None):
+    """The DEFERRED inference pass — local qwen2.5vl (free), cached. Only runs on demand / uncertainty."""
+    import base64
+    try:
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        body = json.dumps({"model": "qwen2.5vl:3b", "prompt":
+            "Describe this image for search in strict JSON: {\"subjects\":[..],\"setting\":\"..\",\"bg\":\"blank|busy|scene\",\"crop\":\"headshot|upper_body|full_body|object|other\",\"tags\":[..]}. JSON only.",
+            "images": [b64], "stream": False, "format": "json"}).encode()
+        req = urllib.request.Request("http://localhost:11434/api/generate", data=body, headers={"Content-Type": "application/json"})
+        resp = json.loads(urllib.request.urlopen(req, timeout=60).read())
+        tags = json.loads(resp.get("response", "{}"))
+    except Exception as e:
+        return {"ok": False, "error": f"vision pass unavailable: {e}"}
+    if cid:
+        try:
+            c = db(); sem = c.execute("SELECT semantic FROM ingest WHERE cid=?", (cid,)).fetchone()
+            extra = " ".join(tags.get("subjects", []) + tags.get("tags", []) + [tags.get("setting", ""), tags.get("crop", "")])
+            c.execute("UPDATE ingest SET vision_json=?, semantic=? WHERE cid=?",
+                      (json.dumps(tags), ((sem[0] if sem else "") + " " + extra).strip(), cid)); c.commit(); c.close()
+        except Exception: pass
+    return {"ok": True, "tags": tags}
+
+def search(query, clean=False, case=None, n=20):
+    c = db(); q = f"%{query.lower()}%"
+    sql = "SELECT cid,source,case_use,cleanliness,promote,flags,semantic FROM ingest WHERE lower(semantic) LIKE ?"
+    args = [q]
+    if clean: sql += " AND cold_ready=1"
+    if case: sql += " AND case_use=?"; args.append(case)
+    sql += " ORDER BY promote DESC LIMIT ?"; args.append(n)
+    rows = c.execute(sql, args).fetchall(); c.close()
+    return {"ok": True, "query": query, "results": [
+        {"cid": r[0], "source": r[1], "case_use": r[2], "cleanliness": r[3], "promote": r[4],
+         "flags": json.loads(r[5] or "[]")} for r in rows]}
+
+def promoted(n=20):
+    c = db(); rows = c.execute("SELECT cid,source,case_use,cleanliness,promote,flags FROM ingest WHERE cold_ready=1 ORDER BY promote DESC LIMIT ?", (n,)).fetchall(); c.close()
+    return {"ok": True, "promoted": [{"cid": r[0], "source": r[1], "case_use": r[2], "cleanliness": r[3], "promote": r[4], "flags": json.loads(r[5] or "[]")} for r in rows]}
+
+def main():
+    ap = argparse.ArgumentParser(prog="cold_triage")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("triage"); t.add_argument("ref"); t.add_argument("--source", default=""); t.add_argument("--case", default=""); t.add_argument("--vision", action="store_true")
+    v = sub.add_parser("vision"); v.add_argument("ref")
+    s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--clean", action="store_true"); s.add_argument("--case")
+    p = sub.add_parser("promoted"); p.add_argument("--n", type=int, default=20)
+    lk = sub.add_parser("link"); lk.add_argument("url"); lk.add_argument("--source", default=""); lk.add_argument("--case", default="")
+    lk.add_argument("--flags", default=""); lk.add_argument("--cleanliness", type=float, default=0.0); lk.add_argument("--w", type=int, default=0); lk.add_argument("--h", type=int, default=0)
+    a = ap.parse_args()
+    if a.cmd == "triage": print(json.dumps(triage(a.ref, a.source, a.case, a.vision), indent=2))
+    elif a.cmd == "vision":
+        path = _fetch(a.ref) or a.ref
+        cid = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16] if Path(path).exists() else None
+        print(json.dumps(_vision(path, cid), indent=2))
+    elif a.cmd == "search": print(json.dumps(search(a.query, a.clean, a.case), indent=2))
+    elif a.cmd == "promoted": print(json.dumps(promoted(a.n), indent=2))
+    elif a.cmd == "link": print(json.dumps(label_link(a.url, a.source, a.case, [f for f in a.flags.split(",") if f], a.cleanliness, a.w, a.h)))
+
+if __name__ == "__main__":
+    main()

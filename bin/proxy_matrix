@@ -1,0 +1,405 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""proxy_matrix — droplet endpoint launcher + proxy routing matrix for ATLAS.
+
+Design:
+  - A registry maps public path prefixes → backend base URLs.
+  - Backends live on z21 (127.0.0.1 or tailnet) and are exposed to the
+    droplet through one Caddy reverse_proxy block each, or through a single
+    catch-all that routes by prefix.
+  - /api/proxy/matrix  -> JSON routing table (public, read-only).
+  - /api/proxy/health  -> per-backend probe results.
+  - /api/proxy/launch  -> register or update a backend route.
+  - Any path under a registered prefix is proxied to the matched backend.
+
+The goal is to maximize the number of useful endpoints the droplet can host
+without rewriting each backend.  Caddy on the droplet does TLS termination
+and reverse-proxies everything to this matrix; the matrix then fans out.
+
+USAGE:
+  proxy_matrix serve --port 7800
+  proxy_matrix matrix                       # print current registry
+  proxy_matrix launch --name route_api --target http://127.0.0.1:7100 --paths /route,/v1/chat/completions
+  proxy_matrix health                       # probe every backend
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, hmac, json, os, subprocess, sys, threading, urllib.error, urllib.request
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+REGISTRY_PATH = ATLAS / "r0" / "proxy_matrix_registry.json"
+MATRIX_JSON = ATLAS / "r0" / "proxy_matrix.json"
+MATRIX_SVG = ATLAS / "r0" / "proxy_matrix.svg"
+DEFAULT_PORT = int(os.environ.get("PROXY_MATRIX_PORT", "7800"))
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _log_event(kind: str, meta: dict):
+    try:
+        subprocess.run(
+            [str(ATLAS / "bin" / "atlas_log"), "emit",
+             "--bin", "proxy_matrix",
+             "--kind", kind,
+             "--session", os.environ.get("ATLAS_SESSION_CID", "unknown"),
+             "--meta", json.dumps(meta, default=str)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        pass
+
+
+# ── default registry: every ATLAS service that should be reachable from the droplet ──
+def _default_registry() -> dict:
+    return {
+        "generated_at": _now(),
+        "comment": "public_path -> backend_base. Order matters: longer/more-specific prefixes first.",
+        "backends": [
+            {
+                "name": "master_mind",
+                "target": "http://127.0.0.1:7801",
+                "paths": ["/chat", "/scan", "/status", "/rag", "/loop", "/health"],
+                "description": "CENTRALIZED CHAT SANDBOX — ALL prompts route through 5-persona deep scan before inference. The single entry point for all ATLAS chat.",
+                "required": True,
+            },
+            {
+                "name": "route_api",
+                "target": "http://127.0.0.1:7100",
+                "paths": ["/route", "/v1/chat/completions", "/stats", "/ledger"],
+                "description": "trick_router / OpenAI-compatible inference routing — called BY master_mind after deep scan",
+                "required": False,
+            },
+            {
+                "name": "atlas_bb",
+                "target": "http://127.0.0.1:7901",
+                "paths": ["/api/atlas.bb", "/api/atlas_bb"],
+                "description": "renderable .bb runtime + JSON feed loop",
+                "required": False,
+            },
+            {
+                "name": "gpu_governor",
+                "target": "http://127.0.0.1:11430",
+                "paths": ["/api/gpu", "/gpu"],
+                "description": "GPU placement + status",
+                "required": False,
+            },
+            {
+                "name": "gpud_status",
+                "target": "http://127.0.0.1:11430",
+                "paths": ["/status", "/health"],
+                "description": "GPU governor health",
+                "required": False,
+            },
+            {
+                "name": "ollama",
+                "target": "http://127.0.0.1:11434",
+                "paths": ["/api/tags", "/api/generate", "/api/embed", "/api/ps"],
+                "description": "local Ollama daemon",
+                "required": False,
+            },
+            {
+                "name": "legacy_7000",
+                "target": "http://127.0.0.1:7000",
+                "paths": ["/api/id", "/api/invite", "/api/admin"],
+                "description": "legacy ATLAS server.py monolith",
+                "required": False,
+            },
+            {
+                "name": "subnet_calc",
+                "target": "http://127.0.0.1:7802",
+                "paths": ["/api/proxy/subnet", "/api/proxy/spoof"],
+                "description": "IP subnet math + confusable IP check",
+                "required": False,
+            },
+            {
+                "name": "arena",
+                "target": "http://127.0.0.1:7804",
+                "paths": ["/api/arena"],
+                "description": "ARENA multi-agent debate visualization — SVG node/edge control plane",
+                "required": False,
+            },
+            {
+                "name": "home",
+                "target": "http://127.0.0.1:7900",
+                "paths": ["/"],
+                "description": "ATLAS home engine — main GUI + APIs",
+                "required": True,
+            },
+        ]
+    }
+
+
+def _load_registry() -> dict:
+    if REGISTRY_PATH.exists():
+        data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        if "backends" in data:
+            return data
+    reg = _default_registry()
+    _save_registry(reg)
+    return reg
+
+
+def _save_registry(reg: dict):
+    REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REGISTRY_PATH.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+
+
+def _match_backend(path: str, reg: dict, host: str = "") -> dict | None:
+    """Return the backend with the longest registered prefix that matches path.
+    If host is provided, domains[] in the registry can override prefix routing."""
+    host = (host or "").lower().split(":")[0]
+    # 1. Domain-specific routing: exact or wildcard subdomain match
+    if host:
+        for dm in reg.get("domains", []):
+            if dm["domain"] == host:
+                prefix = dm.get("path", "/")
+                if prefix == "/" or path == prefix or path.startswith(prefix + "/"):
+                    # still apply prefix routing within the domain's preferred backend
+                    for be in reg.get("backends", []):
+                        if be["name"] == dm["backend"]:
+                            return be
+    # 2. Prefix routing across all backends (longest match wins)
+    best_be = None
+    best_len = -1
+    for be in reg.get("backends", []):
+        for prefix in be.get("paths", []):
+            matched = False
+            if prefix == "/" and path.startswith("/"):
+                matched = True
+            elif path == prefix or path.startswith(prefix + "/"):
+                matched = True
+            elif prefix.endswith("/") and path.startswith(prefix):
+                matched = True
+            if matched and len(prefix) > best_len:
+                best_be = be
+                best_len = len(prefix)
+    return best_be
+
+
+def _proxy_request(method: str, target_base: str, target_path: str, headers: dict, body: bytes | None, timeout: int = 30) -> tuple[int, bytes, str]:
+    url = target_base.rstrip("/") + target_path
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in headers.items():
+        if k.lower() not in ("host", "content-length"):
+            req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("Content-Type", "application/octet-stream")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers.get("Content-Type", "application/json")
+    except Exception as e:
+        return 502, json.dumps({"ok": False, "error": f"proxy error: {e}"}).encode(), "application/json"
+
+
+def _health_probe(target: str) -> dict:
+    url = target.rstrip("/") + "/health"
+    try:
+        with urllib.request.urlopen(url, timeout=4) as r:
+            return {"up": True, "status": r.status}
+    except Exception as e:
+        return {"up": False, "error": type(e).__name__}
+
+
+def build_matrix_report() -> dict:
+    reg = _load_registry()
+    report = {
+        "generated_at": _now(),
+        "port": DEFAULT_PORT,
+        "backends": [],
+        "domains": reg.get("domains", []),
+        "dns_pending": reg.get("dns_pending", []),
+        "total_paths": 0,
+    }
+    for be in reg.get("backends", []):
+        health = _health_probe(be["target"])
+        paths = be.get("paths", [])
+        report["backends"].append({
+            "name": be["name"],
+            "target": be["target"],
+            "paths": paths,
+            "health": health,
+            "required": be.get("required", False),
+            "description": be.get("description", ""),
+        })
+        report["total_paths"] += len(paths)
+    report["up_count"] = sum(1 for b in report["backends"] if b["health"]["up"])
+    return report
+
+
+def emit_matrix_artifacts():
+    report = build_matrix_report()
+    MATRIX_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    MATRIX_SVG.write_text(_build_matrix_svg(report), encoding="utf-8")
+    _log_event("proxy_matrix.matrix", {
+        "backends": len(report["backends"]),
+        "total_paths": report["total_paths"],
+        "up_count": report["up_count"],
+    })
+    return report
+
+
+def _build_matrix_svg(report: dict) -> str:
+    rows = report.get("backends", [])
+    h = max(180, 60 + len(rows) * 30)
+    w = 720
+    y = 50
+    bars = []
+    for i, be in enumerate(rows):
+        yc = y + i * 30
+        color = "#2ea043" if be["health"]["up"] else "#f85149"
+        path_str = ", ".join(be["paths"][:3]) + ("…" if len(be["paths"]) > 3 else "")
+        bars.append(
+            f'<rect x="20" y="{yc}" width="14" height="14" rx="3" fill="{color}"/>'
+            f'<text x="42" y="{yc + 11}" fill="#e6edf3" font-size="12" font-weight="600">{be["name"]}</text>'
+            f'<text x="180" y="{yc + 11}" fill="#8b98a8" font-size="11">{path_str}</text>'
+            f'<text x="520" y="{yc + 11}" fill="#8b98a8" font-size="11">{be["target"].replace("http://", "")}</text>'
+        )
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <rect width="{w}" height="{h}" fill="#05070c"/>
+  <text x="20" y="32" fill="#e6edf3" font-size="16" font-weight="700">ATLAS proxy matrix · {report["up_count"]}/{len(rows)} up · {report["total_paths"]} paths</text>
+  {"\n  ".join(bars)}
+</svg>
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code: int, body: bytes, ct: str = "application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj: dict, code: int = 200):
+        self._send(code, json.dumps(obj, indent=2).encode(), "application/json")
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/proxy/matrix":
+            return self._json(build_matrix_report())
+        if path == "/api/proxy/health":
+            return self._json(build_matrix_report())
+        if path == "/api/proxy/matrix.svg":
+            emit_matrix_artifacts()
+            return self._send(200, MATRIX_SVG.read_bytes(), "image/svg+xml")
+        # proxy everything else
+        host = self.headers.get("Host", "")
+        reg = _load_registry()
+        be = _match_backend(path, reg, host)
+        if not be:
+            return self._json({"ok": False, "error": "no backend registered for path", "path": path}, 404)
+        target_path = self.path
+        headers = {k: self.headers[k] for k in self.headers.keys()}
+        status, body, ct = _proxy_request("GET", be["target"], target_path, headers, None)
+        self._send(status, body, ct)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(n) if n else b""
+        if path == "/api/proxy/launch":
+            payload = json.loads(body or b"{}")
+            return self._handle_launch(payload)
+        host = self.headers.get("Host", "")
+        reg = _load_registry()
+        be = _match_backend(path, reg, host)
+        if not be:
+            return self._json({"ok": False, "error": "no backend registered for path", "path": path}, 404)
+        target_path = self.path
+        headers = {k: self.headers[k] for k in self.headers.keys()}
+        status, resp, ct = _proxy_request("POST", be["target"], target_path, headers, body)
+        self._send(status, resp, ct)
+
+    def _handle_launch(self, payload: dict):
+        name = payload.get("name", "").strip()
+        target = payload.get("target", "").strip()
+        paths = [p.strip() for p in payload.get("paths", []) if p.strip()]
+        if not name or not target or not paths:
+            return self._json({"ok": False, "error": "name, target, and paths required"}, 400)
+        reg = _load_registry()
+        # replace or append
+        reg["backends"] = [b for b in reg.get("backends", []) if b["name"] != name]
+        reg["backends"].append({
+            "name": name,
+            "target": target,
+            "paths": paths,
+            "description": payload.get("description", ""),
+            "required": payload.get("required", False),
+            "added_at": _now(),
+        })
+        reg["generated_at"] = _now()
+        _save_registry(reg)
+        report = emit_matrix_artifacts()
+        _log_event("proxy_matrix.launch", {"name": name, "target": target, "paths": paths})
+        return self._json({"ok": True, "name": name, "matrix": report})
+
+
+def cmd_serve(args):
+    port = args.port
+    print(f"proxy_matrix · http://127.0.0.1:{port}/api/proxy/matrix", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.allow_reuse_address = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped")
+
+
+def cmd_matrix(_):
+    print(json.dumps(build_matrix_report(), indent=2))
+
+
+def cmd_health(_):
+    print(json.dumps(build_matrix_report(), indent=2))
+
+
+def cmd_launch(args):
+    payload = {
+        "name": args.name,
+        "target": args.target,
+        "paths": args.paths.split(",") if args.paths else [],
+        "description": args.description or "",
+        "required": args.required,
+    }
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{DEFAULT_PORT}/api/proxy/launch",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            print(r.read().decode())
+    except urllib.error.HTTPError as e:
+        print(e.read().decode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description="proxy_matrix — droplet endpoint launcher + routing matrix")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("serve", help="run the proxy matrix HTTP server")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.set_defaults(func=cmd_serve)
+    sub.add_parser("matrix", help="print the current routing matrix").set_defaults(func=cmd_matrix)
+    sub.add_parser("health", help="probe every backend").set_defaults(func=cmd_health)
+    p = sub.add_parser("launch", help="register a backend via the running server")
+    p.add_argument("--name", required=True)
+    p.add_argument("--target", required=True)
+    p.add_argument("--paths", required=True, help="comma-separated public paths")
+    p.add_argument("--description", default="")
+    p.add_argument("--required", action="store_true")
+    p.set_defaults(func=cmd_launch)
+    p = sub.add_parser("init", help="write the default registry without serving")
+    p.set_defaults(func=lambda _: print(json.dumps(emit_matrix_artifacts(), indent=2)))
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,238 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""intake_agent — the LOOP-CLOSER.
+
+Reads pending change-requests (r0/intake/<cid>.json, status=pending) — the records the
+Explorer's ＋Add → Launch flow writes — and runs a MULTI-PASS, free-local process that turns
+a free-text instruction into a concrete, reviewable implementation proposal:
+
+  PASS 0  gather   — specialized context from history + tools + code graph  ($0, deterministic)
+                     tool_rag query · ccu route/recall/digest
+  PASS 1  plan     — local inference → numbered decision-tree of steps       (free · qwen2.5:3b)
+  PASS 2  refine   — local inference → critique · risks · final steps        (the back-and-forth)
+  RECORD           — every pass pinned as plan + CCU history (register_root)
+  REPORT           — notify + atlas_log + rewrite r0/intake/<cid>.json status→proposed
+
+Default is PROPOSE ($0, no code touched). --apply runs headless `claude -p` inside an isolated
+git worktree to produce a real diff (OPT-IN, spends API tokens — gated behind the $0 rule).
+
+  intake_agent list [--scope S]
+  intake_agent run <cid> [--apply] [--model local|sonnet|opus]
+  intake_agent runall [--scope S] [--limit N]
+  intake_agent show <cid>
+"""
+from __future__ import annotations
+import argparse, json, os, subprocess, sys, datetime
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+BIN = ATLAS / "bin"
+INTAKE = ATLAS / "r0" / "intake"
+sys.path.insert(0, str(BIN))
+try:
+    import atlaslib
+except Exception:
+    atlaslib = None
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _sh(args, timeout=30, env=None):
+    e = dict(os.environ)
+    if env: e.update(env)
+    try:
+        r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout, env=e)
+        return r.stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _local(prompt, task_kind="CHAT", timeout=120):
+    """One FREE local inference turn via route_api (ROUTE_LOCAL_ONLY=1 → qwen2.5:3b, $0)."""
+    out = _sh([BIN / "route_api", "once", json.dumps({"text": prompt, "task_kind": task_kind})],
+              timeout=timeout, env={"ROUTE_LOCAL_ONLY": "1"})
+    try:
+        d = json.loads(out)
+        return (d.get("answer") or "").strip(), float(d.get("est_cost_usd") or 0.0)
+    except Exception:
+        return "", 0.0
+
+
+# ── PASS 0 · gather specialized context (deterministic, $0) ─────────────
+def gather(instr, scope):
+    ctx = {"tools": [], "history": "", "recall": "", "digest": ""}
+    tr = _sh([BIN / "tool_rag", "query", instr, "--json", "-k", "6"], timeout=25)
+    try:
+        ctx["tools"] = [{"name": t["name"], "path": t.get("path", ""), "desc": (t.get("description") or "")[:90]}
+                        for t in json.loads(tr)][:6]
+    except Exception: pass
+    rt = _sh([BIN / "ccu", "route", instr, "--budget", "6", "--per-scope", "3"], timeout=25)
+    try:
+        d = json.loads(rt); ch = d.get("burst_chain") or d.get("gate", {}).get("selected") or []
+        ctx["history"] = "\n".join("- " + (str(x.get("text") or x.get("label") or x)[:110]) for x in ch[:8]) if isinstance(ch, list) else ""
+    except Exception: pass
+    ctx["recall"] = _sh([BIN / "ccu", "recall", instr, "-k", "4"], timeout=25)[:1400]
+    ctx["digest"] = _sh([BIN / "ccu", "digest", "--project", scope.replace("rlp-", ""), "--top", "5"], timeout=20)[:800]
+    return ctx
+
+
+def ctx_block(ctx):
+    t = "\n".join(f"  · {x['name']} ({x['path']}) — {x['desc']}" for x in ctx["tools"])
+    parts = []
+    if t: parts.append("RELEVANT TOOLS/BINS:\n" + t)
+    if ctx["history"]: parts.append("PRIOR RELATED WORK (history graph):\n" + ctx["history"])
+    if ctx["digest"] and "__ERR__" not in ctx["digest"]: parts.append("CURRENT FOCUS:\n" + ctx["digest"])
+    return "\n\n".join(parts)[:2600]
+
+
+def _steps_from(text):
+    steps = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s: continue
+        # numbered / bulleted lines become steps
+        import re
+        m = re.match(r"^(?:\d+[.)]\s*|[-*•]\s*)(.+)$", s)
+        if m: steps.append(m.group(1).strip())
+    if not steps:  # fallback: first few non-empty sentences
+        steps = [s.strip() for s in text.split(". ") if s.strip()][:6]
+    return steps[:12]
+
+
+# ── the run ─────────────────────────────────────────────────────────────
+def process(cid, apply=False, model="local"):
+    f = INTAKE / f"{cid}.json"
+    if not f.exists(): return {"error": f"no change-request {cid}"}
+    rec = json.loads(f.read_text())
+    scope = rec.get("scope", "rlp-atlas")
+    instr = (rec.get("instruction") or "").strip() or f"process file {rec.get('file')}"
+    rec["status"] = "processing"; rec["worker_started"] = _now(); f.write_text(json.dumps(rec, indent=1))
+
+    passes = []; cost = 0.0
+    # PASS 0
+    ctx = gather(instr, scope); cb = ctx_block(ctx)
+    passes.append({"pass": 0, "name": "gather", "tools": len(ctx["tools"]), "chars": len(cb)})
+
+    # PASS 1 — plan / decision-tree
+    p1 = (f"You are an implementation planner for the ATLAS codebase.\n"
+          f"INSTRUCTION: {instr}\nPROJECT SCOPE: {scope}\n\n{cb}\n\n"
+          f"Output a concise numbered plan of concrete implementation steps. Each step names the "
+          f"file/bin to touch and the exact change. No prose before or after — just the numbered list.")
+    plan_txt, c1 = _local(p1, "CHAT"); cost += c1
+    steps = _steps_from(plan_txt)
+    passes.append({"pass": 1, "name": "plan", "steps": len(steps), "cost": c1})
+
+    # PASS 2 — refine / critique (the back-and-forth)
+    p2 = (f"Critique this implementation plan for the instruction: {instr}\n\n"
+          f"PLAN:\n" + "\n".join(f"{i+1}. {s}" for i, s in enumerate(steps)) +
+          f"\n\nList RISKS/GAPS (max 4 bullets), then output the FINAL numbered step list "
+          f"(corrected & ordered). Format:\nRISKS:\n- ...\nFINAL:\n1. ...")
+    refine_txt, c2 = _local(p2, "CHAT"); cost += c2
+    risks, final_steps = [], steps
+    if "FINAL:" in refine_txt.upper():
+        import re
+        up = refine_txt
+        ri = re.split(r"(?i)final:", up, 1)
+        rr = ri[0]
+        risks = [l.strip("-•* ").strip() for l in rr.splitlines() if l.strip().startswith(("-", "•", "*"))][:4]
+        fs = _steps_from(ri[1]) if len(ri) > 1 else []
+        if fs: final_steps = fs
+    passes.append({"pass": 2, "name": "refine", "risks": len(risks), "steps": len(final_steps), "cost": c2})
+
+    # ── record as plan + CCU history ────────────────────────────────────
+    plan_id = None
+    pj = _sh([BIN / "plan", "new", "loop_close", "--intent", instr[:120]], timeout=15)
+    try: plan_id = json.loads(pj).get("plan_id")
+    except Exception:
+        import re
+        m = re.search(r"\b([0-9a-f]{16})\b", pj); plan_id = m.group(1) if m else None
+    if atlaslib:
+        try:
+            atlaslib.register_root(f"loopclose:{cid}", "change_plan", instr, scope=scope, commit=False,
+                                   dims={"case_use": "loop_close", "reasoning": "; ".join(risks)[:200],
+                                         "status": "proposed", "steps": len(final_steps)})
+            for i, s in enumerate(final_steps):
+                atlaslib.register_root(f"loopstep:{cid}:{i}", "loopcloser_step", s, scope=scope, commit=False,
+                                       root=f"loopclose:{cid}", rel="part_of_idea",
+                                       dims={"case_use": "implement_step", "order": i})
+            atlaslib.ccu_commit()
+        except Exception: pass
+
+    # ── APPLY (opt-in) — headless claude -p in an isolated worktree ──────
+    diff_path = None; applied = False
+    if apply and model != "local":
+        wt = ATLAS / ".worktrees" / f"intake-{cid}"
+        _sh([BIN / "gitops", "worktree", "new", f"intake-{cid}"], timeout=60)
+        claude = os.path.expanduser("~/.local/bin/claude")
+        aprompt = (f"{instr}\n\nImplement this change. Context:\n{cb}\n\nPlan:\n" +
+                   "\n".join(f"{i+1}. {s}" for i, s in enumerate(final_steps)))
+        if Path(claude).exists() and wt.exists():
+            _sh([claude, "-p", "--model", model, "--output-format", "text"], timeout=600)  # runs in cwd; see note
+            diff = _sh(["git", "-C", str(wt), "diff"], timeout=30)
+            if diff and "__ERR__" not in diff:
+                dp = INTAKE / f"{cid}.diff"; dp.write_text(diff); diff_path = str(dp); applied = True
+
+    # ── build the report + write status back ────────────────────────────
+    report = _report_md(instr, scope, ctx, final_steps, risks, passes, cost, applied)
+    rec.update({"status": "applied" if applied else "proposed", "plan_id": plan_id,
+                "steps": final_steps, "risks": risks, "passes": passes, "model": model,
+                "cost_usd": round(cost, 6), "context": {"tools": ctx["tools"], "digest": ctx["digest"][:400]},
+                "report": report, "diff": diff_path, "proposed_at": _now()})
+    f.write_text(json.dumps(rec, indent=1))
+
+    # ── report out ──────────────────────────────────────────────────────
+    _sh([BIN / "notify", "broadcast", "--kind", "change_proposed", "--project", "ATLAS",
+         "--payload", json.dumps({"cid": cid, "scope": scope, "steps": len(final_steps), "status": rec["status"]})], timeout=15)
+    _sh([BIN / "atlas_log", "emit", "--bin", "intake_agent", "--kind", "note",
+         "--workflow", "loop_close"], timeout=15)
+    return {"cid": cid, "status": rec["status"], "steps": len(final_steps), "risks": len(risks),
+            "plan_id": plan_id, "cost_usd": round(cost, 6), "passes": len(passes)}
+
+
+def _report_md(instr, scope, ctx, steps, risks, passes, cost, applied):
+    L = [f"# Change proposal · {scope.replace('rlp-','')}", f"**Instruction:** {instr}", ""]
+    L.append(f"_{len(passes)} passes · {sum(1 for _ in steps)} steps · ${cost:.6f} (free local)_" + ("  ·  **APPLIED**" if applied else "  ·  **proposed (review before launch)**"))
+    if ctx["tools"]:
+        L += ["", "## Relevant tools/bins"] + [f"- `{t['name']}` — {t['desc']}" for t in ctx["tools"][:5]]
+    L += ["", "## Steps (decision tree)"] + [f"{i+1}. {s}" for i, s in enumerate(steps)]
+    if risks:
+        L += ["", "## Risks / gaps"] + [f"- {r}" for r in risks]
+    return "\n".join(L)
+
+
+def pending(scope=None):
+    out = []
+    if INTAKE.exists():
+        for f in sorted(INTAKE.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                r = json.loads(f.read_text())
+                if r.get("status") == "pending" and (not scope or r.get("scope") == scope):
+                    out.append(r)
+            except Exception: pass
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="intake_agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list"); p.add_argument("--scope")
+    p = sub.add_parser("run"); p.add_argument("cid"); p.add_argument("--apply", action="store_true"); p.add_argument("--model", default="local")
+    p = sub.add_parser("runall"); p.add_argument("--scope"); p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("show"); p.add_argument("cid")
+    a = ap.parse_args()
+
+    if a.cmd == "list":
+        print(json.dumps({"pending": [{"cid": r["cid"], "scope": r["scope"], "instruction": r["instruction"]} for r in pending(a.scope)]}, indent=1))
+    elif a.cmd == "run":
+        print(json.dumps(process(a.cid, apply=a.apply, model=a.model), indent=1))
+    elif a.cmd == "runall":
+        res = [process(r["cid"]) for r in pending(a.scope)[:a.limit]]
+        print(json.dumps({"processed": res}, indent=1))
+    elif a.cmd == "show":
+        f = INTAKE / f"{a.cid}.json"
+        print(f.read_text() if f.exists() else json.dumps({"error": "not found"}))
+
+
+if __name__ == "__main__":
+    main()

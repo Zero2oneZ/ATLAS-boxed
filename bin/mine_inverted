@@ -1,0 +1,156 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/mine_inverted · proof-of-work against the INVERTED target
+
+Genuine Bitcoin PoW: find nonce such that SHA-256(header) < TARGET
+                    → hash starts with leading ZEROS
+
+Inverted PoW:        find nonce such that SHA-256(header) > INVERSE_TARGET
+                    → hash starts with leading 0xFFs
+
+Mathematically symmetric. Computationally equivalent. Same brute-force structure.
+Satoshi PICKED the zero-side; the FF-side is equally valid math.
+
+Subcommands:
+  mine [--zeros N]        find a hash with N leading 0xFF bytes (default 3)
+  mine-multi [--zeros N]  use multiprocessing across all CPU cores
+  compare                 run both forward and inverted mining for direct comparison
+"""
+import argparse, hashlib, struct, sys, time, multiprocessing as mp
+
+# Use a "block header" built from substrate values · stable starting point
+SUBSTRATE_HEADER = bytes.fromhex(
+    "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"   # genesis
+    "00000000d1145790a8694403d4063f323d499e655c83426834d4ce2f8dd4a2ee"   # block 170
+)
+
+
+def check_inverted(hdr_with_nonce, ff_bytes):
+    """Return True if SHA-256(hdr_with_nonce) starts with `ff_bytes` 0xFF bytes"""
+    h = hashlib.sha256(hashlib.sha256(hdr_with_nonce).digest()).digest()
+    for i in range(ff_bytes):
+        if h[i] != 0xFF: return False, None
+    return True, h
+
+
+def check_forward(hdr_with_nonce, zero_bytes):
+    """Return True if SHA-256(hdr_with_nonce) starts with `zero_bytes` 0x00 bytes"""
+    h = hashlib.sha256(hashlib.sha256(hdr_with_nonce).digest()).digest()
+    for i in range(zero_bytes):
+        if h[i] != 0x00: return False, None
+    return True, h
+
+
+def mine_loop(direction, target_bytes, start_nonce=0, max_attempts=None, base_header=None):
+    """direction: 'inverted' or 'forward' · target_bytes: N leading 0xFF or 0x00"""
+    hdr = base_header or SUBSTRATE_HEADER
+    check = check_inverted if direction == "inverted" else check_forward
+    t0 = time.time()
+    nonce = start_nonce
+    while True:
+        if max_attempts and nonce - start_nonce >= max_attempts:
+            return None
+        cand = hdr + struct.pack("<Q", nonce)
+        ok, h = check(cand, target_bytes)
+        if ok:
+            return {"nonce": nonce, "hash": h.hex(), "elapsed_s": time.time() - t0,
+                    "attempts": nonce - start_nonce, "direction": direction,
+                    "target_bytes": target_bytes}
+        nonce += 1
+
+
+def cmd_mine(args):
+    print()
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    print(f"  INVERTED MINING · target {args.zeros} leading 0xFF bytes")
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    print(f"  difficulty:  1 in 2^{8 * args.zeros} = 1 in {2**(8*args.zeros):,d} hashes expected")
+    print(f"  CPU rate:    ~700K hashes/sec on this machine")
+    print(f"  est wall:    {2**(8*args.zeros) / 700_000:.1f} seconds expected")
+    print()
+    result = mine_loop("inverted", args.zeros)
+    print(f"  ★ FOUND")
+    print(f"    nonce:      {result['nonce']:,d}")
+    print(f"    hash:       {result['hash']}")
+    print(f"    elapsed:    {result['elapsed_s']:.2f} s")
+    print(f"    attempts:   {result['attempts']:,d}")
+    print(f"    rate:       {result['attempts']/result['elapsed_s']:,.0f} h/s")
+    print()
+    print(f"  reading: first {args.zeros} bytes = 0xFF...")
+    print(f"           that's {args.zeros * 8} leading 1-bits (Magicians) instead of zeros (Fools)")
+    print(f"  the inverted PoW found · cryptographically valid for the mirror chain")
+
+
+def worker(args_tuple):
+    direction, target, start, stride, max_attempts, base_hdr = args_tuple
+    nonce = start
+    check = check_inverted if direction == "inverted" else check_forward
+    end = start + max_attempts * stride   # cover max_attempts iterations at this stride
+    while nonce < end:
+        cand = base_hdr + struct.pack("<Q", nonce)
+        ok, h = check(cand, target)
+        if ok:
+            return (nonce, h.hex())
+        nonce += stride
+    return None
+
+
+def cmd_mine_multi(args):
+    print()
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    print(f"  INVERTED MINING (multi-core) · target {args.zeros} leading 0xFF bytes")
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    n_cores = mp.cpu_count()
+    print(f"  spinning up {n_cores} worker processes...")
+    t0 = time.time()
+    max_per_worker = 2 ** (8 * args.zeros) * 10 // n_cores  # 10x expected · safety
+    with mp.Pool(n_cores) as pool:
+        tasks = [("inverted", args.zeros, i, n_cores, max_per_worker, SUBSTRATE_HEADER)
+                 for i in range(n_cores)]
+        # Use imap_unordered to get first-finder
+        for result in pool.imap_unordered(worker, tasks):
+            if result is not None:
+                nonce, h = result
+                pool.terminate()
+                elapsed = time.time() - t0
+                print(f"  ★ FOUND")
+                print(f"    nonce:      {nonce:,d}")
+                print(f"    hash:       {h}")
+                print(f"    elapsed:    {elapsed:.2f} s")
+                print(f"    cores used: {n_cores}")
+                return
+    print(f"  no match in {max_per_worker * n_cores:,d} attempts")
+
+
+def cmd_compare(args):
+    print()
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    print(f"  FORWARD vs INVERTED · same target depth · same substrate")
+    print(f"  ═══════════════════════════════════════════════════════════════════════")
+    for direction in ("forward", "inverted"):
+        char = "0x00 (Fool)" if direction == "forward" else "0xFF (all Magicians)"
+        target = args.zeros
+        print(f"\n  {direction.upper()} · target = {target} leading {char} bytes")
+        t0 = time.time()
+        result = mine_loop(direction, target)
+        elapsed = time.time() - t0
+        print(f"    nonce:    {result['nonce']:,d}")
+        print(f"    hash:     {result['hash']}")
+        print(f"    elapsed:  {elapsed:.2f} s · {result['attempts']:,d} attempts")
+    print()
+    print(f"  → Both directions find a valid hash in similar time.")
+    print(f"    Math is symmetric. The protocol just CHOSE one side.")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("mine"); p.add_argument("--zeros", type=int, default=3,
+                                                 help="number of leading 0xFF bytes (=PoW target)")
+    p = sub.add_parser("mine-multi"); p.add_argument("--zeros", type=int, default=3)
+    p = sub.add_parser("compare"); p.add_argument("--zeros", type=int, default=3)
+    args = ap.parse_args()
+    {"mine": cmd_mine, "mine-multi": cmd_mine_multi, "compare": cmd_compare}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

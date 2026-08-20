@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""atlas_provenance_backfill · Wave 5 agent 06/30
+
+Walks assets/by_category/**/* and infers provenance per migrated asset.
+Appends rows to assets/provenance.jsonl for cids not already covered.
+
+Inference rules (first match wins):
+  1. filename pattern: frame_NNNNN.png         → doom_training (bb-research/<wad>/)
+  2. filename pattern: flux_*.png              → flux_local (FLUX.1-dev)
+  3. filename pattern: comfy_*.png             → comfyui
+  4. filename pattern: i2i_*.png               → atlas_i2i (bin/i2i_* family)
+  5. path origin (INDEX.jsonl source_path)     → use provenance_guess
+  6. path origin (MIGRATION.jsonl old_path)    → infer from prefix
+  7. default                                   → unknown / filename_no_match
+
+Filename patterns apply to the *source* path (old_path / orig_path), NOT
+the CID-renamed file on disk.  asset_migrate renames everything to
+<cid>.<ext>, so origin must come from MIGRATION/INDEX maps.
+
+Caps at 100K appended rows per run.  Honors --dry-run.
+"""
+from __future__ import annotations
+import argparse, json, os, re, sys, time
+from pathlib import Path
+from datetime import datetime, timezone
+
+ASSETS    = Path('/data/Projects/ATLAS/assets')
+BY_CAT    = ASSETS / 'by_category'
+PROV      = ASSETS / 'provenance.jsonl'
+MIG       = ASSETS / 'MIGRATION.jsonl'
+INDEX     = ASSETS / 'INDEX.jsonl'
+
+CID_RE    = re.compile(r'^([0-9a-f]{16})(?:\.[A-Za-z0-9]+)?$')
+
+# Filename pattern → (provenance_label, inferred_from tag)
+# Tested against basename of source path.
+FRAME_RE  = re.compile(r'^frame_\d{4,9}\.[A-Za-z0-9]+$')
+FLUX_RE   = re.compile(r'^flux_', re.I)
+COMFY_RE  = re.compile(r'^comfy_', re.I)
+I2I_RE    = re.compile(r'^i2i_', re.I)
+
+# Path-prefix → provenance label (fallback for rule 6)
+PATH_PREFIX_MAP = [
+    ('/data/Projects/MediaLab/',                'medialab'),
+    ('/data/Projects/ATLAS/passes/',            'atlas_passes'),
+    ('/data/Projects/ATLAS/avatars/',           'atlas_avatars'),
+    ('/data/Projects/ATLAS/forge/',             'atlas_forge'),
+    ('/data/Projects/ATLAS/share/',             'atlas_share'),
+    ('/data/Projects/ATLAS/apps/',              'atlas_apps'),
+    ('/data/Projects/ATLAS/assets/',            'atlas_assets'),
+    ('/data/Projects/ATLAS/',                   'atlas_other'),
+    ('/data/Projects/gently/',                  'gently'),
+    ('/data/Projects/TrollzDotFun/',            'trollz'),
+    ('/data/Projects/MySpace++/',               'myspace++'),
+    ('/data/Projects/Defold/',                  'defold'),
+    ('/data/Projects/Doom-Hub-WAD/',            'doom_hub'),
+    ('/data/Projects/bb-research-development/', 'bb_research_dev'),
+    ('/data/Projects/bb-research/',             'bb_research'),
+    ('/data/Projects/NFT/',                     'nft_assets'),
+    ('/data/Projects/BusterBrowser/',           'buster_browser'),
+    ('/data/Projects/WebAppGraveyard/',         'web_graveyard'),
+    ('/data/Projects/import-bucket/',           'import_bucket'),
+    ('/data/Projects/rigging/',                 'rigging'),
+    ('/data/Projects/sdxl-turbo/',              'sdxl_turbo'),
+    ('/data/Projects/codie-v3/',                'codie_v3'),
+    ('/data/Projects/zero2onez/',               'zero2onez'),
+    ('/data/Projects/VSCode-linux-x64/',        'vscode_dist'),
+    ('/data/Projects/GentlyOS-Rusted-Metal/',   'rusted_metal'),
+    ('/data/Projects/lyv-realty-ai/',           'lyv_realty'),
+    ('/home/tom/',                              'home_tom'),
+]
+
+# DOOM WAD extraction: bb-research(-development)?/training/<wad>/...
+WAD_RE = re.compile(r'/bb-research(?:-development)?/training/([^/]+)/')
+
+
+def normalize_cid(raw: str) -> str:
+    """Accept '<16hex>' or 'sha256:<32hex>' → return first 16 hex."""
+    if not raw:
+        return ''
+    if raw.startswith('sha256:'):
+        raw = raw[7:]
+    return raw[:16].lower()
+
+
+def load_existing_cids() -> set[str]:
+    """All cids already covered by provenance.jsonl (both schemas)."""
+    cids: set[str] = set()
+    if not PROV.exists():
+        return cids
+    with PROV.open() as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                o = json.loads(ln)
+            except Exception:
+                continue
+            cid = o.get('asset_cid') or o.get('cid') or ''
+            cid = normalize_cid(cid)
+            if cid:
+                cids.add(cid)
+    return cids
+
+
+def load_migration_map(limit: int | None = None) -> dict[str, str]:
+    """asset_cid → old_path (source path before migration)."""
+    m: dict[str, str] = {}
+    if not MIG.exists():
+        return m
+    with MIG.open() as f:
+        for i, ln in enumerate(f):
+            if limit and i >= limit:
+                break
+            try:
+                o = json.loads(ln)
+            except Exception:
+                continue
+            cid = normalize_cid(o.get('asset_cid', ''))
+            old = o.get('old_path')
+            if cid and old and cid not in m:
+                m[cid] = old
+    return m
+
+
+def load_index_map(limit: int | None = None) -> dict[str, dict]:
+    """asset_cid → {orig_path, provenance_guess, model_guess, category_guess}."""
+    m: dict[str, dict] = {}
+    if not INDEX.exists():
+        return m
+    with INDEX.open() as f:
+        for i, ln in enumerate(f):
+            if limit and i >= limit:
+                break
+            try:
+                o = json.loads(ln)
+            except Exception:
+                continue
+            cid = normalize_cid(o.get('asset_cid', ''))
+            if cid and cid not in m:
+                m[cid] = {
+                    'orig_path': o.get('orig_path'),
+                    'provenance_guess': o.get('provenance_guess'),
+                    'model_guess': o.get('model_guess'),
+                    'category_guess': o.get('category_guess'),
+                }
+    return m
+
+
+def infer_from_basename(name: str) -> tuple[str, str, dict] | None:
+    """Return (provenance, inferred_from, extras) or None."""
+    if FRAME_RE.match(name):
+        return ('doom_training', 'filename_frame_pattern', {'model': 'doom_wad_capture'})
+    if FLUX_RE.match(name):
+        return ('flux_local', 'filename_flux_pattern', {'model': 'flux.1-dev'})
+    if COMFY_RE.match(name):
+        return ('comfyui', 'filename_comfy_pattern', {'model': 'comfyui'})
+    if I2I_RE.match(name):
+        return ('atlas_i2i', 'filename_i2i_pattern', {'model': 'i2i_family'})
+    return None
+
+
+def infer_from_path(src_path: str) -> tuple[str, str, dict]:
+    """Prefix-based fallback for rule 6."""
+    extras: dict = {}
+    # DOOM WAD extraction
+    wm = WAD_RE.search(src_path)
+    if wm:
+        extras['wad'] = wm.group(1)
+        return ('doom_training', 'path_bb_research_wad', extras)
+    for prefix, label in PATH_PREFIX_MAP:
+        if src_path.startswith(prefix):
+            return (label, 'path_prefix_match', extras)
+    return ('unknown', 'path_no_prefix_match', extras)
+
+
+def iter_migrated_cids(root: Path):
+    """Yield (cid, ext, rel_category, full_path) for every file under by_category."""
+    for cat_dir in sorted(root.iterdir()):
+        if not cat_dir.is_dir():
+            continue
+        cat = cat_dir.name
+        try:
+            for entry in os.scandir(cat_dir):
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                stem, dot, ext = entry.name.partition('.')
+                m = CID_RE.match(entry.name)
+                if not m:
+                    continue
+                cid = m.group(1).lower()
+                yield (cid, ext, cat, entry.path)
+        except FileNotFoundError:
+            continue
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Backfill provenance.jsonl for migrated assets')
+    ap.add_argument('--execute',  action='store_true', help='actually append rows (default: dry-run)')
+    ap.add_argument('--cap', type=int, default=100_000, help='max new rows to append (default 100000)')
+    ap.add_argument('--progress', type=int, default=50_000, help='print progress every N files')
+    ap.add_argument('--quiet',    action='store_true', help='no per-stage chatter')
+    args = ap.parse_args()
+
+    log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
+
+    t0 = time.time()
+    log(f'[1/4] loading existing provenance cids from {PROV}')
+    existing = load_existing_cids()
+    log(f'      → {len(existing)} cids already covered')
+
+    log(f'[2/4] loading MIGRATION map ({MIG.stat().st_size//(1024*1024)} MB) …')
+    mig_map = load_migration_map()
+    log(f'      → {len(mig_map)} cids with source path from MIGRATION')
+
+    log(f'[3/4] loading INDEX map ({INDEX.stat().st_size//(1024*1024)} MB) …')
+    idx_map = load_index_map()
+    log(f'      → {len(idx_map)} cids in INDEX')
+
+    log(f'[4/4] walking {BY_CAT} …')
+
+    # Counters
+    n_seen       = 0
+    n_skip_known = 0
+    n_dup_pass   = 0  # cid encountered twice in this run (e.g. via multiple symlinks)
+    n_appended   = 0
+    n_unknown    = 0
+    n_capped     = 0
+    n_unmatched_remaining = 0  # estimated count past cap
+    by_prov: dict[str, int] = {}
+    by_rule: dict[str, int] = {}
+
+    seen_this_run: set[str] = set()
+    new_rows: list[dict] = []
+
+    capped = False
+    for cid, ext, cat, full_path in iter_migrated_cids(BY_CAT):
+        n_seen += 1
+        if args.progress and n_seen % args.progress == 0:
+            log(f'      … {n_seen:>9,} files scanned · {n_appended:>7,} new rows queued')
+        if cid in existing:
+            n_skip_known += 1
+            continue
+        if cid in seen_this_run:
+            n_dup_pass += 1
+            continue
+        seen_this_run.add(cid)
+
+        # If past the cap, still count what's left (rule 5) so we can report it.
+        if capped:
+            n_unmatched_remaining += 1
+            continue
+
+        # Resolve source path: INDEX preferred (rule 5), MIG fallback (rule 6).
+        idx = idx_map.get(cid)
+        src_path = (idx or {}).get('orig_path') or mig_map.get(cid) or ''
+        basename = os.path.basename(src_path) if src_path else ''
+
+        # Apply rules 1-4 (filename patterns on source basename).
+        inferred = None
+        if basename:
+            inferred = infer_from_basename(basename)
+
+        # Rule 5: INDEX provenance_guess if it's a real label (not 'other'/None).
+        if inferred is None and idx:
+            pg = idx.get('provenance_guess')
+            mg = idx.get('model_guess')
+            if pg and pg not in ('other', 'unknown', None):
+                extras = {}
+                if mg:
+                    extras['model'] = mg
+                inferred = (pg, 'index_provenance_guess', extras)
+
+        # Rule 6: MIGRATION old_path prefix.
+        if inferred is None and src_path:
+            inferred = infer_from_path(src_path)
+
+        # Rule 7: default.
+        if inferred is None:
+            inferred = ('unknown', 'filename_no_match', {})
+            n_unknown += 1
+
+        prov_label, rule_tag, extras = inferred
+        if prov_label == 'unknown':
+            n_unknown += 1
+
+        row = {
+            'asset_cid': cid,
+            'provenance': prov_label,
+            'inferred_from': rule_tag,
+            'source_path': src_path or None,
+            'category': cat,
+            'ext': ext or None,
+            'migrated_path': full_path,
+            'backfilled_at': datetime.now(timezone.utc).isoformat(),
+            'backfill_run': 'atlas_provenance_backfill',
+        }
+        if extras:
+            row.update({k: v for k, v in extras.items() if k not in row})
+
+        new_rows.append(row)
+        n_appended += 1
+        by_prov[prov_label] = by_prov.get(prov_label, 0) + 1
+        by_rule[rule_tag]   = by_rule.get(rule_tag, 0) + 1
+
+        if n_appended >= args.cap:
+            capped = True
+            n_capped = n_appended
+            log(f'      ⚑ cap {args.cap:,} reached at file #{n_seen:,} · counting remainder for report')
+
+    # Write
+    if args.execute and new_rows:
+        with PROV.open('a') as f:
+            for r in new_rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    # Report
+    elapsed = time.time() - t0
+    out = {
+        'mode':                     'execute' if args.execute else 'dry-run',
+        'elapsed_sec':              round(elapsed, 2),
+        'files_scanned':            n_seen,
+        'existing_provenance_cids': len(existing),
+        'skipped_already_covered':  n_skip_known,
+        'skipped_duplicate_in_run': n_dup_pass,
+        'new_rows_inferred':        n_appended,
+        'cap':                      args.cap,
+        'cap_hit':                  capped,
+        'unmatched_after_cap':      n_unmatched_remaining,
+        'unknown_provenance':       n_unknown,
+        'by_provenance_top':        dict(sorted(by_prov.items(), key=lambda kv: -kv[1])[:10]),
+        'by_inference_rule':        dict(sorted(by_rule.items(), key=lambda kv: -kv[1])[:10]),
+    }
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == '__main__':
+    main()

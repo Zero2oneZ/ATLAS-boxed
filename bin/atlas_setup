@@ -1,0 +1,177 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_setup — the chat CONCIERGE that walks a user through connecting what they need to operate.
+
+Given the add-ons a profile has (or wants), it computes the required connections from
+passes/secret_requirements_v0.json, checks what's already connected (via secrets_store — names only,
+never values), and drives a conversational walk-through: for each missing slot it returns the next
+assistant message + the action (authorize OAuth / connect payment / paste key / set a preference),
+stores what comes back ENCRYPTED, then launches the capability.
+
+SAFETY: never stores a raw card number. Payment slots take a provider key / token only; card capture
+is client-side via the provider's hosted form. `set` refuses a value that Luhn-validates as a PAN.
+
+  atlas_setup status  <profile> [--caps a,b,c]        what's connected vs missing (names only)
+  atlas_setup plan    <profile> [--caps a,b,c]        ordered conversational steps (the chat script)
+  atlas_setup chat    <profile> [--say TEXT] [--slot S] [--value V]   the walk-through driver → next message
+  atlas_setup set     <profile> <slot> <value>        store one secret/setting (encrypted; card guard)
+  atlas_setup launch  <profile> <capability>          activate a capability (approve + mark ready)
+"""
+from __future__ import annotations
+import argparse, json, re, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS)); sys.path.insert(0, str(ATLAS / "bin"))
+REQ = ATLAS / "passes" / "secret_requirements_v0.json"
+
+def _req(): return json.loads(REQ.read_text())
+def _tenant(profile): return (profile or "main").replace("rlp-", "")
+
+def _connected(tenant):
+    """Slot names already in the encrypted store for this tenant (values NEVER read)."""
+    try:
+        import secrets_store
+        names = set(secrets_store.secret_list(tenant))
+        # PINTEREST_TOKEN is cached per-user as PINTEREST_TOKEN_<user>
+        names |= {n.rsplit("_", 1)[0] for n in names if n.startswith("PINTEREST_TOKEN")}
+        return names
+    except Exception:
+        return set()
+
+def _skipped(tenant):
+    """Optional slots the user explicitly declined (SKIP_<slot> markers)."""
+    try:
+        import secrets_store
+        return {n[5:] for n in secrets_store.secret_list(tenant) if n.startswith("SKIP_")}
+    except Exception:
+        return set()
+
+def _profile_settings(tenant):
+    try:
+        import secrets_store
+        return {k: True for k in secrets_store.secret_list(tenant) if k in ("display_name", "brand")}
+    except Exception:
+        return {}
+
+def _luhn(s):
+    d = [int(c) for c in re.sub(r"\D", "", s)]
+    if len(d) < 13 or len(d) > 19: return False
+    chk = 0
+    for i, n in enumerate(reversed(d)):
+        if i % 2 == 1: n *= 2; n = n - 9 if n > 9 else n
+        chk += n
+    return chk % 10 == 0
+
+def _needed(caps):
+    """Union of required+optional connections for the given capabilities (+ always _account)."""
+    R = _req(); needs = R["capability_needs"]; conns = R["connections"]
+    caps = list(caps) + ["_account", "_social"]   # socials are onboarded at setup — an absolute must
+    req, opt = [], []
+    for c in caps:
+        n = needs.get(c, {})
+        req += n.get("required", []); opt += n.get("optional", [])
+    seen = set(); out = []
+    for name, optional in [(x, False) for x in req] + [(x, True) for x in opt]:
+        if name in seen: continue
+        seen.add(name); c = conns.get(name, {})
+        out.append({"connection": name, "optional": optional, **c})
+    return out
+
+def status(profile, caps):
+    tenant = _tenant(profile); have = _connected(tenant); skipped = _skipped(tenant)
+    out = []
+    for c in _needed(caps):
+        slots = c.get("slots", [])
+        checks = have | skipped if c["optional"] else have
+        done = all(any(s == h or h.startswith(s) for h in checks) for s in slots) if slots else False
+        out.append({"connection": c["connection"], "label": c.get("label"), "kind": c.get("kind"),
+                    "optional": c["optional"], "connected": done,
+                    "missing_slots": [s for s in slots if not any(s == h or h.startswith(s) for h in checks)]})
+    ready = all(c["connected"] for c in out if not c["optional"])
+    return {"profile": profile, "tenant": tenant, "ready_to_operate": ready, "connections": out}
+
+def plan(profile, caps):
+    """The ordered conversational steps — required first, then optional upgrades."""
+    st = status(profile, caps); steps = []
+    for c in sorted(st["connections"], key=lambda x: (x["optional"], x["connection"])):
+        if c["connected"]: continue
+        R = _req()["connections"].get(c["connection"], {})
+        missing = c.get("missing_slots") or R.get("slots", [])
+        steps.append({"connection": c["connection"], "kind": c["kind"], "optional": c["optional"],
+                      "label": c["label"], "why": R.get("why"), "obtain": R.get("obtain"),
+                      "slots": R.get("slots", []), "missing_slots": missing,
+                      "next_slot": missing[0] if missing else None, "degrade": R.get("degrade"),
+                      "action": {"oauth": "authorize", "payment": "connect_payment",
+                                 "api_key": "paste_key", "setting": "ask"}.get(c["kind"], "ask")})
+    return {"profile": profile, "ready_to_operate": st["ready_to_operate"], "steps": steps}
+
+def chat(profile, caps, say=None, slot=None, value=None, skip_slot=None):
+    """The walk-through: optionally apply an answer, then return the next assistant message."""
+    applied = None
+    if slot and value is not None:
+        applied = set_secret(profile, slot, value)
+    if skip_slot:
+        applied = set_secret(profile, "SKIP_" + skip_slot, "1")
+    p = plan(profile, caps)
+    if not p["steps"]:
+        return {"profile": profile, "done": True, "applied": applied,
+                "assistant": "You're all set — everything needed to operate is connected. "
+                             "Your styling studio runs on the host GPU; add Stripe or Pinterest anytime to level up."}
+    s = p["steps"][0]
+    ns = s.get("next_slot")
+    field = f" → enter your **{ns}**" if ns else ""
+    if s["optional"]:
+        msg = (f"Optional: connect **{s['label']}** — {s['why']} "
+               f"{s['obtain']}{field} (or Skip — it still works: {s['degrade']})")
+    else:
+        msg = f"Let's set up **{s['label']}** — {s['why']} {s['obtain']}{field}"
+    return {"profile": profile, "done": False, "applied": applied, "assistant": msg,
+            "step": s, "expect_slot": ns, "remaining": len(p["steps"])}
+
+def set_secret(profile, slot, value):
+    tenant = _tenant(profile)
+    # find the connection this slot belongs to → enforce the card guard on payment slots
+    conns = _req()["connections"]; kind = "api_key"
+    for c in conns.values():
+        if slot in c.get("slots", []): kind = c.get("kind", kind); break
+    if kind == "payment" and _luhn(value):
+        return {"ok": False, "slot": slot, "error": "REFUSED — that looks like a raw card number. "
+                "Never paste a card here. Enter your Stripe API keys (merchant), or let the shopper "
+                "enter their card in Stripe's hosted form. We never store card numbers."}
+    if slot in ("display_name", "brand"):        # settings, not secret-sensitive, but keep uniform store
+        pass
+    try:
+        import secrets_store
+        secrets_store.secret_set(slot, str(value), tenant)
+    except Exception as e:
+        return {"ok": False, "slot": slot, "error": f"store failed: {e}"}
+    return {"ok": True, "slot": slot, "tenant": tenant, "stored": "encrypted", "value_echoed": False}
+
+def launch(profile, capability):
+    """Mark a capability ready: seed its perms + (optionally) approve gated caps for this profile."""
+    out = {"profile": profile, "capability": capability, "launched": []}
+    st = status(profile, [capability])
+    if not st["ready_to_operate"]:
+        return {**out, "blocked": True, "note": "connect the required items first (atlas_setup chat)"}
+    out["ready"] = True; out["note"] = f"{capability} is connected + ready to operate for {profile}"
+    return out
+
+def main():
+    ap = argparse.ArgumentParser(prog="atlas_setup")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    def caps_arg(p): p.add_argument("--caps", default="style_studio,pinterest_search,media_flows,checkout")
+    for name in ("status", "plan", "chat"):
+        p = sub.add_parser(name); p.add_argument("profile"); caps_arg(p)
+    sub.choices["chat"].add_argument("--say"); sub.choices["chat"].add_argument("--slot"); sub.choices["chat"].add_argument("--value"); sub.choices["chat"].add_argument("--skip-slot")
+    se = sub.add_parser("set"); se.add_argument("profile"); se.add_argument("slot"); se.add_argument("value")
+    la = sub.add_parser("launch"); la.add_argument("profile"); la.add_argument("capability")
+    a = ap.parse_args()
+    caps = [c for c in getattr(a, "caps", "").split(",") if c] if hasattr(a, "caps") else []
+    if a.cmd == "status": print(json.dumps(status(a.profile, caps), indent=2))
+    elif a.cmd == "plan": print(json.dumps(plan(a.profile, caps), indent=2))
+    elif a.cmd == "chat": print(json.dumps(chat(a.profile, caps, a.say, a.slot, a.value, a.skip_slot), indent=2))
+    elif a.cmd == "set":  print(json.dumps(set_secret(a.profile, a.slot, a.value), indent=2))
+    elif a.cmd == "launch": print(json.dumps(launch(a.profile, a.capability), indent=2))
+
+if __name__ == "__main__":
+    main()

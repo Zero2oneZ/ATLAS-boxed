@@ -1,0 +1,185 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""behavior — the behavior-engineering domain. Manage text-based behavior-change files
+(CLAUDE.md, *.context.md, CLEANLY_CLAUDE.md, per-session CLAUDE_<cid>.md) as their OWN
+discipline, separate from code and from data.
+
+WHY: these files STACK-LOAD by scope (global ~/.claude → L0 /data/Projects → project →
+child folder → session) and a single child-folder CLAUDE.md can silently contradict the
+root and "break the whole thing." They are undocumented, unlabeled, and dangerous to edit
+blind. This tool labels every one by SCOPE + BLAST-RADIUS, resolves the deterministic
+load-order for any path, and mirrors them (non-destructively) into r0/behavior/ organized
+by danger — so a human opens ONE folder and sees the whole behavior surface, safest-first.
+
+Blast radius (danger):
+  CATASTROPHIC  global ~/.claude/CLAUDE.md · L0 /data/Projects/CLAUDE.md  (every project)
+  HIGH          project-root CLAUDE.md · *.context.md                     (whole project)
+  MEDIUM        child-folder CLAUDE.md                                    (shadows a subtree)
+  LOW           CLAUDE_<cid>.md (session, ephemeral) · CLEANLY_CLAUDE.md  (per-folder wire)
+
+USAGE:
+  behavior scan                 discover + label every behavior file → registry
+  behavior resolve <path>       the EXACT stack that loads at a path (deterministic order)
+  behavior danger               only the CATASTROPHIC + HIGH files (edit these with care)
+  behavior mirror               build r0/behavior/<danger>/ symlinks (non-destructive)
+  behavior list
+Store: r0/behavior/registry.json + CCU note.  Real files stay where they load from.
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, os, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+HOME = Path.home()
+R0_BEHAVIOR = ATLAS / "r0" / "behavior"
+DANGER_ORDER = ["CATASTROPHIC", "HIGH", "MEDIUM", "LOW"]
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def classify(p: Path) -> tuple[str, str]:
+    """(scope, danger) for a behavior file."""
+    s = str(p); name = p.name
+    if s == str(HOME / ".claude" / "CLAUDE.md"):
+        return "global", "CATASTROPHIC"                      # every project on the machine
+    if s == "/data/Projects/CLAUDE.md":
+        return "L0", "CATASTROPHIC"                          # every subproject
+    if name.endswith(".context.md"):
+        return "context", "HIGH"
+    if s == str(ATLAS / "CLAUDE.md"):
+        return "project", "HIGH"                             # whole project
+    if name.startswith("CLAUDE_") and name.endswith(".md"):
+        return "session", "LOW"                              # ephemeral, auto-gen
+    if name == "CLEANLY_CLAUDE.md":
+        return "cleanly", "LOW"                              # per-folder hub wire
+    if name == "CLAUDE.md":
+        return "folder", "MEDIUM"                            # child folder — can shadow root
+    return "other", "LOW"
+
+
+def _discover() -> list[dict]:
+    out = []
+    # the machine-wide stack head (outside ATLAS but LOADS into it)
+    for ext in (HOME / ".claude" / "CLAUDE.md", Path("/data/Projects/CLAUDE.md")):
+        if ext.exists():
+            sc, dg = classify(ext)
+            out.append({"path": str(ext), "scope": sc, "danger": dg,
+                        "lines": len(ext.read_text("utf-8", "replace").splitlines())})
+    # everything inside ATLAS
+    for pat in ("CLAUDE.md", "CLAUDE_*.md", "CLEANLY_CLAUDE.md", "*.context.md"):
+        for p in ATLAS.rglob(pat):
+            if "/.git/" in str(p):
+                continue
+            sc, dg = classify(p)
+            try:
+                ln = len(p.read_text("utf-8", "replace").splitlines())
+            except OSError:
+                ln = 0
+            out.append({"path": str(p), "scope": sc, "danger": dg, "lines": ln})
+    return out
+
+
+def cmd_scan(a):
+    files = _discover()
+    R0_BEHAVIOR.mkdir(parents=True, exist_ok=True)
+    by_danger, by_scope = {}, {}
+    for f in files:
+        by_danger[f["danger"]] = by_danger.get(f["danger"], 0) + 1
+        by_scope[f["scope"]] = by_scope.get(f["scope"], 0) + 1
+    reg = {"scanned": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "total": len(files), "by_danger": by_danger, "by_scope": by_scope, "files": files}
+    (R0_BEHAVIOR / "registry.json").write_text(json.dumps(reg, indent=2))
+    c = ccu.db(); ccu.note(c, "r0:behavior", "behavior_domain",
+                           f"behavior domain · {len(files)} files · " + json.dumps(by_danger),
+                           scope="rl0", label="behavior domain"); c.commit()
+    print(json.dumps({"total": len(files), "by_danger": by_danger, "by_scope": by_scope,
+                      "registry": str(R0_BEHAVIOR / "registry.json")}, indent=2))
+
+
+def cmd_resolve(a):
+    """The deterministic load-order that applies AT a path: global/L0 head, then every
+    CLAUDE.md/context from filesystem root DOWN to the target (ancestors), outermost first."""
+    target = Path(a.path).resolve()
+    stack = []
+    for ext in (HOME / ".claude" / "CLAUDE.md", Path("/data/Projects/CLAUDE.md")):
+        if ext.exists():
+            stack.append(ext)
+    # ancestor chain from / down to target: collect CLAUDE.md + *.context.md that exist
+    parts = target.parts
+    for i in range(len(parts)):
+        d = Path(*parts[: i + 1])
+        if not d.is_dir():
+            continue
+        for cand in sorted(d.glob("CLAUDE.md")) + sorted(d.glob("*.context.md")):
+            if cand not in stack and cand.exists():
+                stack.append(cand)
+    print(f"load-order at {target}  (lowest precedence → highest):")
+    total = 0
+    for p in stack:
+        sc, dg = classify(p)
+        try:
+            ln = len(p.read_text("utf-8", "replace").splitlines())
+        except OSError:
+            ln = 0
+        total += ln
+        print(f"  [{dg:12}] {sc:8} {ln:4}L  {p}")
+    print(f"  → {len(stack)} files · {total} lines of stacked behavior in effect")
+
+
+def cmd_danger(a):
+    files = _discover()
+    hot = [f for f in files if f["danger"] in ("CATASTROPHIC", "HIGH")]
+    hot.sort(key=lambda f: DANGER_ORDER.index(f["danger"]))
+    print("⚠ edit these with care — broad blast radius:")
+    for f in hot:
+        print(f"  [{f['danger']:12}] {f['scope']:8} {f['lines']:4}L  {f['path']}")
+
+
+def cmd_mirror(a):
+    """Non-destructive: r0/behavior/<danger>/ symlinks to the real files. Open ONE folder,
+    see the whole behavior surface organized by blast radius. Real files never move."""
+    files = _discover()
+    for dg in DANGER_ORDER:
+        (R0_BEHAVIOR / dg).mkdir(parents=True, exist_ok=True)
+    n = 0; skipped_cleanly = 0
+    for f in files:
+        if f["scope"] == "cleanly":                         # 2000+ per-folder wire — count, don't flood
+            skipped_cleanly += 1
+            continue
+        src = Path(f["path"])
+        # flat, collision-safe link name: <scope>__<parent>__<name>
+        link = R0_BEHAVIOR / f["danger"] / f"{f['scope']}__{src.parent.name}__{src.name}"
+        try:
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(src); n += 1
+        except OSError:
+            pass
+    (R0_BEHAVIOR / "LOW" / "_cleanly_wire.count").write_text(str(skipped_cleanly))
+    print(json.dumps({"mirrored": n, "cleanly_counted": skipped_cleanly, "root": str(R0_BEHAVIOR),
+                      "organized_by": DANGER_ORDER, "note": "symlinks — no file moved"}, indent=2))
+
+
+def cmd_list(a):
+    files = _discover()
+    files.sort(key=lambda f: (DANGER_ORDER.index(f["danger"]), f["scope"]))
+    for f in files[: a.limit]:
+        print(f"  [{f['danger']:12}] {f['scope']:8} {f['lines']:4}L  {f['path']}")
+    if len(files) > a.limit:
+        print(f"  … {len(files) - a.limit} more (see `behavior scan`)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="behavior")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan"); sub.add_parser("danger"); sub.add_parser("mirror")
+    r = sub.add_parser("resolve"); r.add_argument("path")
+    ls = sub.add_parser("list"); ls.add_argument("--limit", type=int, default=30)
+    a = ap.parse_args()
+    {"scan": cmd_scan, "resolve": cmd_resolve, "danger": cmd_danger,
+     "mirror": cmd_mirror, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

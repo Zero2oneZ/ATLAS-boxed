@@ -1,0 +1,146 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""basket — the manual context builder behind the terminal's left-panel tree.
+
+The automatic path (ccu route) picks relevance FOR you. basket is the HUMAN path: the tree
+panel shows selectable items — todos · files · operations · the prompts that created them ·
+old chats — each addressable. You check the ones you want (mix + match: a pictures folder, a
+python script, an old chat), and `basket build` assembles JUST those into the targeted context
+for the next human-in-the-loop prompt. Hand-eye curation, not just auto-RAG.
+
+Every item carries its ORIGIN PROMPT (from genesis), so you see "this file, and the prompt that
+built it" — click, add, and it rides into the next pass.
+
+USAGE:
+  basket tree [--project P]              what the left panel shows (selectable, addressed)
+  basket check <address> --kind K --label "..." [--origin "..."]   tick a checkbox
+  basket uncheck <address>   ·   basket show   ·   basket clear
+  basket build [--casc-project P]        assemble the checked items → targeted next-prompt context
+Store: stores/basket.sqlite (the current selection).
+"""
+from __future__ import annotations
+import argparse, json, sqlite3, subprocess, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CCU = ATLAS / "stores" / "ccu.sqlite"
+R2 = ATLAS / "stores" / "r2_stems.sqlite"
+BK = ATLAS / "stores" / "basket.sqlite"
+
+
+def _bk():
+    BK.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(BK); c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS picks(address TEXT PRIMARY KEY, kind TEXT,
+                 label TEXT, origin TEXT, ts TEXT)""")
+    return c
+
+
+def _ro(p):
+    return sqlite3.connect(f"file:{p}?mode=ro", uri=True) if p.exists() else None
+
+
+def cmd_tree(a):
+    """The selectable tree the left panel renders — grouped, each row an address."""
+    print("── LEFT PANEL · selectable (check any, then `basket build`) ──")
+    # TODOS (r2 stems)
+    r2 = _ro(R2)
+    if r2:
+        r2.row_factory = sqlite3.Row
+        print("▸ TODOS")
+        for r in r2.execute("SELECT cid,label,importance FROM stems WHERE project=? AND status='open' ORDER BY importance DESC LIMIT 8", (a.project,)):
+            print(f"    [ ] {r['cid']}  ({r['importance']:.2f}) {r['label'][:56]}")
+    # FILES + the PROMPT that created them (genesis decisions)
+    ccu = _ro(CCU)
+    if ccu:
+        ccu.row_factory = sqlite3.Row
+        print("▸ FILES  (with the prompt that created them)")
+        seen = set()
+        for r in ccu.execute("SELECT file,question,decision_cid FROM decisions WHERE file NOT LIKE 'path:%' AND file<>'' ORDER BY ts_iso DESC LIMIT 60"):
+            if r["file"] in seen: continue
+            seen.add(r["file"])
+            print(f"    [ ] {r['decision_cid']}  {r['file'][:40]}  ∵ \"{(r['question'] or '')[:34]}\"")
+            if len(seen) >= 8: break
+        print("▸ OLD CHATS / FOCUS")
+        for d in sorted((ATLAS / "r0" / "chats").glob("*")) [:4] if (ATLAS / "r0" / "chats").exists() else []:
+            if d.is_dir(): print(f"    [ ] chats/{d.name}  (chat node)")
+        for f in sorted((ATLAS / "r0" / "cascs").glob("*.casc"))[:4] if (ATLAS / "r0" / "cascs").exists() else []:
+            print(f"    [ ] {f.stem}  (.casc focus)")
+    print("\n  (also check any raw path: `basket check /path/to/pics --kind folder`)")
+
+
+def cmd_check(a):
+    c = _bk(); c.execute("INSERT OR REPLACE INTO picks VALUES(?,?,?,?,?)",
+                        (a.address, a.kind, a.label, a.origin, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    c.commit(); print(json.dumps({"checked": a.address, "kind": a.kind, "label": a.label[:50]}))
+
+
+def cmd_uncheck(a):
+    c = _bk(); c.execute("DELETE FROM picks WHERE address=?", (a.address,)); c.commit()
+    print(json.dumps({"unchecked": a.address}))
+
+
+def cmd_show(a):
+    c = _bk()
+    rows = c.execute("SELECT * FROM picks ORDER BY ts").fetchall()
+    print(f"── BASKET · {len(rows)} checked ──")
+    for r in rows:
+        print(f"    ✓ [{r['kind']}] {r['label'][:50]}  ({r['address'][:16]})")
+
+
+def _resolve(address: str, ccu) -> str:
+    """Pull the context for one checked item."""
+    if ccu:
+        row = ccu.execute("SELECT body FROM ccu_fts WHERE cid=? LIMIT 1", (address,)).fetchone()
+        if row and row["body"]:
+            return row["body"][:400]
+        d = ccu.execute("SELECT file,question,reason FROM decisions WHERE decision_cid=?", (address,)).fetchone()
+        if d:
+            return f"{d['file']} ∵ \"{d['question'][:40]}\" → {(d['reason'] or '')[:200]}"
+    p = Path(address)
+    if p.exists():
+        return f"{address} ({'dir' if p.is_dir() else str(p.stat().st_size)+'b'})"
+    return f"{address} (no resolved context)"
+
+
+def cmd_build(a):
+    c = _bk(); ccu = _ro(CCU)
+    if ccu: ccu.row_factory = sqlite3.Row
+    rows = c.execute("SELECT * FROM picks ORDER BY ts").fetchall()
+    if not rows:
+        print("basket empty — `basket check` some items first"); return
+    parts = ["# Targeted context (hand-picked) for the next prompt\n"]
+    focus_labels = []
+    for r in rows:
+        parts.append(f"## [{r['kind']}] {r['label']}\n{_resolve(r['address'], ccu)}\n")
+        focus_labels.append(r["label"][:40])
+    bundle = "\n".join(parts)
+    print(bundle)
+    print(f"\n— {len(rows)} items assembled → rides into the next human-in-loop prompt pass —")
+    if a.casc_project:                                    # optionally freeze as a .casc focus
+        foc = " | ".join(f"{l}::hand-picked::" for l in focus_labels)
+        out = subprocess.run([str(ATLAS / "bin" / "casc"), "new", a.casc_project,
+                              "--overview", "hand-picked basket", "--focus", foc],
+                             capture_output=True, text=True)
+        print("  frozen as .casc:", (out.stdout or "").strip())
+
+
+def cmd_clear(a):
+    c = _bk(); c.execute("DELETE FROM picks"); c.commit(); print(json.dumps({"cleared": True}))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="basket")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("tree"); t.add_argument("--project", default="atlas")
+    ck = sub.add_parser("check"); ck.add_argument("address"); ck.add_argument("--kind", default="item")
+    ck.add_argument("--label", default=""); ck.add_argument("--origin", default="")
+    sub.add_parser("uncheck").add_argument("address")
+    sub.add_parser("show"); sub.add_parser("clear")
+    b = sub.add_parser("build"); b.add_argument("--casc-project", dest="casc_project")
+    a = ap.parse_args()
+    {"tree": cmd_tree, "check": cmd_check, "uncheck": cmd_uncheck, "show": cmd_show,
+     "build": cmd_build, "clear": cmd_clear}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

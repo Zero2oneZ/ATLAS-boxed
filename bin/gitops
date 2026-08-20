@@ -1,0 +1,106 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""gitops — automated, SAFE git operations + task worktrees for the loop.
+
+Safe by construction: `commit` stages ONLY the files you name (never `git add -A`) so the
+dirty tree's unrelated work is never swept in (Tom's standing rule). Worktrees give each
+task an isolated checkout (task = worktree) so parallel/experimental work can't collide.
+Every op is logged to CCU (metadata — the command, not content).
+
+USAGE:
+  gitops commit --files "a b c" [--msg "..."]     stage those files only + commit
+  gitops branch <name>                            create + switch branch
+  gitops worktree new <name> [--branch B]         isolated checkout at .worktrees/<name>
+  gitops worktree list  ·  gitops worktree rm <name>
+  gitops status                                   short status (tracked only)
+"""
+from __future__ import annotations
+import argparse, importlib.util, json, subprocess, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+WT = ATLAS / ".worktrees"
+
+_l = SourceFileLoader("ccu", str(ATLAS / "bin" / "ccu"))
+ccu = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccu", _l)); _l.exec_module(ccu)
+
+
+def _git(*args, cwd=ATLAS):
+    return subprocess.run(["git", "-C", str(cwd), "-c", "core.pager=cat", *args],
+                          capture_output=True, text=True)
+
+
+def _audit(op, detail):
+    try:
+        c = ccu.db()
+        ccu.note(c, "git:" + ccu._cid(op, detail, str(time.time())), "gitop", f"{op}: {detail}", scope="rl0", label=f"git {op}")
+        c.commit()
+    except Exception:
+        pass
+
+
+def cmd_commit(a):
+    files = a.files.split()
+    if not files:
+        raise SystemExit("name the files — gitops never `git add -A`")
+    for f in files:
+        r = _git("add", "--", f)
+        if r.returncode:
+            raise SystemExit(f"add failed: {r.stderr.strip()}")
+    staged = _git("diff", "--cached", "--name-only").stdout.strip().splitlines()
+    if not staged:
+        print(json.dumps({"nothing_staged": files})); return
+    msg = a.msg or f"update {', '.join(Path(s).name for s in staged[:4])}"
+    body = msg + "\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>\n"
+    subprocess.run(["git", "-C", str(ATLAS), "commit", "-q", "-F", "-"], input=body, text=True, capture_output=True)
+    sha = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    _audit("commit", f"{sha} {msg}")
+    print(json.dumps({"committed": sha, "files": staged, "msg": msg}))
+
+
+def cmd_branch(a):
+    r = _git("checkout", "-b", a.name)
+    if r.returncode and "already exists" in r.stderr:
+        r = _git("checkout", a.name)
+    _audit("branch", a.name)
+    print(json.dumps({"branch": a.name, "ok": r.returncode == 0, "note": r.stderr.strip()[:80] or "switched"}))
+
+
+def cmd_worktree(a):
+    if a.sub == "new":
+        WT.mkdir(exist_ok=True)
+        branch = a.branch or f"task/{a.name}"
+        path = WT / a.name
+        r = _git("worktree", "add", "-b", branch, str(path), "HEAD")
+        if r.returncode and "already" in (r.stderr + r.stdout):
+            r = _git("worktree", "add", str(path))
+        _audit("worktree_new", f"{a.name} → {branch}")
+        print(json.dumps({"worktree": str(path), "branch": branch, "ok": r.returncode == 0,
+                          "note": (r.stderr or r.stdout).strip()[:100]}))
+    elif a.sub == "list":
+        print(_git("worktree", "list").stdout.strip())
+    elif a.sub == "rm":
+        r = _git("worktree", "remove", str(WT / a.name))
+        _audit("worktree_rm", a.name)
+        print(json.dumps({"removed": a.name, "ok": r.returncode == 0}))
+
+
+def cmd_status(a):
+    print(_git("status", "--short", "--untracked-files=no").stdout.strip() or "(clean, tracked)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="gitops")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("commit"); c.add_argument("--files", required=True); c.add_argument("--msg")
+    b = sub.add_parser("branch"); b.add_argument("name")
+    w = sub.add_parser("worktree"); ws = w.add_subparsers(dest="sub", required=True)
+    wn = ws.add_parser("new"); wn.add_argument("name"); wn.add_argument("--branch")
+    ws.add_parser("list"); ws.add_parser("rm").add_argument("name")
+    sub.add_parser("status")
+    a = ap.parse_args()
+    {"commit": cmd_commit, "branch": cmd_branch, "worktree": cmd_worktree, "status": cmd_status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

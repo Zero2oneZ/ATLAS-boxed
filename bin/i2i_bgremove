@@ -1,0 +1,109 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+# NixOS bootstrap: numpy/onnxruntime via rembg need libstdc++ + libxcb +
+# libcom_err. atlas-comfy.service pins them in LD_LIBRARY_PATH; if we're
+# launched without that env (e.g. from a clean subprocess), re-exec
+# ourselves with it set so the C extensions load.
+import os, sys
+if not os.environ.get("ATLAS_LD_OK"):
+    import subprocess as _sp
+    try:
+        r = _sp.run(["systemctl", "--user", "show", "atlas-comfy", "-p", "Environment"],
+                    capture_output=True, text=True, timeout=5)
+        env = os.environ.copy()
+        env["ATLAS_LD_OK"] = "1"
+        for tok in r.stdout.split("Environment=", 1)[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                env[k.strip('"')] = v.strip('"')
+        os.execve(sys.executable, [sys.executable] + sys.argv, env)
+    except Exception:
+        pass
+
+"""i2i_bgremove — remove the background from an image, leaving alpha.
+
+Uses rembg (u2net by default, ~170 MB onnx, CPU). Fast (~1-3 s/image) and
+zero contention with ComfyUI's GPU0 lane.
+
+Usage:
+  bin/i2i_bgremove <input.png>                        # → i2i/bgremove/<hash>.png
+  bin/i2i_bgremove <input.png> --out <path>
+  bin/i2i_bgremove <input.png> --model isnet-anime
+  bin/i2i_bgremove --batch <dir>
+
+Models (auto-pulled on first use):
+  u2net           default, general
+  u2netp          smaller / faster
+  u2net_human_seg humans optimized
+  isnet-general-use better edges, slower
+  isnet-anime     anime art
+  silueta         lightweight portraits
+  birefnet-general state-of-the-art (heavier, GPU helps)
+
+RECREATE NOTES:
+  - rembg uses onnxruntime CPU; no GPU contention with diffusion.
+  - Model dir: ~/.u2net/ (auto-downloaded on first call).
+  - Output is RGBA PNG with transparent background.
+  - The output is what bin/i2i_reclothe consumes for cleaner silhouette
+    locks (less background interference in the Canny pass).
+"""
+import argparse, hashlib, json, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+OUT_D = ATLAS / "i2i" / "bgremove"
+LOG_P = ATLAS / "logs" / "i2i_bgremove.jsonl"
+
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _hash(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
+
+
+def _log(event, **kw):
+    LOG_P.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        open(LOG_P, "a").write(json.dumps({"ts": _now(), "event": event, **kw}, default=str) + "\n")
+    except Exception: pass
+
+
+def remove_one(input_p, out_path=None, model="u2net"):
+    from rembg import remove, new_session
+    if not Path(input_p).exists():
+        sys.exit(f"no such file: {input_p}")
+    OUT_D.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_path) if out_path else (OUT_D / f"{_hash(input_p)}.png")
+    session = new_session(model)
+    t0 = time.time()
+    with open(input_p, "rb") as f:
+        data = f.read()
+    cut = remove(data, session=session)
+    out_path.write_bytes(cut)
+    dt = time.time() - t0
+    print(f"  ✓ {input_p}  →  {out_path}   {dt:.1f}s  ({model})")
+    _log("bgremove", src=str(input_p), out=str(out_path),
+         elapsed_s=round(dt, 2), model=model)
+    return out_path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("input", nargs="?")
+    ap.add_argument("--out")
+    ap.add_argument("--model", default="u2net",
+                    help="u2net / u2netp / u2net_human_seg / isnet-general-use / isnet-anime / silueta / birefnet-general")
+    ap.add_argument("--batch", help="directory of images")
+    args = ap.parse_args()
+
+    EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+    if args.batch:
+        d = Path(args.batch)
+        if not d.is_dir(): sys.exit(f"no such dir: {d}")
+        files = sorted(p for p in d.iterdir() if p.suffix.lower() in EXTS)
+        for f in files:
+            remove_one(str(f), model=args.model)
+        return
+    if not args.input: ap.error("provide an image path or --batch <dir>")
+    remove_one(args.input, out_path=args.out, model=args.model)
+
+
+if __name__ == "__main__":
+    main()

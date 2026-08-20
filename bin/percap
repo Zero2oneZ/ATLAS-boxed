@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""percap — PER-TERMINAL capture, LABELED with the ATLAS launch/chain labels, → the HF corpus.
+
+Two reconstructed corpora, both built from what's ALREADY on disk (no server restart):
+
+  perterminal  — every Claude-Code terminal's turns, grouped per terminal, each turn tagged
+                 with its ATLAS launch label (the folder the terminal was launched in) and the
+                 chain label live at that moment (the same label the SessionStart hook feeds back
+                 into the session). Secrets are scrubbed via cccatch.redact() before anything hits disk.
+                 → dataset/perterminal/<terminal>.jsonl     (label="perterminal")
+
+  ollama       — the local-model turns as labeled prompt↔output pairs: task / reasoning / goal
+                 alongside the prompt and the output it produced, so outputs can be compared to
+                 prompts per chain. Reconstructed from chats/*.jsonl + loop.jsonl + sessions/*.json.
+                 → dataset/ollama/<chain>.jsonl             (label="ollama-task")
+
+Join key: loop.jsonl `session` = "cc-"+<transcript-uuid>[:8]  →  the terminal.
+Chain label per turn = the most recent loop `label` at-or-before the turn's timestamp.
+Launch label = the dominant loop `folder` for that terminal.
+
+  percap            reconstruct BOTH corpora (incremental for CC via byte-offset heads)
+  percap cc         only the per-terminal CC corpus
+  percap ollama     only the labeled ollama corpus
+  percap stats      counts per corpus
+Push (explicit, never automatic):  hfsync push
+"""
+import bisect, glob, hashlib, importlib.util, json, os, sys
+from importlib.machinery import SourceFileLoader
+
+HOME=os.path.expanduser("~"); PROJ=f"{HOME}/.claude/projects"
+ATLAS="/data/Projects/ATLAS"; BIN=f"{ATLAS}/bin"
+PT_DIR=f"{ATLAS}/dataset/perterminal"; OL_DIR=f"{ATLAS}/dataset/ollama"
+CACHE=f"{ATLAS}/cache/percap"; HEADS=f"{CACHE}/heads.json"
+
+# ── reuse, don't reinvent: pull redact() + text_of() straight from cccatch ──
+def _load_cccatch():
+    spec=importlib.util.spec_from_file_location("cccatch", f"{BIN}/cccatch",
+        loader=SourceFileLoader("cccatch", f"{BIN}/cccatch"))
+    m=importlib.util.module_from_spec(spec)
+    # cccatch guards its catch() behind __main__, so importing only defines the helpers
+    spec.loader.exec_module(m)
+    return m
+_cc=_load_cccatch()
+redact=_cc.redact; text_of=_cc.text_of
+
+def reasoning_of(msg):
+    """Claude's extended-thinking blocks — cccatch.text_of() drops these; we keep them as `reasoning`."""
+    c=msg.get("content")
+    if not isinstance(c,list): return ""
+    out=[]
+    for b in c:
+        if isinstance(b,dict) and b.get("type") in ("thinking","redacted_thinking"):
+            t=b.get("thinking") or b.get("data") or ""
+            if t: out.append(t)
+    return " ".join(out)
+
+def _safe(s): return "".join(ch for ch in str(s) if ch.isalnum() or ch in "-_") or "x"
+
+# ── chain-label index from loop.jsonl: per terminal, a time-sorted list of (ts,label) ──
+def loop_index():
+    by_term={}; folder={}
+    try: lines=open(f"{ATLAS}/loop.jsonl",encoding="utf-8",errors="replace")
+    except OSError: return {}, {}
+    for ln in lines:
+        try: d=json.loads(ln)
+        except Exception: continue
+        sid=d.get("session"); ts=d.get("ts"); lab=d.get("label")
+        if not sid or not ts: continue
+        by_term.setdefault(sid,[]).append((ts,lab,d.get("folder"),d.get("point"),d.get("opcode")))
+        fol=d.get("folder")
+        if fol: folder.setdefault(sid,{}); folder[sid][fol]=folder[sid].get(fol,0)+1
+    for sid in by_term: by_term[sid].sort(key=lambda x:x[0])
+    launch={sid:max(c.items(),key=lambda kv:kv[1])[0] for sid,c in folder.items()}
+    return by_term, launch
+
+def label_at(rows, ts):
+    """most recent loop label at-or-before ts (the chain label live when the turn happened)"""
+    if not rows: return None,None,None
+    i=bisect.bisect_right([r[0] for r in rows], ts)-1
+    if i<0: i=0
+    _,lab,_,pt,op=rows[i]
+    return lab,pt,op
+
+def load_heads():
+    try: return json.load(open(HEADS))
+    except Exception: return {}
+
+# ── A) per-terminal CC corpus ──
+def cap_cc():
+    os.makedirs(PT_DIR,exist_ok=True); os.makedirs(CACHE,exist_ok=True)
+    by_term,launch=loop_index()
+    heads=load_heads(); new=0; terms=set()
+    for f in sorted(glob.glob(f"{PROJ}/*/*.jsonl")):
+        uuid=os.path.basename(f)[:-6]
+        terminal="cc-"+uuid[:8]
+        rows=by_term.get(terminal,[])
+        launch_label=launch.get(terminal) or os.path.basename(os.path.dirname(f)).lstrip("-").replace("-data-Projects-","")
+        key=os.path.relpath(f,PROJ); off=heads.get(key,0)
+        try: sz=os.path.getsize(f)
+        except OSError: continue
+        if sz<=off: continue
+        out=open(f"{PT_DIR}/{_safe(terminal)}.jsonl","a")
+        with open(f,encoding="utf-8",errors="replace") as fh:
+            fh.seek(off)
+            for line in fh:
+                line=line.strip()
+                if not line: continue
+                try: d=json.loads(line)
+                except Exception: continue
+                if d.get("type") not in ("user","assistant"): continue
+                msg=d.get("message") or {}
+                txt=redact(text_of(msg).strip())
+                rsn=redact(reasoning_of(msg).strip()) if d.get("type")=="assistant" else ""
+                if not txt and not rsn: continue
+                ts=d.get("timestamp","")
+                chain_label,point,op=label_at(rows,ts)
+                out.write(json.dumps({
+                    "label":"perterminal","terminal":terminal,
+                    "launch_label":launch_label,"chain_label":chain_label,
+                    "chain_point":point,"chain_op":op,
+                    "project":key.split("/")[0],"role":d.get("type"),
+                    "ts":ts,"cwd":d.get("cwd",""),"text":txt[:8000],
+                    "reasoning":rsn[:8000],   # Claude's thinking — symmetric with the ollama corpus
+                    "model":(msg.get("model") or "") if d.get("type")=="assistant" else "",  # per-model dataset routing
+                },ensure_ascii=False)+"\n"); new+=1
+        out.close(); heads[key]=sz; terms.add(terminal)
+    json.dump(heads,open(HEADS,"w"))
+    return new,len(terms)
+
+# ── B) labeled ollama corpus (prompt↔output + task/reasoning/goal) ──
+def _session_goals():
+    """cwd → list of (task, goal) the user set, from sessions/*.json"""
+    g={}
+    for f in glob.glob(f"{ATLAS}/sessions/*.json"):
+        try: d=json.loads(open(f).read())
+        except Exception: continue
+        cwd=d.get("cwd",""); task=(d.get("task") or "").strip()
+        goal=(d.get("value") or d.get("done") or "").strip()
+        if task or goal: g.setdefault(cwd,[]).append((task,goal,d.get("name","")))
+    return g
+
+def cap_ollama():
+    os.makedirs(OL_DIR,exist_ok=True)
+    by_term,launch=loop_index()
+    goals=_session_goals()
+    # reasoning per chain_label: the distinct point→opcode steps seen on that label
+    reason={}
+    for rows in by_term.values():
+        for ts,lab,fol,pt,op in rows:
+            if not lab: continue
+            reason.setdefault(lab,[])
+            step=f"{pt}/{op}"
+            if step not in reason[lab]: reason[lab].append(step)
+    pairs=0; chains=0
+    for f in sorted(glob.glob(f"{ATLAS}/chats/*.jsonl")):
+        chain=os.path.basename(f)[:-6]
+        # SAME deterministic label server.py log_loop() stamps on chat turns
+        chain_label=hashlib.sha256(f"chats|{chain}".encode()).hexdigest()[:10]
+        turns=[]
+        for ln in open(f,encoding="utf-8",errors="replace"):
+            ln=ln.strip()
+            if not ln: continue
+            try: turns.append(json.loads(ln))
+            except Exception: continue
+        # chain_label suffix guarantees uniqueness (two chat names can sanitize to the same safe-name)
+        opath=f"{OL_DIR}/{_safe(chain)}-{chain_label}.jsonl"
+        out=open(opath,"w"); wrote=0
+        i=0
+        while i < len(turns):
+            t=turns[i]
+            if t.get("role")=="user":
+                # pair with the next assistant turn
+                j=i+1
+                while j<len(turns) and turns[j].get("role")!="assistant": j+=1
+                if j<len(turns):
+                    prompt=redact((t.get("text") or "").strip())
+                    output=redact((turns[j].get("text") or "").strip())
+                    task=prompt.splitlines()[0][:200] if prompt else ""
+                    gl=goals.get(f"{ATLAS}") or goals.get("",[])
+                    goal=gl[0][1] if gl else ""
+                    out.write(json.dumps({
+                        "label":"ollama-task","chain":chain,"chain_label":chain_label,
+                        "model":"(unrecorded — reconstruct)","provider":"ollama",
+                        "task":task,"goal":goal,
+                        "reasoning":" · ".join(reason.get(chain_label,[])[:6]),
+                        "prompt":prompt[:8000],"output":output[:8000],
+                        "ts":t.get("ts",""),
+                    },ensure_ascii=False)+"\n"); wrote+=1; pairs+=1
+                    i=j+1; continue
+            i+=1
+        out.close()
+        if wrote: chains+=1
+        elif os.path.exists(opath): os.remove(opath)
+    return pairs,chains
+
+def _count(d):
+    n=0
+    for f in glob.glob(f"{d}/*.jsonl"):
+        try: n+=sum(1 for _ in open(f))
+        except OSError: pass
+    return n, len(glob.glob(f"{d}/*.jsonl"))
+
+if __name__=="__main__":
+    arg=sys.argv[1] if len(sys.argv)>1 else ""
+    if arg=="stats":
+        pn,pf=_count(PT_DIR); on,of=_count(OL_DIR)
+        print(f"perterminal: {pn} turns across {pf} terminals → {PT_DIR}")
+        print(f"ollama-task: {on} prompt↔output pairs across {of} chains → {OL_DIR}")
+        sys.exit()
+    did=[]
+    if arg in ("","cc"):
+        n,t=cap_cc(); did.append(f"✓ perterminal: {n} new turns across {t} terminals → dataset/perterminal/")
+    if arg in ("","ollama"):
+        p,c=cap_ollama(); did.append(f"✓ ollama-task: {p} prompt↔output pairs across {c} chains → dataset/ollama/")
+    print("\n".join(did) or __doc__)
+    print("push (explicit):  hfsync push")

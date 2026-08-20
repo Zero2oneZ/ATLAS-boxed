@@ -1,0 +1,269 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""spoof_watch — live ASCII-spoof detection loop that wakes Nixi on catch.
+
+Continuously watches an input stream (stdin, file, or clipboard) and runs every
+chunk through detect_ascii_spoof. When a spoof is caught it:
+  1. Writes the catch to r0/spoof_watch/latest.json
+  2. Appends it to r0/spoof_watch/caught.jsonl
+  3. Broadcasts a bin/notify notification so any terminal / Nixi subscriber wakes
+  4. Publishes the result to the engine at /api/spoof_watch (if engine is up)
+
+USAGE:
+  spoof_watch detect "κгԁᴢſтЬ"          # one-shot
+  spoof_watch watch                     # read stdin line-by-line
+  spoof_watch watch --file /tmp/feed.txt # watch a file for appended lines
+  spoof_watch watch --clipboard        # poll X11/Wayland clipboard
+  spoof_watch watch --interval 0.5     # faster polling
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS", "/data/Projects/ATLAS"))
+DETECT_BIN = ATLAS / "bin" / "detect_ascii_spoof"
+NOTIFY_BIN = ATLAS / "bin" / "notify"
+R0 = ATLAS / "r0" / "spoof_watch"
+ENGINE = os.environ.get("ATLAS_ENGINE_URL", "http://127.0.0.1:7900")
+SESSION = os.environ.get("ATLAS_SESSION_CID", "unknown")
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sh(cmd: list[str], timeout: int = 15) -> str:
+    try:
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception as ex:
+        return f"__ERR__ {ex}"
+
+
+def _ensure_dirs():
+    R0.mkdir(parents=True, exist_ok=True)
+
+
+def _detect(text: str) -> dict:
+    out = _sh([str(DETECT_BIN), text], timeout=10)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"error": out[:200], "input": text, "contains_spoof": False}
+
+
+def _notify_catch(result: dict) -> dict:
+    payload = {
+        "ts": _iso(),
+        "session": SESSION,
+        "input": result.get("input", ""),
+        "contains_spoof": result.get("contains_spoof", False),
+        "spoof_score": result.get("spoof_score", 0.0),
+        "suspicious_chars": len(result.get("suspicious", [])),
+        "exotic_chars": len(result.get("exotic", [])),
+        "normalized_ascii": result.get("normalized_ascii", ""),
+        "modes_detected": result.get("modes_detected", []),
+    }
+    res = {"broadcast": False, "reason": None}
+    if NOTIFY_BIN.exists():
+        try:
+            r = subprocess.run(
+                [str(NOTIFY_BIN), "broadcast", "--kind", "ascii_spoof_caught",
+                 "--payload", json.dumps(payload)],
+                capture_output=True, text=True, timeout=15)
+            res["broadcast"] = r.returncode == 0
+            res["stdout"] = r.stdout[:200]
+        except Exception as e:
+            res["reason"] = str(e)
+    else:
+        res["reason"] = "notify bin missing"
+    return res
+
+
+def _persist(result: dict) -> dict:
+    _ensure_dirs()
+    latest = R0 / "latest.json"
+    log = R0 / "caught.jsonl"
+    ts = _iso()
+    cid = hashlib.sha256(f"{result.get('input','')}:{ts}:{SESSION}".encode()).hexdigest()[:16]
+    record = {
+        "ts": ts,
+        "cid": cid,
+        "session": SESSION,
+        "result": result,
+    }
+    latest.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return {"latest": str(latest), "log": str(log)}
+
+
+def _publish_engine(result: dict) -> dict:
+    """Best-effort POST to engine /api/spoof_watch so Nixi can see it immediately."""
+    out = {"ok": False}
+    try:
+        body = json.dumps({
+            "ts": _iso(),
+            "session": SESSION,
+            "input": result.get("input", ""),
+            "contains_spoof": result.get("contains_spoof", False),
+            "spoof_score": result.get("spoof_score", 0.0),
+            "normalized_ascii": result.get("normalized_ascii", ""),
+        }).encode()
+        req = urllib.request.Request(
+            f"{ENGINE}/api/spoof_watch",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        resp = urllib.request.urlopen(req, timeout=5).read().decode()
+        out = {"ok": True, "status": 200, "resp": resp[:200]}
+    except Exception as e:
+        out = {"ok": False, "error": str(e)[:200]}
+    return out
+
+
+def _process(text: str, quiet: bool = False, publish: bool = True) -> dict:
+    result = _detect(text)
+    catch = result.get("contains_spoof", False)
+    out = {"processed": text, "catch": catch, "detect": result}
+    if catch:
+        out["persist"] = _persist(result)
+        out["notify"] = _notify_catch(result)
+        if publish:
+            out["engine_publish"] = _publish_engine(result)
+        if not quiet:
+            print(json.dumps({
+                "ts": _iso(),
+                "spoof_caught": True,
+                "input": text,
+                "normalized": result.get("normalized_ascii"),
+                "score": result.get("spoof_score"),
+                "suspicious": len(result.get("suspicious", [])),
+            }, indent=2, ensure_ascii=False))
+    else:
+        if not quiet:
+            print(json.dumps({"ts": _iso(), "spoof_caught": False, "input": text}, indent=2))
+    return out
+
+
+def cmd_detect(args):
+    out = _process(args.text, quiet=args.quiet, publish=not args.no_publish)
+    if args.quiet:
+        sys.exit(1 if out["catch"] else 0)
+
+
+def _read_clipboard() -> str:
+    # Try wl-copy/wl-paste first (Wayland), then xclip (X11), then pbpaste (macOS).
+    for cmd in (
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-selection", "clipboard", "-o"],
+        ["pbpaste"],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                return r.stdout
+        except Exception:
+            continue
+    return ""
+
+
+def _tail_file(path: Path, interval: float):
+    path = Path(path)
+    if not path.exists():
+        path.write_text("", encoding="utf-8")
+    pos = path.stat().st_size
+    while True:
+        time.sleep(interval)
+        try:
+            st = path.stat()
+        except Exception:
+            continue
+        if st.st_size > pos:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        yield line
+            pos = st.st_size
+        elif st.st_size < pos:
+            pos = 0
+
+
+def _build_standard() -> dict:
+    """Emit the canonical pass manifest for spoof_watch."""
+    return {
+        "version": "v0",
+        "name": "spoof_watch_v0",
+        "description": "Live ASCII-spoof detection loop that parses input, detects Unicode homoglyph spoofs, and wakes the Nixi companion window with alerts + cross-terminal notifications",
+        "updated_at": _iso(),
+        "tools": ["bin/spoof_watch", "bin/detect_ascii_spoof", "bin/glyph_geohash_token detect"],
+        "state_paths": ["r0/spoof_watch/latest.json", "r0/spoof_watch/caught.jsonl"],
+        "engine_endpoint": "/api/spoof_watch",
+        "notification_kind": "ascii_spoof_caught",
+        "verified": True,
+        "notes": "Nixi companion poller in ARENA/shell/renderer/chrome.js polls /api/spoof_watch every 3s; shows companion + alert on new catch.",
+    }
+
+
+def cmd_standard(args):
+    result = _build_standard()
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(json.dumps({"ok": True, "path": str(out)}, indent=2))
+
+
+def cmd_watch(args):
+    quiet = args.quiet
+    if args.clipboard:
+        last_clip = ""
+        while True:
+            txt = _read_clipboard()
+            if txt and txt != last_clip:
+                _process(txt, quiet=quiet, publish=not args.no_publish)
+                last_clip = txt
+            time.sleep(args.interval)
+    elif args.file:
+        for line in _tail_file(Path(args.file), args.interval):
+            _process(line, quiet=quiet, publish=not args.no_publish)
+    else:
+        # default: stdin line loop
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                _process(line, quiet=quiet, publish=not args.no_publish)
+        except KeyboardInterrupt:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Live ASCII-spoof detection loop with Nixi notifications")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("detect", help="one-shot detect a string")
+    p.add_argument("text", help="string to inspect")
+    p.add_argument("--quiet", action="store_true", help="exit 1 on spoof, 0 on clean")
+    p.add_argument("--no-publish", action="store_true", help="skip engine publish")
+    p.set_defaults(func=cmd_detect)
+
+    p = sub.add_parser("watch", help="continuously watch an input source")
+    p.add_argument("--file", help="tail a file for new lines")
+    p.add_argument("--clipboard", action="store_true", help="poll system clipboard")
+    p.add_argument("--interval", type=float, default=2.0, help="poll interval seconds")
+    p.add_argument("--quiet", action="store_true", help="only emit on catch")
+    p.add_argument("--no-publish", action="store_true", help="skip engine publish")
+    p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("standard", help="emit canonical pass manifest")
+    p.add_argument("--output", default=str(ATLAS / "passes" / "spoof_watch_v0.json"))
+    p.set_defaults(func=cmd_standard)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

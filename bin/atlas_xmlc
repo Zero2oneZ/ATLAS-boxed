@@ -1,0 +1,766 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_xmlc — ATLAS XML Compiler / recursive Claude identity + jurisdiction router.
+
+Compiles loose, hand-written agent-identity XML into a canonical, well-formed manifest.
+Auto-closes tags for the canonical schema. Mints session identities, validates structure,
+assumes jurisdiction through the DCC coordination DB, and routes novelty to the right lane
+(cc / mm / nixi) via agentic_change_router.
+
+Canonical schema (namespace atlas = urn:atlas:agent:1.0):
+  <atlas:IDENTITY cid="..." jurisdiction="..." authority="delegate|assume|observe" status="...">
+    <atlas:ID level="governor" agent="..." scope="...">
+      <atlas:SESSION id="..." cid="..." started="...">
+        <atlas:ID level="session" agent="..." />
+        <atlas:CLAUDE model="..." role="...">
+          <atlas:AGENT name="..." type="cc|mm|nixi|swarm" />
+          <atlas:BEHAVIOR>...</atlas:BEHAVIOR>
+          <atlas:CODE language="..." optional="true|false">...</atlas:CODE>
+          <atlas:SPECIAL>...</atlas:SPECIAL>
+          <atlas:PROMPT><![CDATA[...]]></atlas:PROMPT>
+        </atlas:CLAUDE>
+      </atlas:SESSION>
+    </atlas:ID>
+  </atlas:IDENTITY>
+
+Recursive: a <atlas:CLAUDE> may contain a nested <atlas:IDENTITY> for sub-jurisdictions,
+producing a tree of persistent governors of novelty.
+
+USAGE:
+  atlas_xmlc mint --scope SCOPE --role ROLE [--jurisdiction JURISDICTION] [--model MODEL]
+  atlas_xmlc compile <input.xml|json|->
+  atlas_xmlc validate <input>
+  atlas_xmlc assume <input>
+  atlas_xmlc route <input>
+  atlas_xmlc seal <input>
+  atlas_xmlc demo
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import xml.etree.ElementTree as ET
+
+ATLAS = Path("/data/Projects/ATLAS")
+NS = "urn:atlas:agent:1.0"
+NSMAP = {"atlas": NS}
+ET.register_namespace("atlas", NS)
+
+IDENTITY_DIR = ATLAS / "stores" / "agent_identities"
+SEALS_DIR = ATLAS / "r0" / "seals"
+MASTER_KEY = ATLAS / ".atlas_master.key"
+
+# Canonical tag set (local names). These are the only tags the lenient parser will auto-close.
+CANONICAL_TAGS = {
+    "IDENTITY", "ID", "SESSION", "CLAUDE", "AGENT", "BEHAVIOR", "CODE", "SPECIAL", "PROMPT"
+}
+# Block containers that may hold other canonical tags.
+CONTAINER_TAGS = {"IDENTITY", "ID", "SESSION", "CLAUDE"}
+# Leaf tags that should self-close when empty.
+SELF_CLOSING = {"AGENT", "CODE"}
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_input(src: str) -> str:
+    if src is None or src == "-":
+        return sys.stdin.read()
+    p = Path(src)
+    if p.exists():
+        return p.read_text(encoding="utf-8")
+    # Treat as literal XML/JSON if it looks like it.
+    text = src.strip()
+    if text.startswith("<") or text.startswith("{"):
+        return text
+    raise SystemExit(f"input not found: {src}")
+
+
+def _run(args: list[str], *, text: bool = True, **kwargs) -> subprocess.CompletedProcess:
+    """Run a subprocess, returning CompletedProcess."""
+    return subprocess.run(args, capture_output=True, text=text, cwd=str(ATLAS), **kwargs)
+
+
+def _run_json(args: list[str]) -> dict:
+    """Run a subprocess and parse JSON stdout; on failure return {"ok": False, "error": stderr}."""
+    r = _run(args)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip() or r.stdout.strip()}
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"ok": True, "stdout": r.stdout.strip()}
+
+
+def _session_cid() -> str:
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    if sid:
+        return sid
+    # Mint a deterministic ATLAS session CID.
+    out = _run_json([str(ATLAS / "bin" / "atlas_session"), "new"])
+    return out.get("session_cid") or f"cc-{uuid.uuid4().hex[:12]}"
+
+
+def _session_env() -> dict:
+    out = _run_json([str(ATLAS / "bin" / "atlas_session"), "new"])
+    return out if isinstance(out, dict) else {}
+
+
+def _btc_height() -> int:
+    urls = [
+        "https://mempool.space/api/blocks/tip/height",
+        "https://blockstream.info/api/blocks/tip/height",
+    ]
+    try:
+        import urllib.request
+        for url in urls:
+            try:
+                h = urllib.request.urlopen(url, timeout=5).read().decode().strip()
+                if h.isdigit():
+                    return int(h)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        return int((SEALS_DIR / "last_btc.txt").read_text().strip())
+    except Exception:
+        return 0
+
+
+def _seal_key(genesis: str, btc: int) -> str:
+    try:
+        mk = _sha256(MASTER_KEY.read_bytes())
+    except Exception:
+        mk = "no-master-key"
+    return _sha256(f"{mk}|{genesis}|{btc}".encode())
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Lenient repair / auto-close
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _repair_tag_soup(text: str) -> str:
+    """Repair unclosed canonical tags. Non-canonical unknown tags must be well-formed.
+
+    Strategy: scan tokens. Maintain a stack of open canonical container tags.
+    On </X> close the matching open tag, auto-closing any intervening canonical
+    containers. On end-of-input, close remaining canonical containers.
+    """
+    # Normalize XML declaration
+    text = re.sub(r"^\s*", "", text)
+    if not text.startswith("<?xml"):
+        text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + text
+
+    # Tokenize tags, CDATA, comments, and text chunks.
+    pattern = re.compile(
+        r"(<\?xml[^?]*\?>|"
+        r"<!--[\s\S]*?-->|"
+        r"<\!\[CDATA\[[\s\S]*?\]\]>|"
+        r"<[a-zA-Z_:][a-zA-Z0-9_:.\-]*[^>]*>|"
+        r"</[a-zA-Z_:][a-zA-Z0-9_:.\-]*>|"
+        r"[^<]+)"
+    )
+    tokens = [m.group(0) for m in pattern.finditer(text)]
+
+    tag_re = re.compile(r"<(/?)([a-zA-Z_:][a-zA-Z0-9_:.\-]*)([^>]*)>\s*$")
+    cdata_re = re.compile(r"<\!\[CDATA\[([\s\S]*?)\]\]>")
+
+    out: list[str] = []
+    stack: list[tuple[str, str]] = []  # (qname, original_open_tag)
+
+    for tok in tokens:
+        cdata_m = cdata_re.fullmatch(tok)
+        if cdata_m:
+            out.append(tok)
+            continue
+
+        m = tag_re.match(tok)
+        if not m:
+            out.append(tok)
+            continue
+
+        slash, qname, attrs = m.group(1), m.group(2), m.group(3)
+        local = qname.split(":")[-1]
+
+        if slash == "/":
+            # Closing tag. If it's canonical, close up to it. Otherwise pass through.
+            if local not in CANONICAL_TAGS:
+                out.append(tok)
+                continue
+            # Find matching open in stack.
+            found = -1
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == local:
+                    found = i
+                    break
+            if found == -1:
+                # Stray close tag — drop it.
+                continue
+            # Close any canonical containers opened after the match.
+            while len(stack) > found + 1:
+                top_local, top_open = stack.pop()
+                # Self-close only if leaf and empty; otherwise explicit close.
+                # Heuristic: if original open had no trailing slash and content is not empty
+                # we emit a real close tag.
+                if top_local in SELF_CLOSING and not _tag_has_content(top_open, out):
+                    out[-1] = out[-1].replace(f">{top_open.rstrip('>').lstrip('<').replace('/', '')}", " />")
+                else:
+                    out.append(f"</atlas:{top_local}>")
+            # Now close the matched tag.
+            stack.pop()
+            out.append(f"</atlas:{local}>")
+        else:
+            # Opening / self-closing tag.
+            is_self_closing = tok.endswith("/>") or attrs.rstrip().endswith("/")
+            if local not in CANONICAL_TAGS:
+                # Unknown tag: must be well-formed. Pass through as-is.
+                if not is_self_closing:
+                    # We do not auto-close unknown tags; they must have a matching close.
+                    pass
+                out.append(tok)
+                if not is_self_closing:
+                    stack.append((local, tok))
+                continue
+
+            # Canonical tag: normalize namespace prefix if missing.
+            if ":" not in qname:
+                qname = f"atlas:{local}"
+            normalized_open = f"<{qname}{attrs}>"
+            if attrs.rstrip().endswith("/"):
+                normalized_open = normalized_open.rstrip("> ")[:-1].rstrip() + " />"
+
+            out.append(normalized_open)
+            if normalized_open.endswith("/>"):
+                continue
+            if local in SELF_CLOSING:
+                # Treat as self-closing if empty.
+                continue
+            stack.append((local, normalized_open))
+
+    # Close remaining canonical containers.
+    while stack:
+        local, _ = stack.pop()
+        out.append(f"</atlas:{local}>")
+
+    repaired = "".join(out)
+    return _ensure_atlas_ns(repaired)
+
+
+def _ensure_atlas_ns(text: str) -> str:
+    """If the document uses atlas: prefixed tags but lacks xmlns:atlas, inject it on the root."""
+    if "xmlns:atlas=" in text:
+        return text
+    if "<atlas:" not in text and "</atlas:" not in text:
+        return text
+    # Find first tag with atlas: prefix and insert xmlns.
+    first = re.search(r"(<atlas:[a-zA-Z_][a-zA-Z0-9_:.\-]*)([^/>]*?)(>|/>)", text)
+    if not first:
+        return text
+    tag_open = first.group(1) + first.group(2)
+    tag_close = first.group(3)
+    replacement = f'{tag_open} xmlns:atlas="{NS}"{tag_close}'
+    return text[:first.start()] + replacement + text[first.end():]
+
+
+def _tag_has_content(open_tag: str, out: list[str]) -> bool:
+    """Heuristic: has any non-whitespace text been emitted since the matching open tag?"""
+    # Simplified: look at last few output tokens.
+    for tok in reversed(out[-5:]):
+        if tok.strip() and not tok.startswith("<"):
+            return True
+        if tok.startswith("<![CDATA["):
+            return True
+    return False
+
+
+def _normalize_tree(root: ET.Element) -> ET.Element:
+    """Normalize namespaces, recursively, to atlas:local."""
+    def fix(elem: ET.Element):
+        local = elem.tag.split("}")[-1].split(":")[-1]
+        elem.tag = f"{{{NS}}}{local}"
+        for k in list(elem.attrib.keys()):
+            # keep attributes as-is
+            pass
+        for child in elem:
+            fix(child)
+    fix(root)
+    return root
+
+
+def _to_canonical_string(root: ET.Element) -> str:
+    """Pretty-print canonical XML via minidom."""
+    from xml.dom import minidom
+    ET.register_namespace("atlas", NS)
+    rough = ET.tostring(root, encoding="unicode")
+    try:
+        reparsed = minidom.parseString(rough.encode("utf-8"))
+        pretty = reparsed.toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
+    except Exception:
+        # Fallback if minidom chokes.
+        return rough
+    # Drop empty lines added by minidom.
+    return "\n".join(line for line in pretty.splitlines() if line.strip())
+
+
+def _canonicalize(root: ET.Element) -> str:
+    # Sort attributes, strip manual xmlns:* (ET handles namespaces via register_namespace), pretty-print.
+    def clean(elem: ET.Element):
+        attribs = {k: v for k, v in sorted(elem.attrib.items()) if not k.startswith("xmlns")}
+        elem.attrib.clear()
+        elem.attrib.update(attribs)
+        for child in elem:
+            clean(child)
+    clean(root)
+    return _to_canonical_string(root)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Commands
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _parse_input(text: str) -> ET.Element:
+    """Repair if needed, parse, normalize namespace, return root."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        repaired = _repair_tag_soup(text)
+        try:
+            root = ET.fromstring(repaired)
+        except ET.ParseError as e:
+            raise SystemExit(f"could not repair XML: {e}\n--- repaired ---\n{repaired[:800]}")
+    return _normalize_tree(root)
+
+
+def _identity_root(root: ET.Element) -> ET.Element:
+    """Ensure root is IDENTITY. If root is ID, wrap it."""
+    local = root.tag.split("}")[-1]
+    if local == "IDENTITY":
+        return root
+    if local == "ID":
+        wrapper = ET.Element(f"{{{NS}}}IDENTITY")
+        wrapper.append(root)
+        return wrapper
+    raise SystemExit(f"root must be <atlas:IDENTITY> or <atlas:ID>, got <{local}>")
+
+
+def _add_cid(root: ET.Element) -> None:
+    canonical = _canonicalize(root)
+    root.attrib["cid"] = _sha256(canonical.encode())[:32]
+
+
+def cmd_demo(_: argparse.Namespace) -> None:
+    root = ET.Element(f"{{{NS}}}IDENTITY")
+    root.attrib["jurisdiction"] = "nixstring.com"
+    root.attrib["authority"] = "assume"
+    root.attrib["status"] = "draft"
+
+    outer = ET.SubElement(root, f"{{{NS}}}ID")
+    outer.attrib["level"] = "governor"
+    outer.attrib["agent"] = "cc-main"
+    outer.attrib["scope"] = "nixstring.com"
+
+    session = ET.SubElement(outer, f"{{{NS}}}SESSION")
+    session.attrib["id"] = f"cc-main-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
+    session.attrib["cid"] = _session_cid()
+    session.attrib["started"] = _now()
+
+    inner = ET.SubElement(session, f"{{{NS}}}ID")
+    inner.attrib["level"] = "session"
+    inner.attrib["agent"] = "cc-main"
+
+    claude = ET.SubElement(session, f"{{{NS}}}CLAUDE")
+    claude.attrib["model"] = "claude-opus-5"
+    claude.attrib["role"] = "architect"
+
+    agent = ET.SubElement(claude, f"{{{NS}}}AGENT")
+    agent.attrib["name"] = "cc-main"
+    agent.attrib["type"] = "cc"
+
+    behavior_el = ET.SubElement(claude, f"{{{NS}}}BEHAVIOR")
+    behavior_el.text = "build-and-route"
+
+    code_el = ET.SubElement(claude, f"{{{NS}}}CODE")
+    code_el.attrib["language"] = "bash"
+    code_el.attrib["optional"] = "true"
+
+    special_el = ET.SubElement(claude, f"{{{NS}}}SPECIAL")
+    special_el.text = "assume-jurisdiction-on-unclaimed-scope"
+
+    prompt_el = ET.SubElement(claude, f"{{{NS}}}PROMPT")
+    prompt_el.text = "Extend the nixstring storefront checkout flow."
+
+    _add_cid(root)
+    print(_canonicalize(root))
+
+
+def cmd_mint(args: argparse.Namespace) -> None:
+    env = _session_env()
+    sid = env.get("session_cid") or _session_cid()
+    model = args.model or os.environ.get("CLAUDE_MODEL") or "claude-opus-5"
+    jurisdiction = args.jurisdiction or args.scope
+    prompt = args.prompt or ""
+    behavior = args.behavior or "build"
+    special = args.special or ""
+    role = args.role or "executor"
+
+    root = ET.Element(f"{{{NS}}}IDENTITY")
+    root.attrib["jurisdiction"] = jurisdiction
+    root.attrib["authority"] = "assume"
+    root.attrib["status"] = "draft"
+
+    outer = ET.SubElement(root, f"{{{NS}}}ID")
+    outer.attrib["level"] = "governor"
+    outer.attrib["agent"] = sid
+    outer.attrib["scope"] = args.scope
+
+    session = ET.SubElement(outer, f"{{{NS}}}SESSION")
+    session.attrib["id"] = f"{sid}-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
+    session.attrib["cid"] = sid
+    session.attrib["started"] = _now()
+
+    inner = ET.SubElement(session, f"{{{NS}}}ID")
+    inner.attrib["level"] = "session"
+    inner.attrib["agent"] = sid
+
+    claude = ET.SubElement(session, f"{{{NS}}}CLAUDE")
+    claude.attrib["model"] = model
+    claude.attrib["role"] = role
+
+    agent = ET.SubElement(claude, f"{{{NS}}}AGENT")
+    agent.attrib["name"] = sid
+    agent.attrib["type"] = "cc"
+
+    behavior_el = ET.SubElement(claude, f"{{{NS}}}BEHAVIOR")
+    behavior_el.text = behavior
+
+    code_el = ET.SubElement(claude, f"{{{NS}}}CODE")
+    code_el.attrib["language"] = "bash"
+    code_el.attrib["optional"] = "true"
+
+    special_el = ET.SubElement(claude, f"{{{NS}}}SPECIAL")
+    special_el.text = special or "assume-jurisdiction"
+
+    prompt_el = ET.SubElement(claude, f"{{{NS}}}PROMPT")
+    prompt_el.text = prompt
+
+    _add_cid(root)
+    xml = _canonicalize(root)
+    out_path = IDENTITY_DIR / f"{root.attrib['cid']}.xml"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(xml, encoding="utf-8")
+    print(json.dumps({"ok": True, "cid": root.attrib["cid"], "path": str(out_path), "xml": xml}, indent=2))
+
+
+def cmd_compile(args: argparse.Namespace) -> None:
+    text = _read_input(args.input)
+    root = _parse_input(text)
+    root = _identity_root(root)
+    if "cid" not in root.attrib:
+        _add_cid(root)
+    print(_canonicalize(root))
+
+
+def cmd_validate(args: argparse.Namespace) -> None:
+    text = _read_input(args.input)
+    root = _parse_input(text)
+    root = _identity_root(root)
+    if "cid" not in root.attrib:
+        _add_cid(root)
+    problems = _validate_structure(root)
+    print(json.dumps({"ok": len(problems) == 0, "problems": problems}, indent=2))
+
+
+def _validate_structure(root: ET.Element) -> list[str]:
+    problems: list[str] = []
+    # Root must be IDENTITY
+    if root.tag.split("}")[-1] != "IDENTITY":
+        problems.append(f"root must be IDENTITY, got {root.tag}")
+    # Required top-level attributes
+    for attr in ("cid", "jurisdiction", "authority", "status"):
+        if attr not in root.attrib:
+            problems.append(f"IDENTITY missing @{attr}")
+    # Traverse
+    for elem in root.iter():
+        local = elem.tag.split("}")[-1]
+        if local == "ID":
+            if "level" not in elem.attrib:
+                problems.append(f"ID missing @level")
+        elif local == "SESSION":
+            for attr in ("id", "cid", "started"):
+                if attr not in elem.attrib:
+                    problems.append(f"SESSION missing @{attr}")
+        elif local == "CLAUDE":
+            if "model" not in elem.attrib:
+                problems.append("CLAUDE missing @model")
+        elif local == "AGENT":
+            if "name" not in elem.attrib or "type" not in elem.attrib:
+                problems.append("AGENT missing @name or @type")
+    return problems
+
+
+def _jurisdiction_scope(root: ET.Element) -> str | None:
+    return root.attrib.get("jurisdiction")
+
+
+def _current_session_claims(scope: str) -> list[dict]:
+    """Read DCC claims for a scope. Falls back to empty list on failure."""
+    r = _run([str(ATLAS / "bin" / "dcc"), "claims"])
+    if r.returncode != 0:
+        return []
+    claims: list[dict] = []
+    for line in r.stdout.splitlines():
+        # dcc claims prints rows like: id | ts | agent_id | kind | scope | body
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 6 and parts[4] == scope:
+            try:
+                body = json.loads(parts[5])
+            except Exception:
+                body = {}
+            claims.append({"id": parts[0], "ts": parts[1], "agent_id": parts[2], "kind": parts[3], "scope": parts[4], "body": body})
+    return claims
+
+
+def _dcc_agent() -> str:
+    return os.environ.get("DCC_AGENT", "claude-main-z21")
+
+
+def _ensure_agent_registered():
+    agent = _dcc_agent()
+    r = _run([str(ATLAS / "bin" / "dcc"), "agents"])
+    if r.returncode != 0:
+        return
+    if agent in r.stdout:
+        return
+    _run([
+        str(ATLAS / "bin" / "dcc"), "register", agent, "claude",
+        f"ATLAS XML Compiler agent {agent}"
+    ])
+
+
+def cmd_assume(args: argparse.Namespace) -> None:
+    _ensure_agent_registered()
+    text = _read_input(args.input)
+    root = _parse_input(text)
+    root = _identity_root(root)
+    if "cid" not in root.attrib:
+        _add_cid(root)
+    scope = _jurisdiction_scope(root)
+    if not scope:
+        raise SystemExit("IDENTITY missing @jurisdiction")
+
+    cid = root.attrib["cid"]
+    sid = _session_cid()
+    focus = os.environ.get("ATLAS_FOCUS_PATH", "")
+
+    claims = _current_session_claims(scope)
+    other_claims = [c for c in claims if c.get("agent_id") != _dcc_agent() and c.get("kind") in ("intent", "checkpoint")]
+
+    if other_claims:
+        # Conflict — do not overwrite.
+        other = other_claims[-1]
+        summary = f"Jurisdiction {scope} already claimed by {other['agent_id']} at {other['ts']}; {_dcc_agent()} wants to assume."
+        r = _run([str(ATLAS / "bin" / "dcc"), "open-conflict", scope, summary])
+        if r.returncode == 0:
+            root.attrib["status"] = "conflict"
+            xml = _canonicalize(root)
+            out_path = IDENTITY_DIR / f"{cid}_conflict.xml"
+            out_path.write_text(xml, encoding="utf-8")
+            # Notify other live sessions.
+            _run([
+                str(ATLAS / "bin" / "notify"), "broadcast", "--kind", "jurisdiction_conflict",
+                "--payload", json.dumps({"scope": scope, "cid": cid, "conflict_with": other["agent_id"], "path": str(out_path)})
+            ])
+            print(json.dumps({"ok": False, "status": "conflict", "scope": scope, "with": other["agent_id"], "path": str(out_path), "xml": xml}, indent=2))
+            return
+        # If dcc failed, still mark conflict locally.
+        root.attrib["status"] = "conflict"
+        print(json.dumps({"ok": False, "status": "conflict", "note": "dcc open-conflict failed, marked locally", "stderr": r.stderr.strip()}, indent=2))
+        return
+
+    # Unclaimed or claimed by self: post intent claim.
+    body = json.dumps({
+        "agent": _dcc_agent(),
+        "session_cid": sid,
+        "cid": cid,
+        "authority": root.attrib.get("authority", "assume"),
+        "focus_path": focus,
+    })
+    r = _run([str(ATLAS / "bin" / "dcc"), "claim", "intent", scope, body])
+    if r.returncode != 0:
+        # Degrade gracefully: queue locally.
+        pending = IDENTITY_DIR / "pending_claims.jsonl"
+        with pending.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": _now(), "scope": scope, "body": body, "stderr": r.stderr.strip()}) + "\n")
+        print(json.dumps({"ok": False, "status": "pending", "note": "DCC unreachable; queued locally", "path": str(pending)}, indent=2))
+        return
+
+    root.attrib["status"] = "claimed"
+    xml = _canonicalize(root)
+    out_path = IDENTITY_DIR / f"{cid}.xml"
+    out_path.write_text(xml, encoding="utf-8")
+
+    # Heartbeat presence.
+    _run([
+        str(ATLAS / "bin" / "claude_dev_ping"), "heartbeat",
+        "--scope", scope,
+        "--focus", focus or str(out_path),
+        "--status", "editing"
+    ])
+
+    print(json.dumps({"ok": True, "status": "claimed", "scope": scope, "agent": _dcc_agent(), "path": str(out_path), "xml": xml}, indent=2))
+
+
+def cmd_route(args: argparse.Namespace) -> None:
+    text = _read_input(args.input)
+    root = _parse_input(text)
+    root = _identity_root(root)
+    if "cid" not in root.attrib:
+        _add_cid(root)
+
+    scope = _jurisdiction_scope(root) or "ATLAS"
+    behavior = ""
+    special = ""
+    prompt = ""
+    for elem in root.iter():
+        local = elem.tag.split("}")[-1]
+        if local == "BEHAVIOR" and elem.text:
+            behavior = elem.text.strip()
+        elif local == "SPECIAL" and elem.text:
+            special = elem.text.strip()
+        elif local == "PROMPT" and elem.text:
+            prompt = elem.text.strip()
+
+    description = f"{behavior} {special} {prompt}".strip()
+    affected = []
+    focus = os.environ.get("ATLAS_FOCUS_PATH", "")
+    if focus:
+        affected.append(focus)
+
+    payload = {
+        "scope": scope,
+        "description": description,
+        "affected_paths": affected,
+        "user_intent": special,
+        "requestor": _dcc_agent(),
+    }
+    # Route via agentic_change_router.
+    r = _run([
+        str(ATLAS / "bin" / "agentic_change_router"), "classify",
+        "--input", json.dumps(payload)
+    ])
+    try:
+        route = json.loads(r.stdout)
+    except Exception:
+        route = {"routed_to": "cc", "confidence": 0.6, "reason": "classifier parse failed; default to cc"}
+
+    # Log architecture change if it is architectural.
+    change_id = _sha256(f"{_dcc_agent()}|{scope}|{description}|{_now()}".encode())[:32]
+    _run([
+        str(ATLAS / "bin" / "agentic_change_router"), "log",
+        "--change-id", change_id,
+        "--session", _session_cid(),
+        "--kind", "agent_identity_route",
+        "--scope", scope,
+        "--decision", route.get("routed_to", "cc"),
+        "--rationale", route.get("reason", "routed by atlas_xmlc"),
+        "--affected-files", json.dumps(affected),
+        "--status", "proposed",
+        "--requested-by", _dcc_agent(),
+    ])
+
+    print(json.dumps({
+        "ok": True,
+        "route": route,
+        "change_id": change_id,
+        "scope": scope,
+        "description": description,
+    }, indent=2))
+
+
+def cmd_seal(args: argparse.Namespace) -> None:
+    text = _read_input(args.input)
+    root = _parse_input(text)
+    root = _identity_root(root)
+    if "cid" not in root.attrib:
+        _add_cid(root)
+    cid = root.attrib["cid"]
+    genesis = cid
+    btc = _btc_height()
+    key = _seal_key(genesis, btc)
+
+    SEALS_DIR.mkdir(parents=True, exist_ok=True)
+    blob = SEALS_DIR / f"xmlc_{cid}.sealed"
+    xml_bytes = _canonicalize(root).encode()
+    enc = _run(
+        ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", f"pass:{key}"],
+        text=False, input=xml_bytes
+    )
+    if enc.returncode != 0:
+        print(json.dumps({"ok": False, "error": enc.stderr.strip()}, indent=2))
+        return
+    blob.write_bytes(enc.stdout)
+    (SEALS_DIR / "last_btc.txt").write_text(str(btc))
+    sealed_cid = _sha256(enc.stdout)[:16]
+    print(json.dumps({"ok": True, "cid": cid, "sealed_cid": sealed_cid, "btc": btc, "blob": str(blob)}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("demo").set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("mint")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--role", default="executor")
+    p.add_argument("--jurisdiction")
+    p.add_argument("--model")
+    p.add_argument("--behavior", default="build")
+    p.add_argument("--special", default="")
+    p.add_argument("--prompt", default="")
+    p.set_defaults(func=cmd_mint)
+
+    p = sub.add_parser("compile")
+    p.add_argument("input")
+    p.set_defaults(func=cmd_compile)
+
+    p = sub.add_parser("validate")
+    p.add_argument("input")
+    p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("assume")
+    p.add_argument("input")
+    p.set_defaults(func=cmd_assume)
+
+    p = sub.add_parser("route")
+    p.add_argument("input")
+    p.set_defaults(func=cmd_route)
+
+    p = sub.add_parser("seal")
+    p.add_argument("input")
+    p.set_defaults(func=cmd_seal)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

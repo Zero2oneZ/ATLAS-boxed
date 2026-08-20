@@ -1,0 +1,128 @@
+{
+  "verifications": [
+    {
+      "file": "rust/nixstring_transformer/src/trainer.rs",
+      "line": 35,
+      "fn_name": "Trainer::ingest",
+      "claim": "Takes &self (not &mut self) so cannot mutate buffer; 'keeps last 10K in memory' contract unimplemented; entire training pipeline is a silent no-op",
+      "verdict": "confirmed",
+      "evidence": "pub async fn ingest(&self, sample: TrainSample) { println!(...) } — signature is &self, body only prints, never touches self.buffer. Comment on line 36-37 admits 'In a real implementation this would write to disk / DB asynchronously. For now we just print a summary.'",
+      "real_severity": "HIGH"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/trainer.rs",
+      "line": 48,
+      "fn_name": "Trainer::flush_dataset",
+      "claim": "Always returns empty Dataset because buffer never populated",
+      "verdict": "confirmed",
+      "evidence": "pub async fn flush_dataset(&self) -> Dataset { Dataset { samples: self.buffer.clone(), ... } } — self.buffer is never pushed to by ingest (which takes &self and only prints), so samples is always Vec::new() and total_samples is always 0.",
+      "real_severity": "HIGH"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/lib.rs",
+      "line": 89,
+      "fn_name": "Transformer::run_cycle",
+      "claim": "Writes SVG to hardcoded deprecated path /data/Projects/ATLAS/EXPERIMENTAL_WEBBROSWSER/shell/renderer/tornado.svg (EXPERIMENTAL_WEBBROSWSER marked for removal); sandbox_tab_count never updated",
+      "verdict": "confirmed",
+      "evidence": "let out_path = \"/data/Projects/ATLAS/EXPERIMENTAL_WEBBROSWSER/shell/renderer/tornado.svg\"; — directory does NOT exist (ls confirmed: No such file or directory), so tokio::fs::write fails every cycle, last_error gets set, and the transformer enters a 2000ms error loop. sandbox_tab_count is never incremented (lines 120-128 only touch cycle_count); emit_tag hardcodes tab_count: 0.",
+      "real_severity": "HIGH"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/webdriver_cycle.rs",
+      "line": 32,
+      "fn_name": "WebDriverCycle::inject_svg_overlay",
+      "claim": "Only escapes backslash, double quote, and newline but embeds svg inside single-quoted JS string div.innerHTML='{}'; single quote or </script> breaks injection; _tab_id ignored",
+      "verdict": "confirmed",
+      "evidence": "let escaped = svg.replace('\\\\', \"\\\\\\\\\").replace('\"', \"\\\\\\\"\").replace('\\n', \"\"); then format!(... div.innerHTML = '{}'; ...) — single quote in svg terminates the JS string literal and breaks the expression (and is a JS injection vector if svg is attacker-controlled). _tab_id: &str is never used; the overlay always goes to whatever the verb bridge considers 'active'.",
+      "real_severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/lib.rs",
+      "line": 160,
+      "fn_name": "run_training_pass",
+      "claim": "Returned Dataset always empty (see trainer)",
+      "verdict": "confirmed",
+      "evidence": "Ok(trainer::Trainer::new().flush_dataset().await) — constructs a brand-new Trainer (empty buffer) and flushes it. Even if ingest worked, run_cycle never calls ingest, and the fresh instance has no buffer anyway. Returned samples is always [].",
+      "real_severity": "MED"
+    }
+  ],
+  "new_bugs": [
+    {
+      "file": "rust/nixstring_transformer/src/bool_rotator.rs",
+      "line": 77,
+      "fn_name": "tests::rotator_cycles",
+      "bug": "Test is deterministically broken — panics on every run. first = (0xACE1 & 1 == 1) = true. After rotate: reg = 0xACE1 >> 1 = 0x5670, then reg ^= 0b1011 = 0x567B, so current = (0x567B & 1 == 1) = true. assert_ne!(true, true) panics. The comment 'LFSR guarantees flip' is false — Galois LFSRs do not flip the output bit on every step. cargo test fails immediately.",
+      "severity": "HIGH"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/bool_rotator.rs",
+      "line": 8,
+      "fn_name": "BoolRotator::rotate",
+      "bug": "TAPS = 0b1011 (bits 0,1,3) corresponds to polynomial x^3 + x + 1, but the comment claims 'x^4 + x + 1 primitive polynomial' (which would be 0b10011). Worse: the register is u64 but the xor only ever sets bits 0,1,3, so after ~16 shifts all high bits of the 16-bit seed 0xACE1 are gone and the effective LFSR is 4-bit with period at most 15. The 'recursive boolean rotation' has a tiny period, not the large implied period. The 16-bit seed is wasted.",
+      "severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/lib.rs",
+      "line": 60,
+      "fn_name": "Transformer::start",
+      "bug": "Spawns a detached std::thread with no JoinHandle stored. tokio::runtime::Runtime::new().expect(\"tokio runtime\") can panic. If run_cycle panics inside the thread, the thread dies silently but st.active stays true forever — Transformer reports is_active()==true while doing nothing. No panic hook, no supervisor, no way to detect the dead thread.",
+      "severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/webdriver_cycle.rs",
+      "line": 79,
+      "fn_name": "WebDriverCycle::capture_sample",
+      "bug": "let dom_json: serde_json::Value = dom_resp.json().await.unwrap_or_default(); — if the verb bridge returns non-JSON or an HTTP error body, unwrap_or_default() silently yields Value::Null. Then dom_text = \"\", dom_hash = sha256(\"\") (a fixed constant), dom_len = 0. Same pattern on line 94 for screenshot (png_b64 = \"\"). Garbage training samples are emitted with no error signal; downstream trainer sees a valid-looking sample with empty fields.",
+      "severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/sandbox.rs",
+      "line": 99,
+      "fn_name": "SandboxManager::close_all",
+      "bug": "Closes tabs with `let _ = self.client...send().await;` — every error is silently dropped. If a tabs.close verb fails (network blip, bridge down), the tab is still removed from the local tabs Vec (line 113 self.tabs.lock().clear()) but remains open in the Electron shell. Leaks tabs with no log, no retry, no error return.",
+      "severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/layer.rs",
+      "line": 81,
+      "fn_name": "Layer::render",
+      "bug": "format!(r#\"<g id=\"{}\" ...>\"#, self.id, ...) — self.id is interpolated into an XML attribute value without escaping. If id contains \", <, >, or & the SVG becomes malformed XML; usvg::Tree::from_str in rasterize() (line 144) will then fail. Caller-controlled id reaches a parser crash.",
+      "severity": "LOW"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/svg_animator.rs",
+      "line": 70,
+      "fn_name": "SvgAnimator::build_frame",
+      "bug": "Embedded JS uses `const svg = document.documentElement;` and appends a <g> to it. This assumes the SVG is loaded as the top-level document (standalone .svg file in an iframe/object). If the SVG is inlined into an HTML page, document.documentElement is <html>, and the script creates invalid markup appended to <html> while the actual <svg> is untouched — the tornado animation silently does nothing. The _cycle parameter is also completely ignored (prefixed underscore), so frames are not advanced by cycle count.",
+      "severity": "MED"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/lib.rs",
+      "line": 99,
+      "fn_name": "Transformer::run_cycle",
+      "bug": "Cycle count is read before increment (line 99) and used to label the SVG (rust.svg.generated tag, line 109), but rust.cycle.complete tag (line 123) is emitted AFTER increment (line 122). The two tags for the same iteration report different cycle numbers (N vs N+1), so correlating svg-generated events with cycle-complete events by cycle number is off-by-one and will mismatch.",
+      "severity": "LOW"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/webdriver_cycle.rs",
+      "line": 102,
+      "fn_name": "WebDriverCycle::capture_sample",
+      "bug": "ts_ms: chrono::Utc::now().timestamp_millis() as u64 — timestamp_millis() returns i64; the `as u64` cast silently wraps negative values. Not a real bug today (timestamps are positive) but will produce wrong ts_ms after year 2262 and masks any clock-skew negative values as huge u64s. Also TrainSample has many fields (phase, layer_count, opacity_profile, transform_profile, blend_mode_distribution) that are left at Default::default() — capture_sample never populates them, so the 'training sample' is mostly zeros.",
+      "severity": "LOW"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/webdriver_cycle.rs",
+      "line": 121,
+      "fn_name": "WebDriverCycle::list_tabs",
+      "bug": "t[\"id\"].as_str().unwrap_or(\"\") — if a tab has no id field or a non-string id, it is returned as TabInfo { id: \"\", ... }. Downstream callers (capture_sample, inject_svg_overlay) use this empty string as the tab_id, so verb bridge calls target a nonexistent tab and silently fail or return errors. No filtering of empty-id tabs.",
+      "severity": "LOW"
+    },
+    {
+      "file": "rust/nixstring_transformer/src/main.rs",
+      "line": 35,
+      "fn_name": "cmd_serve",
+      "bug": "cmd_serve loops forever printing stats every 5s with no signal handler, no shutdown path, and no way to stop the spawned transformer thread cleanly. Ctrl+C kills the process but the Transformer::stop() is never called — if the binary were ever embedded in a larger process the detached thread would outlive the intended session. cmd_status (line 62) is also a stub that always prints 'no persistent daemon running' regardless of whether cmd_serve is running in another process.",
+      "severity": "LOW"
+    }
+  ]
+}

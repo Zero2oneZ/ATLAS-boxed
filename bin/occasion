@@ -1,0 +1,107 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""occasion — the occasion engine: theming + the object→action→occasion→needs graph.
+
+The occasion is the labeling primitive. Choosing one themes the surface (Google font · Noun-Project
+icon queries · palette) AND labels every set/link built in that session with context — cleaning the
+search engine for free. Objects imply actions imply what the occasion still needs.
+
+  occasion list                         all occasions (framing · emoji · categories)
+  occasion theme <occasion>             font-url · icon queries · palette · categories (to theme a surface)
+  occasion action <object>              object → action → occasion(s) → needs (the engine for action)
+  occasion label <ref> --occasion O --category C  theme-contextualize a set/link (writes an occasion label)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+P = json.loads((ATLAS / "passes" / "occasions_v0.json").read_text())
+OCC = P["occasions"]; OA = P["object_action"]
+DB = ATLAS / "stores" / "ingest_labels.sqlite"
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def theme(occ):
+    o = OCC.get(occ)
+    if not o: return {"ok": False, "error": f"unknown occasion '{occ}'", "known": list(OCC)}
+    font_url = P["_font_url"].replace("{family}", o["font"].replace(" ", "+"))
+    return {"ok": True, "occasion": occ, "framing": o["framing"], "emoji": o["emoji"],
+            "font": o["font"], "font_url": font_url, "palette": o["palette"], "categories": o["categories"],
+            "action": o["action"], "needs": o["needs"],
+            "icons": {c: c for c in o["categories"]}, "hero_icon": o["icon"],
+            "icon_tool": "nounproject"}
+
+def action(obj):
+    """The engine for action: an object implies an action, the occasions it fits, and what they need."""
+    a = OA.get(obj)
+    if not a:
+        # soft match on category words in occasions
+        hits = [k for k, o in OCC.items() if obj in o["categories"]]
+        return {"ok": bool(hits), "object": obj, "occasions": hits,
+                "note": "no direct object→action; matched by category" if hits else "unknown object"}
+    needs = list(a.get("needs", []))
+    for oc in a["occasions"]:
+        needs += OCC.get(oc, {}).get("needs", [])
+    return {"ok": True, "object": obj, "action": a["action"], "occasions": a["occasions"],
+            "needs": sorted(set(needs)),
+            "chain": " → ".join([obj, a["action"], "/".join(a["occasions"]), "needs:" + ",".join(sorted(set(needs))) or "—"])}
+
+def label(ref, occ, category=""):
+    """Attach an occasion label onto a set or link — the choose-as-you-clean primitive."""
+    if occ not in OCC: return {"ok": False, "error": f"unknown occasion '{occ}'"}
+    cid = "occ_" + hashlib.sha256(f"{ref}|{occ}|{category}".encode()).hexdigest()[:13]
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS occasion_labels(cid TEXT PRIMARY KEY, ref TEXT, occasion TEXT,
+        category TEXT, framing TEXT, action TEXT, ts TEXT)""")
+    c.execute("INSERT OR REPLACE INTO occasion_labels VALUES(?,?,?,?,?,?,?)",
+              (cid, ref, occ, category, OCC[occ]["framing"], OCC[occ]["action"], _now())); c.commit(); c.close()
+    try:
+        import atlaslib
+        atlaslib.register_root(f"occlabel:{cid}", "occasion_label",
+            f"{OCC[occ]['framing']} · {category or 'item'} · {ref[:48]}", scope="rlp-atlas",
+            label=f"{OCC[occ]['emoji']} {OCC[occ]['framing']}", dims={"occasion": occ, "category": category})
+    except Exception: pass
+    return {"ok": True, "cid": cid, "occasion": occ, "framing": OCC[occ]["framing"], "category": category,
+            "action": OCC[occ]["action"], "needs": OCC[occ]["needs"]}
+
+def infer(text):
+    """PASSIVE occasion guess from a look's text/tags — no user choice, no friction. Deterministic:
+    score each occasion by how many of its category/framing words appear."""
+    t = (text or "").lower()
+    best, bs = "dressing_room", 0
+    KW = {"dressing_room": ["outfit", "fashion", "style", "ootd", "wear"],
+          "wedding": ["wedding", "bridal", "gown", "bride", "groom", "veil"],
+          "hiking": ["trail", "hike", "hiking", "boots", "backpack", "outdoor", "mountain", "running", "sneaker", "gear", "camp"],
+          "birthday_card": ["birthday", "bday", "cake", "candle"],
+          "baby_shower": ["baby shower", "baby", "nursery", "newborn"],
+          "bridal_shower": ["bridal shower", "bridal party", "shower", "bouquet", "bride-to-be", "hen"],
+          "home_decor": ["furniture", "decor", "interior", "sofa", "room", "lamp"],
+          "party": ["party", "dance", "night", "club", "rave", "festival"]}
+    for k, o in OCC.items():
+        s = sum(1 for w in (o["categories"] + [o["framing"].lower(), o["action"]]) if w.lower() in t)
+        s += sum(2 for obj, a in OA.items() if obj in t and k in a["occasions"])
+        s += sum(3 for kw in KW.get(k, []) if kw in t)
+        if s > bs: best, bs = k, s
+    return {"ok": True, "occasion": best, "framing": OCC[best]["framing"], "emoji": OCC[best]["emoji"], "confidence": bs, "inferred": True}
+
+def main():
+    ap = argparse.ArgumentParser(prog="occasion")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    t = sub.add_parser("theme"); t.add_argument("occasion")
+    a = sub.add_parser("action"); a.add_argument("object")
+    l = sub.add_parser("label"); l.add_argument("ref"); l.add_argument("--occasion", required=True); l.add_argument("--category", default="")
+    inf = sub.add_parser("infer"); inf.add_argument("text")
+    args = ap.parse_args()
+    if args.cmd == "list":
+        print(json.dumps({"ok": True, "occasions": [
+            {"id": k, "framing": o["framing"], "emoji": o["emoji"], "categories": o["categories"], "action": o["action"]}
+            for k, o in OCC.items()]}, indent=2))
+    elif args.cmd == "theme": print(json.dumps(theme(args.occasion), indent=2))
+    elif args.cmd == "action": print(json.dumps(action(args.object), indent=2))
+    elif args.cmd == "label": print(json.dumps(label(args.ref, args.occasion, args.category), indent=2))
+    elif args.cmd == "infer": print(json.dumps(infer(args.text)))
+
+if __name__ == "__main__":
+    main()

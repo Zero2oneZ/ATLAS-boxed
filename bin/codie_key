@@ -1,0 +1,156 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""codie_key — rotating session key from BTC block height + 3-way XOR.
+
+[DEPRECATED 2026-06-21] Replaced by `atlas-prompt-pipe smoke` (Rust) which
+uses telos-key-rotation::derive_epoch_secrets directly — real Ed25519 +
+gently_spawn::xor::{Lock, Key}, not just blake3-of-XOR. 7-day fallback then
+deletion. Doctrine: docs/POWER_BUILD_PROMPT_PIPE_2026-06-21.md.
+
+
+current_key = blake3( str(btc_height) || (secret_A XOR secret_B XOR secret_C) )[:32]
+
+USAGE:
+  codie_key now                      # print {epoch, key_cid, key (hidden), age_s}
+  codie_key derive <height>          # derive key for a specific height (testing)
+  codie_key height                   # just print current btc tip height
+  codie_key sign "<message>"         # print HMAC-like sig (blake3(key||msg))
+  codie_key verify "<msg>" <sig>     # verify sig (accepts current epoch or prev)
+
+Doctrine: passes/key_rotation_v0.json
+Used by:  bin/prompt_pipe (stage 1 inbound · stage 6 system prompt seal)
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DOCTRINE = json.loads((ATLAS / "passes" / "key_rotation_v0.json").read_text())
+CACHE_PATH = ATLAS / "stores" / "btc_height.json"
+ENV_FILE = ATLAS / ".env.router"
+
+try:
+    import blake3
+    def b3(b: bytes) -> str: return blake3.blake3(b).hexdigest()[:32]
+    def b3_raw(b: bytes) -> bytes: return blake3.blake3(b).digest()[:16]
+except ImportError:
+    def b3(b: bytes) -> str: return hashlib.blake2b(b, digest_size=16).hexdigest()
+    def b3_raw(b: bytes) -> bytes: return hashlib.blake2b(b, digest_size=16).digest()
+
+
+def _load_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line: continue
+            k, _, v = line.partition("=")
+            env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+
+def xor_bytes(*hex_secrets: str) -> bytes:
+    """3-way XOR of hex-encoded secrets · shorter padded with zeros."""
+    bufs = [bytes.fromhex(s) if s else b"" for s in hex_secrets]
+    L = max((len(b) for b in bufs), default=0)
+    bufs = [b + b"\x00" * (L - len(b)) for b in bufs]
+    out = bytearray(L)
+    for b in bufs:
+        for i in range(L):
+            out[i] ^= b[i]
+    return bytes(out)
+
+
+def get_btc_height() -> tuple[int, int]:
+    """Returns (height, age_seconds). Caches in stores/btc_height.json."""
+    cache_seconds = int(DOCTRINE["btc_height_source"]["cache_seconds"])
+    now = int(time.time())
+    if CACHE_PATH.exists():
+        try:
+            c = json.loads(CACHE_PATH.read_text())
+            if now - c["ts"] < cache_seconds:
+                return int(c["height"]), now - c["ts"]
+        except Exception:
+            pass
+    for url in [DOCTRINE["btc_height_source"]["primary"], DOCTRINE["btc_height_source"]["fallback"]]:
+        try:
+            with urllib.request.urlopen(url, timeout=8) as r:
+                h = int(r.read().decode().strip())
+                CACHE_PATH.parent.mkdir(exist_ok=True)
+                CACHE_PATH.write_text(json.dumps({"height": h, "ts": now, "src": url}))
+                return h, 0
+        except Exception as e:
+            sys.stderr.write(f"  btc height fetch failed [{url}]: {e}\n")
+    sys.stderr.write("FAIL CLOSED · cannot derive key without btc height\n"); sys.exit(2)
+
+
+def derive(height: int, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """Returns (key_hex, key_cid). FAIL CLOSED if secrets unset."""
+    env = env or _load_env()
+    sA = env.get("ATLAS_KEY_SECRET_A", "")
+    sB = env.get("ATLAS_KEY_SECRET_B", "")
+    sC = env.get("ATLAS_KEY_SECRET_C", "")
+    if not (sA and sB and sC):
+        sys.stderr.write("FAIL CLOSED · ATLAS_KEY_SECRET_{A,B,C} all required (set in .env.router)\n")
+        sys.exit(2)
+    seed = str(height).encode() + xor_bytes(sA, sB, sC)
+    key = b3(seed)
+    return key, b3(key.encode())
+
+
+def sign(message: str, key: str) -> str:
+    return b3((key + "|" + message).encode())
+
+
+def cmd_now(_):
+    h, age = get_btc_height()
+    key, kcid = derive(h)
+    print(json.dumps({"epoch": h, "key_cid": kcid, "age_s": age,
+                      "key_hidden_prefix": key[:4] + "…"}, indent=2))
+
+
+def cmd_height(_):
+    h, age = get_btc_height()
+    print(json.dumps({"height": h, "age_s": age}, indent=2))
+
+
+def cmd_derive(args):
+    key, kcid = derive(int(args.height))
+    print(json.dumps({"epoch": int(args.height), "key_cid": kcid,
+                      "key_hidden_prefix": key[:4] + "…"}, indent=2))
+
+
+def cmd_sign(args):
+    h, _ = get_btc_height()
+    key, kcid = derive(h)
+    s = sign(args.message, key)
+    print(json.dumps({"epoch": h, "key_cid": kcid, "sig": s,
+                      "msg_chars": len(args.message)}, indent=2))
+
+
+def cmd_verify(args):
+    h, _ = get_btc_height()
+    grace = int(DOCTRINE["epoch"]["grace_window"].split()[0])  # "120 seconds"
+    for delta in (0, -1):
+        key, _ = derive(h + delta)
+        if sign(args.message, key) == args.sig:
+            print(json.dumps({"verified": True, "epoch": h + delta,
+                              "grace_used": delta != 0}, indent=2))
+            return
+    print(json.dumps({"verified": False, "tried_epochs": [h, h - 1]}, indent=2))
+    sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("now").set_defaults(func=cmd_now)
+    sub.add_parser("height").set_defaults(func=cmd_height)
+    p = sub.add_parser("derive"); p.add_argument("height"); p.set_defaults(func=cmd_derive)
+    p = sub.add_parser("sign"); p.add_argument("message"); p.set_defaults(func=cmd_sign)
+    p = sub.add_parser("verify"); p.add_argument("message"); p.add_argument("sig"); p.set_defaults(func=cmd_verify)
+    args = ap.parse_args(); args.func(args)
+
+
+if __name__ == "__main__":
+    main()

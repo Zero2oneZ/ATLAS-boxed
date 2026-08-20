@@ -1,0 +1,194 @@
+{
+  "__comment": "NIxFlix product-mockup — product photo + product mask -> lifestyle mockup scene. Background-only repaint: the product pixels are NEVER diffused. LoadImage(product)+LoadImage(mask) -> aspect-safe scale -> VAEEncode -> SetLatentNoiseMask(inverted+softened mask = background zone) -> KSampler denoise 1.0 repaints only the background around the product -> VAEDecode -> ImageCompositeMasked pastes the ORIGINAL product pixels back over the generated scene (pixel-exact label/logo fidelity — the commerce requirement). Loader chain (1-3) is byte-identical to the proven txt2img reference in web/app.jsx runGeneration (job-35d529bcca); mask/composite legs use only core nodes verified on :8188. Speed mode: swap node 1 to flux-schnell/flux1-schnell.safetensors and set node 7 steps=4.",
+  "__stage": "commerce",
+  "__kind": "product-mockup",
+  "__id": "product-mockup",
+  "__name": "Lifestyle Mockup",
+  "__version": "1.0.0",
+  "__worker_note": "comfyui_worker.py POSTs payload VERBATIM to ComfyUI /prompt; it strips __-prefixed metadata keys only. The submitter (GUI / DAG loader / Shopify pipeline) MUST substitute tokens before POST :7830/api/jobs/render: __PRODUCT_IMAGE__ = product photo filename staged into the ComfyUI input dir; __PRODUCT_MASK__ = mask PNG filename staged the same way (white = product, black = background; same pixel dims as the product photo — pass the cutout RGBA itself and flip node 13 channel to 'alpha' when coming from the background-remove stage); __SCENE_PROMPT__ = lifestyle scene description; __NEGATIVE__ = optional (FLUX dev effectively ignores it under FluxGuidance); __SEED__ = random int 0..1e15.",
+  "__inputs": {
+    "image": {"kind": "image", "token": "__PRODUCT_IMAGE__", "node": "10", "field": "image", "source": "MEDIA/comfyui_inputs or upstream asset by parent_id (supplier white-bg shot, cutout RGBA, or txt2img product render)"},
+    "mask": {"kind": "image", "token": "__PRODUCT_MASK__", "node": "12", "field": "image", "source": "background-remove dag cutout_mask, external rembg/PIL white-threshold, or the RGBA cutout itself (node 13 channel='alpha')"},
+    "scene_prompt": {"kind": "text", "token": "__SCENE_PROMPT__", "node": "4", "field": "text"},
+    "negative": {"kind": "text", "token": "__NEGATIVE__", "node": "5", "field": "text", "optional": true},
+    "seed": {"kind": "int", "token": "__SEED__", "node": "7", "field": "seed"}
+  },
+  "__outputs": {
+    "image": {"kind": "image", "node": "9", "lands": "MEDIA/generated/{job_id}/", "lineage": "parent_id = product photo asset id (mask asset recorded as secondary parent)"}
+  },
+  "__pass_chips": {
+    "scene": {"node": "4", "fields": ["text"], "ui": "textarea", "hero": true, "note": "the lifestyle scene around the product — 'on a rustic oak kitchen table, soft morning window light, shallow depth of field'"},
+    "reroll": {"node": "7", "fields": ["seed"], "ui": "dice button"},
+    "shadow_rim": {"node": "15", "fields": ["expand", "blur_radius"], "ui": "two sliders 0-32", "note": "how far past the product edge the repaint bleeds — this rim is where contact shading forms; raise for softer settle-into-scene, lower for sticker-sharp edges"},
+    "edge_feather": {"node": "18", "fields": ["blur_radius"], "ui": "slider 0-8", "note": "feather on the pixel-paste seam; raise if a halo shows on busy backgrounds"},
+    "scene_strength": {"node": "7", "fields": ["denoise"], "ui": "slider 0.85-1.0", "default": 1.0, "note": "<1.0 lets the original backdrop ghost through (nice for soft studio gradients); 1.0 = full new scene"},
+    "guidance": {"node": "17", "fields": ["guidance"], "ui": "slider 1.5-6.0", "default": 3.5},
+    "sampler": {"node": "7", "fields": ["steps", "sampler_name", "scheduler"], "ui": "stepper+combos", "default": "20 euler simple"},
+    "model": {"node": "1", "fields": ["unet_name", "weight_dtype"], "ui": "combo: flux-dev/flux1-dev.safetensors | flux-schnell/flux1-schnell.safetensors", "note": "schnell swap -> node 7 steps=4, ~8-12s; dev fp16 = storefront quality"},
+    "resolution": {"node": "11", "fields": ["megapixels"], "ui": "slider 0.5-2.0", "default": 1.0},
+    "mask_channel": {"node": "13", "fields": ["channel"], "ui": "combo: red | alpha", "note": "red for white-on-black mask PNGs; alpha when the input is the cutout RGBA itself"}
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux-dev/flux1-dev.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": {
+      "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors",
+      "clip_name2": "flux-dev/clip_l.safetensors",
+      "type": "flux"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux-schnell/ae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__SCENE_PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "__NEGATIVE__",
+      "clip": ["2", 0]
+    }
+  },
+  "17": {
+    "__comment": "FLUX dev distilled guidance — 3.5 default; chip range 1.5-6.0",
+    "class_type": "FluxGuidance",
+    "inputs": {
+      "conditioning": ["4", 0],
+      "guidance": 3.5
+    }
+  },
+  "10": {
+    "__comment": "STAGE-IN :: product photo from the comfyui input dir",
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__PRODUCT_IMAGE__"
+    }
+  },
+  "11": {
+    "__comment": "aspect-safe cap; node 12b scales the mask with identical params so dims stay aligned",
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["10", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0
+    }
+  },
+  "12": {
+    "__comment": "STAGE-IN :: product mask PNG (white=product) — from background-remove dag or external matte step",
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "__PRODUCT_MASK__"
+    }
+  },
+  "12b": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["12", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0
+    }
+  },
+  "13": {
+    "__comment": "mask image -> MASK; channel 'red' for white-on-black PNG, 'alpha' for RGBA cutouts",
+    "class_type": "ImageToMask",
+    "inputs": {
+      "image": ["12b", 0],
+      "channel": "red"
+    }
+  },
+  "14": {
+    "__comment": "background zone = everything that is NOT product",
+    "class_type": "InvertMask",
+    "inputs": {
+      "mask": ["13", 0]
+    }
+  },
+  "15": {
+    "__comment": "soften + slightly grow the repaint zone past the silhouette — the rim where contact shading forms (shadow_rim chip)",
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": ["14", 0],
+      "expand": 6,
+      "blur_radius": 8.0
+    }
+  },
+  "6": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": ["11", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "16": {
+    "__comment": "noise_mask confines diffusion to the background; product latent survives denoise 1.0 untouched",
+    "class_type": "SetLatentNoiseMask",
+    "inputs": {
+      "samples": ["6", 0],
+      "mask": ["15", 0]
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["17", 0],
+      "negative": ["5", 0],
+      "latent_image": ["16", 0],
+      "seed": "__SEED__",
+      "steps": 20,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["7", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "18": {
+    "__comment": "feathered copy of the PRODUCT mask for the pixel-exact paste-back (edge_feather chip)",
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": ["13", 0],
+      "expand": 0,
+      "blur_radius": 2.0
+    }
+  },
+  "19": {
+    "__comment": "paste ORIGINAL product pixels over the generated scene — label/logo/text stay byte-exact (the commerce requirement)",
+    "class_type": "ImageCompositeMasked",
+    "inputs": {
+      "destination": ["8", 0],
+      "source": ["11", 0],
+      "x": 0,
+      "y": 0,
+      "resize_source": false,
+      "mask": ["18", 0]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["19", 0],
+      "filename_prefix": "nixflix/product-mockup"
+    }
+  }
+}

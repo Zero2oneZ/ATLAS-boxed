@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""statusline — the Claude CLI's per-session identity line, rendered at the text-entry zone.
+Reads Claude Code's session JSON on stdin; shows THIS session's COLOR + SCOPE + its CHAIN PLACEMENT
+(depth + head) pulled from the ATLAS org (loop.jsonl). This is the per-session color/scope/tree the
+swarm GUI was trying to be — but in the actual CLI where it belongs."""
+import sys, json, os, hashlib, subprocess
+
+ATLAS = "/data/Projects/ATLAS"; LOOP = f"{ATLAS}/loop.jsonl"; PRES = f"{ATLAS}/presence"
+
+def _gov_brief():                                      # compact governor summary; silent if daemon down
+    try:
+        out = subprocess.run([f"{ATLAS}/bin/gpu", "status", "--brief"],
+                             capture_output=True, text=True, timeout=1).stdout.strip()
+        return out if out and out.startswith("gpu") else ""
+    except Exception:
+        return ""
+
+def main():
+    try: s = json.load(sys.stdin)
+    except Exception: s = {}
+    cwd   = (s.get("workspace", {}) or {}).get("current_dir") or s.get("cwd") or os.getcwd()
+    model = (s.get("model", {}) or {}).get("display_name") or ""
+    sid   = s.get("session_id", "")
+    scope = os.path.basename(cwd.rstrip("/")) or cwd
+
+    # stable COLOR per scope (256-color cube) — every scope gets its own hue
+    c = int(hashlib.sha256(scope.encode()).hexdigest(), 16) % 216 + 16
+
+    # CHAIN PLACEMENT at this scope: how deep + the head return-token, from the loop
+    depth = 0; head = ""
+    try:
+        for ln in open(LOOP):
+            try: r = json.loads(ln)
+            except Exception: continue
+            if r.get("folder") == scope:
+                depth += 1; head = r.get("hash", "")[:8]
+    except Exception: pass
+
+    # how many siblings are live in this scope right now (the "buddies")
+    peers = 0
+    try:
+        for f in os.listdir(PRES):
+            if f.endswith(".json"):
+                try:
+                    p = json.load(open(os.path.join(PRES, f)))
+                    if os.path.basename((p.get("where") or "").rstrip("/")) == scope: peers += 1
+                except Exception: pass
+    except Exception: pass
+
+    dot   = f"\033[38;5;{c}m●\033[0m"
+    place = f"⛓{depth}→{head}" if depth else "⛓genesis"
+    line  = f"{dot} {scope} {place}"
+    if peers > 1: line += f" 👥{peers}"
+    if model:     line += f"  ⊢{model}"
+    gov = _gov_brief()                                 # append governor summary if the daemon answers
+    if gov:       line += f"  ·{gov}"
+    print(line)
+
+if __name__ == "__main__": main()

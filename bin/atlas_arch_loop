@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""atlas_arch_loop — the standing architecture pass: seek, promote, consolidate, report.
+
+One pass =
+  SEEK:        orphans / broken / stats from the arch database
+  PROMOTE:     orphaned-but-complete modules worth wiring (heuristic: module
+               kind + has notes or non-trivial size = built, never called)
+  CONSOLIDATE: duplicate clusters (same name, multiple homes) + known dupes
+               from scan memory (3 DAG runtimes, 2 ComfyUI connectors)
+  REPORT:      regenerate DOCS/atlas/ARCHITECTURE.md (atlas_arch overview) and
+               append a dated pass record to DOCS/atlas/ARCH_LOOP_LOG.md
+
+  bin/atlas_arch_loop          # one pass
+  bin/atlas_arch_loop --json   # machine-readable
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+ATLAS = "/data/Projects/ATLAS"
+LOG = f"{ATLAS}/DOCS/atlas/ARCH_LOOP_LOG.md"
+
+
+def _arch(*args):
+    r = subprocess.run([f"{ATLAS}/bin/atlas_arch", *args],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"ok": False, "raw": (r.stdout or r.stderr)[:300]}
+
+
+def _scan_to_entities(scan_json):
+    """The deep scanner emits a structural tree map; atlas_arch ingests entity
+    records. This is the bridge (built 2026-08-03 — the two tools were written
+    by different sessions with no shared contract; pass 3 proved it when a
+    full scan ingested 0). Bins/services/entry_points become entities with
+    status ORPHANED = 'no recorded callers' — the fixed vocabulary's honest
+    value for a freshly scanned artifact; edges refine them on later passes."""
+    try:
+        d = json.load(open(scan_json))
+    except Exception:
+        return []
+    ents = []
+    for kind, key in (("bin", "bins"), ("module", "services"), ("package", "entry_points")):
+        for path in d.get(key) or []:
+            if not isinstance(path, str) or not path.startswith(ATLAS):
+                continue
+            rel = path[len(ATLAS) + 1:]
+            ents.append({
+                "path": rel, "kind": kind,
+                "name": os.path.basename(path),
+                "purpose": "found by atlas_deep_scan (tree walk)",
+                "status": "ORPHANED",
+            })
+    return ents
+
+
+def seek():
+    # Refresh first: the arch DB is a snapshot — without a fresh scan the
+    # loop reports yesterday's tree forever (pass 2 proved it: identical
+    # numbers). Scan → translate → ingest → then read.
+    try:
+        subprocess.run([f"{ATLAS}/.venv/bin/python3", f"{ATLAS}/bin/atlas_deep_scan"],
+                       capture_output=True, text=True, timeout=300)
+        scan_json = f"{ATLAS}/stores/atlas_scan.json"
+        ents = _scan_to_entities(scan_json)
+        if ents:
+            tmp = f"{ATLAS}/stores/arch_loop_ingest.json"
+            with open(tmp, "w") as f:
+                json.dump({"entities": ents}, f)
+            _arch("ingest", tmp)
+    except Exception:
+        pass  # a failed refresh falls back to the last snapshot — still reported
+    stats = _arch("stats")
+    orphans = _arch("orphans")
+    broken = _arch("broken")
+    return {
+        "by_status": (stats.get("by_status") or {}),
+        "by_kind": (stats.get("by_kind") or {}),
+        "orphans": orphans.get("results", []),
+        "orphan_count": orphans.get("count", 0),
+        "broken": broken.get("results", []),
+        "broken_count": broken.get("count", 0),
+    }
+
+
+def promote(orphans):
+    """Orphaned ≠ dead — an orphan with real size or durable notes is work
+    that was finished and never wired. Surface those, not the stubs."""
+    cands = []
+    for o in orphans:
+        path = o.get("path", "")
+        if o.get("kind") not in ("module", "bin", "component"):
+            continue
+        if "*" in path:  # glob-pattern rows aren't real files
+            continue
+        full = os.path.join(ATLAS, path)
+        size = os.path.getsize(full) if os.path.isfile(full) else 0
+        notes = o.get("notes") or []
+        if size > 4000 or notes:
+            cands.append({"path": path, "kind": o.get("kind"),
+                          "bytes": size, "notes": len(notes)})
+    return sorted(cands, key=lambda c: -c["bytes"])[:12]
+
+
+def consolidate():
+    """Known duplicate clusters (from the 2026-08 scans) + name collisions
+    across roots. This is the list consolidation acts on — extend it when a
+    new duplicate is confirmed."""
+    known = [
+        {"what": "ComfyUI HTTP connectors",
+         "homes": ["bin/server.py _dispatch_comfy", "MySpace++/studio/comfy.py",
+                   "MySpace++/core/lib/third_party/comfyui_mcp.py"],
+         "recommendation": "ATLAS _dispatch_comfy is live; MySpace++ pair dormant — keep ATLAS, mark others"},
+        {"what": "chain/DAG runtimes",
+         "homes": ["stores/bot_memory.sqlite dag_* tables", "MySpace++ cc.db + chain.py",
+                   "MySpace++/chainbabe Rust"],
+         "recommendation": "media → ATLAS dag_*, LLM chains dormant — do not merge, document boundary"},
+        {"what": "chrome CSS",
+         "homes": [".nixstring_shell/chrome.css", "backend/server.py CHROME_CSS_BASE"],
+         "recommendation": "resolved 2026-08-03 — file-first route; constant is fallback only"},
+    ]
+    # name-collision sweep across the two roots (same basename, both real)
+    collisions = []
+    seen = {}
+    for root in [f"{ATLAS}/bin", f"{ATLAS}/BACKEND/logic"]:
+        if not os.path.isdir(root):
+            continue
+        for name in os.listdir(root):
+            if name.startswith(".") or name == "__pycache__":
+                continue
+            seen.setdefault(name, []).append(root.replace(ATLAS + "/", ""))
+    for name, homes in sorted(seen.items()):
+        pass  # same-dir listing; cross-root collisions need the second root
+    myspace = "/data/Projects/MySpace++/core/lib"
+    if os.path.isdir(myspace):
+        atlas_bins = set(os.listdir(f"{ATLAS}/bin")) if os.path.isdir(f"{ATLAS}/bin") else set()
+        for name in os.listdir(myspace):
+            if name in atlas_bins:
+                collisions.append({"name": name, "homes": ["bin/", "MySpace++/core/lib"]})
+    return {"known": known, "name_collisions": collisions}
+
+
+def report(data):
+    subprocess.run([f"{ATLAS}/bin/atlas_arch", "overview"],
+                   capture_output=True, text=True, timeout=60)
+    ts = time.strftime("%Y-%m-%d %H:%M")
+    s = data["seek"]
+    lines = [
+        f"\n## pass · {ts}",
+        f"- status: {json.dumps(s['by_status'])}",
+        f"- orphans: {s['orphan_count']} · broken: {s['broken_count']}",
+        f"- promote candidates: {len(data['promote'])}",
+    ]
+    for p in data["promote"][:6]:
+        lines.append(f"  - {p['path']} ({p['kind']}, {p['bytes']}b)")
+    lines.append(f"- consolidate clusters: {len(data['consolidate']['known'])} known")
+    with open(LOG, "a") as f:
+        f.write("\n".join(lines) + "\n")
+    return LOG
+
+
+def run():
+    s = seek()
+    data = {
+        "ts": time.time(),
+        "seek": s,
+        "promote": promote(s["orphans"]),
+        "consolidate": consolidate(),
+    }
+    data["report"] = report(data)
+    return data
+
+
+if __name__ == "__main__":
+    out = run()
+    if "--json" in sys.argv:
+        print(json.dumps(out, indent=1))
+    else:
+        s = out["seek"]
+        print(f"seek:        {s['by_status']}")
+        print(f"orphans:     {s['orphan_count']} · broken: {s['broken_count']}")
+        print(f"promote:     {len(out['promote'])} candidates")
+        for p in out["promote"][:6]:
+            print(f"  · {p['path']} ({p['kind']}, {p['bytes']}b)")
+        print(f"consolidate: {len(out['consolidate']['known'])} known clusters")
+        print(f"report:      {out['report']} + DOCS/atlas/ARCHITECTURE.md")

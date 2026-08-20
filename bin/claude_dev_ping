@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""claude_dev_ping — broadcast presence + state to all live Claude DEV sessions.
+
+Part of AGENTIC_HANDOFF_PROTOCOL. Every active cc session writes a heartbeat to
+`ops_events.session_presence` and subscribes to `architecture_change` / `nixi_job_done`
+notifications via `bin/notify`.
+
+This tool:
+  1. Reads current session cid (from env or mints one).
+  2. Upserts session_presence row in droplet ops_events Postgres.
+  3. Broadcasts a message to all other live cc sessions via bin/notify broadcast.
+  4. Optionally reads pending notifications for this session.
+
+USAGE:
+  claude_dev_ping heartbeat --scope homerender3d.com --focus droplet/Caddyfile.homerender3d --status editing
+  claude_dev_ping broadcast --kind architecture_change --payload '{"change_id":"...","scope":"..."}'
+  claude_dev_ping inbox [--unread]
+  claude_dev_ping sessions
+
+Owner: Tom Lee (Zero2oneZ) | IP Confidential
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DEFAULT_DB_URL = os.environ.get("DATABASE_URL", "")
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.datetime.now().astimezone().tzinfo).isoformat()
+
+
+def _require_db_url() -> str:
+    url = DEFAULT_DB_URL or os.environ.get("DATABASE_URL", "")
+    if not url:
+        print("ERROR: DATABASE_URL not set", file=sys.stderr)
+        sys.exit(1)
+    return url
+
+
+def _db_conn():
+    try:
+        import psycopg2
+    except ImportError:
+        print("ERROR: psycopg2 not installed. pip install psycopg2-binary", file=sys.stderr)
+        sys.exit(1)
+    return psycopg2.connect(_require_db_url())
+
+
+def _session_cid() -> str:
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    if sid:
+        return sid
+    # fallback: derive a deterministic cc session id
+    import hashlib
+    import socket
+    canon = f"cc-{os.environ.get('PWD','')}|{socket.gethostname()}|{_now()[:16]}"
+    return "cc-" + hashlib.sha256(canon.encode()).hexdigest()[:12]
+
+
+def cmd_heartbeat(args: argparse.Namespace):
+    sid = _session_cid()
+    conn = _db_conn()
+    conn.autocommit = True
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO session_presence (session_cid, agent_type, scope, focus_path, status, heartbeat_at, started_at)
+        VALUES (%s, 'cc', %s, %s, %s, NOW(), COALESCE((SELECT started_at FROM session_presence WHERE session_cid=%s), NOW()))
+        ON CONFLICT (session_cid) DO UPDATE SET
+            scope = EXCLUDED.scope,
+            focus_path = EXCLUDED.focus_path,
+            status = EXCLUDED.status,
+            heartbeat_at = NOW()
+        """,
+        (sid, args.scope, args.focus, args.status, sid)
+    )
+    cur.close()
+    conn.close()
+    print(json.dumps({"ok": True, "session_cid": sid, "scope": args.scope, "status": args.status}, indent=2))
+
+
+def cmd_broadcast(args: argparse.Namespace):
+    payload = json.loads(args.payload) if args.payload else {}
+    payload["from_session"] = _session_cid()
+    payload["ts_iso"] = _now()
+    stdout, stderr, rc = _run_notify_broadcast(args.kind, json.dumps(payload))
+    if rc != 0:
+        print(json.dumps({"ok": False, "error": stderr}, indent=2), file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"ok": True, "kind": args.kind, "payload": payload}, indent=2))
+
+
+def _run_notify_broadcast(kind: str, payload_json: str) -> tuple[str, str, int]:
+    cmd = [str(ATLAS / "bin" / "notify"), "broadcast", "--kind", kind, "--payload", payload_json]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return r.stdout, r.stderr, r.returncode
+    except Exception as e:
+        return "", str(e), -1
+
+
+def cmd_inbox(args: argparse.Namespace):
+    sid = _session_cid()
+    cmd = [str(ATLAS / "bin" / "notify"), "list", "--to", sid]
+    if args.unread:
+        cmd.append("--unread")
+    cmd.extend(["--limit", str(args.limit)])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        print(r.stdout)
+        if r.returncode != 0:
+            print(r.stderr, file=sys.stderr)
+            sys.exit(1)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}), file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_sessions(args: argparse.Namespace):
+    conn = _db_conn()
+    cur = conn.cursor()
+    stale_threshold = "NOW() - INTERVAL '5 minutes'"
+    cur.execute(
+        f"""
+        SELECT session_cid, agent_type, scope, focus_path, status, heartbeat_at
+        FROM session_presence
+        WHERE heartbeat_at > {stale_threshold}
+        ORDER BY heartbeat_at DESC
+        """
+    )
+    rows = [dict((d[0], v) for d, v in zip(cur.description, row)) for row in cur.fetchall()]
+    cur.close()
+    conn.close()
+    print(json.dumps({"live_sessions": rows, "count": len(rows)}, indent=2, default=str))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Broadcast + heartbeat for Claude DEV sessions")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("heartbeat", help="register/update this cc session presence")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--focus", default=None)
+    p.add_argument("--status", default="idle", choices=["idle", "reading", "editing", "running"])
+    p.set_defaults(func=cmd_heartbeat)
+
+    p = sub.add_parser("broadcast", help="broadcast a message to all subscribed cc sessions")
+    p.add_argument("--kind", required=True)
+    p.add_argument("--payload", required=True)
+    p.set_defaults(func=cmd_broadcast)
+
+    p = sub.add_parser("inbox", help="read notifications for this session")
+    p.add_argument("--unread", action="store_true")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_inbox)
+
+    p = sub.add_parser("sessions", help="list live cc sessions")
+    p.set_defaults(func=cmd_sessions)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

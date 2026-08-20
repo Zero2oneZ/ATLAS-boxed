@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""space_capture — phone video → Gaussian Splat archviz scene (S048).
+
+Captures a walked phone video and produces a navigable Gaussian Splat hosted
+inside an ATLAS bundle. Friend records 3-10 min of slow walking through a
+property, drops the mp4 on z21, this tool runs SfM + splat training and emits
+a shareable space.html that loads in any browser.
+
+PIPELINE
+========
+  mp4 video
+    ↓ ns-process-data video       (ffmpeg frame extract + COLMAP SfM)
+  processed/  (frames + camera poses)
+    ↓ ns-train splatfacto         (Gaussian Splat training, 15k-30k iters)
+  outputs/<run>/config.yml
+    ↓ ns-export gaussian-splat
+  bundles/<cid>/space.ply          ← THE asset
+  bundles/<cid>/space.html         ← self-contained Three.js + gsplat viewer
+  bundles/<cid>/bundle.json        ← schema=space_bundle_v0
+
+USAGE
+=====
+  bin/space_capture --video walk.mp4 [--chat studio] [--label "123 Main St"]
+  bin/space_capture --diag                                # check toolchain
+  bin/space_capture --video walk.mp4 --iters 7000         # fast preview
+
+INSTALL (one-time, NixOS)
+=========================
+  pip install nerfstudio gsplat torch    # in ATLAS .venv or a dedicated one
+  # nerfstudio bundles ns-process-data / ns-train / ns-export and pulls colmap
+  # via its install script; ffmpeg is in nixpkgs.
+
+cid = sha256(mp4 bytes)[:16] — same video → same cid → idempotent.
+"""
+import argparse, glob, hashlib, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path(__file__).resolve().parent.parent
+CHATS = ATLAS / "chats"
+BUNDLES = ATLAS / "bundles"
+NSVENV = ATLAS / ".nerfstudio.venv"
+
+# nerfstudio lives in a dedicated 3.11 venv (system python is 3.13, incompatible).
+# Prepend its bin/ + the nix profile bin/ (ffmpeg, colmap) to PATH so subprocess
+# can find ns-* / colmap / ffmpeg without the user having to activate anything.
+# LD_LIBRARY_PATH points at nix-store libstdc++ (torch's compiled C++ extensions
+# require GCC 14+ runtime; system NixOS does not expose libstdc++.so.6 on the
+# default loader path). Mirrors the comfy launcher pattern.
+if NSVENV.is_dir():
+    os.environ["PATH"] = f"{NSVENV}/bin:{os.environ.get('PATH','')}"
+NIX_PROFILE = Path.home() / ".nix-profile" / "bin"
+if NIX_PROFILE.is_dir():
+    os.environ["PATH"] = f"{NIX_PROFILE}:{os.environ['PATH']}"
+NIX_LDP = ":".join([
+    "/nix/store/ab3753m6i7isgvzphlar0a8xb84gl96i-gcc-15.2.0-lib/lib",  # torch libstdc++
+    "/nix/store/fc1g44pg3i10wfzh3gb4m54pfgclsn76-libxcb-1.17.0/lib",   # libxcb
+    "/nix/store/zp16vi3cfg1yrw5qfrwzqg5b8fvw85md-e2fsprogs-1.47.3/lib",# libcom_err
+    "/nix/store/5m91jqg1526jzsahrgmd37k4ml3nc5l4-libx11-1.8.13/lib",   # open3d libX11
+    "/nix/store/44iwa5fdrx4hgzf3l9j9q9y5zffwgigy-libglvnd-1.7.0/lib",  # libGL
+    "/nix/store/yiwj0i2acsrbggh73nrb9iq6whbz4043-libxrandr-1.5.5/lib", # libXrandr
+    "/nix/store/i42gg2dq01j63idqc2x6c7z6dj3pk7xs-libxi-1.8.2/lib",     # libXi
+    "/nix/store/2y3nkncvkda6p1vasjim6rvc8d902qnj-libxkbcommon-1.13.1/lib",
+    "/nix/store/mg151w65chcirlr7398jrz916wrfh3gg-glib-2.86.3/lib",     # glib + gthread
+    "/nix/store/a8lqn6cgwpab63c14xff3cqp8zfrvna4-fontconfig-2.17.1-lib/lib",
+    "/nix/store/zr22ggqbv79yv4y4wv06r4grla9h59yx-freetype-2.14.2/lib",
+    "/nix/store/917cm887c5gz2c56ihys80mf2g8fkjj0-libxcursor-1.2.3/lib",
+    "/nix/store/aij0228gj470m8h2idjvvb4738ncd6mn-libxxf86vm-1.1.7/lib",
+    "/nix/store/0il5r980zhhhgayw73w9g82f27m0yav8-libxrender-0.9.12/lib",
+    "/nix/store/x0pzlm34sbaz7kshyj6889lqihs368gd-libxext-1.3.6/lib",
+    "/nix/store/7zifj8vw05z1ccgm7n8jx26l76fgdjpg-libxinerama-1.1.6/lib",
+    "/nix/store/i3p4h70l0qq32lizw0i4px8afn1y7g8w-systemd-minimal-libs-260.1/lib",  # libudev
+    "/nix/store/2kdz3m7ic8w226pcvkz1dlg169v91p6a-zlib-1.3.2/lib",  # libz (numpy) - the ELF64 one; the other zlib hash is ELF32
+    "/run/opengl-driver/lib",
+])
+os.environ["LD_LIBRARY_PATH"] = NIX_LDP + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+
+VIEWER_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>__LABEL__ — ATLAS space</title>
+<style>
+  :root { color-scheme: dark; }
+  html,body { margin:0; padding:0; overflow:hidden; width:100%; height:100%; background:#000; font-family: ui-sans-serif, system-ui, sans-serif; }
+  #stage { position:fixed; inset:0; }
+  #panel { position:fixed; top:10px; left:10px; background:rgba(0,0,0,0.6); color:#ddd; padding:8px 12px; border-radius:6px; font-size:12px; backdrop-filter: blur(8px); z-index:10; max-width:240px; }
+  #panel h1 { font-size:13px; margin:0 0 4px; }
+  #panel .cid { font-family: ui-monospace, monospace; font-size:10px; color:#888; }
+  #panel .hint { font-size:11px; color:#aaa; margin-top:6px; }
+  #status { position:fixed; bottom:10px; right:10px; background:rgba(0,0,0,0.55); color:#aaa; padding:6px 10px; border-radius:4px; font-size:11px; font-family: ui-monospace, monospace; z-index:10; }
+  .err { color:#f88; }
+</style>
+</head><body>
+<div id="stage"></div>
+<div id="panel">
+  <h1>__LABEL__</h1>
+  <div class="cid">cid:__CID__</div>
+  <div class="hint">drag to look · scroll to zoom · right-drag to pan</div>
+</div>
+<div id="status">loading splat…</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://esm.sh/three@0.171.0",
+  "@mkkellogg/gaussian-splats-3d": "https://esm.sh/@mkkellogg/gaussian-splats-3d@0.4.7"
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
+const status = document.getElementById('status');
+try {
+  const viewer = new GaussianSplats3D.Viewer({
+    rootElement: document.getElementById('stage'),
+    cameraUp: [0, -1, 0],
+    initialCameraPosition: [0, 0, 5],
+    initialCameraLookAt: [0, 0, 0],
+    sphericalHarmonicsDegree: 0,
+  });
+  await viewer.addSplatScene('./space.ply', {
+    format: GaussianSplats3D.SceneFormat.Ply,
+    progressiveLoad: true,
+    onProgress: (pct) => { status.textContent = `loading splat… ${Math.round(pct)}%`; },
+  });
+  status.textContent = 'splat live · drag to navigate';
+  viewer.start();
+} catch (e) {
+  status.innerHTML = `<span class="err">splat load failed: ${e.message}</span>`;
+  console.error(e);
+}
+</script></body></html>
+"""
+
+def cid_of(video_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(video_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+def chat_post(chat: str, text: str):
+    if not chat: return
+    CHATS.mkdir(exist_ok=True)
+    safe = "".join(ch for ch in chat if ch.isalnum() or ch in "-_") or "studio"
+    with open(CHATS / f"{safe}.jsonl", "a") as f:
+        f.write(json.dumps({"role": "assistant", "text": text}) + "\n")
+
+def have(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
+
+def diag() -> int:
+    needed = ["ffmpeg", "ns-process-data", "ns-train", "ns-export", "colmap"]
+    missing = [c for c in needed if not have(c)]
+    for c in needed:
+        print(f"  {'✓' if have(c) else '✗'} {c}")
+    if missing:
+        print(f"\nmissing: {', '.join(missing)}")
+        print("install: pip install nerfstudio (pulls colmap via its installer)")
+        print("         nix-env -iA nixpkgs.ffmpeg  (or already in $PATH on z21)")
+        return 1
+    print("\n✓ all toolchain pieces present")
+    return 0
+
+def run_stage(args, chat, label, timeout):
+    chat_post(chat, f"🏠 {label}…")
+    print(f"▶ {label}: {' '.join(args[:3])}…", flush=True)
+    t0 = time.time()
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        chat_post(chat, f"⚠ {label}: timed out after {timeout}s")
+        return None
+    dt = time.time() - t0
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-6:]
+        chat_post(chat, f"⚠ {label} failed:\n" + "\n".join(tail))
+        print(f"✗ {label} ({dt:.0f}s):\n{r.stderr[-800:]}", flush=True)
+        return None
+    print(f"✓ {label} ({dt:.0f}s)", flush=True)
+    return r
+
+def emit_viewer(bundle_dir: Path, cid: str, label: str):
+    html = VIEWER_TEMPLATE.replace("__CID__", cid).replace("__LABEL__", label or f"space-{cid[:8]}")
+    (bundle_dir / "space.html").write_text(html)
+
+def emit_manifest(bundle_dir: Path, cid: str, label: str, video_path: Path, iters: int, ply_size: int):
+    manifest = {
+        "_schema": "space_bundle_v0",
+        "_step": "S048",
+        "_produced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cid": cid,
+        "label": label or f"space-{cid[:8]}",
+        "source": {
+            "video": str(video_path),
+            "video_size": os.path.getsize(video_path),
+            "video_sha256_prefix": cid,
+        },
+        "artifacts": {
+            "splat": "space.ply",
+            "viewer": "space.html",
+        },
+        "splat": {
+            "format": "ply",
+            "trainer": "nerfstudio.splatfacto",
+            "iterations": iters,
+            "size_bytes": ply_size,
+        },
+    }
+    (bundle_dir / "bundle.json").write_text(json.dumps(manifest, indent=2))
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--video", help="phone walk video (mp4)")
+    ap.add_argument("--chat", default="", help="chat channel for progress lines")
+    ap.add_argument("--label", default="", help="human label (street address)")
+    ap.add_argument("--iters", type=int, default=15000, help="splat training iterations")
+    ap.add_argument("--diag", action="store_true")
+    args = ap.parse_args()
+
+    if args.diag:
+        sys.exit(diag())
+    if not args.video:
+        ap.print_help(); sys.exit(2)
+    video = Path(args.video).resolve()
+    if not video.is_file():
+        chat_post(args.chat, f"⚠ space_capture: video not found: {video}")
+        print(f"✗ video not found: {video}", file=sys.stderr); sys.exit(1)
+
+    cid = cid_of(video)
+    bundle_dir = BUNDLES / cid
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    workdir = Path(f"/tmp/atlas_space_{cid}")
+    workdir.mkdir(parents=True, exist_ok=True)
+    chat_post(args.chat, f"🏠 cid={cid} · staging in /tmp · bundle → bundles/{cid}/")
+
+    if not have("ns-process-data"):
+        chat_post(args.chat, "⚠ nerfstudio not installed — `bin/space_capture --diag` for install hints")
+        print("✗ ns-process-data missing", file=sys.stderr); sys.exit(1)
+
+    processed = workdir / "processed"
+    if not (processed / "transforms.json").is_file():
+        r = run_stage(
+            ["ns-process-data", "video", "--data", str(video), "--output-dir", str(processed), "--num-frames-target", "300"],
+            args.chat, "extracting frames + COLMAP SfM (5-15 min)", timeout=3600
+        )
+        if not r: sys.exit(2)
+    else:
+        chat_post(args.chat, "↳ reusing existing processed/ (SfM already done)")
+
+    outputs = workdir / "outputs"
+    if not list(outputs.glob("**/config.yml")):
+        r = run_stage(
+            ["ns-train", "splatfacto",
+             "--data", str(processed),
+             "--output-dir", str(outputs),
+             "--max-num-iterations", str(args.iters),
+             "--viewer.quit-on-train-completion", "True"],
+            args.chat, f"training Gaussian Splat ({args.iters} iters, ~30-60 min on 3090 Ti)",
+            timeout=7200
+        )
+        if not r: sys.exit(3)
+    else:
+        chat_post(args.chat, "↳ reusing existing outputs/ (training already done)")
+
+    cfgs = sorted(outputs.glob("**/config.yml"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not cfgs:
+        chat_post(args.chat, "⚠ no config.yml produced by ns-train")
+        sys.exit(4)
+    config_yml = cfgs[0]
+
+    r = run_stage(
+        ["ns-export", "gaussian-splat", "--load-config", str(config_yml), "--output-dir", str(bundle_dir)],
+        args.chat, "exporting .ply", timeout=900
+    )
+    if not r: sys.exit(5)
+    ply = bundle_dir / "splat.ply"
+    canonical = bundle_dir / "space.ply"
+    if ply.is_file() and not canonical.is_file():
+        ply.rename(canonical)
+    if not canonical.is_file():
+        for p in bundle_dir.glob("*.ply"):
+            p.rename(canonical); break
+    if not canonical.is_file():
+        chat_post(args.chat, "⚠ ns-export did not produce a .ply")
+        sys.exit(6)
+
+    label = args.label or f"space-{cid[:8]}"
+    emit_viewer(bundle_dir, cid, label)
+    emit_manifest(bundle_dir, cid, label, video, args.iters, canonical.stat().st_size)
+
+    chat_post(args.chat, f"🏠 space ready · space:cid:{cid}")
+    print(f"cid={cid}", flush=True)
+    print(f"bundle: {bundle_dir}", flush=True)
+    print(f"viewer: /bundles/{cid}/space.html (serve via ATLAS server.py :7000)", flush=True)
+
+if __name__ == "__main__":
+    main()

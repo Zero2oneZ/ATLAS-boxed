@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""atlas — home-base coordination for many terminals / claudes / ollamas.
+
+All shared state lives under /data/Projects/ATLAS:
+  presence/<id>.json   who is here, where, doing what, last heartbeat
+  LEDGER.jsonl         append-only, content-addressed log of FINISHED work
+
+So 20 Claudes can each say "I'm here doing X" without colliding, and when one
+finishes something it drops a hash the others can build on — not blind.
+
+Commands:
+  atlas here  "<doing>"      register / refresh me (call when you arrive)
+  atlas doing "<doing>"      update what I'm doing + heartbeat
+  atlas beat                 just refresh my heartbeat
+  atlas gone                 deregister me
+  atlas who                  show everyone here (live = heartbeat < 10 min)
+  atlas done  "<what>" [p..] content-address a finished unit of work -> hash
+  atlas ledger [n]           last n finished-work hashes (default 20)
+  atlas grab  "<what>"       claim a task so no one else takes it (writes to ledger as CLAIM)
+  atlas prune                drop stale presence (> 30 min)
+  atlas hook-start|hook-stop (for Claude hooks; read JSON on stdin)
+  atlas mind chat "<prompt>"   deep-scan + inference via master_mind (:7801)
+  atlas mind scan "<prompt>"   deep-scan only (no inference)
+  atlas mind status          master_mind persona health + stats
+  atlas mind health          master_mind liveness check
+  atlas mind launch          start master_mind_server.py in background
+"""
+import hashlib, json, os, re, sys, time
+from datetime import datetime, timezone
+
+ATLAS = "/data/Projects/ATLAS"
+PRES  = os.path.join(ATLAS, "presence")
+LEDGER= os.path.join(ATLAS, "LEDGER.jsonl")
+LIVE_S = 600     # heartbeat younger than this = 🟢
+STALE_S= 1800    # older than this = prunable
+
+def now(): return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def age_s(ts):
+    try:
+        t = datetime.fromisoformat(ts.replace("Z","+00:00"))
+        return int((datetime.now(timezone.utc) - t).total_seconds())
+    except Exception:
+        return -1
+def safe(s): return re.sub(r"[^A-Za-z0-9._-]", "_", s)[:60]
+
+def my_id():
+    if os.environ.get("ATLAS_AGENT_ID"):
+        return os.environ["ATLAS_AGENT_ID"]
+    tty = os.environ.get("ATLAS_TTY") or "?"
+    return f"sh-{safe(os.path.basename(tty))}-{os.getppid()}"
+
+def pfile(aid): return os.path.join(PRES, safe(aid) + ".json")
+
+def write_presence(aid, who, where, doing, keep_started=True):
+    os.makedirs(PRES, exist_ok=True)
+    f = pfile(aid)
+    started = now()
+    if keep_started and os.path.isfile(f):
+        try: started = json.load(open(f)).get("started", started)
+        except Exception: pass
+    json.dump({"id": aid, "who": who, "where": where, "doing": doing,
+               "started": started, "beat": now()}, open(f, "w"))
+    return f
+
+def cmd_here(args, who="me", where=None, aid=None):
+    aid = aid or my_id()
+    who = os.environ.get("ATLAS_WHO", os.environ.get("USER", who))
+    where = where or os.environ.get("PWD", os.getcwd())
+    doing = " ".join(args) or "(just arrived)"
+    write_presence(aid, who, where, doing)
+    print(f"atlas: {who} here as {aid} — {doing}")
+
+def cmd_doing(args):
+    aid = my_id(); f = pfile(aid)
+    doing = " ".join(args)
+    if not os.path.isfile(f):
+        return cmd_here(args)
+    d = json.load(open(f))
+    if doing: d["doing"] = doing
+    d["beat"] = now(); d["where"] = os.environ.get("PWD", d.get("where",""))
+    json.dump(d, open(f, "w")); print("atlas: ok")
+
+def cmd_beat(_):
+    f = pfile(my_id())
+    if os.path.isfile(f):
+        d = json.load(open(f)); d["beat"] = now(); json.dump(d, open(f, "w"))
+
+def cmd_gone(_):
+    f = pfile(my_id())
+    if os.path.isfile(f): os.remove(f)
+    print("atlas: gone")
+
+def load_all():
+    rows = []
+    if not os.path.isdir(PRES): return rows
+    for fn in os.listdir(PRES):
+        if fn.endswith(".json"):
+            try: rows.append(json.load(open(os.path.join(PRES, fn))))
+            except Exception: pass
+    return rows
+
+def cmd_who(_):
+    rows = sorted(load_all(), key=lambda d: age_s(d.get("beat","")))
+    rows = [d for d in rows if age_s(d.get("beat","")) >= 0]
+    if not rows:
+        print("atlas: nobody here yet."); return
+    print(f"atlas: {sum(1 for d in rows if age_s(d['beat'])<LIVE_S)} live · {len(rows)} total\n")
+    for d in rows:
+        a = age_s(d.get("beat",""))
+        dot = "🟢" if a < LIVE_S else ("🟡" if a < STALE_S else "🔴")
+        ago = f"{a}s" if a < 90 else f"{a//60}m"
+        print(f"  {dot} {d.get('who','?')[:12]:12} {d.get('doing','?')[:44]:44} "
+              f"{os.path.basename(d.get('where','')) or d.get('where','')}  ({ago})")
+
+def cmd_done(args, kind="DONE"):
+    if not args:
+        print("usage: atlas done \"<what>\" [paths...]"); return
+    what = args[0]; paths = args[1:]
+    h = hashlib.sha256(f"{what}|{' '.join(paths)}|{now()}".encode()).hexdigest()[:12]
+    who = os.environ.get("ATLAS_WHO", os.environ.get("USER","me"))
+    rec = {"hash": h, "kind": kind, "agent": my_id(), "who": who,
+           "what": what, "paths": paths, "ts": now()}
+    with open(LEDGER, "a") as f: f.write(json.dumps(rec) + "\n")
+    print(f"{h}  {kind}  {what}")
+
+def cmd_ledger(args):
+    n = int(args[0]) if args and args[0].isdigit() else 20
+    if not os.path.isfile(LEDGER): print("atlas: ledger empty."); return
+    lines = open(LEDGER).read().splitlines()[-n:]
+    for l in lines:
+        try: d = json.loads(l)
+        except Exception: continue
+        mark = {"DONE":"✓","CLAIM":"▶"}.get(d.get("kind","DONE"),"·")
+        print(f"  {mark} {d['hash']}  {d.get('who','?')[:10]:10} {d['what'][:58]}")
+
+def cmd_prune(_):
+    n = 0
+    for d in load_all():
+        if age_s(d.get("beat","")) > STALE_S:
+            try: os.remove(pfile(d["id"])); n += 1
+            except Exception: pass
+    print(f"atlas: pruned {n} stale")
+
+def read_hook():
+    try: return json.load(sys.stdin)
+    except Exception: return {}
+
+def cmd_hook_start(_):
+    h = read_hook()
+    sid = (h.get("session_id") or "unknown")[:8]
+    cwd = h.get("cwd") or os.getcwd()
+    atlas_cid = os.environ.get("ATLAS_SESSION_CID")
+    if atlas_cid:
+        sid = atlas_cid[:8]
+    write_presence(f"cc-{sid}", "claude", cwd, f"claude (started · {atlas_cid or sid})")
+
+def cmd_hook_stop(_):
+    h = read_hook()
+    sid = (h.get("session_id") or "unknown")[:8]
+    f = pfile(f"cc-{sid}")
+    if os.path.isfile(f):
+        d = json.load(open(f)); d["beat"] = now()
+        if not d.get("doing","").startswith("waiting"): d["doing"] = "waiting (idle)"
+        json.dump(d, open(f, "w"))
+    else:
+        write_presence(f"cc-{sid}", "claude", h.get("cwd") or os.getcwd(), "waiting (idle)")
+
+def cmd_mind(args):
+    import urllib.request, subprocess, time
+    sub = args[0] if args else "status"
+    rest = args[1:]
+    host = os.environ.get("MASTER_MIND_HOST", "127.0.0.1")
+    port = os.environ.get("MASTER_MIND_PORT", "7801")
+    base = f"http://{host}:{port}"
+
+    if sub == "launch":
+        log = os.path.join(ATLAS, "logs", "master_mind.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(ATLAS, "intelligence", "master_mind_server.py")],
+            stdout=open(log, "a"), stderr=subprocess.STDOUT,
+            cwd=ATLAS,
+        )
+        time.sleep(0.5)
+        print(f"atlas: master_mind launched (pid {proc.pid}) → {log}")
+        return
+
+    if sub == "chat":
+        prompt = " ".join(rest)
+        if not prompt:
+            print("usage: atlas mind chat <prompt>"); return
+        payload = json.dumps({"prompt": prompt, "scope": "atlas", "model_tier": "local"}).encode("utf-8")
+        req = urllib.request.Request(f"{base}/chat", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                print(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"atlas: master_mind chat failed: {e}")
+        return
+
+    if sub == "scan":
+        prompt = " ".join(rest)
+        if not prompt:
+            print("usage: atlas mind scan <prompt>"); return
+        payload = json.dumps({"prompt": prompt, "scope": "atlas", "model_tier": "local"}).encode("utf-8")
+        req = urllib.request.Request(f"{base}/scan", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                print(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"atlas: master_mind scan failed: {e}")
+        return
+
+    if sub in ("status", "health"):
+        try:
+            with urllib.request.urlopen(f"{base}/{sub}", timeout=8) as resp:
+                print(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"atlas: master_mind {sub} failed: {e}")
+        return
+
+    print(f"atlas mind: unknown subcommand '{sub}'. Try: chat | scan | status | health | launch")
+
+CMDS = {"here":cmd_here,"doing":cmd_doing,"beat":cmd_beat,"gone":cmd_gone,"who":cmd_who,
+        "done":cmd_done,"ledger":cmd_ledger,"log":cmd_ledger,"prune":cmd_prune,
+        "grab":lambda a: cmd_done(a, kind="CLAIM"),
+        "hook-start":cmd_hook_start,"hook-stop":cmd_hook_stop,
+        "mind":cmd_mind}
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "who"
+    (CMDS.get(cmd) or (lambda a: print(__doc__)))(sys.argv[2:])

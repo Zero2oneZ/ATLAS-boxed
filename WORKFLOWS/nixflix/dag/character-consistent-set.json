@@ -1,0 +1,82 @@
+{
+  "__comment": "NIxFlix character-consistent-set — render the SAME character in N scenes. Two locks stacked: (1) seed+description pinning — node 7 seed is frozen and node 4's text carries a frozen CHARACTER[...] block, only the SCENE[...] part changes per render; (2) PuLID-Flux face lock — nodes 10-14 inject the identity of a reference face image (the approved character sheet or first approved scene) into the UNet so every scene keeps the same face. Run once per scene: patch node 4 text SCENE[...] + node 9 filename_prefix, hold everything else constant. Payload for POST :7830/api/jobs/render {job_type:'comfyui', model_id:'character-consistent-set', payload:<this file>}. comfyui_worker strips top-level '__' keys before posting to ComfyUI /prompt (added 2026-08-15).",
+  "__stage": "character",
+  "__kind": "character-set",
+  "__id": "character-consistent-set",
+  "__lane_position": "idea -> image -> character sheet -> [THIS: same character in N scenes] -> lipsync -> 3D/video scene",
+  "__inputs": {
+    "character_block": { "kind": "text", "frozen": true, "note": "one canonical identity description, written once, reused verbatim in every scene prompt — convention: CHARACTER[<identity tokens>] SCENE[<per-scene action/setting>]" },
+    "reference_face": { "kind": "image", "frozen": true, "note": "node 10 — approved face from the character-sheet stage (lineage via parent_id); upload via ComfyUI /upload/image or drop in MEDIA/comfyui_inputs, LoadImage resolves by basename" },
+    "scene_prompt": { "kind": "text", "per_scene": true },
+    "seed": { "kind": "seed", "frozen": true, "note": "node 7 — minted once at character creation, pinned across the whole set" }
+  },
+  "__outputs": { "images": "one 1024x1024 png per scene, MEDIA/generated/<job_id>/, filename prefix nixflix/charset/<scene_slug>", "lineage": "each output's parent_id = the reference image asset" },
+  "__modes": {
+    "face-lock (default, this file)": "PuLID active — strongest identity hold; needs a reference image with a detectable face",
+    "seed-only (no reference yet)": "strip nodes 10-14 and rewire node 7 model -> [\"1\", 0]; consistency then rests entirely on the pinned seed + frozen character block (weaker, but zero inputs needed — this is how the FIRST scene of a set is minted before a reference exists)"
+  },
+  "__quality_swap": "HQ lock: node 1 -> flux-dev/flux1-dev.safetensors, node 7 -> steps 24 / cfg 3.5. PuLID face transfer is visibly stronger at 24 steps; schnell 4-step is the fast lane (~5-8s/scene) with a softer lock.",
+  "__pass_chips": {
+    "4": { "label": "Scene Prompt", "fields": { "text": { "kind": "text", "default": "CHARACTER[Rhea, woman in her late 20s, copper-red shoulder-length hair, green eyes, light freckles, olive bomber jacket] SCENE[walking through a rain-lit night market, cinematic, 35mm]", "note": "normie rule: never edit inside CHARACTER[...], only inside SCENE[...]" } } },
+    "7": { "label": "Identity Seed", "fields": { "seed": { "kind": "seed", "default": 42, "note": "PINNED — same value for every scene in the set; changing it mints a different character" }, "steps": { "kind": "int", "default": 4, "min": 4, "max": 28 }, "cfg": { "kind": "float", "default": 1.0 }, "sampler_name": { "kind": "enum", "default": "euler" }, "scheduler": { "kind": "enum", "default": "simple" } } },
+    "6": { "label": "Canvas", "fields": { "width": { "kind": "int", "default": 1024, "multiple_of": 16 }, "height": { "kind": "int", "default": 1024, "multiple_of": 16 } } },
+    "10": { "label": "Reference Face", "fields": { "image": { "kind": "image", "default": "nixflix_character_ref.png", "note": "the character anchor — pick the approved sheet/first scene; every scene reuses it" } } },
+    "14": { "label": "Face Lock Strength", "fields": { "weight": { "kind": "float", "default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "note": "lower (~0.7) if scenes look same-y/stiff; raise if the face drifts" }, "start_at": { "kind": "float", "default": 0.0 }, "end_at": { "kind": "float", "default": 1.0 }, "fusion": { "kind": "enum", "default": "mean", "options": ["mean", "concat", "max", "norm_id", "max_token", "auto_weight"] } } }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "flux-schnell/flux1-schnell.safetensors", "weight_dtype": "default" }
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "inputs": { "clip_name1": "flux-dev/t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "flux-dev/clip_l.safetensors", "type": "flux" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "flux-schnell/ae.safetensors" }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "CHARACTER[Rhea, woman in her late 20s, copper-red shoulder-length hair, green eyes, light freckles, olive bomber jacket] SCENE[walking through a rain-lit night market, cinematic, 35mm]", "clip": ["2", 0] }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": { "text": "", "clip": ["2", 0] }
+  },
+  "6": {
+    "class_type": "EmptyLatentImage",
+    "inputs": { "width": 1024, "height": 1024, "batch_size": 1 }
+  },
+  "10": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "nixflix_character_ref.png" }
+  },
+  "11": {
+    "class_type": "PulidFluxModelLoader",
+    "inputs": { "pulid_file": "pulid_flux_v0.9.1.safetensors" }
+  },
+  "12": {
+    "class_type": "PulidFluxInsightFaceLoader",
+    "inputs": { "provider": "CUDA" }
+  },
+  "13": {
+    "class_type": "PulidFluxEvaClipLoader",
+    "inputs": {}
+  },
+  "14": {
+    "class_type": "ApplyPulidFlux",
+    "inputs": { "model": ["1", 0], "pulid_flux": ["11", 0], "eva_clip": ["13", 0], "face_analysis": ["12", 0], "image": ["10", 0], "weight": 1.0, "start_at": 0.0, "end_at": 1.0, "fusion": "mean", "fusion_weight_max": 1.0, "fusion_weight_min": 0.0, "train_step": 1000, "use_gray": true }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": { "model": ["14", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "seed": 42, "steps": 4, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0 }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["7", 0], "vae": ["3", 0] }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["8", 0], "filename_prefix": "nixflix/charset/scene" }
+  }
+}

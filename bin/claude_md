@@ -1,0 +1,457 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""claude_md — auto-generate CLAUDE.md per-folder + per-session · hash-chained.
+
+Tom locked NON-NEGOTIABLE 2026-06-21: "CLAUDE FILES ARE AUTOMATIC AND NOT
+CREATED TOTALLY AT INFERENCE · EVERY FOLDER NEEDS TO BE UNIQUE AND BUILD
+OFF THE PREVIOUS TASKS · RECORDS ALWAYS KEPT · OLD HASH IS ALWAYS · the
+hash at the end grows · validation comes from the hash that came before"
+
+USAGE:
+  claude_md sweep                       # walk every folder · gen missing CLAUDE.md
+  claude_md folder <path>               # (re)gen ONE folder's CLAUDE.md
+  claude_md session [<cid>]             # (re)gen CLAUDE_<session_cid>.md (defaults to $ATLAS_SESSION_CID)
+  claude_md skills <path>               # (re)gen SKILLS.md for a folder
+  claude_md chain [--limit N --path P]  # show append-only hash chain
+  claude_md validate <cur_hash>         # walk chain backwards · confirm integrity
+  claude_md watch                       # daemon · regen on folder mtime change (TBD)
+
+Schema: stores/events.sqlite claude_md_chain table
+Doctrine: docs/ATLAS_OS_DOCTRINE_2026-06-21.md Part 2
+"""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB_PATH = ATLAS / "stores" / "events.sqlite"
+CLAUDE_INST = ATLAS / "claude_inst"
+
+# Phase D (2026-06-24): schema lives in db/schema/000_master.sql §2 (events).
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _atlas_db_init import apply_schema as _apply_schema
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH), timeout=15)
+    _apply_schema(c, sections=["events"])
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _blake3_b16(text: str) -> str:
+    """First 16 bytes of blake3 → 32 hex chars · matches HASH_RUNTIME_CONSOLIDATION."""
+    try:
+        import blake3 as _b
+        return _b.blake3(text.encode("utf-8")).hexdigest()[:32]
+    except ImportError:
+        return hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _content_sha(body: str) -> str:
+    return _blake3_b16(body)
+
+
+def _chain_hash(prev_hash: str | None, content_sha: str) -> str:
+    return _blake3_b16((prev_hash or "ROOT") + content_sha)
+
+
+def _walk_parent_claude_md(start_path: Path) -> list[Path]:
+    """Walk UP from start_path to ATLAS.parent · collect CLAUDE.md/SKILLS.md/briefing.md."""
+    out = []
+    p = start_path.resolve()
+    stop = ATLAS.parent.resolve()
+    while True:
+        for name in ("CLAUDE.md", "SKILLS.md", "skills.md", "briefing.md"):
+            fp = p / name
+            if fp.exists() and fp.is_file() and fp.resolve() not in [o.resolve() for o in out]:
+                out.append(fp)
+        if p == stop or p == p.parent: break
+        p = p.parent
+    return out
+
+
+def _folder_inventory(folder: Path) -> dict:
+    """Count files by ext + size · samples."""
+    if not folder.exists() or not folder.is_dir(): return {}
+    counts: dict[str, int] = {}
+    total_bytes = 0
+    n = 0
+    samples = []
+    for child in folder.iterdir():
+        if child.name.startswith("."): continue
+        if child.is_file():
+            ext = child.suffix or "_noext"
+            counts[ext] = counts.get(ext, 0) + 1
+            try: total_bytes += child.stat().st_size
+            except Exception: pass
+            n += 1
+            if len(samples) < 8: samples.append(child.name)
+        elif child.is_dir():
+            counts["<subdir>"] = counts.get("<subdir>", 0) + 1
+    return {"file_count": n, "total_bytes": total_bytes, "by_ext": counts, "samples": samples}
+
+
+def _events_for_path_prefix(prefix: str, limit: int = 10) -> list[dict]:
+    try:
+        c = _conn()
+        rows = c.execute(
+            "SELECT id, ts_iso, bin, kind, path FROM events WHERE path LIKE ? ORDER BY id DESC LIMIT ?",
+            (f"{prefix}%", limit)).fetchall()
+        c.close()
+        return [dict(r) for r in rows]
+    except Exception: return []
+
+
+def _assets_for_path_prefix(prefix: str, limit: int = 10) -> list[dict]:
+    try:
+        c = _conn()
+        rows = c.execute(
+            "SELECT cid, kind, workflow_kind, path FROM assets WHERE path LIKE ? ORDER BY created_at DESC LIMIT ?",
+            (f"{prefix}%", limit)).fetchall()
+        c.close()
+        return [dict(r) for r in rows]
+    except Exception: return []
+
+
+def _previous_chain(path: str) -> dict | None:
+    c = _conn()
+    r = c.execute("SELECT * FROM claude_md_chain WHERE path=? ORDER BY generated_at DESC LIMIT 1", (path,)).fetchone()
+    c.close()
+    return dict(r) if r else None
+
+
+def _record_chain(*, scope: str, path: str, body: str, session_cid: str | None) -> dict:
+    content_sha = _content_sha(body)
+    prev = _previous_chain(path)
+    prev_hash = (prev or {}).get("cur_hash")
+    cur_hash = _chain_hash(prev_hash, content_sha)
+    c = _conn()
+    c.execute("INSERT INTO claude_md_chain (cur_hash, prev_hash, scope, path, content_sha, bytes, generated_at, generated_by, session_cid) VALUES (?,?,?,?,?,?,?,?,?)",
+              (cur_hash, prev_hash, scope, path, content_sha, len(body.encode("utf-8")),
+               _iso(), "bin/claude_md", session_cid))
+    c.commit(); c.close()
+    return {"cur_hash": cur_hash, "prev_hash": prev_hash, "content_sha": content_sha,
+            "bytes": len(body.encode("utf-8"))}
+
+
+def render_folder_claude(folder: Path) -> str:
+    folder = folder.resolve()
+    inv = _folder_inventory(folder)
+    parents = _walk_parent_claude_md(folder)
+    rel = str(folder).replace(str(ATLAS) + "/", "ATLAS/")
+    events = _events_for_path_prefix(str(folder), limit=8)
+    assets = _assets_for_path_prefix(str(folder), limit=8)
+
+    lines = []
+    lines.append(f"# CLAUDE.md · `{rel}`\n")
+    lines.append(f"*Auto-generated · do not edit by hand · regenerate via `bin/claude_md folder {folder}`*\n")
+    lines.append(f"**Updated**: {_iso()}\n")
+
+    lines.append("## Inherited doctrine\n")
+    if parents:
+        for p in parents[1:]:  # skip the first which would be self
+            p_rel = str(p).replace(str(ATLAS) + "/", "ATLAS/").replace(str(ATLAS.parent) + "/", "")
+            lines.append(f"- `{p_rel}`")
+    else:
+        lines.append("_(no parent doctrine found · folder is top-level)_")
+    lines.append("")
+
+    lines.append("## Folder inventory\n")
+    if inv:
+        lines.append(f"- file_count: {inv['file_count']} · total_bytes: {inv['total_bytes']}")
+        if inv.get("by_ext"):
+            by = ", ".join(f"`{k}`:{v}" for k, v in sorted(inv['by_ext'].items(), key=lambda x: -x[1])[:10])
+            lines.append(f"- by_ext: {by}")
+        if inv.get("samples"):
+            lines.append(f"- samples: {', '.join(f'`{s}`' for s in inv['samples'])}")
+    lines.append("")
+
+    if events:
+        lines.append(f"## Recent events touching this folder ({len(events)})\n")
+        lines.append("| ts | bin | kind | path |")
+        lines.append("|---|---|---|---|")
+        for e in events:
+            ts = (e.get("ts_iso") or "")[11:19]
+            p = (e.get("path") or "").replace(str(ATLAS) + "/", "")[-60:]
+            lines.append(f"| {ts} | {e.get('bin','')} | {e.get('kind','')} | `{p}` |")
+        lines.append("")
+
+    if assets:
+        lines.append(f"## Linked assets ({len(assets)})\n")
+        lines.append("| cid | kind | workflow | path |")
+        lines.append("|---|---|---|---|")
+        for a in assets:
+            p = (a.get("path") or "").replace(str(ATLAS) + "/", "")[-60:]
+            lines.append(f"| `{a['cid']}` | {a['kind']} | {a.get('workflow_kind') or '-'} | `{p}` |")
+        lines.append("")
+
+    prev = _previous_chain(str(folder / "CLAUDE.md"))
+    if prev:
+        lines.append("## Hash chain (append-only · old hash never changes)\n")
+        lines.append(f"- prev_hash: `{prev['cur_hash']}`")
+        lines.append(f"- prev_content_sha: `{prev['content_sha']}`")
+        lines.append(f"- prev_generated: {prev['generated_at']}")
+        lines.append("")
+
+    lines.append("## How to behave here\n")
+    lines.append("- Read inherited doctrine first · then folder inventory · then recent events.")
+    lines.append("- This file regenerates · do not edit by hand.")
+    lines.append("- Add or edit BINS · ASSETS via the appropriate bin/ tool (`atlas_log emit` · `asset register` · `plan new`).")
+    lines.append("- After non-trivial changes here · re-run `bin/claude_md folder <this>`.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_session_claude(session_cid: str) -> str:
+    c = _conn()
+    row = c.execute("SELECT * FROM sessions WHERE session_cid=?", (session_cid,)).fetchone()
+    c.close()
+    if not row:
+        return f"# CLAUDE_{session_cid}.md\n\nSession row not found in stores/events.sqlite.\n"
+    row = dict(row)
+    cwd = row.get("cwd") or "/data/Projects/ATLAS"
+    parents = _walk_parent_claude_md(Path(cwd))
+    events = []
+    try:
+        c = _conn()
+        events = [dict(r) for r in c.execute(
+            "SELECT id, ts_iso, bin, kind, path FROM events WHERE session=? ORDER BY id DESC LIMIT 12",
+            (session_cid,)).fetchall()]
+        c.close()
+    except Exception: pass
+
+    lines = []
+    lines.append(f"# CLAUDE_{session_cid}.md\n")
+    lines.append(f"*Auto-generated per-session · regenerate via `bin/claude_md session {session_cid}`*\n")
+    lines.append(f"**Generated**: {_iso()}\n")
+    lines.append("## Session identity\n")
+    lines.append("| key | value |")
+    lines.append("|---|---|")
+    for k in ("session_cid", "terminal_id", "intake_name", "intake_scope", "project",
+              "cwd", "git_head", "git_branch", "status", "started_at", "ended_at", "chat_jsonl"):
+        v = row.get(k)
+        lines.append(f"| {k} | `{v}` |")
+    lines.append("")
+    lines.append("## Inherited CLAUDE.md hierarchy\n")
+    for p in parents:
+        p_rel = str(p).replace(str(ATLAS) + "/", "ATLAS/").replace(str(ATLAS.parent) + "/", "")
+        lines.append(f"- `{p_rel}`")
+    lines.append("")
+    if row.get("plan_id"):
+        lines.append("## Active plan\n")
+        lines.append(f"- plan_id: `{row['plan_id']}` (see `plans/{row['plan_id']}.json`)")
+        lines.append(f"- chain_id: `{row.get('chain_id') or '-'}`")
+        lines.append("")
+    if events:
+        lines.append(f"## Recent events in this session ({len(events)})\n")
+        for e in events:
+            ts = (e.get("ts_iso") or "")[11:19]
+            p = (e.get("path") or "")[-50:] if e.get("path") else "-"
+            lines.append(f"- {ts} · {e.get('bin')} · {e.get('kind')} · `{p}`")
+        lines.append("")
+    prev = _previous_chain(f"{CLAUDE_INST}/by_session/CLAUDE_{session_cid}.md")
+    if prev:
+        lines.append("## Hash chain\n")
+        lines.append(f"- prev_hash: `{prev['cur_hash']}`")
+        lines.append("")
+    lines.append("## Operating rules (inherited from ATLAS L0)\n")
+    lines.append("1. ATLAS IS THE OS · nixstring is its GUI surface")
+    lines.append("2. Every bin output → `atlas_log emit` (auto-tags via $ATLAS_SESSION_CID)")
+    lines.append("3. Every artifact → `asset register` (CID-addressable · cache-eligible)")
+    lines.append("4. Plan/chain/session_id propagate through every subprocess")
+    lines.append("5. Cross-terminal: `bin/notify` to ping other live sessions")
+    lines.append("6. Hashes are the code (recipe_cid parses back to runnable tuple)")
+    lines.append("7. Old hashes never change · append-only · validation walks back")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _grammar_contract() -> str:
+    """The deterministic-prompting contract (`cmd defs`), injected into every session prompt so
+    every model in the loop shares one fixed vocabulary. Appended regardless of session-row state."""
+    try:
+        defs = subprocess.run([str(ATLAS / "bin" / "cmd"), "defs"],
+                              capture_output=True, text=True, timeout=8).stdout.strip()
+    except Exception:
+        defs = ""
+    if not defs:
+        return ""
+    return ("## Grammar contract · deterministic prompting\n\n"
+            "These shorthand symbols have FIXED meanings. Seeing them in a prompt, you may issue "
+            "instructions back to the small/local model to break up + contextualize. One watchdog "
+            "(`cmd parse`) catches the structure; this contract is the meaning — one source, not two.\n\n"
+            "```\n" + defs + "\n```\n")
+
+
+def _recap_block(project: str = "atlas") -> str:
+    """The auto-injected per-loop recap (`bin/recap`) — the 5W1H + next + delegation, NOT the
+    codebase. Regenerated every session so Claude wakes up with the recap and recalls specifics."""
+    try:
+        return subprocess.run([str(ATLAS / "bin" / "recap"), "--project", project],
+                              capture_output=True, text=True, timeout=15).stdout.strip()
+    except Exception:
+        return ""
+
+
+def render_skills(folder: Path) -> str:
+    folder = folder.resolve()
+    rel = str(folder).replace(str(ATLAS) + "/", "ATLAS/")
+    bins_here = []
+    if folder.name == "bin":
+        for f in sorted(folder.iterdir()):
+            if f.is_file() and not f.name.startswith("."):
+                bins_here.append(f.name)
+    apps_subdir = (folder / "app.py").exists() or (folder / "surface.py").exists()
+    lines = []
+    lines.append(f"# SKILLS.md · `{rel}`\n")
+    lines.append("*Auto-generated · what this folder is GOOD AT · regenerate via `bin/claude_md skills <this>`*\n")
+    if bins_here:
+        lines.append(f"## Bins ({len(bins_here)} CLIs)\n")
+        for b in bins_here[:30]: lines.append(f"- `{b}`")
+        if len(bins_here) > 30: lines.append(f"- ... + {len(bins_here)-30} more")
+        lines.append("")
+    if apps_subdir:
+        lines.append("## App contract\n")
+        lines.append("- `app.py` — disposable scratch (Gradio/Streamlit demo)")
+        lines.append("- `surface.py` — promotion target into nixstring (must be CID-stable)")
+        lines.append("- `briefing.md` — per-case context")
+        lines.append("- `skills.md` — this file")
+        lines.append("")
+    lines.append("## How to use this folder\n")
+    lines.append("- Read CLAUDE.md first (inherits from parents).")
+    lines.append("- Bins respect `$ATLAS_SESSION_CID` env (set via `eval $(bin/atlas_session env)`).")
+    lines.append("- Every artifact emitted is auto-registered via atlas_log → asset.")
+    return "\n".join(lines)
+
+
+def cmd_folder(args):
+    folder = Path(args.path).resolve()
+    if not folder.exists() or not folder.is_dir():
+        print(json.dumps({"error": "not a directory", "path": str(folder)})); sys.exit(2)
+    body = render_folder_claude(folder)
+    out = folder / "CLAUDE.md"
+    out.write_text(body)
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    rec = _record_chain(scope="folder", path=str(out), body=body, session_cid=sid)
+    print(json.dumps({"path": str(out), **rec}, indent=2))
+
+
+def cmd_session(args):
+    cid = args.cid or os.environ.get("ATLAS_SESSION_CID")
+    if not cid:
+        sys.stderr.write("no session cid given and $ATLAS_SESSION_CID unset\n"); sys.exit(2)
+    body = (render_session_claude(cid).rstrip() + "\n\n" + _recap_block()
+            + "\n\n" + _grammar_contract())
+    by_session = CLAUDE_INST / "by_session"
+    by_session.mkdir(parents=True, exist_ok=True)
+    out = by_session / f"CLAUDE_{cid}.md"
+    out.write_text(body)
+    cur_link = CLAUDE_INST / "current.md"
+    try:
+        if cur_link.exists() or cur_link.is_symlink(): cur_link.unlink()
+        cur_link.symlink_to(out.resolve())
+    except Exception: pass
+    rec = _record_chain(scope="session", path=str(out), body=body, session_cid=cid)
+    # Notify the chat-history watcher to rescan and inject session state into CLAUDE.svg + PLAN.svg.
+    try:
+        trigger = ATLAS / ".claude" / "watcher.trigger"
+        trigger.parent.mkdir(parents=True, exist_ok=True)
+        trigger.write_text(_iso())
+        import subprocess as _sp
+        _sp.Popen([str(ATLAS / "bin" / "claude_watcher"), "inject"],
+                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, cwd=str(ATLAS),
+                  env={**os.environ, "ATLAS_SESSION_CID": cid})
+    except Exception:
+        pass
+    print(json.dumps({"path": str(out), "current": str(cur_link), **rec}, indent=2))
+
+
+def cmd_skills(args):
+    folder = Path(args.path).resolve()
+    if not folder.exists() or not folder.is_dir():
+        print(json.dumps({"error": "not a dir"})); sys.exit(2)
+    body = render_skills(folder)
+    out = folder / "SKILLS.md"
+    out.write_text(body)
+    sid = os.environ.get("ATLAS_SESSION_CID")
+    rec = _record_chain(scope="folder", path=str(out), body=body, session_cid=sid)
+    print(json.dumps({"path": str(out), **rec}, indent=2))
+
+
+def cmd_sweep(args):
+    n_gen = 0; n_skip = 0
+    skip_dirs = {".venv", ".nerfstudio.venv", ".tools", ".cache", ".pypi", ".chain",
+                 "node_modules", "__pycache__", ".git", "huggingface", ".cc"}
+    for root, dirs, _ in os.walk(ATLAS):
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+        p = Path(root)
+        if p == ATLAS: continue
+        try:
+            body = render_folder_claude(p)
+            out = p / "CLAUDE.md"
+            cur_text = out.read_text() if out.exists() else ""
+            if cur_text == body: n_skip += 1; continue
+            out.write_text(body)
+            sid = os.environ.get("ATLAS_SESSION_CID")
+            _record_chain(scope="folder", path=str(out), body=body, session_cid=sid)
+            n_gen += 1
+            if n_gen >= (args.limit or 50): break
+        except Exception: pass
+    print(json.dumps({"generated": n_gen, "skipped_identical": n_skip, "limit": args.limit}, indent=2))
+
+
+def cmd_chain(args):
+    c = _conn()
+    q = "SELECT cur_hash, prev_hash, scope, path, content_sha, bytes, generated_at, session_cid FROM claude_md_chain"
+    vals = []
+    if args.path:
+        q += " WHERE path LIKE ?"; vals.append(f"%{args.path}%")
+    q += " ORDER BY generated_at DESC LIMIT ?"; vals.append(args.limit)
+    rows = [dict(r) for r in c.execute(q, vals).fetchall()]
+    c.close()
+    print(json.dumps({"count": len(rows), "chain": rows}, indent=2, default=str))
+
+
+def cmd_validate(args):
+    c = _conn()
+    chain = []
+    current = args.cur_hash
+    while current:
+        r = c.execute("SELECT * FROM claude_md_chain WHERE cur_hash=?", (current,)).fetchone()
+        if not r: break
+        r = dict(r)
+        recomputed = _chain_hash(r["prev_hash"], r["content_sha"])
+        valid = (recomputed == r["cur_hash"])
+        chain.append({"cur_hash": r["cur_hash"], "prev_hash": r["prev_hash"],
+                      "scope": r["scope"], "path": r["path"],
+                      "valid": valid, "recomputed": recomputed,
+                      "generated_at": r["generated_at"]})
+        if not valid: break
+        current = r["prev_hash"]
+    c.close()
+    all_ok = all(x["valid"] for x in chain)
+    print(json.dumps({"valid": all_ok, "chain_length": len(chain), "chain": chain}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("folder"); p.add_argument("path"); p.set_defaults(func=cmd_folder)
+    p = sub.add_parser("session"); p.add_argument("cid", nargs="?"); p.set_defaults(func=cmd_session)
+    p = sub.add_parser("skills"); p.add_argument("path"); p.set_defaults(func=cmd_skills)
+    p = sub.add_parser("sweep"); p.add_argument("--limit", type=int, default=50); p.set_defaults(func=cmd_sweep)
+    p = sub.add_parser("chain"); p.add_argument("--path"); p.add_argument("--limit", type=int, default=20); p.set_defaults(func=cmd_chain)
+    p = sub.add_parser("validate"); p.add_argument("cur_hash"); p.set_defaults(func=cmd_validate)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

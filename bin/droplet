@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# droplet — the droplet management agent · terminal · docker · caddy over the tunnel.
+#
+# ATLAS's single front door to the DO droplet (gently-watchdog / droplet-1). It resolves
+# the host the SAME way every other ATLAS script does (.env override → tailscale peer →
+# public IP), so there is ONE place that knows how to reach prod. Everything is read-only
+# unless you type a mutating verb (deploy/up/caddy reload/restart), and those echo what
+# they will do first.
+#
+#   bin/droplet status        # reachability: tailscale + doctl + ssh + caddy + docker
+#   bin/droplet ssh [cmd...]  # interactive shell, or run one command and exit
+#   bin/droplet docker [args] # `docker <args>` on the droplet (default: ps)
+#   bin/droplet caddy {validate|reload|sites|tail}
+#   bin/droplet logs <svc>    # journalctl -u <svc> -n 80 --no-pager
+#   bin/droplet dns [domain]            # what nixstring.com (or <domain>) resolves to, vs droplet IP
+#   bin/droplet dns records [domain]    # Porkbun's actual records for <domain>
+#   bin/droplet dns set [domain]        # point apex+www+pipe A records at PUBLIC_IP (Porkbun API)
+#   bin/droplet dns register <d> --yes  # buy <domain> (SPENDS Porkbun balance)
+#   bin/droplet up            # power-on via doctl (needs a live DO token)
+#   bin/droplet deploy        # hand off to bin/atlas_prompt_pipe_push (musl build + rsync + caddy)
+#
+# Host resolution order (first that is set/reachable wins):
+#   1. $DROPLET_HOST in ATLAS/.env        (e.g. root@100.109.182.58)
+#   2. tailscale peer named "droplet-1"   (auto-discovered)
+#   3. root@159.89.181.146                (public IP · last resort · only inside its firewall)
+set -euo pipefail
+cd /data/Projects/ATLAS
+[ -f .env ] && { set -a; . ./.env; set +a; }
+[ -z "${DROPLET_HOST:-}" ] && DROPLET_HOST="$(bin/vault_get DROPLET_HOST 2>/dev/null || true)"
+[ -z "${DO_API_TOKEN:-}" ] && DO_API_TOKEN="$(bin/vault_get DO_API_TOKEN 2>/dev/null || true)"
+
+PUBLIC_IP="159.89.181.146"
+DROPLET_NAME="${DROPLET_NAME:-droplet-1}"
+DO_DROPLET_ID="${DO_DROPLET_ID:-561947355}"   # gently-watchdog per doctl
+
+ts_ip() { tailscale status 2>/dev/null | awk -v n="$DROPLET_NAME" '$2==n && $0 !~ /offline/ {print $1; exit}'; }
+
+resolve_host() {
+  if [ -n "${DROPLET_HOST:-}" ]; then echo "$DROPLET_HOST"; return; fi
+  local ip; ip="$(ts_ip || true)"
+  if [ -n "$ip" ]; then echo "root@$ip"; return; fi
+  echo "root@$PUBLIC_IP"
+}
+
+ssh_to() { ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$(resolve_host)" "$@"; }
+
+cmd="${1:-status}"; shift || true
+
+case "$cmd" in
+  host) resolve_host ;;
+
+  status)
+    HOST="$(resolve_host)"
+    echo "host (resolved)   : $HOST"
+    ip="$(ts_ip || true)"
+    echo "tailscale droplet : ${ip:-<not in tailnet / offline>}"
+    if command -v doctl >/dev/null 2>&1; then
+      st="$(doctl compute droplet list --format Name,Status --no-header 2>/dev/null | awk -v n="$DROPLET_NAME" '$1~n{print $2}')"
+      echo "doctl status      : ${st:-<401 / token dead — DO API unauthenticated>}"
+    else
+      echo "doctl status      : <doctl not installed>"
+    fi
+    if ssh_to -o BatchMode=yes true 2>/dev/null; then
+      echo "ssh               : OK"
+      echo "caddy             : $(ssh_to -o BatchMode=yes 'systemctl is-active caddy' 2>/dev/null || echo '?')"
+      echo "docker            : $(ssh_to -o BatchMode=yes 'command -v docker >/dev/null && echo present || echo absent' 2>/dev/null || echo '?')"
+    else
+      echo "ssh               : UNREACHABLE (key not trusted, or host down)"
+    fi ;;
+
+  ssh)
+    if [ "$#" -eq 0 ]; then exec ssh -o StrictHostKeyChecking=accept-new "$(resolve_host)"; fi
+    ssh_to "$@" ;;
+
+  docker)
+    [ "$#" -eq 0 ] && set -- ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+    ssh_to docker "$@" ;;
+
+  caddy)
+    sub="${1:-validate}"
+    case "$sub" in
+      validate) ssh_to 'caddy validate --config /etc/caddy/Caddyfile' ;;
+      reload)   echo "→ reloading caddy on $(resolve_host)"; ssh_to 'systemctl reload caddy && echo reloaded' ;;
+      sites)    ssh_to 'ls -1 /etc/caddy/Caddyfile.d/ 2>/dev/null; echo ---; head -40 /etc/caddy/Caddyfile 2>/dev/null' ;;
+      tail)     ssh_to 'journalctl -u caddy -n 60 --no-pager' ;;
+      *) echo "caddy {validate|reload|sites|tail}"; exit 2 ;;
+    esac ;;
+
+  logs)
+    svc="${1:?usage: droplet logs <service>}"
+    ssh_to "journalctl -u '$svc' -n 80 --no-pager" ;;
+
+  dns)
+    sub="${1:-show}"
+    case "$sub" in
+      set)
+        # droplet dns set [domain]  → point apex+www+pipe A records at the public IP via Porkbun
+        dom="${2:-nixstring.com}"
+        echo "→ pointing $dom apex+www+pipe at $PUBLIC_IP via Porkbun API"
+        bin/porkbun_dns set-a "$dom" @    "$PUBLIC_IP"
+        bin/porkbun_dns set-a "$dom" www  "$PUBLIC_IP"
+        bin/porkbun_dns set-a "$dom" pipe "$PUBLIC_IP"
+        echo "done — recheck with: bin/droplet dns" ;;
+      register)
+        # droplet dns register <domain> [--yes]  → buy the domain (debits Porkbun balance)
+        shift
+        exec bin/porkbun_dns register "$@" ;;
+      records)
+        bin/porkbun_dns list "${2:-nixstring.com}" ;;
+      show|*)
+        dom="${2:-nixstring.com}"; [ "$sub" != "show" ] && dom="$sub"
+        echo "apex   $dom        -> $(dig +short "$dom" A | tr '\n' ' '; echo)"
+        echo "www    www.$dom    -> $(dig +short "www.$dom" A | tr '\n' ' '; echo)"
+        echo "pipe   pipe.$dom   -> $(dig +short "pipe.$dom" A | tr '\n' ' '; echo)"
+        echo "droplet public IP  : $PUBLIC_IP   (this is where the A records must point for public TLS)"
+        echo "droplet tailscale  : $(ts_ip || echo '<offline>')   (private; not for public DNS)" ;;
+    esac ;;
+
+  up)
+    command -v doctl >/dev/null 2>&1 || { echo "doctl not installed"; exit 2; }
+    echo "→ power-on droplet id $DO_DROPLET_ID via doctl"
+    doctl compute droplet-action power-on "$DO_DROPLET_ID" ;;
+
+  deploy)
+    echo "→ handing off to bin/atlas_prompt_pipe_push (cross-build → rsync → systemd → caddy → smoke)"
+    exec bin/atlas_prompt_pipe_push "$@" ;;
+
+  *)
+    sed -n '2,30p' "$0"; exit 2 ;;
+esac

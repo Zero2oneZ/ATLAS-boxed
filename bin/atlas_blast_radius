@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""atlas_blast_radius — walk the ATLAS tree, ping scripts, map connections.
+
+Builds a universal dependency graph from every file it can read:
+  - Extracts imports (Python, Node, Rust, etc.)
+  - Finds hardcoded ATLAS/Projects paths
+  - Detects subprocess calls to sibling scripts
+  - Identifies shebang languages
+  - Computes hub score (how many files point to / from this node)
+  - Clusters by blast radius (files that share deep connections)
+
+Output: JSON graph consumable by Navigator dashboard or cytoscape.js.
+
+Usage:
+    atlas_blast_radius --scan               # full pass → atlas_graph.json
+    atlas_blast_radius --scan --depth 3     # limit traversal depth
+    atlas_blast_radius --stats              # hub scores only
+    atlas_blast_radius --cluster            # suggest clusters from graph
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from collections import defaultdict
+
+ATLAS = Path("/data/Projects/ATLAS")
+PROJECTS = Path("/data/Projects")
+OUTPUT = ATLAS / "atlas_graph.json"
+
+# Patterns to extract connections
+PATTERNS = {
+    "python": [
+        re.compile(r"^\s*import\s+([\w.]+)"),
+        re.compile(r"^\s*from\s+([\w.]+)\s+import"),
+        re.compile(r"__import__\s*\(\s*['\"]([\w.]+)['\"]"),
+        re.compile(r"subprocess\.\w+.*['\"]([\w\-_/]+)['\"]"),
+    ],
+    "bash": [
+        re.compile(r"(?:^|\s|;)([\w\-_/]+)\s+"),  # command invocations
+        re.compile(r"source\s+['\"]?([\w\-_/\.]+)['\"]?"),
+        re.compile(r"\.\s+['\"]?([\w\-_/\.]+)['\"]?"),
+        re.compile(r"python3?\s+['\"]?([\w\-_/\.]+)['\"]?"),
+        re.compile(r"node\s+['\"]?([\w\-_/\.]+)['\"]?"),
+    ],
+    "javascript": [
+        re.compile(r"require\s*\(\s*['\"]([\w\-_/@\.]+)['\"]\s*\)"),
+        re.compile(r"import\s+.*?\s+from\s+['\"]([\w\-_/@\.]+)['\"]"),
+        re.compile(r"import\s*\(['\"]([\w\-_/@\.]+)['\"]\)"),
+    ],
+    "rust": [
+        re.compile(r"use\s+([\w:]+)"),
+        re.compile(r"extern\s+crate\s+(\w+)"),
+        re.compile(r"mod\s+(\w+)"),
+    ],
+    "sql": [
+        re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)"),
+        re.compile(r"FROM\s+(\w+)"),
+        re.compile(r"JOIN\s+(\w+)"),
+    ],
+}
+
+# Path patterns that indicate cross-file linkage
+PATH_RE = re.compile(r"/data/Projects/(?:ATLAS/)?([\w\-_/.]+)")
+SHEBANG_RE = re.compile(r"^#!\s*(.+)")
+RELATIVE_IMPORT_RE = re.compile(r"(?:from|import)\s+['\"]?\.+(/[\w\-_/.]+)['\"]?")
+
+
+def guess_language(path: Path, first_line: str) -> str:
+    """Guess language from shebang or extension."""
+    if first_line.startswith("#!/usr/bin/env "):
+        parts = first_line.split()
+        if len(parts) >= 3:
+            lang = parts[2].lower()
+            if lang in ("python3", "python"):
+                return "python"
+            if lang in ("bash", "sh", "zsh"):
+                return "bash"
+            if lang == "node":
+                return "javascript"
+            return lang
+    if first_line.startswith("#!/usr/bin/python"):
+        return "python"
+    if first_line.startswith("#!/bin/bash") or first_line.startswith("#!/bin/sh"):
+        return "bash"
+
+    ext = path.suffix.lower()
+    ext_map = {
+        ".py": "python",
+        ".sh": "bash",
+        ".js": "javascript",
+        ".mjs": "javascript",
+        ".ts": "javascript",
+        ".rs": "rust",
+        ".sql": "sql",
+        ".json": "json",
+        ".md": "markdown",
+        ".bb": "bb",
+        ".svg": "svg",
+    }
+    return ext_map.get(ext, "unknown")
+
+
+def extract_connections(path: Path, content: str, lang: str) -> list:
+    """Return list of connection strings found in file content."""
+    conns = set()
+    lines = content.splitlines()
+
+    # Language-specific imports
+    if lang in PATTERNS:
+        for pat in PATTERNS[lang]:
+            for line in lines:
+                for m in pat.finditer(line):
+                    conns.add(m.group(1))
+
+    # Universal: hardcoded absolute paths
+    for line in lines:
+        for m in PATH_RE.finditer(line):
+            conns.add(f"path:{m.group(1)}")
+
+    # Universal: relative imports like "./foo" or "../bar"
+    for line in lines:
+        for m in RELATIVE_IMPORT_RE.finditer(line):
+            # Resolve relative to file's directory
+            rel = m.group(1)
+            try:
+                resolved = (path.parent / rel).resolve()
+                if str(resolved).startswith(str(ATLAS)):
+                    conns.add(f"rel:{resolved.relative_to(ATLAS)}")
+            except (ValueError, OSError):
+                conns.add(f"rel:{rel}")
+
+    # Universal: direct references to known ATLAS top-level names in strings
+    for line in lines:
+        for tok in re.findall(r"['\"]([A-Z][\w\-_]+)['\"]", line):
+            candidate = ATLAS / tok
+            if candidate.exists() and candidate.is_dir():
+                conns.add(f"dir_ref:{tok}")
+
+    return sorted(conns)
+
+
+def scan_file(path: Path) -> dict | None:
+    """Analyze a single file and return its node metadata."""
+    try:
+        size = path.stat().st_size
+        if size == 0 or size > 2_000_000:  # skip empty or >2MB
+            return None
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline()
+            # reset and read rest
+            f.seek(0)
+            content = f.read()
+    except Exception:
+        return None
+
+    lang = guess_language(path, first_line)
+    conns = extract_connections(path, content, lang)
+
+    # Detect if executable
+    is_executable = os.access(path, os.X_OK)
+
+    return {
+        "path": str(path.relative_to(PROJECTS)),
+        "absolute": str(path),
+        "name": path.name,
+        "lang": lang,
+        "size": size,
+        "lines": content.count("\n") + 1,
+        "executable": is_executable,
+        "connections": conns,
+        "shebang": first_line.strip() if first_line.startswith("#!") else None,
+    }
+
+
+def walk_tree(root: Path, max_depth: int = None) -> list:
+    """Recursively scan all readable files under root."""
+    nodes = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        depth = len(current.relative_to(root).parts)
+        if max_depth is not None and depth > max_depth:
+            del dirnames[:]
+            continue
+
+        # Skip noise
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d not in ("__pycache__", "node_modules", ".git", "view", "tmp")
+        ]
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            fpath = current / fname
+            if fpath.is_symlink() and not fpath.exists():
+                continue
+            node = scan_file(fpath)
+            if node:
+                nodes.append(node)
+
+    return nodes
+
+
+def build_graph(nodes: list) -> dict:
+    """Build directed graph and compute hub scores."""
+    # Index by relative path for edge resolution
+    index = {n["path"]: n for n in nodes}
+    edges = []
+    inbound = defaultdict(set)
+    outbound = defaultdict(set)
+
+    for n in nodes:
+        src = n["path"]
+        for conn in n["connections"]:
+            # Try to resolve connection to a known file
+            dst = None
+            if conn.startswith("path:"):
+                tail = conn[5:]
+                # try under ATLAS
+                candidate = f"ATLAS/{tail}"
+                if candidate in index:
+                    dst = candidate
+                else:
+                    # try under Projects root
+                    candidate2 = f"ATLAS/{tail}" if not tail.startswith("ATLAS/") else tail
+                    if candidate2 in index:
+                        dst = candidate2
+            elif conn.startswith("rel:"):
+                tail = conn[4:]
+                if tail in index:
+                    dst = tail
+            elif conn.startswith("dir_ref:"):
+                # skip directory refs for edges (too vague)
+                continue
+            else:
+                # Bare import name — try fuzzy match against file basenames
+                for other in nodes:
+                    if other["path"] == src:
+                        continue
+                    if conn == other["name"].replace(".py", "").replace(".js", "").replace(".sh", ""):
+                        dst = other["path"]
+                        break
+                    # Also match if import is a script name
+                    if conn == other["name"]:
+                        dst = other["path"]
+                        break
+
+            if dst and dst != src:
+                edges.append({"source": src, "target": dst, "type": "import"})
+                outbound[src].add(dst)
+                inbound[dst].add(src)
+
+    # Hub score = out-degree + in-degree (how central is this node)
+    for n in nodes:
+        p = n["path"]
+        n["hub_score"] = len(outbound[p]) + len(inbound[p])
+        n["outbound_count"] = len(outbound[p])
+        n["inbound_count"] = len(inbound[p])
+
+    # Sort nodes by hub score
+    nodes.sort(key=lambda x: x["hub_score"], reverse=True)
+
+    return {
+        "meta": {
+            "root": str(ATLAS),
+            "nodes": len(nodes),
+            "edges": len(edges),
+            "generated": str(__import__("datetime").datetime.now()),
+        },
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+def suggest_clusters(graph: dict) -> list:
+    """Suggest clusters by grouping nodes with shared outbound targets."""
+    # Build adjacency
+    node_targets = defaultdict(set)
+    for e in graph["edges"]:
+        node_targets[e["source"]].add(e["target"])
+
+    clusters = []
+    visited = set()
+    threshold = 2  # minimum shared connections to cluster
+
+    # Start with high-hub-score nodes as cluster seeds
+    sorted_nodes = sorted(graph["nodes"], key=lambda x: x["hub_score"], reverse=True)
+
+    for seed in sorted_nodes:
+        if seed["path"] in visited:
+            continue
+        if seed["hub_score"] < 1:
+            continue
+
+        members = {seed["path"]}
+        targets = set(seed["connections"])
+
+        # Greedy: add any unvisited node that shares ≥threshold connections
+        added = True
+        while added:
+            added = False
+            for other in sorted_nodes:
+                op = other["path"]
+                if op in visited or op in members:
+                    continue
+                shared = len(set(other["connections"]) & targets)
+                if shared >= threshold:
+                    members.add(op)
+                    targets.update(other["connections"])
+                    added = True
+
+        if len(members) >= 2:
+            for m in members:
+                visited.add(m)
+            clusters.append({
+                "seed": seed["path"],
+                "size": len(members),
+                "members": sorted(members),
+                "shared_targets": sorted(targets)[:20],
+            })
+
+    # Add singletons as their own clusters
+    for n in sorted_nodes:
+        if n["path"] not in visited:
+            clusters.append({
+                "seed": n["path"],
+                "size": 1,
+                "members": [n["path"]],
+                "shared_targets": [],
+            })
+
+    clusters.sort(key=lambda x: x["size"], reverse=True)
+    return clusters
+
+
+def print_stats(graph: dict):
+    print("=" * 70)
+    print("ATLAS BLAST RADIUS — Hub Scores")
+    print("=" * 70)
+    print(f"\nTotal files scanned: {graph['meta']['nodes']}")
+    print(f"Total edges found:   {graph['meta']['edges']}")
+    print()
+    print(f"{'Rank':<6} {'Hub':<4} {'Out':<4} {'In':<4} {'Lines':<6} {'Lang':<12} {'Path'}")
+    print("─" * 70)
+    for i, n in enumerate(graph["nodes"][:50], 1):
+        print(f"{i:<6} {n['hub_score']:<4} {n['outbound_count']:<4} {n['inbound_count']:<4} "
+              f"{n['lines']:<6} {n['lang']:<12} {n['path'][:60]}")
+    print()
+
+
+def print_clusters(clusters: list):
+    print("=" * 70)
+    print("SUGGESTED CLUSTERS (by shared blast radius)")
+    print("=" * 70)
+    for i, c in enumerate(clusters[:30], 1):
+        print(f"\nCluster {i}: seed={c['seed']} | size={c['size']}")
+        if c["shared_targets"]:
+            print(f"  Shared targets: {', '.join(c['shared_targets'][:10])}")
+        for m in c["members"][:10]:
+            print(f"    → {m}")
+        if len(c["members"]) > 10:
+            print(f"    ... ({len(c['members']) - 10} more)")
+    print()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Map ATLAS blast radius (universal dependency graph)")
+    parser.add_argument("--scan", action="store_true", help="Run full scan and write atlas_graph.json")
+    parser.add_argument("--depth", type=int, default=None, help="Max traversal depth")
+    parser.add_argument("--stats", action="store_true", help="Print hub scores")
+    parser.add_argument("--cluster", action="store_true", help="Suggest clusters from existing graph")
+    parser.add_argument("--output", default=str(OUTPUT), help="Output JSON path")
+    args = parser.parse_args()
+
+    if args.cluster:
+        if not Path(args.output).exists():
+            print(f"No existing graph. Run --scan first.", file=sys.stderr)
+            sys.exit(1)
+        with open(args.output, "r", encoding="utf-8") as f:
+            graph = json.load(f)
+        clusters = suggest_clusters(graph)
+        print_clusters(clusters)
+        # Also write clusters back
+        graph["clusters"] = clusters
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump(graph, f, indent=2)
+        print(f"Updated {args.output} with {len(clusters)} clusters.")
+        return
+
+    if args.scan:
+        print(f"Scanning {ATLAS} ... (depth={args.depth or 'unlimited'})")
+        nodes = walk_tree(ATLAS, max_depth=args.depth)
+        print(f"Scanned {len(nodes)} files. Building graph...")
+        graph = build_graph(nodes)
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump(graph, f, indent=2)
+        print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['edges'])} edges)")
+        if args.stats:
+            print_stats(graph)
+        return
+
+    if args.stats:
+        if not Path(args.output).exists():
+            print(f"No existing graph. Run --scan first.", file=sys.stderr)
+            sys.exit(1)
+        with open(args.output, "r", encoding="utf-8") as f:
+            graph = json.load(f)
+        print_stats(graph)
+        return
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

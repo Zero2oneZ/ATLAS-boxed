@@ -1,0 +1,251 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""coldcrawl — deterministic (no-inference) link-graph crawler + potential cache.
+
+COLD CODE: walks the sitemap / on-page hyperlinks with pure HTTP, caching WHAT CONNECTS TO WHAT
+and WHAT IS AUTOMATABLE — pagination loops, hubs, repeating detail-links, forms. This is the
+"future awareness" map: the frontier does only the final DIRECTION; cold code pre-computes the
+territory so the inference pass is cheap. Links pin into CCU exactly like annotations — they are
+targetable, labelable, and composable into the chat tree / context loop.
+
+  coldcrawl seed <url> [--depth N --max M --same-domain --delay S]   BFS crawl → link graph
+  coldcrawl sitemap <url>                                            pull /sitemap.xml
+  coldcrawl potential <domain>                                       analyze automatable patterns
+  coldcrawl show <domain>                                            the cached link graph
+  coldcrawl compile <domain> --as macro|agent|mcp                    emit an automation from potential
+
+Store: stores/linkgraph.sqlite. Pins into CCU + emits potential nodes to the context DAG.
+"""
+from __future__ import annotations
+import argparse, hashlib, importlib.util, json, re, sqlite3, time, urllib.request, urllib.error
+from collections import deque, Counter
+from html.parser import HTMLParser
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from urllib.parse import urljoin, urlparse, urldefrag
+
+ATLAS = Path("/data/Projects/ATLAS")
+DB = ATLAS / "stores" / "linkgraph.sqlite"
+DAG = ATLAS / "stores" / "context_dag.sqlite"
+UA = "ATLAS-coldcrawl/1.0 (+deterministic; respects same-domain)"
+PAGINATE = re.compile(r"\b(next|more|older|newer|load more|page\s*\d+|›|»|→|forward)\b", re.I)
+
+
+import atlaslib
+_cid, _now, _load = atlaslib.cid, atlaslib.now, atlaslib.load_bin
+
+
+def db():
+    DB.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS pages(page_cid TEXT PRIMARY KEY, url TEXT UNIQUE, domain TEXT, title TEXT,
+        structure_hash TEXT, out_degree INTEGER, forms INTEGER, status INTEGER, depth INTEGER, fetched TEXT);
+    CREATE TABLE IF NOT EXISTS links(src TEXT, dst TEXT, text TEXT, rel TEXT, template TEXT, ts TEXT, UNIQUE(src,dst));
+    CREATE TABLE IF NOT EXISTS potential(pot_cid TEXT PRIMARY KEY, domain TEXT, kind TEXT, detail_json TEXT, score REAL, ts TEXT);
+    """)
+    return c
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.links = []; self.forms = 0; self.title = ""; self.tags = []
+        self._a = None; self._txt = []; self._intitle = False
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        d = dict(attrs)
+        if tag == "a" and d.get("href"):
+            self._a = {"href": d["href"], "rel": d.get("rel", ""), "text": ""}; self._txt = []
+        elif tag == "form":
+            self.forms += 1
+        elif tag == "title":
+            self._intitle = True
+    def handle_data(self, data):
+        if self._a is not None: self._txt.append(data)
+        if self._intitle: self.title += data
+    def handle_endtag(self, tag):
+        if tag == "a" and self._a is not None:
+            self._a["text"] = " ".join("".join(self._txt).split())[:80]; self.links.append(self._a); self._a = None
+        elif tag == "title":
+            self._intitle = False
+
+
+def _struct_hash(tags):
+    x = 2166136261
+    for t in tags:
+        for ch in t: x ^= ord(ch); x = (x * 16777619) & 0xFFFFFFFF
+        x ^= 0x2f; x = (x * 16777619) & 0xFFFFFFFF
+    return format(x, "08x")
+
+
+def _template(url):
+    """Path template: digits → #, so /item/1 /item/2 collapse to /item/# (a repeating detail set)."""
+    p = urlparse(url).path
+    return re.sub(r"\d+", "#", p) or "/"
+
+
+def _fetch(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html"})
+    try:
+        r = urllib.request.urlopen(req, timeout=timeout)
+        ct = r.headers.get("Content-Type", "")
+        if "html" not in ct and ct: return None, 415
+        return r.read(600_000).decode("utf-8", "replace"), r.status
+    except urllib.error.HTTPError as e:
+        return None, e.code
+    except Exception:
+        return None, 0
+
+
+def cmd_seed(a):
+    c = db(); seed = urldefrag(a.url)[0]; dom0 = urlparse(seed).netloc
+    q = deque([(seed, 0)]); seen = {seed}; fetched = 0
+    while q and fetched < a.max:
+        url, depth = q.popleft()
+        if depth > a.depth: continue
+        html, status = _fetch(url)
+        if html is None:
+            c.execute("INSERT OR IGNORE INTO pages(page_cid,url,domain,status,depth,fetched) VALUES(?,?,?,?,?,?)",
+                      (_cid(url), url, urlparse(url).netloc, status, depth, _now())); continue
+        p = Page()
+        try: p.feed(html)
+        except Exception: pass
+        sh = _struct_hash(p.tags)
+        outs = []
+        for lk in p.links:
+            dst = urldefrag(urljoin(url, lk["href"]))[0]
+            if not dst.startswith("http"): continue
+            outs.append((dst, lk["text"], lk["rel"]))
+        c.execute("""INSERT OR REPLACE INTO pages(page_cid,url,domain,title,structure_hash,out_degree,forms,status,depth,fetched)
+                     VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (_cid(url), url, urlparse(url).netloc, p.title.strip()[:120], sh, len(outs), p.forms, status, depth, _now()))
+        for dst, text, rel in outs:
+            c.execute("INSERT OR IGNORE INTO links(src,dst,text,rel,template,ts) VALUES(?,?,?,?,?,?)",
+                      (url, dst, text, rel, _template(dst), _now()))
+            atlaslib.register_root("link:" + _cid(url, dst), "hyperlink", f"{text or dst} → {dst}",
+                                   label=f"link:{urlparse(dst).netloc}", commit=False,
+                                   dims={"case_use": "crawl", "template": _template(dst)})
+            if a.same_domain and urlparse(dst).netloc != dom0: continue
+            if dst not in seen and depth + 1 <= a.depth:
+                seen.add(dst); q.append((dst, depth + 1))
+        fetched += 1
+        atlaslib.ccu_commit()
+        c.commit()
+        if a.delay: time.sleep(a.delay)
+    print(json.dumps({"seed": seed, "domain": dom0, "fetched": fetched,
+                      "pages": c.execute("SELECT COUNT(*) FROM pages WHERE domain=?", (dom0,)).fetchone()[0],
+                      "links": c.execute("SELECT COUNT(*) FROM links").fetchone()[0],
+                      "next": f"coldcrawl potential {dom0}"}, indent=2))
+
+
+def cmd_sitemap(a):
+    c = db(); dom = urlparse(a.url).netloc
+    sm = urljoin(a.url, "/sitemap.xml")
+    xml, status = _fetch(sm)
+    urls = re.findall(r"<loc>\s*(.*?)\s*</loc>", xml or "", re.I) if xml else []
+    for u in urls[:2000]:
+        c.execute("INSERT OR IGNORE INTO pages(page_cid,url,domain,status,depth,fetched) VALUES(?,?,?,?,0,?)",
+                  (_cid(u), u, urlparse(u).netloc, 0, _now()))
+    c.commit()
+    print(json.dumps({"sitemap": sm, "status": status, "urls_declared": len(urls), "note": "seed one to expand the graph"}))
+
+
+def cmd_potential(a):
+    """Cold analysis: what is AUTOMATABLE. No inference — pure graph shape."""
+    c = db(); dom = a.domain; pots = []
+    # pagination — loopable macros
+    pag = c.execute("SELECT src,dst,text,rel FROM links WHERE (rel LIKE '%next%' OR text != '') LIMIT 5000").fetchall()
+    paginators = [dict(src=r["src"], dst=r["dst"], text=r["text"]) for r in pag
+                  if urlparse(r["src"]).netloc == dom and (PAGINATE.search(r["text"] or "") or "next" in (r["rel"] or ""))]
+    if paginators:
+        pots.append(("pagination", {"count": len(paginators), "sample": paginators[:5]}, min(1.0, len(paginators) / 5)))
+    # repeating detail-set — scrape targets (template with many instances)
+    tmpl = Counter(r["template"] for r in c.execute("SELECT template FROM links l JOIN pages p ON p.url=l.src WHERE p.domain=?", (dom,)))
+    for t, n in tmpl.most_common(8):
+        if n >= 3 and "#" in t:
+            pots.append(("detail-set", {"template": t, "instances": n}, min(1.0, n / 10)))
+    # hubs — high out-degree roots
+    for r in c.execute("SELECT url,out_degree,title FROM pages WHERE domain=? AND out_degree>=8 ORDER BY out_degree DESC LIMIT 5", (dom,)):
+        pots.append(("hub", {"url": r["url"], "out_degree": r["out_degree"], "title": r["title"]}, min(1.0, r["out_degree"] / 40)))
+    # forms — fillable automations
+    fc = c.execute("SELECT COUNT(*) FROM pages WHERE domain=? AND forms>0", (dom,)).fetchone()[0]
+    if fc: pots.append(("form-fill", {"pages_with_forms": fc}, min(1.0, fc / 5)))
+    # persist + pin + emit to context DAG
+    for kind, detail, score in pots:
+        pc = _cid(dom, kind, json.dumps(detail, sort_keys=True))
+        c.execute("INSERT OR REPLACE INTO potential(pot_cid,domain,kind,detail_json,score,ts) VALUES(?,?,?,?,?,?)",
+                  (pc, dom, kind, json.dumps(detail), score, _now()))
+    c.commit()
+    _emit_dag(dom, pots)
+    print(json.dumps({"domain": dom, "potential": [{"kind": k, "score": round(s, 2), **d} for k, d, s in pots],
+                      "note": "each is a cold-cached automation candidate — target/label/compile it"}, indent=2))
+
+
+def _emit_dag(dom, pots):
+    """Surface potentials into the chat-tree loop (context DAG) as future-awareness nodes."""
+    if not DAG.exists(): return
+    d = sqlite3.connect(DAG)
+    try:
+        ep = d.execute("SELECT COALESCE(MAX(epoch),1) FROM epochs").fetchone()[0] or 1
+        seq0 = d.execute("SELECT COALESCE(MAX(seq),0) FROM nodes").fetchone()[0]
+        for i, (kind, detail, score) in enumerate(pots):
+            seq = seq0 + 1 + i
+            d.execute("INSERT OR IGNORE INTO nodes(node_cid,kind,label,ref,data_json,epoch,seq,ts) VALUES(?,?,?,?,?,?,?,?)",
+                      (_cid("pot", dom, kind), "potential", f"⚡ {dom}: {kind} ({round(score,2)})", str(seq),
+                       json.dumps(detail), ep, seq, _now()))
+        d.commit()
+    except Exception: pass
+    finally: d.close()
+
+
+def cmd_show(a):
+    c = db()
+    ps = c.execute("SELECT * FROM pages WHERE domain=? ORDER BY out_degree DESC", (a.domain,)).fetchall()
+    print(f"── link graph {a.domain} · {len(ps)} pages · "
+          f"{c.execute('SELECT COUNT(*) FROM links l JOIN pages p ON p.url=l.src WHERE p.domain=?', (a.domain,)).fetchone()[0]} edges ──")
+    for p in ps[:20]:
+        print(f"  [{(p['out_degree'] or 0):3}→] d{p['depth']} {(p['title'] or p['url'])[:44]:44} {p['url'][:46]}")
+    print("  potential:")
+    for r in c.execute("SELECT kind,score,detail_json FROM potential WHERE domain=? ORDER BY score DESC", (a.domain,)):
+        print(f"    ⚡ {r['kind']:11} {r['score']:.2f}  {r['detail_json'][:70]}")
+
+
+def cmd_compile(a):
+    """Compile cached potential into an automation spec → agent / MCP tool / harness."""
+    c = db()
+    pots = [dict(r) for r in c.execute("SELECT kind,detail_json,score FROM potential WHERE domain=? ORDER BY score DESC", (a.domain,))]
+    if not pots: print(json.dumps({"error": "no potential — run `coldcrawl potential` first"})); return
+    steps = []
+    for p in pots:
+        d = json.loads(p["detail_json"])
+        if p["kind"] == "hub": steps.append({"op": "goto", "url": d.get("url"), "why": "hub root"})
+        elif p["kind"] == "detail-set": steps.append({"op": "scrape.each", "template": d.get("template"), "why": f"{d.get('instances')} detail pages"})
+        elif p["kind"] == "pagination": steps.append({"op": "loop.next", "why": "walk all pages", "sample": d.get("sample", [])[:1]})
+        elif p["kind"] == "form-fill": steps.append({"op": "form.fill", "why": f"{d.get('pages_with_forms')} forms"})
+    spec = {"automation": a.domain, "as": a.as_, "steps": steps,
+            "doubles_as": {"agent": "a companion scoped to this flow", "mcp_tool": f"crawl_{a.domain.replace('.', '_')}",
+                           "harness": "replayable web-macro"},
+            "built_by": "cold code (no inference) — the frontier only sets direction at render"}
+    out = ATLAS / "r0" / "automations"; out.mkdir(parents=True, exist_ok=True)
+    fp = out / f"{a.domain}.{a.as_}.json"; fp.write_text(json.dumps(spec, indent=2))
+    atlaslib.register_root("automation:" + _cid(a.domain, a.as_), "automation",
+                           f"{a.as_} for {a.domain}: {len(steps)} steps", label=f"auto:{a.domain}",
+                           dims={"case_use": a.as_})
+    print(json.dumps({"compiled": a.as_, "domain": a.domain, "steps": len(steps),
+                      "artifact": str(fp.relative_to(ATLAS)), "spec": spec}, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="coldcrawl")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("seed"); s.add_argument("url"); s.add_argument("--depth", type=int, default=2)
+    s.add_argument("--max", type=int, default=40); s.add_argument("--same-domain", action="store_true", default=True)
+    s.add_argument("--delay", type=float, default=0.15)
+    sm = sub.add_parser("sitemap"); sm.add_argument("url")
+    for cmd in ("potential", "show"): sub.add_parser(cmd).add_argument("domain")
+    co = sub.add_parser("compile"); co.add_argument("domain"); co.add_argument("--as", dest="as_", default="macro", choices=["macro", "agent", "mcp"])
+    a = ap.parse_args()
+    {"seed": cmd_seed, "sitemap": cmd_sitemap, "potential": cmd_potential, "show": cmd_show, "compile": cmd_compile}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

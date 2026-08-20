@@ -1,0 +1,116 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/algo_corpus_mint · mass-produces ML training rows per passes/algorithm_op_language_v0.json
+
+Usage:
+  bin/algo_corpus_mint --kind radix --count 100
+  bin/algo_corpus_mint --kind radix --count 1000 --out .shared/algo_corpus/radix_v0.jsonl
+  bin/algo_corpus_mint --kind radix --count 50 --max-value 4096 --seed 42
+
+Output: append-only JSONL · one row per ML_TRAINING_ROW_SCHEMA · content-addressable via row_cid.
+Default path: .shared/algo_corpus/<kind>_<utc_iso>.jsonl
+"""
+import argparse, hashlib, json, random, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS / "bin"))
+
+import importlib.util
+from importlib.machinery import SourceFileLoader
+_loader = SourceFileLoader("algo_radix", str(ATLAS / "bin" / "algo_radix"))
+_spec = importlib.util.spec_from_loader("algo_radix", _loader)
+_algo_radix = importlib.util.module_from_spec(_spec)
+_loader.exec_module(_algo_radix)
+
+CORPUS_DIR = ATLAS / ".shared" / "algo_corpus"
+CORPUS_DIR.mkdir(parents=True, exist_ok=True)
+DIGIT_GLYPHS = _algo_radix.DIGIT_GLYPHS
+
+
+def _blake3_short(*parts: str, n: int = 32) -> str:
+    try:
+        import blake3
+        h = blake3.blake3()
+    except ImportError:
+        h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+    return h.hexdigest()[:n]
+
+
+def _value_in_radix(n: int, radix: int) -> str:
+    if n == 0:
+        return "0"
+    out = []
+    while n > 0:
+        out.append(DIGIT_GLYPHS[n % radix])
+        n //= radix
+    return "".join(reversed(out))
+
+
+def mint_radix_row(rng: random.Random, max_value: int) -> dict:
+    n = rng.randint(0, max_value)
+    from_radix = rng.choice([2, 8, 10, 16, 26, 32, 36, 60, 62])
+    to_radix = rng.choice([2, 8, 10, 16, 26, 32, 36, 60, 62])
+    value_text = _value_in_radix(n, from_radix)
+    result, trace = _algo_radix.emit_trace(value_text, from_radix, to_radix)
+    params = {"from_radix": from_radix, "to_radix": to_radix}
+    row_cid = _blake3_short(_algo_radix.ALGO_ID, json.dumps(params, sort_keys=True), json.dumps(value_text, sort_keys=True))
+    return {
+        "row_cid": row_cid,
+        "algo_id": _algo_radix.ALGO_ID,
+        "params": params,
+        "input": value_text,
+        "output": result,
+        "trace": trace,
+        "trace_length": len(trace),
+        "model_input_text": f"<algo>{_algo_radix.ALGO_ID}</algo><from>{from_radix}</from><to>{to_radix}</to><val>{value_text}</val>",
+        "model_output_text": result,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generator_bin": "bin/algo_radix",
+    }
+
+
+MINTERS = {"radix": mint_radix_row}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="mint ML training rows for algorithm generators")
+    ap.add_argument("--kind", required=True, choices=list(MINTERS), help="which algorithm family to mint")
+    ap.add_argument("--count", type=int, required=True, help="number of rows to mint")
+    ap.add_argument("--out", help="output JSONL path (default: .shared/algo_corpus/<kind>_<utc>.jsonl)")
+    ap.add_argument("--max-value", type=int, default=10000, help="max input integer (default 10000)")
+    ap.add_argument("--seed", type=int, default=None, help="RNG seed for reproducibility")
+    ap.add_argument("--quiet", action="store_true", help="suppress summary stderr output")
+    args = ap.parse_args()
+
+    rng = random.Random(args.seed)
+    minter = MINTERS[args.kind]
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_path = CORPUS_DIR / f"{args.kind}_{ts}.jsonl"
+
+    unique_cids = set()
+    total_trace_len = 0
+    with out_path.open("a") as f:
+        for _ in range(args.count):
+            row = minter(rng, args.max_value)
+            unique_cids.add(row["row_cid"])
+            total_trace_len += row["trace_length"]
+            f.write(json.dumps(row) + "\n")
+
+    if not args.quiet:
+        print(f"  minted: {args.count} rows", file=sys.stderr)
+        print(f"  unique row_cids: {len(unique_cids)} (collisions = {args.count - len(unique_cids)})", file=sys.stderr)
+        print(f"  avg trace length: {total_trace_len / args.count:.1f} steps", file=sys.stderr)
+        print(f"  output: {out_path}", file=sys.stderr)
+    print(out_path)
+
+
+if __name__ == "__main__":
+    main()

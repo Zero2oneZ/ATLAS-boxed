@@ -1,0 +1,458 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""atlas_tidy_projects_root — guarded mover for loose files at /data/Projects/.
+
+Per spec: docs/state_of_drive/STATE_LOOSE_ROOT_FILES.md
+
+Five phases:
+  A · lasso-synth migration   (12 generator/converter scripts → /home/tom/Projects/lasso-synth/scripts/)
+  B · liber777 → ATLAS        (HIGH-VALUE rename to bin/liber777_to_lasso)
+  C · legacy atlas.py         (→ ATLAS/archive/legacy/)
+  D · historical .md planning (→ ATLAS/docs/history/)
+  E · heavy artifacts         (tree.json + claude ELF — require --confirm-delete)
+
+USAGE:
+  bin/atlas_tidy_projects_root plan  [--phase A|B|C|D|E|all]
+  bin/atlas_tidy_projects_root apply [--phase A|B|C|D|E|all] [--confirm-delete]
+  bin/atlas_tidy_projects_root undo  [--limit N]
+
+REFUSES to touch the 5 keep-at-root files:
+  CLAUDE.md · flake.nix · flake.lock · .scope-gate · .space_test
+
+Audit log: .shared/tidy_projects_root_audit.jsonl (one JSON per move, reversible)
+Events:    kind=state_change · bin=atlas_tidy_projects_root
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+ROOT = Path("/data/Projects")
+LASSO_SYNTH = Path("/home/tom/Projects/lasso-synth")
+SHARED = ATLAS / ".shared"
+AUDIT_LOG = SHARED / "tidy_projects_root_audit.jsonl"
+
+KEEP_AT_ROOT = {"CLAUDE.md", "flake.nix", "flake.lock", ".scope-gate", ".space_test"}
+
+# ----- plan definition --------------------------------------------------------
+
+# (src_basename, dst_path, phase, requires_confirm_delete)
+PLAN: list[tuple[str, str, str, bool]] = [
+    # Phase A — lasso-synth generators
+    ("animation-dataset-generator.py",      f"{LASSO_SYNTH}/scripts/generators/animation-dataset-generator.py", "A", False),
+    ("anime-dataset-compiler.py",           f"{LASSO_SYNTH}/scripts/generators/anime-dataset-compiler.py",      "A", False),
+    ("anime-types-dataset-generator.py",    f"{LASSO_SYNTH}/scripts/generators/anime-types-dataset-generator.py","A", False),
+    ("graphics-3d-dataset-generator.py",    f"{LASSO_SYNTH}/scripts/generators/graphics-3d-dataset-generator.py","A", False),
+    ("mouse-interaction-dataset-generator.py", f"{LASSO_SYNTH}/scripts/generators/mouse-interaction-dataset-generator.py", "A", False),
+    # Phase A — lasso-synth converters (current)
+    ("animation-to-lasso.py",               f"{LASSO_SYNTH}/scripts/converters/animation-to-lasso.py",         "A", False),
+    ("anime-types-to-lasso.py",             f"{LASSO_SYNTH}/scripts/converters/anime-types-to-lasso.py",       "A", False),
+    ("graphics-3d-to-lasso.py",             f"{LASSO_SYNTH}/scripts/converters/graphics-3d-to-lasso.py",       "A", False),
+    ("mouse-interaction-to-lasso.py",       f"{LASSO_SYNTH}/scripts/converters/mouse-interaction-to-lasso.py", "A", False),
+    ("anime-to-lasso-v3.py",                f"{LASSO_SYNTH}/scripts/converters/anime_to_lasso.py",             "A", False),
+    # Phase A — lasso-synth converters (legacy v1, v2)
+    ("anime-to-lasso.py",                   f"{LASSO_SYNTH}/scripts/converters/legacy/anime-to-lasso.py",      "A", False),
+    ("anime-to-lasso-v2.py",                f"{LASSO_SYNTH}/scripts/converters/legacy/anime-to-lasso-v2.py",   "A", False),
+
+    # Phase B — liber777 → ATLAS (rename to executable shim)
+    ("liber777-lasso-compiler.py",          f"{ATLAS}/bin/liber777_to_lasso",                                  "B", False),
+
+    # Phase C — legacy atlas.py archive (with date suffix)
+    ("atlas.py",                            f"{ATLAS}/archive/legacy/atlas_2026-05-30.py",                     "C", False),
+
+    # Phase D — historical planning docs
+    ("GENTLY_CONSOLIDATION.md",             f"{ATLAS}/docs/history/GENTLY_CONSOLIDATION_2026-04-24.md",        "D", False),
+    ("GENTLYOS_IDE_PLAN.md",                f"{ATLAS}/docs/history/GENTLYOS_IDE_PLAN_2026-04-24.md",           "D", False),
+
+    # Phase E — heavy/stale artifacts (require --confirm-delete on apply)
+    ("tree.json",                           f"{ATLAS}/archive/snapshots/tree_2026-03-31.json",                 "E", True),
+    ("claude",                              f"{Path.home()}/bin/claude-code-snapshots/claude-2026-04-01",      "E", True),
+]
+
+
+# ----- helpers ----------------------------------------------------------------
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def session_cid() -> str:
+    return os.environ.get("ATLAS_SESSION_CID", "")
+
+
+def build_plan(phase_filter: str) -> list[dict]:
+    """Build the plan list, filtered by phase. Each entry has src/dst/sha/size/status."""
+    out = []
+    for basename, dst_str, phase, needs_confirm in PLAN:
+        if phase_filter != "all" and phase != phase_filter:
+            continue
+        src = ROOT / basename
+        dst = Path(dst_str)
+        entry = {
+            "phase": phase,
+            "src": str(src),
+            "dst": str(dst),
+            "basename": basename,
+            "requires_confirm_delete": needs_confirm,
+        }
+        if basename in KEEP_AT_ROOT:
+            entry["status"] = "refused_keep_at_root"
+            entry["sha256"] = None
+            entry["size_bytes"] = None
+        elif not src.exists():
+            entry["status"] = "missing_src"
+            entry["sha256"] = None
+            entry["size_bytes"] = None
+        elif dst.exists():
+            try:
+                src_sha = sha256_file(src)
+                dst_sha = sha256_file(dst)
+                if src_sha == dst_sha:
+                    entry["status"] = "already_done"
+                else:
+                    entry["status"] = "collision_diff_sha"
+                entry["sha256"] = src_sha
+                entry["size_bytes"] = src.stat().st_size
+            except Exception as e:
+                entry["status"] = f"error:{e}"
+                entry["sha256"] = None
+                entry["size_bytes"] = None
+        else:
+            entry["status"] = "ready"
+            entry["sha256"] = sha256_file(src)
+            entry["size_bytes"] = src.stat().st_size
+        out.append(entry)
+    return out
+
+
+def write_audit(record: dict) -> None:
+    SHARED.mkdir(parents=True, exist_ok=True)
+    with AUDIT_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def emit_event(kind: str, path: str, meta: dict) -> None:
+    """Emit a state_change event via atlas_log (best-effort, never blocks)."""
+    try:
+        sys.path.insert(0, str(ATLAS / "bin"))
+        from atlas_log import log_event  # type: ignore
+        log_event(
+            bin="atlas_tidy_projects_root",
+            kind="state_change",
+            path=path,
+            meta=meta,
+            session=session_cid() or None,
+        )
+    except Exception:
+        pass  # observability is best-effort
+
+
+def atomic_move(src: Path, dst: Path) -> tuple[bool, str]:
+    """Move src → dst; rename if same FS else copy+verify+rm.
+    Returns (ok, mode) where mode is 'rename' or 'copy_verify'.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, dst)
+        return True, "rename"
+    except OSError:
+        # Cross-filesystem — copy + verify + rm
+        src_sha = sha256_file(src)
+        shutil.copy2(src, dst)
+        dst_sha = sha256_file(dst)
+        if src_sha != dst_sha:
+            try:
+                dst.unlink()
+            except Exception:
+                pass
+            return False, "copy_verify_failed"
+        src.unlink()
+        return True, "copy_verify"
+
+
+# ----- subcommands ------------------------------------------------------------
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    plan = build_plan(args.phase)
+    by_phase: dict[str, list[dict]] = {}
+    for e in plan:
+        by_phase.setdefault(e["phase"], []).append(e)
+
+    print(f"# atlas_tidy_projects_root · plan · phase={args.phase} · session={session_cid() or '(none)'}")
+    print(f"# audit log: {AUDIT_LOG}")
+    print(f"# {len(plan)} entries · {sum(1 for e in plan if e['status'] == 'ready')} ready · "
+          f"{sum(1 for e in plan if e['status'] == 'already_done')} already_done · "
+          f"{sum(1 for e in plan if e['status'].startswith('collision'))} collisions · "
+          f"{sum(1 for e in plan if e['status'] == 'missing_src')} missing")
+    print()
+
+    total_bytes_by_phase: dict[str, int] = {}
+    for phase in sorted(by_phase):
+        entries = by_phase[phase]
+        bytes_sum = sum(e.get("size_bytes") or 0 for e in entries if e["status"] in ("ready", "already_done"))
+        total_bytes_by_phase[phase] = bytes_sum
+        print(f"=== Phase {phase} · {len(entries)} files · {bytes_sum:,} B ===")
+        for e in entries:
+            sz = f"{e['size_bytes']:>10,}" if e["size_bytes"] is not None else "         -"
+            sha = (e["sha256"] or "")[:12]
+            confirm = " [needs --confirm-delete]" if e["requires_confirm_delete"] else ""
+            print(f"  [{e['status']:<22}] {sz} B  sha={sha:<12}  "
+                  f"{e['basename']:<40} → {e['dst']}{confirm}")
+        print()
+
+    total = sum(total_bytes_by_phase.values())
+    print(f"# total movable bytes: {total:,}")
+
+    if args.json:
+        print()
+        print("# --- JSONL plan ---")
+        for e in plan:
+            print(json.dumps(e, ensure_ascii=False))
+
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    plan = build_plan(args.phase)
+    sid = session_cid()
+    n_done = 0
+    n_skip = 0
+    n_err = 0
+    batch_id = hashlib.sha256(f"{now_iso()}|{sid}|{args.phase}".encode()).hexdigest()[:16]
+
+    for e in plan:
+        src = Path(e["src"])
+        dst = Path(e["dst"])
+
+        if e["status"] == "refused_keep_at_root":
+            print(f"REFUSE keep-at-root: {e['basename']}")
+            n_skip += 1
+            continue
+        if e["status"] == "missing_src":
+            print(f"SKIP missing: {e['basename']}")
+            n_skip += 1
+            continue
+        if e["status"] == "already_done":
+            print(f"SKIP already-done: {e['basename']}")
+            n_skip += 1
+            continue
+        if e["status"].startswith("collision"):
+            print(f"REFUSE collision (dst exists with different sha256): {e['basename']}")
+            n_err += 1
+            continue
+        if e["requires_confirm_delete"] and not args.confirm_delete:
+            print(f"REFUSE phase-E without --confirm-delete: {e['basename']}")
+            n_skip += 1
+            continue
+        if e["status"] != "ready":
+            print(f"SKIP status={e['status']}: {e['basename']}")
+            n_skip += 1
+            continue
+
+        ts = now_iso()
+        try:
+            sha_before = sha256_file(src)
+            ok, mode = atomic_move(src, dst)
+        except Exception as exc:
+            print(f"ERR  {e['basename']}: {exc}")
+            n_err += 1
+            continue
+
+        if not ok:
+            print(f"ERR  copy_verify_failed: {e['basename']}")
+            n_err += 1
+            continue
+
+        # post-move sanity
+        try:
+            sha_after = sha256_file(dst)
+        except Exception:
+            sha_after = ""
+
+        record = {
+            "ts": ts,
+            "batch_id": batch_id,
+            "session_cid": sid,
+            "phase": e["phase"],
+            "action": "move",
+            "src": str(src),
+            "dst": str(dst),
+            "sha256": sha_before,
+            "sha256_after": sha_after,
+            "size_bytes": e["size_bytes"],
+            "mode": mode,
+            "reversed": False,
+        }
+        write_audit(record)
+        emit_event("state_change", str(dst), {
+            "action": "tidy.move",
+            "phase": e["phase"],
+            "src": str(src),
+            "sha256": sha_before,
+            "batch_id": batch_id,
+        })
+        print(f"OK   [{e['phase']}] {mode:<12} {e['basename']:<40} → {dst}")
+        n_done += 1
+
+    # Phase B: chmod +x on the liber777 shim if applicable
+    liber = ATLAS / "bin" / "liber777_to_lasso"
+    if liber.exists():
+        try:
+            mode = liber.stat().st_mode
+            os.chmod(liber, mode | 0o111)
+        except Exception:
+            pass
+
+    print()
+    print(f"# done: {n_done} · skipped: {n_skip} · errors: {n_err} · batch={batch_id}")
+    return 0 if n_err == 0 else 1
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    if not AUDIT_LOG.exists():
+        print(f"# no audit log at {AUDIT_LOG}")
+        return 0
+
+    records: list[dict] = []
+    with AUDIT_LOG.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    # Reverse only the most-recent batch unless --batch is given
+    target_batch = args.batch
+    if target_batch is None:
+        # find most recent batch_id not yet fully reversed
+        unrev = [r for r in records if not r.get("reversed")]
+        if not unrev:
+            print("# nothing to undo (all records already marked reversed)")
+            return 0
+        target_batch = unrev[-1]["batch_id"]
+
+    to_reverse = [r for r in records if r.get("batch_id") == target_batch and not r.get("reversed")]
+    if args.limit:
+        to_reverse = to_reverse[-args.limit:]
+
+    if not to_reverse:
+        print(f"# no unreversed records for batch={target_batch}")
+        return 0
+
+    print(f"# undo · batch={target_batch} · {len(to_reverse)} records")
+    n_done = 0
+    n_err = 0
+    reversed_records = []
+
+    # reverse in LIFO order
+    for r in reversed(to_reverse):
+        src = Path(r["src"])  # original location
+        dst = Path(r["dst"])  # current location
+
+        if not dst.exists():
+            print(f"SKIP missing-at-dst: {dst}")
+            continue
+        if src.exists():
+            try:
+                if sha256_file(src) == sha256_file(dst):
+                    print(f"SKIP src-already-restored: {src}")
+                    reversed_records.append(r)
+                    continue
+                else:
+                    print(f"REFUSE src-exists-diff-sha: {src}")
+                    n_err += 1
+                    continue
+            except Exception as e:
+                print(f"ERR  hash-check {src}: {e}")
+                n_err += 1
+                continue
+
+        try:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            ok, mode = atomic_move(dst, src)
+            if not ok:
+                print(f"ERR  reverse copy_verify_failed: {r['basename'] if 'basename' in r else dst.name}")
+                n_err += 1
+                continue
+        except Exception as e:
+            print(f"ERR  reverse {dst} → {src}: {e}")
+            n_err += 1
+            continue
+
+        emit_event("state_change", str(src), {
+            "action": "tidy.undo",
+            "phase": r.get("phase"),
+            "from": str(dst),
+            "sha256": r.get("sha256"),
+            "batch_id": target_batch,
+        })
+        print(f"OK   reverse [{r.get('phase')}] {dst} → {src}")
+        reversed_records.append(r)
+        n_done += 1
+
+    # mark reversed: rewrite audit log atomically (preserve everything, flip reversed flag on matching rows)
+    if reversed_records:
+        rev_keys = {(r["batch_id"], r["src"], r["dst"]) for r in reversed_records}
+        tmp = AUDIT_LOG.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            for r in records:
+                if (r.get("batch_id"), r.get("src"), r.get("dst")) in rev_keys:
+                    r["reversed"] = True
+                    r["reversed_at"] = now_iso()
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, AUDIT_LOG)
+
+    print()
+    print(f"# done: {n_done} · errors: {n_err}")
+    return 0 if n_err == 0 else 1
+
+
+# ----- CLI --------------------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="atlas_tidy_projects_root",
+                                 description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_plan = sub.add_parser("plan", help="show planned moves (no I/O)")
+    p_plan.add_argument("--phase", default="all", choices=["A", "B", "C", "D", "E", "all"])
+    p_plan.add_argument("--json", action="store_true", help="also emit JSONL plan")
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_apply = sub.add_parser("apply", help="execute moves and write audit log")
+    p_apply.add_argument("--phase", default="all", choices=["A", "B", "C", "D", "E", "all"])
+    p_apply.add_argument("--confirm-delete", action="store_true",
+                         help="required for phase E (tree.json, claude ELF)")
+    p_apply.set_defaults(func=cmd_apply)
+
+    p_undo = sub.add_parser("undo", help="reverse last apply batch")
+    p_undo.add_argument("--batch", default=None, help="batch_id to reverse (default: most recent)")
+    p_undo.add_argument("--limit", type=int, default=None, help="only reverse last N records of batch")
+    p_undo.set_defaults(func=cmd_undo)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

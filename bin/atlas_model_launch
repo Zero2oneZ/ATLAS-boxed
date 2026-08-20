@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# atlas_model_launch — interactive model picker + session watchdog for ATLAS.
+# Usage:
+#   atlas_model_launch                          # interactive menu
+#   atlas_model_launch --model MODEL            # ollama run MODEL + watchdog
+#   atlas_model_launch --claude                 # claude-here + watchdog
+#   atlas_model_launch --claude --no-watchdog   # claude-here only
+#   atlas_model_launch stop                     # kill saved watchdog
+set -euo pipefail
+
+ATLAS="${ATLAS:-/data/Projects/ATLAS}"
+OLLAMA_HOST="${OLLAMA_HOST:-http://127.0.0.1:11434}"
+export OLLAMA_HOST
+
+WATCHDOG_PID_FILE="${WATCHDOG_PID_FILE:-$ATLAS/stores/atlas_model_watchdog.pid}"
+WATCHDOG_LOG="${WATCHDOG_LOG:-/tmp/atlas_model_watchdog.log}"
+CLAUDE_PROJECTS_DIR="${CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
+
+# defaults
+WATCHDOG=1
+MODEL=""
+CLAUDE=0
+REASON=0
+
+# ── helpers ─────────────────────────────────────────────────────────────
+die() { echo "[ERROR] $*" >&2; exit 1; }
+ok()  { echo "[OK] $*"; }
+
+usage() {
+  cat <<'EOF'
+Usage: atlas_model_launch [OPTIONS] [stop]
+  Interactive model picker (default).
+Options:
+  --model MODEL       launch "ollama run MODEL" directly
+  --claude            launch claude-here directly
+  --reason            enable reasoning capture (runs reason_compiler seed)
+  --watchdog          start background chat watchdog (default)
+  --no-watchdog       skip background chat watchdog
+  stop                kill the saved watchdog PID
+  -h, --help          show this help
+EOF
+}
+
+# Mint deterministic ATLAS session before anything else.
+_mint_session() {
+  eval "$("$ATLAS/bin/atlas_session" env 2>/dev/null)" || true
+  export ATLAS_SESSION_CID
+  export ATLAS_CHAT_JSONL
+}
+
+# Ollama reachability via atlas_ollama; only auto-start local host.
+_ensure_ollama() {
+  if "$ATLAS/bin/atlas_ollama" status >/dev/null 2>&1; then
+    return 0
+  fi
+  local host="${OLLAMA_HOST#http://}"
+  host="${host#https://}"
+  if [[ "$host" != localhost:* && "$host" != 127.0.0.1:* ]]; then
+    die "Ollama unreachable at $OLLAMA_HOST (not localhost; will not auto-start)"
+  fi
+  echo "⚙  Ollama not responding — starting background server…"
+  nohup ollama serve >/tmp/ollama_server.log 2>&1 &
+  local n=0
+  while ! "$ATLAS/bin/atlas_ollama" status >/dev/null 2>&1; do
+    sleep 0.5; n=$((n+1))
+    if [[ $n -gt 20 ]]; then die "Ollama failed to start"; fi
+  done
+  ok "Ollama ready"
+}
+
+# List local Ollama models via atlas_ollama status.
+_list_models() {
+  "$ATLAS/bin/atlas_ollama" status | \
+    python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('models',[])))" 2>/dev/null || true
+}
+
+# Derive .claude/projects fallback key from cwd.
+_claude_project_key() {
+  local key=""
+  if [[ "$(pwd)" == /data/Projects/ATLAS* ]]; then
+    key="-data-Projects-ATLAS"
+  elif [[ "$(pwd)" == /data/Projects/* ]]; then
+    key="$(pwd | tr '/' '-')"
+  fi
+  echo "$key"
+}
+
+# Start the chat watchdog if enabled.
+_start_watchdog() {
+  [[ $WATCHDOG -eq 0 ]] && return 0
+  local key
+  key="$(_claude_project_key)"
+  local session="${ATLAS_SESSION_CID:-unknown}"
+  local chat_jsonl="${ATLAS_CHAT_JSONL:-}"
+  local reason_flag=""
+  [[ $REASON -eq 1 ]] && reason_flag="--reason"
+
+  "$ATLAS/bin/atlas_watchdog" start \
+    --session "$session" \
+    --pid-file "$WATCHDOG_PID_FILE" \
+    ${chat_jsonl:+--chat-jsonl "$chat_jsonl"} \
+    ${key:+--claude-project-key "$key"} \
+    --claude-projects-dir "$CLAUDE_PROJECTS_DIR" \
+    $reason_flag \
+    >>"$WATCHDOG_LOG" 2>&1 || true
+
+  local pid
+  pid="$(cat "$WATCHDOG_PID_FILE" 2>/dev/null || echo '?')"
+  ok "Watchdog started (PID $pid)"
+}
+
+# Stop the chat watchdog.
+_stop_watchdog() {
+  "$ATLAS/bin/atlas_watchdog" stop --pid-file "$WATCHDOG_PID_FILE" >>"$WATCHDOG_LOG" 2>&1 || true
+}
+
+# ── CLI parsing ─────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)       MODEL="$2"; shift 2;;
+    --claude)      CLAUDE=1; shift;;
+    --reason)      REASON=1; shift;;
+    --watchdog)    WATCHDOG=1; shift;;
+    --no-watchdog) WATCHDOG=0; shift;;
+    stop)          _stop_watchdog; exit 0;;
+    -h|--help)     usage; exit 0;;
+    *)             die "Unknown option: $1";;
+  esac
+done
+
+_mint_session
+[[ $REASON -eq 1 ]] && export ATLAS_REASON_STREAM=1
+
+# ── non-interactive launches ────────────────────────────────────────────
+if [[ -n "$MODEL" ]]; then
+  _ensure_ollama
+  _start_watchdog
+  echo "🚀 Launching ollama run: $MODEL"
+  exec ollama run "$MODEL"
+fi
+
+if [[ $CLAUDE -eq 1 ]]; then
+  _start_watchdog
+  echo "🚀 Launching Claude Code…"
+  cd "$ATLAS"
+  exec "$ATLAS/bin/claude-here"
+fi
+
+# ── interactive menu (default) ─────────────────────────────────────────
+_ensure_ollama
+
+MODELS=()
+while IFS= read -r m; do
+  [[ -n "$m" ]] && MODELS+=("$m")
+done < <("$ATLAS/bin/atlas_ollama" status | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('models',[])))")
+
+if [[ ${#MODELS[@]} -eq 0 ]]; then
+  echo "⚠  No Ollama models found. Run 'ollama pull <model>' first."
+fi
+
+echo ""
+echo "╔══════════════════════════════════════════════════════════╗"
+echo "║         ATLAS Model Launcher + Session Watchdog          ║"
+echo "╠══════════════════════════════════════════════════════════╣"
+idx=1
+for m in "${MODELS[@]}"; do
+  printf "║  %2d) ollama run %-40s ║\n" "$idx" "$m"
+  idx=$((idx+1))
+done
+printf "║  %2d) claude (Claude Code CLI)                          ║\n" "$idx"
+echo "╚══════════════════════════════════════════════════════════╝"
+echo ""
+
+read -rp "Pick a number: " choice
+[[ "$choice" =~ ^[0-9]+$ ]] || die "Not a number"
+
+if [[ $choice -ge 1 && $choice -le ${#MODELS[@]} ]]; then
+  SELECTED="${MODELS[$((choice-1))]}"
+  _start_watchdog
+  echo "🚀 Launching ollama run: $SELECTED"
+  exec ollama run "$SELECTED"
+elif [[ $choice -eq $idx ]]; then
+  _start_watchdog
+  echo "🚀 Launching Claude Code…"
+  cd "$ATLAS"
+  exec "$ATLAS/bin/claude-here"
+else
+  die "Invalid choice"
+fi

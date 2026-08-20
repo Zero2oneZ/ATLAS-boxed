@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""cell_layer — manage labels.surface_layers stack per entity.
+
+The Photoshop-stack pattern for 3D textures. Each entity has an ordered list
+of layers, each tagged by channel (albedo/normal/ao/emission/roughness/metallic),
+blend mode, strength, and provenance. Compositing runs separately via
+bin/layer_composite — this tool just manages the stack metadata.
+
+MODES:
+  cell_layer add      --scene <cid> --entity <name> --layer <layer_name>
+                      --source <png> --channel <ch> [--blend X] [--strength F]
+                      [--region everywhere|<mask.png>] [--by WORKFLOW] [--z-order N]
+  cell_layer list     --scene <cid> [--entity <name>]
+  cell_layer remove   --scene <cid> --entity <name> --layer <layer_name>
+  cell_layer reorder  --scene <cid> --entity <name> --layer <layer_name> --z-order N
+
+CHANNELS: albedo, normal, ao, emission, roughness, metallic
+BLENDS:   alpha_over, multiply, add, screen, overlay, normal_overlay,
+          color_grade, replace, emission_add
+
+The stack is stored on the entity as labels.surface_layers.value (list of dicts).
+Layer source PNGs are referenced by absolute path so users can drop them anywhere
+or have a workflow generate them (FLUX text-to-texture, Pinterest scrape, user paint).
+"""
+import argparse, datetime, json, sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+LOG_P = ATLAS / "cascade_signals.jsonl"
+
+CHANNELS = ["albedo", "normal", "ao", "emission", "roughness", "metallic"]
+BLENDS = ["alpha_over", "multiply", "add", "screen", "overlay", "normal_overlay",
+          "color_grade", "replace", "emission_add"]
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _log(event, **kw):
+    try:
+        rec = {"ts": _now(), "event": event, **kw}
+        open(LOG_P, "a").write(json.dumps(rec, default=str) + "\n")
+    except Exception: pass
+
+def _load_scene(cid):
+    p = ATLAS / "scenes" / f"{cid}.json"
+    if not p.exists(): sys.exit(f"scene not found: {p}")
+    return json.loads(p.read_text()), p
+
+def _save_scene(scene, path):
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(scene, indent=2))
+    tmp.replace(path)
+
+def _find_entity(scene, name):
+    for e in (scene.get("entities") or []):
+        if e.get("name") == name: return e
+    return None
+
+def _get_stack(entity):
+    """Read-or-init the surface_layers list on the entity."""
+    entity.setdefault("labels", {})
+    container = entity["labels"].setdefault("surface_layers",
+                                             {"value": [], "by": "cell_layer", "at": _now()})
+    return container["value"]
+
+def cmd_add(args):
+    scene, path = _load_scene(args.scene)
+    entity = _find_entity(scene, args.entity)
+    if not entity: sys.exit(f"entity {args.entity!r} not in scene")
+    src = Path(args.source)
+    if not src.exists(): sys.exit(f"source PNG not found: {src}")
+
+    stack = _get_stack(entity)
+    layer = {
+        "name": args.layer,
+        "source": str(src.resolve()),
+        "channel": args.channel,
+        "blend": args.blend,
+        "strength": float(args.strength),
+        "region": args.region,
+        "z_order": args.z_order if args.z_order is not None else len(stack),
+        "by": args.by,
+        "added_at": _now(),
+    }
+    if args.mask:
+        layer["mask"] = str(Path(args.mask).resolve())
+    if args.tint:
+        layer["tint"] = args.tint  # hex string like "#ff8800"
+
+    stack.append(layer)
+    stack.sort(key=lambda l: l.get("z_order", 0))
+    entity["labels"]["surface_layers"]["at"] = _now()
+    _save_scene(scene, path)
+    _log("surface_layer_added", scene_cid=args.scene, entity=args.entity,
+         layer=args.layer, channel=args.channel, blend=args.blend,
+         strength=args.strength, by=args.by)
+    print(f"  ✓ added layer {args.layer!r} to {args.entity}  "
+          f"(channel={args.channel}, blend={args.blend}, z_order={layer['z_order']})")
+
+def cmd_list(args):
+    scene, _ = _load_scene(args.scene)
+    found = 0
+    for e in (scene.get("entities") or []):
+        if args.entity and e.get("name") != args.entity: continue
+        stack = ((e.get("labels") or {}).get("surface_layers") or {}).get("value") or []
+        if not stack: continue
+        found += 1
+        print(f"  · {e.get('name')}  ({len(stack)} layer{'s' if len(stack)!=1 else ''})")
+        for layer in stack:
+            src = layer.get("source", "")
+            src_short = "/".join(src.split("/")[-2:]) if src else "?"
+            print(f"      [{layer.get('z_order', '?'):>3}] {layer.get('name', '?'):24s}  "
+                  f"ch={layer.get('channel', '?'):>9s}  "
+                  f"blend={layer.get('blend', '?'):>14s}  "
+                  f"strength={layer.get('strength', 1.0):>4.2f}  "
+                  f"by={layer.get('by', '?'):>14s}  "
+                  f"src={src_short}")
+    if found == 0:
+        print(f"  (no entities with surface_layers in scene {args.scene})")
+
+def cmd_remove(args):
+    scene, path = _load_scene(args.scene)
+    entity = _find_entity(scene, args.entity)
+    if not entity: sys.exit(f"entity {args.entity!r} not in scene")
+    stack = _get_stack(entity)
+    before = len(stack)
+    new_stack = [l for l in stack if l.get("name") != args.layer]
+    if len(new_stack) == before:
+        print(f"  · layer {args.layer!r} not found on {args.entity}")
+        return
+    entity["labels"]["surface_layers"]["value"] = new_stack
+    entity["labels"]["surface_layers"]["at"] = _now()
+    _save_scene(scene, path)
+    _log("surface_layer_removed", scene_cid=args.scene, entity=args.entity, layer=args.layer)
+    print(f"  ✓ removed layer {args.layer!r} from {args.entity}")
+
+def cmd_reorder(args):
+    scene, path = _load_scene(args.scene)
+    entity = _find_entity(scene, args.entity)
+    if not entity: sys.exit(f"entity {args.entity!r} not in scene")
+    stack = _get_stack(entity)
+    moved = False
+    for l in stack:
+        if l.get("name") == args.layer:
+            l["z_order"] = args.z_order
+            moved = True
+            break
+    if not moved: sys.exit(f"layer {args.layer!r} not found")
+    stack.sort(key=lambda l: l.get("z_order", 0))
+    entity["labels"]["surface_layers"]["at"] = _now()
+    _save_scene(scene, path)
+    _log("surface_layer_reordered", scene_cid=args.scene, entity=args.entity,
+         layer=args.layer, z_order=args.z_order)
+    print(f"  ✓ reordered {args.layer!r} to z_order={args.z_order}")
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("add"); p.set_defaults(fn=cmd_add)
+    p.add_argument("--scene", required=True)
+    p.add_argument("--entity", required=True)
+    p.add_argument("--layer", required=True, help="layer name (must be unique on the entity)")
+    p.add_argument("--source", required=True, help="path to source PNG")
+    p.add_argument("--channel", required=True, choices=CHANNELS)
+    p.add_argument("--blend", default="alpha_over", choices=BLENDS)
+    p.add_argument("--strength", type=float, default=1.0)
+    p.add_argument("--region", default="everywhere")
+    p.add_argument("--mask", help="optional grayscale PNG to restrict layer region")
+    p.add_argument("--tint", help="optional hex tint to apply to source (e.g. #ff8800)")
+    p.add_argument("--by", default="manual", help="provenance tag")
+    p.add_argument("--z-order", type=int)
+
+    p = sub.add_parser("list"); p.set_defaults(fn=cmd_list)
+    p.add_argument("--scene", required=True)
+    p.add_argument("--entity")
+
+    p = sub.add_parser("remove"); p.set_defaults(fn=cmd_remove)
+    p.add_argument("--scene", required=True)
+    p.add_argument("--entity", required=True)
+    p.add_argument("--layer", required=True)
+
+    p = sub.add_parser("reorder"); p.set_defaults(fn=cmd_reorder)
+    p.add_argument("--scene", required=True)
+    p.add_argument("--entity", required=True)
+    p.add_argument("--layer", required=True)
+    p.add_argument("--z-order", type=int, required=True)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""atlas_asset — unified asset CLI
+
+Subcommands (per spec §6):
+  list      — query INDEX.json with optional filters
+  move      — move file to canonical layout · register · symlink
+  register  — add to INDEX without moving
+  trace     — full provenance walk from provenance.jsonl
+  label     — add/update tags in labels/<cid>.json
+  glimpse   — qwen2.5vl:3b interpretation via ollama
+  stats     — summary by category/model/provenance
+
+Reads:
+  canon/asset_layout_v0.json   (categories/models/provenance vocab)
+  assets/INDEX.json            (canonical inventory)
+  assets/INDEX.jsonl           (append-only event log)
+  assets/provenance.jsonl      (lineage events)
+  assets/labels/<cid>.json     (per-asset tags)
+  assets/labels/<cid>.glimpse.json (vision-LLM cache)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import mimetypes
+import os
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import requests  # noqa: F401
+    HAS_REQUESTS = True
+except Exception:
+    HAS_REQUESTS = False
+
+# ---------- paths ----------
+ATLAS_ROOT = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+CANON_LAYOUT = ATLAS_ROOT / "canon" / "asset_layout_v0.json"
+ASSETS_ROOT = ATLAS_ROOT / "assets"
+INDEX_JSON = ASSETS_ROOT / "INDEX.json"
+INDEX_JSONL = ASSETS_ROOT / "INDEX.jsonl"
+PROVENANCE_JSONL = ASSETS_ROOT / "provenance.jsonl"
+LABELS_DIR = ASSETS_ROOT / "labels"
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("ATLAS_GLIMPSE_MODEL", "qwen2.5vl:3b")
+
+
+# ---------- utils ----------
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cid_for_file(path: Path) -> str:
+    """sha256[:16] of file bytes — matches ATLAS hash convention."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def load_layout() -> dict:
+    if not CANON_LAYOUT.exists():
+        return {"categories": [], "models": [], "provenance_sources": []}
+    return json.loads(CANON_LAYOUT.read_text())
+
+
+def load_index() -> dict:
+    if not INDEX_JSON.exists():
+        return {"version": "v0", "updated_at": utc_now(), "assets": {}}
+    try:
+        return json.loads(INDEX_JSON.read_text())
+    except Exception:
+        return {"version": "v0", "updated_at": utc_now(), "assets": {}}
+
+
+def save_index(idx: dict) -> None:
+    idx["updated_at"] = utc_now()
+    INDEX_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX_JSON.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(idx, indent=2, sort_keys=True))
+    tmp.replace(INDEX_JSON)
+
+
+def append_jsonl(path: Path, row: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def sanitize(s: str) -> str:
+    out = []
+    for ch in (s or "").lower():
+        if ch.isalnum() or ch in "_-":
+            out.append(ch)
+        elif ch in " ./":
+            out.append("_")
+    return "".join(out).strip("_-") or "unknown"
+
+
+def ext_for(path: Path) -> str:
+    e = path.suffix.lower().lstrip(".")
+    if e:
+        return e
+    mime, _ = mimetypes.guess_type(str(path))
+    if mime:
+        return mime.split("/")[-1]
+    return "bin"
+
+
+def canonical_path(category: str, cid: str, ext: str) -> Path:
+    return ASSETS_ROOT / "by_category" / sanitize(category) / f"{cid}.{ext}"
+
+
+def symlink_path(kind: str, value: str, cid: str, ext: str) -> Path:
+    return ASSETS_ROOT / f"by_{kind}" / sanitize(value) / f"{cid}.{ext}"
+
+
+def make_symlink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.exists() or link.is_symlink():
+        try:
+            link.unlink()
+        except Exception:
+            pass
+    try:
+        rel = os.path.relpath(target, link.parent)
+        link.symlink_to(rel)
+    except Exception as exc:
+        print(f"warn: symlink failed {link} -> {target}: {exc}", file=sys.stderr)
+
+
+# ---------- core register ----------
+def register_asset(
+    path: Path,
+    category: str,
+    model: str,
+    subject: str,
+    provenance: str,
+    extra_labels: list[str] | None = None,
+    move: bool = False,
+    notes: str = "",
+) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    cid = cid_for_file(path)
+    ext = ext_for(path)
+    size = path.stat().st_size
+
+    if move:
+        canon = canonical_path(category, cid, ext)
+        canon.parent.mkdir(parents=True, exist_ok=True)
+        if not canon.exists():
+            shutil.move(str(path), str(canon))
+        final_path = canon
+    else:
+        final_path = path
+
+    # symlinks (only point at canonical layout if available)
+    target = final_path
+    if move:
+        for kind, val in (
+            ("model", model),
+            ("subject", subject),
+            ("provenance", provenance),
+        ):
+            if val:
+                make_symlink(symlink_path(kind, val, cid, ext), target)
+
+    idx = load_index()
+    assets = idx.setdefault("assets", {})
+    row = assets.get(cid, {})
+    row.update(
+        {
+            "cid": cid,
+            "ext": ext,
+            "size_bytes": size,
+            "category": category,
+            "model": model,
+            "subject": subject,
+            "provenance": provenance,
+            "path": str(final_path),
+            "labels": sorted(set((row.get("labels") or []) + (extra_labels or []))),
+            "registered_at": row.get("registered_at", utc_now()),
+            "updated_at": utc_now(),
+        }
+    )
+    if notes:
+        row["notes"] = notes
+    assets[cid] = row
+    save_index(idx)
+
+    event = {
+        "ts": utc_now(),
+        "cid": cid,
+        "op": "move" if move else "register",
+        "category": category,
+        "model": model,
+        "subject": subject,
+        "provenance": provenance,
+        "path": str(final_path),
+        "size_bytes": size,
+    }
+    append_jsonl(INDEX_JSONL, event)
+    append_jsonl(
+        PROVENANCE_JSONL,
+        {
+            "ts": utc_now(),
+            "cid": cid,
+            "source": provenance,
+            "model": model,
+            "category": category,
+            "subject": subject,
+            "path": str(final_path),
+            "op": event["op"],
+        },
+    )
+    return row
+
+
+# ---------- subcommands ----------
+def cmd_list(args: argparse.Namespace) -> int:
+    idx = load_index()
+    assets = idx.get("assets", {})
+    filters = {
+        "category": args.category,
+        "model": args.model,
+        "subject": args.subject,
+        "provenance": args.provenance,
+    }
+    rows = []
+    for cid, a in assets.items():
+        ok = True
+        for k, v in filters.items():
+            if v and (a.get(k) or "") != v:
+                ok = False
+                break
+        if ok:
+            rows.append(a)
+    rows.sort(key=lambda r: r.get("registered_at", ""))
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    print(f"# {len(rows)} asset(s)")
+    for r in rows:
+        print(
+            f"{r['cid']}  {r.get('category','-'):<12} {r.get('model','-'):<18} "
+            f"{r.get('subject','-'):<20} {r.get('provenance','-'):<14} {r.get('path','')}"
+        )
+    return 0
+
+
+def cmd_move(args: argparse.Namespace) -> int:
+    src = Path(args.src_path).expanduser().resolve()
+    row = register_asset(
+        src,
+        category=args.category,
+        model=args.model,
+        subject=args.subject,
+        provenance=args.provenance,
+        extra_labels=args.label or [],
+        move=True,
+        notes=args.notes or "",
+    )
+    print(json.dumps(row, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    src = Path(args.path).expanduser().resolve()
+    row = register_asset(
+        src,
+        category=args.category,
+        model=args.model,
+        subject=args.subject,
+        provenance=args.provenance,
+        extra_labels=args.label or [],
+        move=False,
+        notes=args.notes or "",
+    )
+    print(json.dumps(row, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    cid = args.asset_cid
+    if not PROVENANCE_JSONL.exists():
+        print(f"# no provenance.jsonl yet · cid={cid}")
+        return 0
+    events = []
+    with PROVENANCE_JSONL.open() as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("cid") == cid:
+                events.append(row)
+    if not events:
+        print(f"# no provenance events for cid={cid}")
+        return 1
+    print(f"# {len(events)} event(s) for cid={cid}")
+    for i, e in enumerate(events):
+        print(
+            f"  [{i:02d}] {e.get('ts','-')} op={e.get('op','-')} "
+            f"src={e.get('source','-')} model={e.get('model','-')} "
+            f"cat={e.get('category','-')} subj={e.get('subject','-')}"
+        )
+        if e.get("path"):
+            print(f"        path={e['path']}")
+    return 0
+
+
+def cmd_label(args: argparse.Namespace) -> int:
+    cid = args.asset_cid
+    LABELS_DIR.mkdir(parents=True, exist_ok=True)
+    label_path = LABELS_DIR / f"{cid}.json"
+    if label_path.exists():
+        data = json.loads(label_path.read_text())
+    else:
+        data = {"cid": cid, "tags": [], "layers": {}, "created_at": utc_now()}
+    tag = args.add
+    if args.layer is not None:
+        layers = data.setdefault("layers", {})
+        bucket = layers.setdefault(str(args.layer), [])
+        if tag not in bucket:
+            bucket.append(tag)
+    else:
+        tags = data.setdefault("tags", [])
+        if tag not in tags:
+            tags.append(tag)
+    data["updated_at"] = utc_now()
+    label_path.write_text(json.dumps(data, indent=2, sort_keys=True))
+
+    # mirror into INDEX row when present
+    idx = load_index()
+    a = idx.get("assets", {}).get(cid)
+    if a is not None:
+        a_tags = set(a.get("labels") or [])
+        a_tags.add(tag)
+        a["labels"] = sorted(a_tags)
+        a["updated_at"] = utc_now()
+        save_index(idx)
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_glimpse(args: argparse.Namespace) -> int:
+    cid = args.asset_cid
+    LABELS_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = LABELS_DIR / f"{cid}.glimpse.json"
+    if cache_path.exists() and not args.refresh:
+        print(cache_path.read_text())
+        return 0
+
+    idx = load_index()
+    a = idx.get("assets", {}).get(cid)
+    if not a:
+        print(f"error: cid {cid} not in INDEX.json", file=sys.stderr)
+        return 2
+    path = Path(a.get("path", ""))
+    if not path.exists():
+        print(f"error: asset file missing: {path}", file=sys.stderr)
+        return 2
+    if not HAS_REQUESTS:
+        print("error: requests not installed · cannot call ollama", file=sys.stderr)
+        return 3
+
+    import base64
+    img_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    prompt = args.prompt or (
+        "Describe this asset in 2-3 sentences. Note category, subject, "
+        "style, and any salient objects/composition. Be concise."
+    )
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "images": [img_b64],
+        "stream": False,
+    }
+    t0 = time.time()
+    try:
+        import requests
+        r = requests.post(f"{OLLAMA_URL}/api/generate", json=payload, timeout=120)
+        r.raise_for_status()
+        resp = r.json()
+    except Exception as exc:
+        print(f"error: ollama call failed: {exc}", file=sys.stderr)
+        return 4
+    dt = time.time() - t0
+    out = {
+        "cid": cid,
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "response": (resp.get("response") or "").strip(),
+        "ms": int(dt * 1000),
+        "ts": utc_now(),
+    }
+    cache_path.write_text(json.dumps(out, indent=2, sort_keys=True))
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    idx = load_index()
+    assets = idx.get("assets", {})
+    n = len(assets)
+    cat: dict[str, int] = {}
+    mdl: dict[str, int] = {}
+    prv: dict[str, int] = {}
+    subj: dict[str, int] = {}
+    total_bytes = 0
+    for a in assets.values():
+        cat[a.get("category") or "-"] = cat.get(a.get("category") or "-", 0) + 1
+        mdl[a.get("model") or "-"] = mdl.get(a.get("model") or "-", 0) + 1
+        prv[a.get("provenance") or "-"] = prv.get(a.get("provenance") or "-", 0) + 1
+        subj[a.get("subject") or "-"] = subj.get(a.get("subject") or "-", 0) + 1
+        total_bytes += int(a.get("size_bytes") or 0)
+
+    label_count = 0
+    glimpse_count = 0
+    if LABELS_DIR.exists():
+        for p in LABELS_DIR.iterdir():
+            if p.name.endswith(".glimpse.json"):
+                glimpse_count += 1
+            elif p.suffix == ".json":
+                label_count += 1
+
+    prov_events = 0
+    if PROVENANCE_JSONL.exists():
+        with PROVENANCE_JSONL.open() as f:
+            for _ in f:
+                prov_events += 1
+
+    out = {
+        "atlas_root": str(ATLAS_ROOT),
+        "assets_root": str(ASSETS_ROOT),
+        "asset_count": n,
+        "total_bytes": total_bytes,
+        "label_files": label_count,
+        "glimpse_files": glimpse_count,
+        "provenance_events": prov_events,
+        "by_category": dict(sorted(cat.items(), key=lambda kv: -kv[1])),
+        "by_model": dict(sorted(mdl.items(), key=lambda kv: -kv[1])),
+        "by_provenance": dict(sorted(prv.items(), key=lambda kv: -kv[1])),
+        "top_subjects": dict(
+            sorted(subj.items(), key=lambda kv: -kv[1])[:20]
+        ),
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    print(f"# atlas_asset stats · {ASSETS_ROOT}")
+    print(f"  asset_count       : {n}")
+    print(f"  total_bytes       : {total_bytes:,}")
+    print(f"  label_files       : {label_count}")
+    print(f"  glimpse_files     : {glimpse_count}")
+    print(f"  provenance_events : {prov_events}")
+    for name, d in (
+        ("by_category", out["by_category"]),
+        ("by_model", out["by_model"]),
+        ("by_provenance", out["by_provenance"]),
+    ):
+        print(f"  {name}:")
+        if not d:
+            print("    (empty)")
+        for k, v in d.items():
+            print(f"    {k:<24} {v}")
+    return 0
+
+
+# ---------- argparse ----------
+def build_parser() -> argparse.ArgumentParser:
+    layout = load_layout()
+    cats = layout.get("categories", [])
+    models = layout.get("models", [])
+    provs = layout.get("provenance_sources", [])
+
+    p = argparse.ArgumentParser(
+        prog="atlas_asset",
+        description="Unified ATLAS asset CLI · INDEX.json + provenance + labels + glimpse",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # list
+    pl = sub.add_parser("list", help="query INDEX.json")
+    pl.add_argument("--category", choices=cats or None, default=None)
+    pl.add_argument("--model", choices=models or None, default=None)
+    pl.add_argument("--subject", default=None)
+    pl.add_argument("--provenance", choices=provs or None, default=None)
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_list)
+
+    # move
+    pm = sub.add_parser("move", help="move to canonical layout · register · symlinks")
+    pm.add_argument("src_path")
+    pm.add_argument("--category", required=True, choices=cats or None)
+    pm.add_argument("--model", default="human_upload", choices=models or None)
+    pm.add_argument("--subject", default="unknown")
+    pm.add_argument("--provenance", default="uploads", choices=provs or None)
+    pm.add_argument("--label", action="append", default=[])
+    pm.add_argument("--notes", default="")
+    pm.set_defaults(func=cmd_move)
+
+    # register
+    pr = sub.add_parser("register", help="add to INDEX.json without moving")
+    pr.add_argument("path")
+    pr.add_argument("--category", required=True, choices=cats or None)
+    pr.add_argument("--model", default="human_upload", choices=models or None)
+    pr.add_argument("--subject", default="unknown")
+    pr.add_argument("--provenance", default="uploads", choices=provs or None)
+    pr.add_argument("--label", action="append", default=[])
+    pr.add_argument("--notes", default="")
+    pr.set_defaults(func=cmd_register)
+
+    # trace
+    pt = sub.add_parser("trace", help="walk provenance.jsonl for asset_cid")
+    pt.add_argument("asset_cid")
+    pt.set_defaults(func=cmd_trace)
+
+    # label
+    plb = sub.add_parser("label", help="add tag to labels/<cid>.json")
+    plb.add_argument("asset_cid")
+    plb.add_argument("--add", required=True, help="tag to add")
+    plb.add_argument("--layer", type=int, default=None, help="bucket tag under layer N")
+    plb.set_defaults(func=cmd_label)
+
+    # glimpse
+    pg = sub.add_parser("glimpse", help="qwen2.5vl:3b interpretation via ollama")
+    pg.add_argument("asset_cid")
+    pg.add_argument("--prompt", default=None)
+    pg.add_argument("--refresh", action="store_true", help="ignore cache")
+    pg.set_defaults(func=cmd_glimpse)
+
+    # stats
+    ps = sub.add_parser("stats", help="summary by category/model/provenance")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_stats)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\n# interrupted", file=sys.stderr)
+        return 130
+    except FileNotFoundError as exc:
+        print(f"error: file not found: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

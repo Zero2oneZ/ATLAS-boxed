@@ -1,0 +1,175 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""cold_cut — the asset CUT engine: from one image, make as many usable assets as possible COLD first.
+
+Depending on the scenario, one incoming image is fanned out into a stack of derivative assets. The
+COLD cuts run NOW with pure Pillow (no model, no GPU): a blank/contiguous background is removed by
+flood-fill → a clean foreground of X, which is itself a silhouette/mask, a canny-style edge map (a
+ControlNet input), and a tight subject crop (a keyframe). The INFERENCE cuts (depth · normal ·
+occlusion · specular · ambient · pose · mesh) are PLANNED and deferred to bin/decompose — they only
+spend GPU when asked. The DEEPER the decomposition (more usable assets), the higher the parent
+promotes in asset search — deep cuts surface first.
+
+  cold_cut cut <path|url> [--scenario portrait|product|scene|action] [--case C] [--source S] [--run-inference]
+  cold_cut search <query> [--kind foreground|edge|mask|crop] [--case C]   deep-cuts-first
+  cold_cut of <parent_cid>                                                the cut stack for one image
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+sys.path.insert(0, str(ATLAS))
+DB = ATLAS / "stores" / "ingest_labels.sqlite"
+OUT = ATLAS / "forge" / "cold_cuts"
+UPLOADS = ATLAS / "r0" / "uploads"
+
+# per-scenario cut plan: which COLD cuts to make + which INFERENCE cuts to plan (defer to decompose)
+SCENARIO = {
+    "portrait": {"cold": ["foreground", "mask", "edge", "crop"], "inference": ["depth", "pose", "keyframe"]},
+    "product":  {"cold": ["foreground", "mask", "edge", "crop"], "inference": ["depth", "normal", "occlusion", "specular", "ambient"]},
+    "scene":    {"cold": ["edge"],                                "inference": ["depth", "normal", "occlusion", "ambient"]},
+    "action":   {"cold": ["foreground", "edge"],                 "inference": ["pose", "keyframe", "depth"]},
+    "auto":     {"cold": ["foreground", "mask", "edge", "crop"], "inference": ["depth", "normal", "pose"]},
+}
+
+def _now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def db():
+    c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""CREATE TABLE IF NOT EXISTS cuts(cut_cid TEXT PRIMARY KEY, parent_cid TEXT, kind TEXT,
+        path TEXT, cold INT, scenario TEXT, case_use TEXT, source TEXT, ts TEXT)""")
+    c.commit(); return c
+
+def _fetch(ref):
+    if ref.startswith(("http://", "https://")):
+        try:
+            raw = urllib.request.urlopen(ref, timeout=10).read()
+            UPLOADS.mkdir(parents=True, exist_ok=True)
+            ext = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png"
+            p = UPLOADS / (hashlib.sha256(raw).hexdigest()[:16] + "." + ext); p.write_bytes(raw); return str(p)
+        except Exception: return None
+    return ref if Path(ref).exists() else None
+
+def _bg_color(im):
+    """The background colour = the average of the four corners (blank-bg → corners are the bg)."""
+    w, h = im.size; pts = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    cs = [im.getpixel(p) for p in pts]
+    return tuple(sum(c[k] for c in cs) // 4 for k in range(3))
+
+def cold_bg_remove(im, thresh=48):
+    """COLD background removal — flood-fill the contiguous background from every corner to a marker,
+    then make the marked region transparent. Works on blank/studio/contiguous backgrounds. No model."""
+    from PIL import Image, ImageDraw
+    im = im.convert("RGB").copy()
+    marker = (0, 255, 1)                       # improbable sentinel
+    w, h = im.size
+    for corner in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]:
+        try: ImageDraw.floodfill(im, corner, marker, thresh=thresh)
+        except Exception: pass
+    px = im.load(); rgba = Image.new("RGBA", im.size)
+    rp = rgba.load()
+    for y in range(h):
+        for x in range(w):
+            p = px[x, y]
+            rp[x, y] = (0, 0, 0, 0) if p == marker else (p[0], p[1], p[2], 255)
+    return rgba
+
+def cut(ref, scenario="auto", case="", source="", run_inference=False):
+    from PIL import Image, ImageFilter
+    path = _fetch(ref)
+    if not path: return {"ok": False, "error": f"cannot resolve {ref}"}
+    parent_cid = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    plan = SCENARIO.get(scenario, SCENARIO["auto"])
+    OUT.mkdir(parents=True, exist_ok=True)
+    im = Image.open(path).convert("RGB")
+    produced = []; fg = None
+    def _save(kind, img, mode=None):
+        p = OUT / f"{parent_cid}_{kind}.png"; (img if not mode else img.convert(mode)).save(p)
+        cc = hashlib.sha256(f"{parent_cid}|{kind}".encode()).hexdigest()[:16]
+        c = db(); c.execute("INSERT OR REPLACE INTO cuts VALUES(?,?,?,?,?,?,?,?,?)",
+                            (cc, parent_cid, kind, str(p), 1, scenario, case, source, _now())); c.commit(); c.close()
+        produced.append({"kind": kind, "cold": True, "path": str(p), "url": f"/api/studio/img?f={p.name}", "cut_cid": cc})
+    # ── COLD cuts (run now) ──
+    if "foreground" in plan["cold"] or "mask" in plan["cold"] or "crop" in plan["cold"]:
+        fg = cold_bg_remove(im)
+    if "foreground" in plan["cold"] and fg: _save("foreground", fg)
+    if "mask" in plan["cold"] and fg: _save("mask", fg.getchannel("A"), "L")
+    if "edge" in plan["cold"]: _save("edge", im.convert("L").filter(ImageFilter.FIND_EDGES))
+    if "crop" in plan["cold"] and fg:
+        bb = fg.getchannel("A").getbbox()
+        if bb: _save("crop", fg.crop(bb))
+    # ── INFERENCE cuts (planned · deferred to bin/decompose · env-gated) ──
+    inference = []
+    for k in plan["inference"]:
+        status = "deferred"
+        if run_inference:
+            try:
+                r = _run_decompose(path, k); status = "ran" if r else "unavailable"
+            except Exception: status = "unavailable"
+        inference.append({"kind": k, "cold": False, "via": "decompose", "status": status})
+    cut_depth = len(produced)
+    # promote the parent by cut depth (deep cuts surface first in search)
+    try:
+        c = db(); c.execute("""UPDATE ingest SET promote = COALESCE(promote,0) + ? WHERE cid=?""",
+                            (0.1 * cut_depth, parent_cid)); c.commit(); c.close()
+    except Exception: pass
+    try:
+        import atlaslib
+        atlaslib.register_root(f"cut:{parent_cid}", "asset_cuts",
+            f"cut stack · {scenario} · {cut_depth} cold assets + {len(inference)} planned",
+            scope="rlp-atlas", label=f"cuts · {scenario} · depth {cut_depth}",
+            dims={"scenario": scenario, "cut_depth": cut_depth, "case": case})
+    except Exception: pass
+    # deterministic SVG spec-card (score · good-for/bad-for · routing) for the source asset
+    card = None
+    try:
+        import subprocess
+        r = subprocess.run([str(ATLAS/".venv"/"bin"/"python"), str(ATLAS/"bin"/"asset_card"), "of", path,
+                            "--case", case, "--cut-depth", str(cut_depth)], capture_output=True, text=True, timeout=45)
+        card = json.loads((r.stdout or "").strip()) if r.stdout.strip() else None
+    except Exception: pass
+    return {"ok": True, "parent_cid": parent_cid, "scenario": scenario, "cut_depth": cut_depth,
+            "cold_cuts": produced, "inference_cuts": inference, "card": card,
+            "note": f"{cut_depth} usable assets cut COLD (no inference) · {len(inference)} deeper passes planned"}
+
+def _run_decompose(path, kind):
+    """Fire the existing inference decompose engine for one pass (GPU/model — env-gated)."""
+    pmap = {"depth": "depth", "normal": "normal", "pose": "pose", "mesh": "mesh", "occlusion": "normal", "specular": "normal", "ambient": "depth", "keyframe": "mask"}
+    p = pmap.get(kind)
+    if not p: return False
+    import subprocess
+    r = subprocess.run([str(ATLAS/"bin"/"decompose"), path, "--passes", p], capture_output=True, text=True, timeout=300)
+    return r.returncode == 0
+
+def search(query, kind=None, case=None, n=24):
+    """Deep-cuts-first: order by how many usable assets each parent yielded."""
+    c = db(); q = f"%{query.lower()}%"
+    sql = """SELECT parent_cid, COUNT(*) depth, GROUP_CONCAT(DISTINCT kind), scenario, case_use, source
+             FROM cuts WHERE (lower(kind) LIKE ? OR lower(case_use) LIKE ? OR lower(source) LIKE ? OR lower(scenario) LIKE ?)"""
+    args = [q, q, q, q]
+    if kind: sql += " AND kind=?"; args.append(kind)
+    if case: sql += " AND case_use=?"; args.append(case)
+    sql += " GROUP BY parent_cid ORDER BY depth DESC LIMIT ?"; args.append(n)
+    rows = c.execute(sql, args).fetchall(); c.close()
+    return {"ok": True, "query": query, "results": [
+        {"parent_cid": r[0], "cut_depth": r[1], "kinds": (r[2] or "").split(","), "scenario": r[3], "case_use": r[4], "source": r[5]} for r in rows]}
+
+def of(parent_cid):
+    c = db(); rows = c.execute("SELECT kind,path,cold,scenario FROM cuts WHERE parent_cid=? ORDER BY kind", (parent_cid,)).fetchall(); c.close()
+    return {"ok": True, "parent_cid": parent_cid, "cut_depth": len(rows),
+            "cuts": [{"kind": r[0], "path": r[1], "cold": bool(r[2]), "url": f"/api/studio/img?f={Path(r[1]).name}"} for r in rows]}
+
+def main():
+    ap = argparse.ArgumentParser(prog="cold_cut")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ct = sub.add_parser("cut"); ct.add_argument("ref"); ct.add_argument("--scenario", default="auto", choices=list(SCENARIO))
+    ct.add_argument("--case", default=""); ct.add_argument("--source", default=""); ct.add_argument("--run-inference", action="store_true")
+    se = sub.add_parser("search"); se.add_argument("query"); se.add_argument("--kind"); se.add_argument("--case")
+    of = sub.add_parser("of"); of.add_argument("parent_cid")
+    a = ap.parse_args()
+    if a.cmd == "cut": print(json.dumps(cut(a.ref, a.scenario, a.case, a.source, a.run_inference), indent=2))
+    elif a.cmd == "search": print(json.dumps(search(a.query, a.kind, a.case), indent=2))
+    elif a.cmd == "of": print(json.dumps(of(a.parent_cid), indent=2))
+
+if __name__ == "__main__":
+    main()

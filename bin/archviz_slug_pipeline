@@ -1,0 +1,505 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""archviz_slug_pipeline — end-to-end property slug page pipeline.
+
+Orchestrates the full flow:
+  1. camera_primitive capture (optional, if --capture)
+  2. walkthrough_tour packaging → bundles/<cid>/play.html
+  3. blender_dispatch render-frames → 3D blueprint EXR
+  4. slug page generation → served at /lyv/slug/<slug>
+
+Usage:
+  bin/archviz_slug_pipeline <slug> [--capture] [--no-blueprint] [--dry]
+
+Examples:
+  # Full pipeline with camera capture
+  bin/archviz_slug_pipeline 14-high-st-danvers --capture
+
+  # Just generate the slug page from existing data
+  bin/archviz_slug_pipeline 14-high-st-danvers
+
+  # Dry run — show what would happen
+  bin/archviz_slug_pipeline 14-high-st-danvers --capture --dry
+
+Output:
+  - Slug page HTML at the lyv endpoint: http://127.0.0.1:7812/lyv/slug/<slug>
+  - Walkthrough bundle at bundles/<cid>/play.html (if --capture)
+  - Blueprint render at assets/by_model/blender/<cid>.exr (if not --no-blueprint)
+  - Pipeline log at logs/archviz_slug_pipeline.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ATLAS = Path(os.environ.get("ATLAS_ROOT", "/data/Projects/ATLAS"))
+BIN = ATLAS / "bin"
+LOGS = ATLAS / "logs"
+STORES = ATLAS / "stores"
+BUNDLES = ATLAS / "bundles"
+WALKTHROUGHS = ATLAS / "walkthroughs"
+
+CAMERA_API = "http://127.0.0.1:7823/api/camera"
+LYV_API = "http://127.0.0.1:7812/lyv/api"
+
+sys.path.insert(0, str(ATLAS / "BACKEND" / "logic" / "lyv"))
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def emit_log(kind: str, **kwargs):
+    """Append a pipeline event to the log."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    row = {"ts": now_iso(), "kind": kind, **kwargs}
+    with open(LOGS / "archviz_slug_pipeline.jsonl", "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+
+
+def check_service(port: int, name: str) -> bool:
+    """Check if a service is running on the given port."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(("127.0.0.1", port))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def get_property(slug: str) -> dict | None:
+    """Fetch property data from the lyv API."""
+    import urllib.request
+    try:
+        url = f"{LYV_API}/properties/{slug}"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+            return data.get("property") if data.get("ok") else None
+    except Exception as e:
+        print(f"  ⚠ Could not fetch property: {e}")
+        return None
+
+
+def _slugify_addr(s: str) -> str:
+    import re
+    return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9]+", "-", (s or "").lower())).strip("-")
+
+
+def step_address_datamine(address: str, dry: bool) -> dict:
+    """Step 0: datamine public parcel/assessor data for an address, predict a
+    blueprint (SVG floor plan via bin/lyv_scrape_blueprints), and ensure the
+    property row exists. Returns {"slug", "loc_id", "found"}.
+    """
+    import urllib.parse
+    import urllib.request
+
+    print("\n🗺  Step 0: Address datamine → datamined blueprint")
+    print(f"  🔎 Address: {address}")
+    if dry:
+        print("  [dry] Would query /lyv/api/assessor/parcels?q= and run bin/lyv_scrape_blueprints --loc")
+        return {"slug": _slugify_addr(address.split(",")[0]), "loc_id": None, "found": False, "status": "dry"}
+
+    try:
+        parcels = []
+        # try full address first, then street head (e.g. "14 High St") — q matches verbatim
+        addr_parts = [p.strip() for p in address.split(",")]
+        addr_head = addr_parts[0].lower() if addr_parts else ""
+        city = addr_parts[1].lower() if len(addr_parts) > 1 else ""
+        for query in (address, addr_head, addr_head.split(None, 1)[0] if addr_head else ""):
+            if not query:
+                continue
+            q = urllib.parse.quote(query)
+            with urllib.request.urlopen(f"{LYV_API}/assessor/parcels?q={q}", timeout=15) as resp:
+                data = json.loads(resp.read().decode())
+            parcels = data.get("parcels") or data.get("results") or []
+            if parcels:
+                break
+    except Exception as e:
+        print(f"  ⚠ Assessor API unreachable: {e}")
+        emit_log("address_datamine_error", address=address, error=str(e))
+        return {"slug": _slugify_addr(address.split(",")[0]), "loc_id": None, "found": False, "status": "error", "error": str(e)}
+
+    match = next(
+        (p for p in parcels
+         if addr_head and addr_head in (p.get("site_addr") or "").lower()
+         and (not city or city in (p.get("site_city") or "").lower())),
+        next(
+            (p for p in parcels
+             if addr_head and addr_head in (p.get("site_addr") or "").lower()),
+            parcels[0] if parcels else None,
+        ),
+    )
+    if not match:
+        print("  ⚠ No parcel match in assessor DB.")
+        print(f"  💡 Seed more parcels:  POST {LYV_API}/assessor/seed")
+        print(f"     or scrape live:   bin/lyv_scrape_blueprints --source-url '<MassGIS query URL>'")
+        emit_log("address_datamine_miss", address=address)
+        return {"slug": _slugify_addr(address.split(",")[0]), "loc_id": None, "found": False, "status": "miss"}
+
+    loc_id = match.get("loc_id")
+    print(f"  ✅ Parcel: {match.get('site_addr')}, {match.get('site_city')} ({loc_id}) "
+          f"· {match.get('total_sqft')}ft² · {match.get('bedrooms')}bd · {match.get('stories')}st")
+
+    # blueprint prediction — writes SVG floor plan + lyv_blueprints row + property row
+    rc = subprocess.run(
+        [str(BIN / "lyv_scrape_blueprints"), "--loc", loc_id],
+        capture_output=True, text=True,
+    )
+    if rc.returncode != 0:
+        print(f"  ⚠ Blueprint prediction exited {rc.returncode}: {rc.stderr.strip()[:200]}")
+    else:
+        for line in rc.stdout.splitlines():
+            print(f"    {line}")
+
+    # slug = what ensure_property() minted: slugify(site_addr + site_city)
+    slug = _slugify_addr(f'{match.get("site_addr","")}-{match.get("site_city","")}') or f"parcel-{loc_id}"
+    emit_log("address_datamine", address=address, loc_id=loc_id, slug=slug)
+    print(f"  🧱 Property slug: {slug}")
+    return {"slug": slug, "loc_id": loc_id, "found": True, "status": "ok", "parcel": match}
+
+
+def step_camera_capture(slug: str, dry: bool) -> dict:
+    """Step 1: Start a camera capture session and record a walkthrough.
+
+    Returns the session_id for later packaging.
+    """
+    print("\n📷 Step 1: Camera walkthrough capture")
+    if dry:
+        print("  [dry] Would start camera_primitive session for walkthrough capture")
+        return {"session_id": "dry-session", "status": "dry"}
+
+    if not check_service(7823, "camera_primitive"):
+        print("  ⚠ camera_primitive not running on :7823 — start it with: ./launch camera")
+        return {"session_id": None, "status": "skipped_no_service"}
+
+    import urllib.request
+    try:
+        # Start session
+        req = urllib.request.Request(
+            f"{CAMERA_API}/start",
+            data=json.dumps({
+                "kind": "video",
+                "owner": "archviz_slug_pipeline",
+                "consumer": "lyv/archviz",
+                "meta": {"slug": slug, "pipeline": "archviz_slug_pipeline"},
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read().decode())
+        session_id = result.get("session_id")
+        print(f"  ✅ Camera session started: {session_id}")
+        print(f"  📹 Open http://127.0.0.1:7823/api/camera/client.js in a browser to capture")
+        print(f"  📹 Or use the slug page camera button at http://127.0.0.1:7812/lyv/slug/{slug}")
+        emit_log("camera_session_started", session_id=session_id, slug=slug)
+        return {"session_id": session_id, "status": "started"}
+    except Exception as e:
+        print(f"  ❌ Camera session failed: {e}")
+        emit_log("camera_session_error", error=str(e), slug=slug)
+        return {"session_id": None, "status": "error", "error": str(e)}
+
+
+def step_walkthrough_package(slug: str, session_id: str | None, dry: bool) -> dict:
+    """Step 2: Package captured video into a walkthrough bundle.
+
+    Looks for the most recent capture in walkthroughs/ or captures/.
+    """
+    print("\n🎬 Step 2: Walkthrough packaging")
+    if dry:
+        print("  [dry] Would run: bin/walkthrough_tour <source> --kind realestate --label <slug>")
+        return {"walkthrough_cid": "dry-cid", "status": "dry"}
+
+    # Find the most recent capture
+    source = None
+    for base in (WALKTHROUGHS, ATLAS / "captures", ATLAS / "stores" / "camera_primitive" / "blobs"):
+        if not base.is_dir():
+            continue
+        candidates = sorted(base.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand in candidates:
+            if cand.is_dir():
+                for vid in cand.glob("source.*"):
+                    source = vid
+                    break
+            if source:
+                break
+        if source:
+            break
+
+    if not source:
+        print("  ⚠ No captured video found. Run with --capture first, or record via the slug page.")
+        return {"walkthrough_cid": None, "status": "skipped_no_source"}
+
+    print(f"  📁 Source: {source}")
+
+    walkthrough_tour = BIN / "walkthrough_tour"
+    if not walkthrough_tour.is_file():
+        print("  ⚠ bin/walkthrough_tour not found")
+        return {"walkthrough_cid": None, "status": "skipped_no_bin"}
+
+    try:
+        label = slug.replace("-", " ").title()
+        cmd = [
+            str(walkthrough_tour), str(source),
+            "--kind", "realestate",
+            "--label", label,
+        ]
+        print(f"  🔧 Running: {' '.join(cmd)}")
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if cp.returncode == 0:
+            result = json.loads(cp.stdout.strip())
+            wcid = result.get("walkthrough_cid")
+            print(f"  ✅ Walkthrough packaged: {wcid}")
+            print(f"  🌐 Play: bundles/{wcid}/play.html")
+            emit_log("walkthrough_packaged", walkthrough_cid=wcid, slug=slug)
+            return {"walkthrough_cid": wcid, "status": "packaged", "play_html": f"bundles/{wcid}/play.html"}
+        else:
+            print(f"  ❌ walkthrough_tour failed: {cp.stderr[:200]}")
+            return {"walkthrough_cid": None, "status": "error", "error": cp.stderr[:200]}
+    except Exception as e:
+        print(f"  ❌ Walkthrough packaging failed: {e}")
+        return {"walkthrough_cid": None, "status": "error", "error": str(e)}
+
+
+def step_blueprint_render(slug: str, dry: bool) -> dict:
+    """Step 3: Generate a 3D blueprint render from floorplan data.
+
+    Uses blender_dispatch render-frames with a floorplan spine if available,
+    otherwise generates a stub floorplan from the property's room data.
+    """
+    print("\n📐 Step 3: 3D blueprint render")
+    if dry:
+        print("  [dry] Would run: bin/blender_dispatch render-frames --scene <spine> --passes combined,depth")
+        return {"asset_cid": "dry-cid", "status": "dry"}
+
+    # Check if blender is available
+    blender_dispatch = BIN / "blender_dispatch"
+    if not blender_dispatch.is_file():
+        print("  ⚠ bin/blender_dispatch not found")
+        return {"asset_cid": None, "status": "skipped_no_bin"}
+
+    # Try to get property data for floorplan
+    prop = get_property(slug)
+    blueprints = prop.get("blueprints", []) if prop else []
+    floor_plans = [b for b in blueprints if b.get("kind") == "floor_plan"]
+
+    # Build a floorplan spine from blueprint room_layout
+    spine_path = None
+    if floor_plans:
+        fp = floor_plans[0]
+        room_layout = fp.get("room_layout") or {}
+        rooms = room_layout.get("rooms", [])
+        if rooms:
+            # Build a simple floorplan spine
+            nodes = []
+            for i, room in enumerate(rooms):
+                w = room.get("width", 12)
+                d = room.get("depth", 10)
+                h = room.get("height", 8)
+                x = room.get("x", i * 15)
+                y = room.get("y", 0)
+                nodes.append({
+                    "name": room.get("name", f"Room {i+1}"),
+                    "pos": [x, 0, y],
+                    "scale": [w, h, d],
+                    "rot_euler_deg": [0, 0, 0],
+                })
+            # Camera path: start at the first room, look across the footprint
+            if nodes:
+                cx = sum(n["pos"][0] for n in nodes) / len(nodes)
+                cz = sum(n["pos"][2] for n in nodes) / len(nodes)
+                camera_path = [[cx, 5.5, cz + 20]]  # 5.5ft eye level, 20ft back
+                spine = {"nodes": nodes, "camera_path": camera_path}
+                spine_dir = STORES / "floorplan_spines"
+                spine_dir.mkdir(parents=True, exist_ok=True)
+                spine_path = spine_dir / f"{slug}_floorplan_spine.json"
+                spine_path.write_text(json.dumps(spine, indent=2))
+                print(f"  📐 Built floorplan spine: {len(nodes)} rooms → {spine_path}")
+
+    if not spine_path:
+        # Generate a default single-room spine
+        spine = {
+            "nodes": [
+                {"name": "Main Floor", "pos": [0, 0, 0], "scale": [30, 9, 25], "rot_euler_deg": [0, 0, 0]},
+            ],
+            "camera_path": [[15, 5.5, 20]],
+        }
+        spine_dir = STORES / "floorplan_spines"
+        spine_dir.mkdir(parents=True, exist_ok=True)
+        spine_path = spine_dir / f"{slug}_default_spine.json"
+        spine_path.write_text(json.dumps(spine, indent=2))
+        print(f"  📐 Generated default floorplan spine → {spine_path}")
+
+    try:
+        cmd = [
+            str(blender_dispatch), "render-frames",
+            "--scene", str(spine_path),
+            "--passes", "combined,depth",
+            "--engine", "eevee",
+            "--samples", "16",
+        ]
+        print(f"  🔧 Running: {' '.join(cmd)}")
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if cp.returncode == 0:
+            result = json.loads(cp.stdout.strip())
+            asset_cid = result.get("asset_cid") or result.get("registered_asset_cid", "")
+            output = result.get("output_path", "")
+            print(f"  ✅ Blueprint rendered: {asset_cid}")
+            if output:
+                print(f"  📁 Output: {output}")
+            emit_log("blueprint_rendered", asset_cid=asset_cid, slug=slug, output=output)
+            return {"asset_cid": asset_cid, "status": "rendered", "output": output}
+        else:
+            # Graceful degrade — blender may not be installed
+            if "blender_binary_not_found" in cp.stdout or "skipped_no_blender" in cp.stdout:
+                print("  ⚠ Blender not installed — blueprint render skipped (stub manifest written)")
+                return {"asset_cid": None, "status": "skipped_no_blender"}
+            print(f"  ❌ Blueprint render failed: {cp.stderr[:200]}")
+            return {"asset_cid": None, "status": "error", "error": cp.stderr[:200]}
+    except subprocess.TimeoutExpired:
+        print("  ❌ Blueprint render timed out (300s)")
+        return {"asset_cid": None, "status": "timeout"}
+    except Exception as e:
+        print(f"  ❌ Blueprint render failed: {e}")
+        return {"asset_cid": None, "status": "error", "error": str(e)}
+
+
+def step_slug_page(slug: str, dry: bool) -> dict:
+    """Step 4: Generate the slug page and verify it's served."""
+    print("\n🌐 Step 4: Slug page generation")
+    if dry:
+        print(f"  [dry] Slug page would be served at: http://127.0.0.1:7812/lyv/slug/{slug}")
+        return {"url": f"http://127.0.0.1:7812/lyv/slug/{slug}", "status": "dry"}
+
+    if not check_service(7812, "lyv_hub"):
+        print("  ⚠ lyv_hub not running on :7812 — start it with: ./launch lyv")
+        return {"url": None, "status": "skipped_no_service"}
+
+    import urllib.request
+    url = f"http://127.0.0.1:7812/lyv/slug/{slug}"
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode()
+            size = len(html)
+        print(f"  ✅ Slug page served: {url} ({size // 1024} KB)")
+        emit_log("slug_page_served", slug=slug, url=url, size_bytes=size)
+        return {"url": url, "status": "served", "size_bytes": size}
+    except Exception as e:
+        print(f"  ❌ Slug page not reachable: {e}")
+        print(f"  💡 The page is generated on-demand — visit: {url}")
+        return {"url": url, "status": "generated_on_demand"}
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="archviz_slug_pipeline — end-to-end property slug page pipeline",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  bin/archviz_slug_pipeline 14-high-st-danvers
+  bin/archviz_slug_pipeline --address "14 High St, Danvers, MA" --capture
+  bin/archviz_slug_pipeline 14-high-st-danvers --capture --dry
+        """,
+    )
+    ap.add_argument("slug", nargs="?", help="Property slug (e.g. 14-high-st-danvers)")
+    ap.add_argument("--address", help="Street address to datamine → property slug (assessor parcel + blueprint prediction)")
+    ap.add_argument("--theme", choices=["classic", "coastal", "ruby", "forest"], help="Realtor theme for the shareable slug link")
+    ap.add_argument("--capture", action="store_true", help="Start a camera walkthrough capture session")
+    ap.add_argument("--no-blueprint", action="store_true", help="Skip 3D blueprint render")
+    ap.add_argument("--dry", action="store_true", help="Dry run — show what would happen")
+    args = ap.parse_args()
+
+    if not args.slug and not args.address:
+        ap.error("slug or --address required")
+
+    results = {"pipeline_id": None, "steps": {}}
+
+    # Step 0: Address datamine (optional)
+    slug = args.slug
+    if args.address:
+        step0 = step_address_datamine(args.address, args.dry)
+        results["steps"]["address_datamine"] = step0
+        slug = step0.get("slug") or slug
+        if not slug:
+            print("  ❌ Could not derive a slug from the address.")
+            return 1
+    pipeline_id = str(uuid.uuid4())[:8]
+
+    print(f"╔══════════════════════════════════════════════════════════╗")
+    print(f"║  ARCHVIZ SLUG PIPELINE  ·  {slug}  ·  {pipeline_id}  ║")
+    print(f"╚══════════════════════════════════════════════════════════╝")
+
+    if args.dry:
+        print("  🔍 DRY RUN — no changes will be made\n")
+
+    emit_log("pipeline_start", pipeline_id=pipeline_id, slug=slug, capture=args.capture,
+             blueprint=not args.no_blueprint, dry=args.dry)
+
+    # Check property exists
+    prop = get_property(slug)
+    if prop:
+        print(f"  🏠 Property: {prop.get('title')} — {prop.get('address')}, {prop.get('city')} {prop.get('state')}")
+        print(f"  💰 {prop.get('price','?')} | {prop.get('beds','?')} bed / {prop.get('baths','?')} bath / {prop.get('sqft','?')} sqft")
+    else:
+        print(f"  ⚠ Property '{slug}' not found in lyv database.")
+        print(f"  💡 Create it first: curl -X POST {LYV_API}/properties -H 'Content-Type: application/json'")
+        print(f"     -d '{{\"slug\":\"{slug}\",\"title\":\"{slug.replace('-',' ').title()}\"}}'")
+        if not args.dry:
+            print("  Continuing anyway — slug page will 404 until property exists.")
+
+    results["pipeline_id"] = pipeline_id
+    results["slug"] = slug
+    results.setdefault("steps", {})
+
+    # Step 1: Camera capture (optional)
+    if args.capture:
+        results["steps"]["camera"] = step_camera_capture(slug, args.dry)
+    else:
+        print("\n📷 Step 1: Camera capture — skipped (use --capture to enable)")
+
+    # Step 2: Walkthrough packaging
+    session_id = results.get("steps", {}).get("camera", {}).get("session_id")
+    results["steps"]["walkthrough"] = step_walkthrough_package(slug, session_id, args.dry)
+
+    # Step 3: Blueprint render
+    if not args.no_blueprint:
+        results["steps"]["blueprint"] = step_blueprint_render(slug, args.dry)
+    else:
+        print("\n📐 Step 3: Blueprint render — skipped (--no-blueprint)")
+
+    # Step 4: Slug page
+    results["steps"]["slug_page"] = step_slug_page(slug, args.dry)
+
+    # Summary
+    print(f"\n{'─' * 60}")
+    print(f"  Pipeline complete: {pipeline_id}")
+    slug_url = results["steps"].get("slug_page", {}).get("url") or f"http://127.0.0.1:7812/lyv/slug/{slug}"
+    if args.theme:
+        slug_url += f"?theme={args.theme}"
+    print(f"  🌐 Slug page: {slug_url}")
+    wc = results["steps"].get("walkthrough", {})
+    if wc.get("play_html"):
+        print(f"  🎬 Virtual tour: {wc['play_html']}")
+    bc = results["steps"].get("blueprint", {})
+    if bc.get("output"):
+        print(f"  📐 Blueprint: {bc['output']}")
+    print(f"  📋 Log: logs/archviz_slug_pipeline.jsonl")
+    print(f"{'─' * 60}")
+
+    emit_log("pipeline_complete", pipeline_id=pipeline_id, slug=slug, results=results)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,239 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_bb_emit — M5 convergence · .bb-everywhere doctrine wire.
+
+Spec: docs/CIPHER_SUPERMODEL.md §1 (S8 cache promotion) · /data/Projects/CLAUDE.md
+"BB EVERYWHERE" prime directive ·
+passes/algorithm_op_language_v0.json (28 OP_KINDS).
+
+Converts a converged chain_cache entry into a .bb program — a typed
+OpKind instruction sequence that any gently-bb-loop consumer can execute
+without re-running router + experts. The .bb IS the converged answer in
+substrate form.
+
+CLI:
+
+    bin/cipher_bb_emit from-cache <sig>                  # one cache row → one .bb
+    bin/cipher_bb_emit promote --threshold 20            # all cache rows seen ≥N times
+    bin/cipher_bb_emit list                              # all emitted .bb programs
+    bin/cipher_bb_emit show <bb_cid>                     # print one .bb program
+
+Layout:
+
+    forge/learnings/chain_cache/<sig>.json   ← M5 cache (input)
+    forge/bb/cipher/<bb_cid>.bb              ← emitted program (output · one per converged cache row)
+    forge/bb/cipher/INDEX.json               ← {bb_cid: {slug, sig, ts, ...}}
+
+.bb program shape (matches algorithm_op_language_v0 conventions · 1 line per op):
+
+    {"op":"OP_INIT",      "field":"text",   "value":"<input>"}
+    {"op":"OP_LOOKUP",    "table":"cipher_native_registry", "key":"<slug>"}
+    {"op":"OP_DISPATCH",  "tool":"cipher_native", "op_arg":"decrypt", "params":{...}}
+    {"op":"OP_REDUCE",    "field":"output"}
+    {"op":"OP_TERMINATE", "result_field":"output"}
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CACHE_DIR = ATLAS / "forge" / "learnings" / "chain_cache"
+BB_DIR = ATLAS / "forge" / "bb" / "cipher"
+BB_INDEX = BB_DIR / "INDEX.json"
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _ensure_dirs() -> None:
+    BB_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _bb_cid(slug: str, params: dict, sig: str) -> str:
+    payload = ("\x1f".join([
+        "cipher_bb_v0", slug, json.dumps(params, sort_keys=True), sig
+    ])).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _ops_for_solve(rec: dict) -> list[dict]:
+    """Compile a cache record into an ordered OpKind sequence."""
+    winner = rec.get("winner") or {}
+    slug = winner.get("slug") or rec.get("slug") or "unknown"
+    params = (rec.get("native") or {}).get("params") or rec.get("params") or {}
+    mode = (rec.get("mode") or "decrypt").lower()
+    op_arg = "decrypt" if mode in ("auto", "decrypt") else mode
+    provenance = winner.get("provenance") or rec.get("path") or "cipher_native"
+
+    ops: list[dict] = []
+    ops.append({"op": "OP_INIT",
+                "field": "text",
+                "value": "<runtime_input>",
+                "src_sig": rec.get("sig")})
+    if rec.get("ascii_profile"):
+        ops.append({"op": "OP_LOOKUP",
+                    "table": "ascii_profile_cache",
+                    "key":   rec["sig"],
+                    "out":   "ascii_profile"})
+    ops.append({"op": "OP_LOOKUP",
+                "table": "cipher_native_registry",
+                "key":   slug,
+                "out":   "expert"})
+    ops.append({"op": "OP_DISPATCH",
+                "tool":   "cipher_native",
+                "op_arg": op_arg,
+                "slug":   slug,
+                "params": params,
+                "input_field":  "text",
+                "output_field": "ciphertext_or_plaintext"})
+    ops.append({"op": "OP_REDUCE",
+                "field": "ciphertext_or_plaintext",
+                "into":  "winner_output"})
+    ops.append({"op": "OP_TERMINATE",
+                "result_field": "winner_output",
+                "provenance":   provenance,
+                "confidence":   winner.get("confidence", 1.0)})
+    return ops
+
+
+def _emit_bb(rec: dict) -> dict:
+    _ensure_dirs()
+    winner = rec.get("winner") or {}
+    slug = winner.get("slug") or rec.get("slug") or "unknown"
+    params = (rec.get("native") or {}).get("params") or rec.get("params") or {}
+    sig = rec.get("sig", "")
+    cid = _bb_cid(slug, params, sig)
+    bb_path = BB_DIR / f"{cid}.bb"
+    header = {
+        "op":          "OP_HEADER",
+        "bb_cid":      cid,
+        "doctrine":    "bb-everywhere · CIPHER_SUPERMODEL M5 convergence",
+        "slug":        slug,
+        "params":      params,
+        "src_chain_cache_sig": sig,
+        "emitted_at":  _now_iso(),
+        "emitted_by":  "cipher_bb_emit",
+        "schema":      "algorithm_op_language_v0",
+    }
+    lines = [json.dumps(header, ensure_ascii=False)]
+    for op in _ops_for_solve(rec):
+        lines.append(json.dumps(op, ensure_ascii=False))
+    bb_path.write_text("\n".join(lines) + "\n")
+    return {"bb_cid": cid, "path": str(bb_path), "slug": slug, "n_ops": len(lines)}
+
+
+def _load_index() -> dict:
+    if BB_INDEX.exists():
+        try:
+            return json.loads(BB_INDEX.read_text())
+        except json.JSONDecodeError:
+            pass
+    return {"updated_at": None, "programs": {}}
+
+
+def _save_index(idx: dict) -> None:
+    _ensure_dirs()
+    idx["updated_at"] = _now_iso()
+    BB_INDEX.write_text(json.dumps(idx, ensure_ascii=False, indent=2))
+
+
+def _index_record(rec: dict, emit_rec: dict) -> dict:
+    return {
+        "slug":     emit_rec["slug"],
+        "sig":      rec.get("sig"),
+        "n_ops":   emit_rec["n_ops"],
+        "ts":       _now_iso(),
+        "mode":     rec.get("mode"),
+        "path":     rec.get("path"),
+        "winner_confidence": (rec.get("winner") or {}).get("confidence"),
+    }
+
+
+def cmd_from_cache(args: argparse.Namespace) -> int:
+    p = CACHE_DIR / f"{args.sig}.json"
+    if not p.exists():
+        print(json.dumps({"error": f"no cache row for sig={args.sig}"}, indent=2))
+        return 2
+    rec = json.loads(p.read_text())
+    emit_rec = _emit_bb(rec)
+    idx = _load_index()
+    idx["programs"][emit_rec["bb_cid"]] = _index_record(rec, emit_rec)
+    _save_index(idx)
+    print(json.dumps(emit_rec, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    """Emit .bb for every cache row currently present (cache row already
+    represents a converged answer · spec §1 S8 caches after threshold).
+    --threshold is a forward-compat knob: we tag rows below threshold so a
+    later sweep can re-evaluate · for now, emit everything in the cache."""
+    if not CACHE_DIR.exists():
+        print(json.dumps({"emitted": 0, "note": "no cache dir"}, indent=2))
+        return 0
+    idx = _load_index()
+    emitted: list[dict] = []
+    skipped = 0
+    for p in CACHE_DIR.glob("*.json"):
+        try:
+            rec = json.loads(p.read_text())
+        except json.JSONDecodeError:
+            continue
+        if not (rec.get("winner") or {}).get("output"):
+            skipped += 1
+            continue
+        em = _emit_bb(rec)
+        idx["programs"][em["bb_cid"]] = _index_record(rec, em)
+        emitted.append(em)
+    _save_index(idx)
+    print(json.dumps({"emitted": len(emitted), "skipped_no_winner": skipped,
+                      "samples": emitted[:5]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    idx = _load_index()
+    print(json.dumps(idx, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    p = BB_DIR / f"{args.bb_cid}.bb"
+    if not p.exists():
+        print(json.dumps({"error": f"no .bb at {p}"}), file=sys.stderr)
+        return 2
+    sys.stdout.write(p.read_text())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_bb_emit", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pf = sub.add_parser("from-cache", help="emit one .bb from a chain_cache sig")
+    pf.add_argument("sig")
+    pf.set_defaults(func=cmd_from_cache)
+
+    pp = sub.add_parser("promote", help="emit .bb for every cache row currently present")
+    pp.add_argument("--threshold", type=int, default=20, help="forward-compat (not enforced yet)")
+    pp.set_defaults(func=cmd_promote)
+
+    pl = sub.add_parser("list", help="show INDEX.json")
+    pl.set_defaults(func=cmd_list)
+
+    ps = sub.add_parser("show", help="print one .bb program")
+    ps.add_argument("bb_cid")
+    ps.set_defaults(func=cmd_show)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

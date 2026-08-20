@@ -1,0 +1,487 @@
+#!/data/Projects/ATLAS/.venv/bin/python3
+"""bin/cipher_oracle — M1.1 corpus mint · the teacher for the router LoRA.
+
+Spec: docs/ML_PLAN.md §3 M1.1 · docs/CIPHER_AI.md §3.4 · docs/CIPHER_SUPERMODEL.md §1.
+
+Uses bin/cipher_native as the deterministic teacher to generate
+(plaintext, ciphertext, slug, params) training rows. Writes per-slug
+oracle.jsonl files and a rolled-up INDEX.json. Caller-friendly resumable
+mint: re-runs append, deterministic seeds keep rows reproducible.
+
+CLI:
+
+    bin/cipher_oracle mint --slug rot13 --n 100
+    bin/cipher_oracle mint --all --n 50
+    bin/cipher_oracle stats
+    bin/cipher_oracle sample <slug> --n 5
+    bin/cipher_oracle verify --slug rot13 --n 10    # round-trip check
+
+Output layout (matches CIPHER_AI.md §4.4):
+
+    dataset/cipher_ai/<slug>/oracle.jsonl    · {row_cid, plaintext, ciphertext, slug, params, ts}
+    dataset/cipher_ai/INDEX.json             · {<slug>: count, ...}
+
+Row schema (one JSONL line):
+
+    {
+      "row_cid":      "<sha256[:16]>",
+      "slug":         "rot13",
+      "plaintext":    "the quick brown fox",
+      "ciphertext":   "gur dhvpx oebja sbk",
+      "params":       {"shift": 13},
+      "difficulty":   "easy|medium|hard",
+      "len_class":    "short|med|long",
+      "ts":           "2026-06-23T...Z",
+      "minted_by":    "cipher_oracle",
+      "seed":         "<deterministic seed>"
+    }
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+ATLAS = Path("/data/Projects/ATLAS")
+CIPHER_NATIVE = ATLAS / "bin" / "cipher_native"
+DATASET = ATLAS / "dataset" / "cipher_ai"
+INDEX_PATH = DATASET / "INDEX.json"
+
+MIN_CT_LEN = 30  # Drop ciphertexts shorter than this · removes base-family ambiguity
+
+# Family groupings (per docs/CIPHER_FAMILY_HEADS.md §2)
+FAMILIES: dict[str, list[str]] = {
+    "base":  ["base32", "base58", "base64"],
+    "hash":  ["md5", "sha256", "blake3", "hex"],
+    "shift": ["rot13", "rot47", "caesar", "atbash"],
+    "vig":   ["vigenere", "autokey", "beaufort", "gronsfeld"],
+}
+
+# 22 slugs from cipher_native · curated parameter sweeps per cipher
+SLUG_PARAMS: dict[str, list[dict]] = {
+    "rot13":     [{}],
+    "rot47":     [{}],
+    "atbash":    [{}],
+    "caesar":    [{"shift": s} for s in [1, 3, 5, 7, 11, 17, 19, 23]],
+    "a1z26":     [{"sep": "-"}, {"sep": " "}, {"sep": ","}],
+    "leet":      [{}],
+    "bacon":     [{}],
+    "vigenere":  [{"key": k} for k in ["ATLAS", "SECRET", "KEY", "ZERO", "PROXY", "CIPHER", "ORACLE"]],
+    "autokey":   [{"key": k} for k in ["ATLAS", "ZERO", "CIPHER"]],
+    "beaufort":  [{"key": k} for k in ["ATLAS", "SECRET", "ZERO"]],
+    "gronsfeld": [{"key": k} for k in ["31415", "12345", "13579"]],
+    "rail-fence":[{"rails": r} for r in [2, 3, 4, 5, 7]],
+    "polybius":  [{}],
+    "base64":    [{}],
+    "base32":    [{}],
+    "base58":    [{}],
+    "hex":       [{}],
+    "binary":    [{}],
+    "morse":     [{}],
+    "sha256":    [{}],
+    "md5":       [{}],
+    "blake3":    [{}],
+    "crc32":     [{}],
+    "luhn":      [{}],
+}
+
+# Curated multi-difficulty plaintext pool
+WORDS_SHORT = [
+    "atlas", "cipher", "zero", "proxy", "oracle", "claude", "tom",
+    "hello", "world", "secret", "decode", "encode", "key", "block",
+]
+PHRASES_MED = [
+    "the quick brown fox jumps over the lazy dog",
+    "pack my box with five dozen liquor jugs",
+    "sphinx of black quartz judge my vow",
+    "how vexingly quick daft zebras jump",
+    "we are discovered flee at once",
+    "meet me at the old library at midnight",
+    "the chains are the code the hashes are the law",
+    "every folder has its own claude markdown",
+    "atlas is the os operator not a project",
+    "cascade the prompt do not write it by hand",
+]
+PARAGRAPHS_LONG = [
+    "atlas is the operating system that runs the entire nixstring system. "
+    "every folder has its own claude markdown file that captures the doctrine "
+    "of that scope. hashes are the code. recipes are append only. the cascade "
+    "is the predictive engine that walks the dag and emits a perfect prompt "
+    "deterministically without inference.",
+    "the cipher supermodel routes by ascii sniff then decision tree then "
+    "router lora then expert pool. native experts cover the common cases. "
+    "the headless chromium expert covers the long tail of one thousand two "
+    "hundred eighty four dcode tools. every solve writes a chain row. after "
+    "twenty same signature wins the answer hardens into the chain cache.",
+]
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _row_cid(slug: str, params: dict, plaintext: str) -> str:
+    payload = ("\x1f".join([
+        slug, json.dumps(params, sort_keys=True), plaintext
+    ])).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _ensure_dirs() -> None:
+    DATASET.mkdir(parents=True, exist_ok=True)
+
+
+def _slug_dir(slug: str) -> Path:
+    d = DATASET / slug
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _slug_file(slug: str) -> Path:
+    return _slug_dir(slug) / "oracle.jsonl"
+
+
+def _native_run(slug: str, op: str, text: str, params: dict) -> dict:
+    cmd = [str(CIPHER_NATIVE), "run", slug, "--op", op, "--input", text]
+    for k, v in params.items():
+        cmd += ["--param", f"{k}={v}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if not r.stdout:
+        return {"ok": False, "error": r.stderr.strip()[:200]}
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "non-json output"}
+
+
+def _existing_cids(slug: str) -> set[str]:
+    fp = _slug_file(slug)
+    if not fp.exists():
+        return set()
+    cids: set[str] = set()
+    for line in fp.open():
+        try:
+            row = json.loads(line)
+            cid = row.get("row_cid")
+            if cid:
+                cids.add(cid)
+        except json.JSONDecodeError:
+            continue
+    return cids
+
+
+def _difficulty_for(plaintext: str) -> tuple[str, str]:
+    n = len(plaintext)
+    if n <= 12:
+        return "easy", "short"
+    if n <= 80:
+        return "medium", "med"
+    return "hard", "long"
+
+
+def _plaintext_pool(rng: random.Random) -> list[str]:
+    pool: list[str] = []
+    pool.extend(WORDS_SHORT)
+    pool.extend(PHRASES_MED)
+    pool.extend(PARAGRAPHS_LONG)
+    # multi-word combos for medium variety
+    for _ in range(10):
+        pool.append(" ".join(rng.sample(WORDS_SHORT, k=3)))
+    # NLTK words corpus expansion · 236K words gives near-unlimited variety.
+    # Pool prioritizes LONGER plaintexts (≥30 char target) so the MIN_CT_LEN
+    # filter doesn't reject most candidates · this is the M1 corpus-quality lift.
+    try:
+        from nltk.corpus import words as _nltk_words  # type: ignore[import-not-found]
+        wlist = _nltk_words.words()
+
+        def _rand_words(n_words: int, min_len: int = 3, max_len: int = 14) -> str:
+            picks: list[str] = []
+            while len(picks) < n_words:
+                w = rng.choice(wlist)
+                if w.isalpha() and min_len <= len(w) <= max_len:
+                    picks.append(w.lower())
+            return " ".join(picks)
+
+        # 2000 medium phrases (5-10 words → 25-80 chars typical)
+        for _ in range(2000):
+            pool.append(_rand_words(rng.randint(5, 10)))
+        # 1500 longer sentences (10-18 words → 60-140 chars)
+        for _ in range(1500):
+            pool.append(_rand_words(rng.randint(10, 18)))
+        # 500 paragraph-class (18-30 words → 120-220 chars)
+        for _ in range(500):
+            pool.append(_rand_words(rng.randint(18, 30)))
+        # 200 large blobs (30-60 words → 180-440 chars · stress test for caps)
+        for _ in range(200):
+            pool.append(_rand_words(rng.randint(30, 60)))
+        # Some single long words for hash/checksum slugs (still gets ciphertext
+        # length from the hash output, not plaintext)
+        for _ in range(300):
+            pool.append(_rand_words(rng.randint(2, 4)))
+    except Exception:
+        pass
+    return pool
+
+
+def _existing_cids_from_file(fp: Path) -> set[str]:
+    if not fp.exists():
+        return set()
+    cids: set[str] = set()
+    for line in fp.open():
+        try:
+            row = json.loads(line)
+            cid = row.get("row_cid")
+            if cid:
+                cids.add(cid)
+        except json.JSONDecodeError:
+            continue
+    return cids
+
+
+def mint_for_slug(slug: str, n: int, seed: int = 0,
+                  min_ct_len: int | None = None,
+                  out_file: Path | None = None) -> dict:
+    if slug not in SLUG_PARAMS:
+        raise SystemExit(f"unknown slug: {slug}")
+    ct_floor = MIN_CT_LEN if min_ct_len is None else min_ct_len
+    rng = random.Random(seed if seed else hashlib.sha256(slug.encode()).digest()[0])
+    pool = _plaintext_pool(rng)
+    params_options = SLUG_PARAMS[slug]
+    fp = out_file if out_file is not None else _slug_file(slug)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    existing = _existing_cids_from_file(fp)
+    minted = 0
+    skipped = 0
+    failed = 0
+    with fp.open("a") as f:
+        attempts = 0
+        # Increase the attempt cap when min_ct_len is high — short plaintexts
+        # mapped through alpha-only ciphers won't reach the floor, so we need
+        # more pool draws to find rows that pass.
+        cap_mult = 12 if ct_floor > MIN_CT_LEN else 6
+        while minted < n and attempts < n * cap_mult:
+            attempts += 1
+            plaintext = rng.choice(pool)
+            params = dict(rng.choice(params_options))
+            cid = _row_cid(slug, params, plaintext)
+            if cid in existing:
+                skipped += 1
+                continue
+            rec = _native_run(slug, "encrypt", plaintext, params)
+            if not rec.get("ok"):
+                failed += 1
+                continue
+            ct = rec.get("output", "") or ""
+            if len(ct) < ct_floor:
+                # too short — base-family encodings are ambiguous below ~30 chars
+                skipped += 1
+                continue
+            difficulty, len_class = _difficulty_for(plaintext)
+            row = {
+                "row_cid":    cid,
+                "slug":       slug,
+                "plaintext":  plaintext,
+                "ciphertext": rec["output"],
+                "params":     params,
+                "difficulty": difficulty,
+                "len_class":  len_class,
+                "ts":         _now_iso(),
+                "minted_by":  "cipher_oracle",
+                "seed":       f"sha256(slug)={hashlib.sha256(slug.encode()).hexdigest()[:8]}",
+                "model_input_text":  rec["output"],
+                "model_output_text": f"slug={slug} params={json.dumps(params, sort_keys=True)}",
+            }
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            existing.add(cid)
+            minted += 1
+    return {"slug": slug, "minted": minted, "skipped": skipped, "failed": failed,
+            "attempts": attempts, "total_rows": len(existing)}
+
+
+def _update_index() -> dict:
+    _ensure_dirs()
+    counts: dict[str, int] = {}
+    for slug_dir in DATASET.iterdir():
+        if not slug_dir.is_dir():
+            continue
+        fp = slug_dir / "oracle.jsonl"
+        if not fp.exists():
+            continue
+        n = sum(1 for _ in fp.open())
+        counts[slug_dir.name] = n
+    idx = {
+        "updated_at": _now_iso(),
+        "slugs":      counts,
+        "total_rows": sum(counts.values()),
+        "n_slugs":    len(counts),
+    }
+    INDEX_PATH.write_text(json.dumps(idx, ensure_ascii=False, indent=2))
+    return idx
+
+
+def cmd_mint(args: argparse.Namespace) -> int:
+    # Family mode: filter slug set + route output to families/<family>/oracle.jsonl
+    family = getattr(args, "family", None)
+    if family:
+        if family not in FAMILIES:
+            print(f"unknown family: {family} · expected one of {sorted(FAMILIES)}",
+                  file=sys.stderr)
+            return 2
+        targets = list(FAMILIES[family])
+    elif args.all:
+        targets = sorted(SLUG_PARAMS.keys())
+    else:
+        if not args.slug:
+            print("must pass --slug SLUG OR --all OR --family FAMILY", file=sys.stderr)
+            return 2
+        targets = [args.slug]
+
+    min_ct = getattr(args, "min_ct_len", None)
+
+    # Determine output file per slug. In family mode all slugs write to ONE
+    # combined oracle.jsonl per family. Otherwise per-slug default location.
+    fam_out_file: Path | None = None
+    if family:
+        fam_out_file = DATASET / "families" / family / "oracle.jsonl"
+        fam_out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    summary: list[dict] = []
+    for slug in targets:
+        out_file = fam_out_file  # single combined file when in family mode
+        rec = mint_for_slug(slug, args.n, seed=args.seed,
+                            min_ct_len=min_ct, out_file=out_file)
+        summary.append(rec)
+        print(f"  {slug:18s}  minted={rec['minted']:4d}  skipped={rec['skipped']:4d}  "
+              f"failed={rec['failed']:3d}  total={rec['total_rows']:5d}",
+              file=sys.stderr)
+
+    if family:
+        fam_idx = {
+            "family":     family,
+            "members":    FAMILIES[family],
+            "min_ct_len": min_ct if min_ct is not None else MIN_CT_LEN,
+            "out_file":   str(fam_out_file),
+            "total_rows": sum(1 for _ in fam_out_file.open()) if fam_out_file.exists() else 0,
+            "updated_at": _now_iso(),
+        }
+        idx_path = fam_out_file.parent / "INDEX.json"
+        idx_path.write_text(json.dumps(fam_idx, ensure_ascii=False, indent=2))
+        print(json.dumps({"results": summary, "family_index": fam_idx},
+                         ensure_ascii=False, indent=2))
+    else:
+        idx = _update_index()
+        print(json.dumps({"results": summary, "index": idx}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_stats(_args: argparse.Namespace) -> int:
+    idx = _update_index()
+    print(json.dumps(idx, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_sample(args: argparse.Namespace) -> int:
+    fp = _slug_file(args.slug)
+    if not fp.exists():
+        print(json.dumps({"error": f"no oracle file for {args.slug}"}))
+        return 2
+    rows = []
+    for line in fp.open():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+        if len(rows) >= args.n:
+            break
+    print(json.dumps({"slug": args.slug, "samples": rows}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Round-trip verify: re-decrypt N rows and confirm plaintext matches."""
+    fp = _slug_file(args.slug)
+    if not fp.exists():
+        print(json.dumps({"error": f"no oracle file for {args.slug}"}))
+        return 2
+    ok = 0
+    bad = 0
+    examples: list[dict] = []
+    for line in fp.open():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        rec = _native_run(row["slug"], "decrypt", row["ciphertext"], row.get("params", {}))
+        got = (rec.get("output") or "")
+        # Some ciphers (a1z26, bacon, morse) emit alphabet-only output. Polybius
+        # merges I/J. Verify accepts an alphanumeric-only case-insensitive match.
+        def _norm(s: str, slug: str) -> str:
+            s = "".join(c.lower() for c in s if c.isalnum())
+            if slug.startswith("polybius"):
+                s = s.replace("j", "i")
+            return s
+        match = (_norm(got, row["slug"]) == _norm(row["plaintext"], row["slug"]))
+        if match:
+            ok += 1
+        else:
+            bad += 1
+            if len(examples) < 3:
+                examples.append({
+                    "plaintext_expected": row["plaintext"],
+                    "decrypt_got":         got[:80],
+                    "ciphertext":          row["ciphertext"][:80],
+                    "params":              row.get("params", {}),
+                })
+        if ok + bad >= args.n:
+            break
+    print(json.dumps({
+        "slug":         args.slug,
+        "ok":           ok,
+        "bad":          bad,
+        "accuracy":     round(ok / max(1, ok + bad), 4),
+        "mismatches":   examples,
+    }, ensure_ascii=False, indent=2))
+    return 0 if bad == 0 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cipher_oracle", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("mint", help="mint N oracle pairs per slug")
+    pm.add_argument("--slug")
+    pm.add_argument("--all", action="store_true")
+    pm.add_argument("--family", choices=sorted(FAMILIES.keys()),
+                    help="mint a per-family corpus to dataset/cipher_ai/families/<family>/oracle.jsonl")
+    pm.add_argument("--n", type=int, default=20,
+                    help="rows PER slug · in --family mode total = n × |members|")
+    pm.add_argument("--seed", type=int, default=0)
+    pm.add_argument("--min-ct-len", type=int, default=None, dest="min_ct_len",
+                    help=f"override min ciphertext length floor (default {MIN_CT_LEN})")
+    pm.set_defaults(func=cmd_mint)
+
+    ps = sub.add_parser("stats", help="rebuild + emit INDEX.json")
+    ps.set_defaults(func=cmd_stats)
+
+    pp = sub.add_parser("sample", help="print first N rows for a slug")
+    pp.add_argument("slug")
+    pp.add_argument("--n", type=int, default=5)
+    pp.set_defaults(func=cmd_sample)
+
+    pv = sub.add_parser("verify", help="round-trip decrypt + confirm match")
+    pv.add_argument("--slug", required=True)
+    pv.add_argument("--n", type=int, default=10)
+    pv.set_defaults(func=cmd_verify)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

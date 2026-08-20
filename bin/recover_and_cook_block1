@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# bin/recover_and_cook_block1 · the full ritual
+#
+# 1. Load PUBKEY from ~/.env.wallet
+# 2. Derive the BTC address (handles hex pubkey · xpub/ypub/zpub · already-an-address)
+# 3. Query on-chain balance via mempool.space
+# 4. Cook both 3090 Ti GPUs (torch matmul · 30s default)
+# 5. Reverse-mine Block 1 (CPU · capped at N nonces)
+# 6. Print combined summary
+#
+# Envs:
+#   COOK_SECONDS=60     override GPU cook duration (default 30)
+#   MINE_CAP=10000000   override per-block mining cap (default 5,000,000)
+#   ENV_FILE=path       override default ~/.env.wallet path
+#
+# The PUBKEY value is NEVER echoed to stdout · only its derived address is shown.
+
+set -uo pipefail
+
+ENV_FILE="${ENV_FILE:-$HOME/.env.wallet}"
+COOK_SECONDS=${COOK_SECONDS:-30}
+MINE_CAP=${MINE_CAP:-5000000}
+VENV_PY=/data/Projects/ATLAS/.venv/bin/python3
+
+echo ""
+echo "  ╔═══════════════════════════════════════════════════════════════╗"
+echo "  ║  RECOVER + COOK + REVERSE-MINE BLOCK 1                          ║"
+echo "  ╚═══════════════════════════════════════════════════════════════╝"
+echo ""
+
+[ -f "$ENV_FILE" ] || { echo "  ✗ no env file at $ENV_FILE"; exit 1; }
+# shellcheck source=/dev/null
+. "$ENV_FILE" 2>/dev/null
+[ -n "${PUBKEY:-}" ] || { echo "  ✗ PUBKEY variable not found in $ENV_FILE"; exit 1; }
+
+PUBKEY_LEN=${#PUBKEY}
+PUBKEY_FIRST=${PUBKEY:0:6}
+PUBKEY_LAST=${PUBKEY: -4}
+echo "  ✓ PUBKEY loaded from $ENV_FILE"
+echo "    length=${PUBKEY_LEN} · preview=${PUBKEY_FIRST}…${PUBKEY_LAST} (full value redacted)"
+echo ""
+
+export PUBKEY
+
+# STEP 1 · derive address
+ADDR=$($VENV_PY <<'PYEOF'
+import os, hashlib, sys
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def b58enc(b):
+    n = int.from_bytes(b, "big"); s = ""
+    while n > 0: n, r = divmod(n, 58); s = B58[r] + s
+    for x in b:
+        if x == 0: s = "1" + s
+        else: break
+    return s
+
+pk = os.environ.get("PUBKEY", "").strip()
+# Already a P2PKH/P2SH address
+if pk and pk[0] in "13" and 26 <= len(pk) <= 35:
+    print(pk); sys.exit(0)
+# Already a bech32 address
+if pk.startswith(("bc1q", "bc1p", "tb1q", "tb1p")):
+    print(pk); sys.exit(0)
+# Extended public key (BIP32)
+if pk.startswith(("xpub", "ypub", "zpub", "Ypub", "Zpub")):
+    try:
+        from bip_utils import (Bip32Slip10Secp256k1,
+                               P2PKHAddrEncoder, P2WPKHAddrEncoder, P2SHAddrEncoder)
+        bip32 = Bip32Slip10Secp256k1.FromExtendedKey(pk)
+        # Derive m/0/0 from this xpub (account=0, change=0, index=0)
+        node = bip32.ChildKey(0).ChildKey(0)
+        pub_compressed = node.PublicKey().RawCompressed().ToBytes()
+        h160 = hashlib.new("ripemd160", hashlib.sha256(pub_compressed).digest()).digest()
+        v = b"\x00" + h160
+        cs = hashlib.sha256(hashlib.sha256(v).digest()).digest()[:4]
+        print(b58enc(v + cs))
+        sys.exit(0)
+    except Exception as e:
+        sys.stderr.write(f"xpub-derive failed: {e}\n"); sys.exit(1)
+
+# Treat as hex pubkey (33 or 65 byte serialized)
+try:
+    raw = bytes.fromhex(pk)
+except ValueError:
+    sys.stderr.write("PUBKEY is not hex / not a recognized address format\n"); sys.exit(1)
+if len(raw) not in (33, 65):
+    sys.stderr.write(f"hex pubkey length {len(raw)} bytes (expected 33 compressed or 65 uncompressed)\n")
+    sys.exit(1)
+h160 = hashlib.new("ripemd160", hashlib.sha256(raw).digest()).digest()
+v = b"\x00" + h160
+cs = hashlib.sha256(hashlib.sha256(v).digest()).digest()[:4]
+print(b58enc(v + cs))
+PYEOF
+)
+DERIVE_RC=$?
+if [ -z "$ADDR" ] || [ $DERIVE_RC -ne 0 ]; then
+    echo "  ✗ failed to derive address from PUBKEY"; exit 2
+fi
+echo "  ─── STEP 1 · ADDRESS DERIVATION ─────────────────────────────────"
+echo "    derived address: $ADDR"
+echo ""
+
+# STEP 2 · on-chain balance
+echo "  ─── STEP 2 · ON-CHAIN BALANCE (mempool.space) ───────────────────"
+RESP=$(curl -sS --max-time 15 -A "ATLAS-recover/1.0" "https://mempool.space/api/address/$ADDR" 2>/dev/null || true)
+if [ -n "$RESP" ]; then
+    echo "$RESP" | $VENV_PY -c "
+import sys, json
+d = json.loads(sys.stdin.read())
+funded = d['chain_stats']['funded_txo_sum'] + d['mempool_stats']['funded_txo_sum']
+spent  = d['chain_stats']['spent_txo_sum']  + d['mempool_stats']['spent_txo_sum']
+bal = funded - spent
+txc = d['chain_stats']['tx_count'] + d['mempool_stats']['tx_count']
+print(f'    balance:        {bal/1e8:.8f} BTC   ({bal:,d} sat)')
+print(f'    total received: {funded/1e8:.8f} BTC')
+print(f'    total spent:    {spent/1e8:.8f} BTC')
+print(f'    tx count:       {txc:,d}')
+"
+else
+    echo "    ⚠ mempool.space query failed (offline?) · skipping balance"
+fi
+echo ""
+
+# STEP 3 · GPU cook
+echo "  ─── STEP 3 · GPU COOK (torch · ${COOK_SECONDS}s · dual 3090 Ti) ─────────"
+if [ ! -f /data/Projects/ATLAS/.shared/grand_substrate.csv ]; then
+    /data/Projects/ATLAS/bin/grand_substrate_csv collect 2>&1 | tail -2
+fi
+LD_LIBRARY_PATH=/run/opengl-driver/lib CUDA_VISIBLE_DEVICES=0,1 \
+    /data/Projects/ATLAS/bin/grand_substrate_csv cook --seconds "$COOK_SECONDS" 2>&1 \
+    | tail -10 | sed 's/^/    /'
+echo ""
+
+# STEP 4 · Block 1 reverse mine
+echo "  ─── STEP 4 · REVERSE-MINE BLOCK 1 · cap=${MINE_CAP} nonces ──────"
+/data/Projects/ATLAS/bin/mine_predict_22 mine --cap "$MINE_CAP" 2>&1 \
+    | awk '/^   1  / || /^  TOTAL/ || /^  total/ || /^  average/' | sed 's/^/    /'
+echo ""
+
+# Final summary
+echo "  ╔═══════════════════════════════════════════════════════════════╗"
+echo "  ║  RITUAL COMPLETE                                                ║"
+echo "  ╠═══════════════════════════════════════════════════════════════╣"
+printf "  ║  wallet address:  %-44s  ║\n" "$ADDR"
+echo "  ║  GPU cook log:    /data/Projects/ATLAS/.shared/cook_log.jsonl   ║"
+echo "  ║  mine summary:    /data/Projects/ATLAS/.shared/mine_predict_22_summary.json ║"
+echo "  ╚═══════════════════════════════════════════════════════════════╝"
